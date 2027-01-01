@@ -11,7 +11,8 @@
 //! - Prefers `SHA-256` / `SHA-256-sess` over `MD5` / `MD5-sess`; rejects `qop=auth-int`,
 //!   CRLF/NUL injection, and oversized challenge headers.
 
-use crate::text::{has_control_or_bidi, hex_encode};
+use super::http_client::is_tchar;
+use crate::text::{has_control_or_bidi, hex_encode, zeroize_bytes, zeroize_string};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use ring::{
     digest::{Context, SHA256},
@@ -57,11 +58,14 @@ impl std::error::Error for AuthError {}
 #[derive(Clone, PartialEq, Eq)]
 pub struct SecretString(String);
 
+fn has_ctl_line(s: &str) -> bool {
+    s.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
+}
+
 impl SecretString {
     pub fn new(raw: impl Into<String>) -> Result<Self, AuthError> {
         let raw = raw.into();
-        if raw.len() > MAX_PASSWORD_BYTES || raw.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
-        {
+        if raw.len() > MAX_PASSWORD_BYTES || has_ctl_line(&raw) {
             return Err(AuthError::InvalidCredentials);
         }
         Ok(Self(raw))
@@ -84,9 +88,7 @@ impl fmt::Debug for SecretString {
 
 impl Drop for SecretString {
     fn drop(&mut self) {
-        let mut bytes = std::mem::take(&mut self.0).into_bytes();
-        bytes.fill(0);
-        std::hint::black_box(&bytes);
+        zeroize_string(&mut self.0);
     }
 }
 
@@ -94,7 +96,7 @@ fn validate_username(username: &str) -> Result<(), AuthError> {
     if username.is_empty()
         || username.len() > MAX_USERNAME_BYTES
         || username.contains(':')
-        || username.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
+        || has_ctl_line(username)
         || has_control_or_bidi(username)
     {
         return Err(AuthError::InvalidCredentials);
@@ -127,24 +129,16 @@ pub enum HttpAuth {
 
 impl fmt::Debug for HttpAuth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Anonymous => f.write_str("HttpAuth::Anonymous"),
-            Self::Basic { .. } => f
-                .debug_struct("HttpAuth::Basic")
-                .field("username", &"[REDACTED]")
-                .field("password", &"[REDACTED]")
-                .finish(),
-            Self::Digest { .. } => f
-                .debug_struct("HttpAuth::Digest")
-                .field("username", &"[REDACTED]")
-                .field("password", &"[REDACTED]")
-                .finish(),
-            Self::Auto { .. } => f
-                .debug_struct("HttpAuth::Auto")
-                .field("username", &"[REDACTED]")
-                .field("password", &"[REDACTED]")
-                .finish(),
-        }
+        let name = match self {
+            Self::Anonymous => return f.write_str("HttpAuth::Anonymous"),
+            Self::Basic { .. } => "HttpAuth::Basic",
+            Self::Digest { .. } => "HttpAuth::Digest",
+            Self::Auto { .. } => "HttpAuth::Auto",
+        };
+        f.debug_struct(name)
+            .field("username", &"[REDACTED]")
+            .field("password", &"[REDACTED]")
+            .finish()
     }
 }
 
@@ -159,20 +153,10 @@ enum DigestAlgorithm {
 
 impl DigestAlgorithm {
     fn parse(raw: Option<&str>) -> Option<Self> {
-        let Some(name) = raw else {
-            return Some(Self::Md5);
-        };
-        if name.eq_ignore_ascii_case("SHA-256") {
-            Some(Self::Sha256)
-        } else if name.eq_ignore_ascii_case("SHA-256-sess") {
-            Some(Self::Sha256Sess)
-        } else if name.eq_ignore_ascii_case("MD5") {
-            Some(Self::Md5)
-        } else if name.eq_ignore_ascii_case("MD5-sess") {
-            Some(Self::Md5Sess)
-        } else {
-            None
-        }
+        let name = raw.unwrap_or("MD5");
+        [Self::Sha256, Self::Sha256Sess, Self::Md5, Self::Md5Sess]
+            .into_iter()
+            .find(|alg| name.eq_ignore_ascii_case(alg.wire_name()))
     }
 
     const fn wire_name(self) -> &'static str {
@@ -191,9 +175,7 @@ impl DigestAlgorithm {
     fn hash_hex(self, data: &[u8]) -> String {
         match self {
             Self::Sha256 | Self::Sha256Sess => {
-                let mut ctx = Context::new(&SHA256);
-                ctx.update(data);
-                hex_encode(ctx.finish().as_ref())
+                hex_encode(ring::digest::digest(&SHA256, data).as_ref())
             }
             Self::Md5 | Self::Md5Sess => hex_encode(&md5(data)),
         }
@@ -218,34 +200,28 @@ impl DigestChallenge {
     }
 }
 
+fn validated_creds(
+    username: impl Into<String>,
+    password: impl Into<String>,
+) -> Result<(String, SecretString), AuthError> {
+    let username = username.into();
+    validate_username(&username)?;
+    Ok((username, SecretString::new(password)?))
+}
+
 impl HttpAuth {
-    pub fn basic(
-        username: impl Into<String>,
-        password: impl Into<String>,
-    ) -> Result<Self, AuthError> {
-        let username = username.into();
-        validate_username(&username)?;
-        let password = SecretString::new(password)?;
+    pub fn basic(u: impl Into<String>, p: impl Into<String>) -> Result<Self, AuthError> {
+        let (username, password) = validated_creds(u, p)?;
         Ok(Self::Basic { username, password })
     }
 
-    pub fn digest(
-        username: impl Into<String>,
-        password: impl Into<String>,
-    ) -> Result<Self, AuthError> {
-        let username = username.into();
-        validate_username(&username)?;
-        let password = SecretString::new(password)?;
+    pub fn digest(u: impl Into<String>, p: impl Into<String>) -> Result<Self, AuthError> {
+        let (username, password) = validated_creds(u, p)?;
         Ok(Self::Digest { username, password })
     }
 
-    pub fn auto(
-        username: impl Into<String>,
-        password: impl Into<String>,
-    ) -> Result<Self, AuthError> {
-        let username = username.into();
-        validate_username(&username)?;
-        let password = SecretString::new(password)?;
+    pub fn auto(u: impl Into<String>, p: impl Into<String>) -> Result<Self, AuthError> {
+        let (username, password) = validated_creds(u, p)?;
         Ok(Self::Auto { username, password })
     }
 
@@ -316,44 +292,40 @@ impl HttpAuth {
         if method.is_empty()
             || !method.bytes().all(is_tchar)
             || request_uri.is_empty()
-            || request_uri
-                .bytes()
-                .any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
+            || has_ctl_line(request_uri)
             || (challenge.qop_auth && nc == 0)
             || cnonce.is_empty()
-            || cnonce.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
+            || has_ctl_line(cnonce)
         {
             return Err(AuthError::InvalidChallenge);
         }
         let alg = challenge.algorithm;
         let mut a1_base = format!("{username}:{}:{}", challenge.realm, password.expose());
-        let ha1_base = alg.hash_hex(a1_base.as_bytes());
-        zero_string(&mut a1_base);
-        let ha1 = if alg.is_sess() {
-            let mut sess = format!("{ha1_base}:{}:{cnonce}", challenge.nonce);
+        let mut ha1 = alg.hash_hex(a1_base.as_bytes());
+        zeroize_string(&mut a1_base);
+        if alg.is_sess() {
+            let mut sess = format!("{ha1}:{}:{cnonce}", challenge.nonce);
             let h = alg.hash_hex(sess.as_bytes());
-            zero_string(&mut sess);
-            h
-        } else {
-            ha1_base
-        };
-        let a2 = format!("{method}:{request_uri}");
-        let ha2 = alg.hash_hex(a2.as_bytes());
-        let (response, qop_part) = if challenge.qop_auth {
+            zeroize_string(&mut sess);
+            zeroize_string(&mut ha1);
+            ha1 = h;
+        }
+        let ha2 = alg.hash_hex(format!("{method}:{request_uri}").as_bytes());
+        let (mut digest_input, qop_part) = if challenge.qop_auth {
             let nc_hex = format!("{nc:08x}");
-            let digest_input = format!("{ha1}:{}:{nc_hex}:{cnonce}:auth:{ha2}", challenge.nonce);
-            let resp = alg.hash_hex(digest_input.as_bytes());
             (
-                resp,
+                format!("{ha1}:{}:{nc_hex}:{cnonce}:auth:{ha2}", challenge.nonce),
                 Some(format!(
                     r#", qop=auth, nc={nc_hex}, cnonce="{}""#,
                     escape_quoted(cnonce)
                 )),
             )
         } else {
-            let digest_input = format!("{ha1}:{}:{ha2}", challenge.nonce);
-            (alg.hash_hex(digest_input.as_bytes()), None)
+            (format!("{ha1}:{}:{ha2}", challenge.nonce), None)
         };
+        let response = alg.hash_hex(digest_input.as_bytes());
+        zeroize_string(&mut digest_input);
+        zeroize_string(&mut ha1);
         let mut header = format!(
             r#"Digest username="{}", realm="{}", nonce="{}", uri="{}", algorithm={}, response="{}""#,
             escape_quoted(username),
@@ -367,7 +339,8 @@ impl HttpAuth {
             header.push_str(&qop);
         }
         if let Some(opaque) = &challenge.opaque {
-            header.push_str(&format!(r#", opaque="{}""#, escape_quoted(opaque)));
+            use std::fmt::Write;
+            let _ = write!(header, r#", opaque="{}""#, escape_quoted(opaque));
         }
         Ok(header)
     }
@@ -381,34 +354,22 @@ impl HttpAuth {
         nc: u32,
     ) -> Result<String, AuthError> {
         let parsed = parse_challenges(www_authenticate)?;
+        let try_basic = |u, p: &SecretString| {
+            parsed
+                .iter()
+                .any(|c| c.scheme.eq_ignore_ascii_case("basic"))
+                .then(|| encode_basic(u, p.expose()))
+                .ok_or(AuthError::UnsupportedScheme)
+        };
         match self {
             Self::Anonymous => Err(AuthError::UnsupportedScheme),
-            Self::Basic { username, password } => {
-                if parsed
-                    .iter()
-                    .any(|c| c.scheme.eq_ignore_ascii_case("basic"))
-                {
-                    Ok(encode_basic(username, password.expose()))
-                } else {
-                    Err(AuthError::UnsupportedScheme)
-                }
-            }
+            Self::Basic { username, password } => try_basic(username, password),
             Self::Digest { .. } => {
-                let challenge = select_best_digest(&parsed)?;
-                self.authorize_digest(&challenge, method, request_uri, nc)
+                self.authorize_digest(&select_best_digest(&parsed)?, method, request_uri, nc)
             }
-            Self::Auto { username, password } => {
-                if let Ok(challenge) = select_best_digest(&parsed) {
-                    self.authorize_digest(&challenge, method, request_uri, nc)
-                } else if parsed
-                    .iter()
-                    .any(|c| c.scheme.eq_ignore_ascii_case("basic"))
-                {
-                    Ok(encode_basic(username, password.expose()))
-                } else {
-                    Err(AuthError::UnsupportedScheme)
-                }
-            }
+            Self::Auto { username, password } => select_best_digest(&parsed)
+                .and_then(|c| self.authorize_digest(&c, method, request_uri, nc))
+                .or_else(|_| try_basic(username, password)),
         }
     }
 
@@ -472,33 +433,26 @@ pub fn redact_url_credentials(raw: &str) -> String {
     let _ = url.set_password(None);
     url.set_fragment(None);
     if url.query().is_some() {
+        const SENSITIVE: [&str; 8] = [
+            "token",
+            "sig",
+            "key",
+            "auth",
+            "pass",
+            "secret",
+            "credential",
+            "session",
+        ];
         let pairs: Vec<(String, String)> = url
             .query_pairs()
             .map(|(k, v)| {
                 let lower = k.to_ascii_lowercase();
-                let sensitive = [
-                    "token",
-                    "sig",
-                    "signature",
-                    "key",
-                    "api_key",
-                    "apikey",
-                    "auth",
-                    "password",
-                    "passwd",
-                    "pass",
-                    "secret",
-                    "credential",
-                    "access_token",
-                    "session",
-                ]
-                .iter()
-                .any(|needle| lower == *needle || lower.contains(needle));
-                if sensitive {
-                    (k.into_owned(), "REDACTED".to_owned())
+                let val = if SENSITIVE.iter().any(|n| lower.contains(n)) {
+                    "REDACTED".to_owned()
                 } else {
-                    (k.into_owned(), v.into_owned())
-                }
+                    v.into_owned()
+                };
+                (k.into_owned(), val)
             })
             .collect();
         url.query_pairs_mut().clear().extend_pairs(pairs);
@@ -507,19 +461,12 @@ pub fn redact_url_credentials(raw: &str) -> String {
 }
 
 fn encode_basic(username: &str, password: &str) -> String {
-    let mut combined = String::with_capacity(username.len() + 1 + password.len());
-    combined.push_str(username);
-    combined.push(':');
-    combined.push_str(password);
-    let encoded = BASE64_STANDARD.encode(combined.as_bytes());
-    zero_string(&mut combined);
-    format!("Basic {encoded}")
-}
-
-fn zero_string(value: &mut String) {
-    let mut bytes = std::mem::take(value).into_bytes();
-    bytes.fill(0);
-    std::hint::black_box(&bytes);
+    let mut combined = format!("{username}:{password}");
+    let mut encoded = BASE64_STANDARD.encode(combined.as_bytes());
+    zeroize_string(&mut combined);
+    let header = format!("Basic {encoded}");
+    zeroize_string(&mut encoded);
+    header
 }
 
 fn escape_quoted(input: &str) -> String {
@@ -531,10 +478,6 @@ fn escape_quoted(input: &str) -> String {
         out.push(ch);
     }
     out
-}
-
-fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
 fn is_token68_char(b: u8) -> bool {
@@ -568,94 +511,76 @@ fn select_best_digest(challenges: &[RawChallenge]) -> Result<DigestChallenge, Au
         };
         let qop_auth = match raw.params.get("qop") {
             None => false,
-            Some(qop) => {
-                if qop
-                    .split(',')
-                    .any(|item| item.trim().eq_ignore_ascii_case("auth"))
-                {
-                    true
-                } else {
-                    continue;
-                }
-            }
+            Some(q) if q.split(',').any(|s| s.trim().eq_ignore_ascii_case("auth")) => true,
+            Some(_) => continue,
         };
-        let stale = raw
-            .params
-            .get("stale")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
         let candidate = DigestChallenge {
             realm: realm.clone(),
             nonce: nonce.clone(),
             opaque: raw.params.get("opaque").cloned(),
             algorithm,
             qop_auth,
-            stale,
+            stale: raw
+                .params
+                .get("stale")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true")),
         };
-        let replace = match &best {
-            None => true,
-            Some(existing) => {
-                (candidate.algorithm, candidate.qop_auth) > (existing.algorithm, existing.qop_auth)
-            }
-        };
-        if replace {
+        if best
+            .as_ref()
+            .is_none_or(|b| (candidate.algorithm, candidate.qop_auth) > (b.algorithm, b.qop_auth))
+        {
             best = Some(candidate);
         }
     }
 
-    if let Some(challenge) = best {
-        Ok(challenge)
-    } else if saw_unsupported_alg {
-        Err(AuthError::UnsupportedAlgorithm)
+    best.ok_or(if saw_unsupported_alg {
+        AuthError::UnsupportedAlgorithm
     } else {
-        Err(AuthError::UnsupportedScheme)
-    }
+        AuthError::UnsupportedScheme
+    })
 }
 
 /// Parse one or more comma-separated HTTP `WWW-Authenticate` challenges per RFC 9110 §11.6.1.
 fn parse_challenges(header: &str) -> Result<Vec<RawChallenge>, AuthError> {
     if header.len() > MAX_CHALLENGE_HEADER_BYTES
-        || header
-            .bytes()
-            .any(|b| b == b'\0' || b == b'\r' || b == b'\n' || b == 0x7f)
+        || has_ctl_line(header)
+        || header.as_bytes().contains(&0x7f)
     {
         return Err(AuthError::InvalidChallenge);
     }
     let bytes = header.as_bytes();
-    let mut pos = 0;
-    let mut out = Vec::new();
-
-    let skip_ows = |p: &mut usize| {
-        while *p < bytes.len() && matches!(bytes[*p], b' ' | b'\t') {
+    let (mut pos, mut out) = (0, Vec::new());
+    let skip_while = |p: &mut usize, pred: fn(u8) -> bool| {
+        while bytes.get(*p).is_some_and(|&b| pred(b)) {
             *p += 1;
         }
     };
-
+    let skip_ows = |p: &mut usize| skip_while(p, |b| matches!(b, b' ' | b'\t'));
+    let eat_comma = |p: &mut usize| {
+        let hit = bytes.get(*p) == Some(&b',');
+        *p += usize::from(hit);
+        hit
+    };
     let read_token = |p: &mut usize| -> Option<String> {
         let start = *p;
-        while *p < bytes.len() && is_tchar(bytes[*p]) {
-            *p += 1;
-        }
+        skip_while(p, is_tchar);
         (*p > start).then(|| header[start..*p].to_owned())
     };
 
     while pos < bytes.len() {
-        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b',') {
-            pos += 1;
-        }
+        skip_while(&mut pos, |b| matches!(b, b' ' | b'\t' | b','));
         if pos >= bytes.len() {
             break;
         }
         if out.len() >= MAX_CHALLENGES {
             return Err(AuthError::InvalidChallenge);
         }
-        let scheme = read_token(&mut pos).ok_or(AuthError::InvalidChallenge)?;
         let mut current = RawChallenge {
-            scheme,
+            scheme: read_token(&mut pos).ok_or(AuthError::InvalidChallenge)?,
             params: BTreeMap::new(),
         };
         skip_ows(&mut pos);
-        if pos < bytes.len() && bytes[pos] == b',' {
-            pos += 1;
+        if eat_comma(&mut pos) {
             out.push(current);
             continue;
         }
@@ -665,84 +590,60 @@ fn parse_challenges(header: &str) -> Result<Vec<RawChallenge>, AuthError> {
             if pos >= bytes.len() {
                 break;
             }
-            if bytes[pos] == b',' {
-                pos += 1;
+            if eat_comma(&mut pos) {
                 continue;
             }
-            // Look ahead to distinguish `key=value` (param of current challenge)
-            // from `NextScheme ...` (start of a new challenge) or `token68`.
+            // Distinguish `key=value`, `NextScheme ...`, or opaque `token68` (e.g. Negotiate/NTLM).
             let saved = pos;
             let Some(ident) = read_token(&mut pos) else {
-                // Unknown scheme with token68 containing `=` / `/` / `+` (e.g. Negotiate/NTLM)
-                if current.params.is_empty() {
-                    while pos < bytes.len() && is_token68_char(bytes[pos]) {
-                        pos += 1;
-                    }
-                    skip_ows(&mut pos);
-                    if pos < bytes.len() && bytes[pos] == b',' {
-                        pos += 1;
-                    }
-                    break;
+                if !current.params.is_empty() {
+                    return Err(AuthError::InvalidChallenge);
                 }
-                return Err(AuthError::InvalidChallenge);
+                skip_while(&mut pos, is_token68_char);
+                skip_ows(&mut pos);
+                eat_comma(&mut pos);
+                break;
             };
             skip_ows(&mut pos);
-            if pos < bytes.len() && bytes[pos] == b'=' {
-                // Check for token68 padding `==` when no params have been parsed yet
-                // and `=` is immediately followed by `=`, `,`, OWS, or EOF.
+            if bytes.get(pos) == Some(&b'=') {
+                // Bare `token68==` padding (immediately followed by `=`, `,`, or EOF) when no params exist.
                 if current.params.is_empty()
-                    && (pos + 1 >= bytes.len()
-                        || matches!(bytes[pos + 1], b'=' | b',' | b' ' | b'\t'))
                     && ident.bytes().all(is_token68_char)
+                    && matches!(bytes.get(pos + 1), None | Some(b'=' | b','))
                 {
-                    // Could be `token68` (e.g. `Negotiate YII==`) OR `key= value`.
-                    // Treat as token68 ONLY if there is trailing `=` or `,`/EOF immediately.
-                    if pos + 1 >= bytes.len() || matches!(bytes[pos + 1], b'=' | b',') {
-                        while pos < bytes.len() && bytes[pos] == b'=' {
-                            pos += 1;
-                        }
-                        skip_ows(&mut pos);
-                        if pos < bytes.len() && bytes[pos] == b',' {
-                            pos += 1;
-                        }
-                        break;
-                    }
+                    skip_while(&mut pos, |b| b == b'=');
+                    skip_ows(&mut pos);
+                    eat_comma(&mut pos);
+                    break;
                 }
-                pos += 1; // consume '='
+                pos += 1;
                 skip_ows(&mut pos);
                 if current.params.len() >= MAX_PARAMS_PER_CHALLENGE {
                     return Err(AuthError::InvalidChallenge);
                 }
-                let value = if pos < bytes.len() && bytes[pos] == b'"' {
+                let value = if bytes.get(pos) == Some(&b'"') {
                     parse_quoted_string(header, &mut pos)?
                 } else {
                     read_token(&mut pos).ok_or(AuthError::InvalidChallenge)?
                 };
-                let key = ident.to_ascii_lowercase();
-                if current.params.insert(key, value).is_some() {
+                if current
+                    .params
+                    .insert(ident.to_ascii_lowercase(), value)
+                    .is_some()
+                {
                     return Err(AuthError::InvalidChallenge);
                 }
                 skip_ows(&mut pos);
-                if pos < bytes.len() {
-                    if bytes[pos] == b',' {
-                        pos += 1;
-                    } else {
-                        return Err(AuthError::InvalidChallenge);
-                    }
+                if pos < bytes.len() && !eat_comma(&mut pos) {
+                    return Err(AuthError::InvalidChallenge);
                 }
+            } else if current.params.is_empty()
+                && matches!(bytes.get(pos), None | Some(b','))
+                && ident.bytes().all(is_token68_char)
+            {
+                eat_comma(&mut pos);
+                break;
             } else {
-                // Not followed by '=': either a new scheme (after a comma) or a token68.
-                if current.params.is_empty()
-                    && (pos >= bytes.len() || bytes[pos] == b',')
-                    && ident.bytes().all(is_token68_char)
-                {
-                    // Unknown scheme carrying bare token68; consume comma and move on.
-                    if pos < bytes.len() && bytes[pos] == b',' {
-                        pos += 1;
-                    }
-                    break;
-                }
-                // Rewind so the outer loop parses `ident` as the next challenge's scheme!
                 pos = saved;
                 break;
             }
@@ -763,34 +664,23 @@ fn parse_quoted_string(header: &str, pos: &mut usize) -> Result<String, AuthErro
     }
     *pos += 1;
     let mut out = String::new();
-    while *pos < bytes.len() {
-        let b = bytes[*pos];
+    while let Some(&b) = bytes.get(*pos) {
         if b == b'"' {
             *pos += 1;
             return Ok(out);
         }
         if b == b'\\' {
             *pos += 1;
-            if *pos >= bytes.len() {
-                return Err(AuthError::InvalidChallenge);
-            }
-            let escaped = header[*pos..]
-                .chars()
-                .next()
-                .ok_or(AuthError::InvalidChallenge)?;
-            out.push(escaped);
-            *pos += escaped.len_utf8();
-        } else {
-            let ch = header[*pos..]
-                .chars()
-                .next()
-                .ok_or(AuthError::InvalidChallenge)?;
-            if ch.is_control() && ch != '\t' {
-                return Err(AuthError::InvalidChallenge);
-            }
-            out.push(ch);
-            *pos += ch.len_utf8();
         }
+        let ch = header[*pos..]
+            .chars()
+            .next()
+            .ok_or(AuthError::InvalidChallenge)?;
+        if ch.is_control() && ch != '\t' {
+            return Err(AuthError::InvalidChallenge);
+        }
+        out.push(ch);
+        *pos += ch.len_utf8();
     }
     Err(AuthError::InvalidChallenge)
 }
@@ -798,10 +688,11 @@ fn parse_quoted_string(header: &str, pos: &mut usize) -> Result<String, AuthErro
 /// Pure-Rust RFC 1321 MD5 implementation (zero unsafe code, zero extra deps)
 /// used strictly for interop with HTTP Digest servers offering MD5-only challenges.
 fn md5(input: &[u8]) -> [u8; 16] {
-    const SHIFT: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
-        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
-        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    const SHIFT: [[u32; 4]; 4] = [
+        [7, 12, 17, 22],
+        [5, 9, 14, 20],
+        [4, 11, 16, 23],
+        [6, 10, 15, 21],
     ];
     const K: [u32; 64] = [
         0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
@@ -832,29 +723,29 @@ fn md5(input: &[u8]) -> [u8; 16] {
             words[i] = u32::from_le_bytes(w);
         }
         let [mut a, mut b, mut c, mut d] = state;
-        for i in 0..64 {
+        for (i, &k) in K.iter().enumerate() {
             let (f, g) = match i {
                 0..=15 => ((b & c) | ((!b) & d), i),
                 16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
                 32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
                 _ => (c ^ (b | (!d)), (7 * i) % 16),
             };
-            let next_d = d;
-            d = c;
-            c = b;
-            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(words[g]);
-            b = b.wrapping_add(sum.rotate_left(SHIFT[i]));
-            a = next_d;
+            let sum = a.wrapping_add(f).wrapping_add(k).wrapping_add(words[g]);
+            (a, b, c, d) = (
+                d,
+                b.wrapping_add(sum.rotate_left(SHIFT[i / 16][i % 4])),
+                b,
+                c,
+            );
         }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
+        for (s, v) in state.iter_mut().zip([a, b, c, d]) {
+            *s = s.wrapping_add(v);
+        }
     }
-
+    zeroize_bytes(&mut msg);
     let mut out = [0u8; 16];
-    for (i, word) in state.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+    for (slot, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *slot = word.to_le_bytes();
     }
     out
 }
@@ -1048,5 +939,25 @@ mod tests {
         assert!(!redacted.contains("abc"));
         assert!(!redacted.contains("frag"));
         assert!(redacted.contains("page=3"));
+    }
+
+    #[test]
+    fn quoted_pair_rejects_escaped_control_characters() {
+        let digest = HttpAuth::digest("alice", "pw").unwrap();
+        for bad in [
+            "Digest realm=\"a\\\x01b\", nonce=\"n1\"",
+            "Digest realm=\"a\\\x07b\", nonce=\"n1\"",
+            "Digest realm=\"r\", nonce=\"n\\\u{0085}1\"",
+        ] {
+            assert_eq!(
+                digest.parse_digest_challenge(bad),
+                Err(AuthError::InvalidChallenge)
+            );
+        }
+        // RFC 9110 §5.6.4 still permits escaped HTAB and printable quotes/backslashes.
+        let ok = digest
+            .parse_digest_challenge(r#"Digest realm="a\"\\	b", nonce="n1""#)
+            .unwrap();
+        assert_eq!(ok.realm, "a\"\\\tb");
     }
 }

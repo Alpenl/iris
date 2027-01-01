@@ -150,6 +150,17 @@ impl Playback {
 }
 
 impl Queue {
+    fn registered_pos(entries: &[Entry], selected: RowId) -> Result<usize, PlaylistError> {
+        entries
+            .iter()
+            .position(|e| {
+                e.destination
+                    .registered()
+                    .is_some_and(|(id, _)| id == selected)
+            })
+            .ok_or(PlaylistError::Stale)
+    }
+
     fn install(
         &mut self,
         origin: Origin,
@@ -158,34 +169,17 @@ impl Queue {
         restore: Option<PlaylistCheckpoint>,
     ) -> Result<PlaylistRequest, PlaylistError> {
         if restore.is_none() && self.playback.origin == Some(origin) {
-            let cursor = self
-                .entries
-                .iter()
-                .position(|entry| {
-                    entry
-                        .destination
-                        .registered()
-                        .is_some_and(|(id, _)| id == selected)
-                })
-                .ok_or(PlaylistError::Stale)?;
+            let cursor = Self::registered_pos(&self.entries, selected)?;
             self.select(cursor);
         } else {
-            let entries = rows
+            let entries: Vec<_> = rows
                 .enumerate()
                 .map(|(row, (id, media))| Entry {
                     row,
                     destination: Destination::Registered { id, media },
                 })
-                .collect::<Vec<_>>();
-            let cursor = entries
-                .iter()
-                .position(|entry| {
-                    entry
-                        .destination
-                        .registered()
-                        .is_some_and(|(id, _)| id == selected)
-                })
-                .ok_or(PlaylistError::Stale)?;
+                .collect();
+            let cursor = Self::registered_pos(&entries, selected)?;
             *self = Self {
                 order: restore.map_or(PlaybackMode::Next, |state| state.order),
                 looping: restore.is_some_and(|state| state.looping),
@@ -326,9 +320,7 @@ impl Player {
         let mut kept = vec![false; positions.len()];
         let mut confirmed = None;
         for entry in &queue.entries {
-            let Some((id, media)) = entry.destination.registered() else {
-                return Err(PlaylistError::Stale);
-            };
+            let (id, media) = entry.destination.registered().ok_or(PlaylistError::Stale)?;
             if let Some(&(row, key)) = positions.get(&id) {
                 if key != media {
                     return Err(PlaylistError::Stale);
@@ -360,7 +352,7 @@ impl Player {
         let display = positions[&anchor].0;
         queue.cursor = entries
             .iter()
-            .position(|item| item.row == display)
+            .position(|i| i.row == display)
             .ok_or(PlaylistError::Stale)?;
         queue.entries = entries;
         queue.confirmed = confirmed;
@@ -424,11 +416,13 @@ impl Player {
                     object,
                 },
                 PlaylistGrant::Materialized { identity, path },
-            ) if identity.profile == key.profile.0
-                && identity.account == *account
-                && identity.source == *source
-                && identity.object == *object
-                && identity.revision == key.revision.0 =>
+            ) if (
+                identity.profile,
+                identity.account,
+                identity.source,
+                identity.object,
+                identity.revision,
+            ) == (key.profile.0, *account, *source, *object, key.revision.0) =>
             {
                 (path, true)
             }

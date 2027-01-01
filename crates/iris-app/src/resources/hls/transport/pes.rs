@@ -70,9 +70,7 @@ fn annex_b(bytes: &[u8], first: bool) -> Result<()> {
     if !bytes.starts_with(&[0, 0, 1]) && !bytes.starts_with(&[0, 0, 0, 1]) {
         return Err(Invalid);
     }
-    let mut sps = false;
-    let mut pps = false;
-    let mut picture = false;
+    let (mut sps, mut pps, mut picture) = (false, false, false);
     for (offset, window) in bytes.windows(3).enumerate() {
         if window != [0, 0, 1] {
             continue;

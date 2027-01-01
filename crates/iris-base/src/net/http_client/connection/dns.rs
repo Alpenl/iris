@@ -53,6 +53,10 @@ struct LookupState {
     deadline: Instant,
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct Lookup {
     state: Mutex<LookupState>,
     ready: Condvar,
@@ -60,7 +64,7 @@ struct Lookup {
 
 impl Lookup {
     fn try_join(&self, end: Instant) -> bool {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = lock(&self.state);
         if s.result.is_none() && !s.abandoned {
             s.waiters += 1;
             s.deadline = s.deadline.max(end);
@@ -74,13 +78,15 @@ impl Lookup {
 struct LookupWaiter(Arc<Lookup>);
 impl Drop for LookupWaiter {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock(&self.0.state);
         state.waiters = state.waiters.saturating_sub(1);
         if state.waiters == 0 && state.result.is_none() {
             state.abandoned = true;
         }
     }
 }
+
+static LOOKUPS: Mutex<BTreeMap<String, Arc<Lookup>>> = Mutex::new(BTreeMap::new());
 
 pub(super) fn resolve_system(
     host: &str,
@@ -92,41 +98,32 @@ pub(super) fn resolve_system(
     // OS-level TUN / Fake-IP / DNS64 adapters (such as Surge or Clash TUN).
     // Share one active lookup per host, and prune abandoned stalled lookups so
     // hung OS getaddrinfo calls cannot wedge the 16-slot active cap.
-    const MAX_ACTIVE_LOOKUPS: usize = budget::SYSTEM_DNS_ACTIVE_LOOKUPS;
-    static LOOKUPS: Mutex<BTreeMap<String, Arc<Lookup>>> = Mutex::new(BTreeMap::new());
-
     let end = Instant::now() + remaining_timeout(cancel, deadline, CONNECT_TIMEOUT)?;
-    let mut pending = LOOKUPS.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut pending = lock(&LOOKUPS);
     let now = Instant::now();
     pending.retain(|_, entry| {
-        let s = entry.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let s = lock(&entry.state);
         s.result.is_none() && (s.waiters > 0 || (!s.abandoned && now < s.deadline))
     });
 
     let key = host.to_owned();
-    let lookup = if let Some(existing) = pending.get(&key).cloned() {
-        if existing.try_join(end) {
-            existing
-        } else {
+    let lookup = match pending.get(&key).filter(|e| e.try_join(end)).cloned() {
+        Some(existing) => existing,
+        None => {
             pending.remove(&key);
-            spawn_dns_lookup(&mut pending, key, end, scope, MAX_ACTIVE_LOOKUPS, &LOOKUPS)?
+            spawn_dns_lookup(&mut pending, key, end, scope)?
         }
-    } else {
-        spawn_dns_lookup(&mut pending, key, end, scope, MAX_ACTIVE_LOOKUPS, &LOOKUPS)?
     };
     drop(pending);
 
     let _waiter = LookupWaiter(lookup.clone());
     let wake_lookup = lookup.clone();
     let _cancel_reg = cancel.register_callback(Arc::new(move || {
-        let _guard = wake_lookup
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = lock(&wake_lookup.state);
         wake_lookup.ready.notify_all();
     }))?;
 
-    let mut state = lookup.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut state = lock(&lookup.state);
     loop {
         if let Some(result) = state.result.as_ref() {
             return result.for_waiter();
@@ -145,10 +142,8 @@ fn spawn_dns_lookup(
     hostname: String,
     end: Instant,
     scope: &NetworkScope,
-    max_active: usize,
-    lookups: &'static Mutex<BTreeMap<String, Arc<Lookup>>>,
 ) -> Result<Arc<Lookup>> {
-    if pending.len() >= max_active {
+    if pending.len() >= budget::SYSTEM_DNS_ACTIVE_LOOKUPS {
         bail!("system DNS lookup limit reached");
     }
     let dns_reservation = scope.policy.as_ref().map(|p| p.reserve_dns()).transpose()?;
@@ -166,12 +161,9 @@ fn spawn_dns_lookup(
     spawn_thread(ThreadRole::SystemDnsWorker, move || {
         let _dns_reservation = dns_reservation;
         let result = LookupResult::new((hostname.as_str(), 0).to_socket_addrs());
-        {
-            let mut state = worker.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.result = Some(result);
-        }
+        lock(&worker.state).result = Some(result);
         worker.ready.notify_all();
-        let mut map = lookups.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut map = lock(&LOOKUPS);
         if map.get(&hostname).is_some_and(|e| Arc::ptr_eq(e, &worker)) {
             map.remove(&hostname);
         }

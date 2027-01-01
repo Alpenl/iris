@@ -302,10 +302,7 @@ impl View {
         if self.locator(feed) != Some(target) {
             return Err(Error::Stale);
         }
-        if text.len() > DRAFT_BYTES
-            || iris_base::text::has_control_or_bidi(text)
-            || text.contains(['\u{2028}', '\u{2029}'])
-        {
+        if text.len() > DRAFT_BYTES || iris_base::text::has_unsafe_line_char(text) {
             return Err(Error::Limit);
         }
         let drafts = Arc::make_mut(&mut self.drafts);
@@ -343,39 +340,39 @@ impl View {
             self.attachment = row.attachments[usize::from(row.attachments[0] == self.attachment)];
         }
     }
-    pub fn locator(&self, feed: &Feed) -> Option<Locator> {
-        if !self.belongs_to(feed) {
-            return None;
-        }
-        let row = feed.rows[feed.index(self.selected)?];
-        row.attachments
-            .contains(&self.attachment)
-            .then_some(Locator {
-                version: 1,
-                revision: feed.version.revision,
-                occurrence: self.selected,
-                post: row.post,
-                attachment: self.attachment,
-            })
-    }
-    /// Expand only one preview per pane. Reopening an unselected expanded
-    /// row uses its first attachment. An existing preview can stay in place.
-    pub fn expanded_locator(&self, feed: &Feed) -> Option<Locator> {
-        let occurrence = self.expanded?;
-        if occurrence == self.selected {
-            return self.locator(feed);
-        }
+    fn make_locator(
+        &self,
+        feed: &Feed,
+        occurrence: u64,
+        attachment: Option<ResourceId>,
+    ) -> Option<Locator> {
         if !self.belongs_to(feed) {
             return None;
         }
         let row = feed.rows[feed.index(occurrence)?];
+        let attachment = match attachment {
+            Some(a) if row.attachments.contains(&a) => a,
+            Some(_) => return None,
+            None => row.attachments[0],
+        };
         Some(Locator {
             version: 1,
             revision: feed.version.revision,
             occurrence,
             post: row.post,
-            attachment: row.attachments[0],
+            attachment,
         })
+    }
+
+    pub fn locator(&self, feed: &Feed) -> Option<Locator> {
+        self.make_locator(feed, self.selected, Some(self.attachment))
+    }
+    /// Expand only one preview per pane. Reopening an unselected expanded
+    /// row uses its first attachment. An existing preview can stay in place.
+    pub fn expanded_locator(&self, feed: &Feed) -> Option<Locator> {
+        let occurrence = self.expanded?;
+        let attachment = (occurrence == self.selected).then_some(self.attachment);
+        self.make_locator(feed, occurrence, attachment)
     }
     /// A finished image may follow its row through a reorder. Never use
     /// the captured index to remeasure another occurrence of the same post.
@@ -416,11 +413,8 @@ impl View {
             return Err(Error::Stale);
         }
         let index = self.go_to(feed, saved)?;
-        if let Some((top, inset)) = origin.top(feed) {
-            self.remember_top(feed, top, inset);
-        } else {
-            self.remember_top(feed, index, 0.);
-        }
+        let (top, inset) = origin.top(feed).unwrap_or((index, 0.));
+        self.remember_top(feed, top, inset);
         Ok(index)
     }
     pub fn remember_top(&mut self, feed: &Feed, index: usize, inset: f32) {

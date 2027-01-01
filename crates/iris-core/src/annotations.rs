@@ -221,6 +221,26 @@ pub enum Addition {
     Frame { at: TimeLink, jpeg: Vec<u8> },
 }
 
+struct NormalizedLines<'a>(&'a str);
+
+impl<'a> Iterator for NormalizedLines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let b = self.0.as_bytes();
+        let Some(i) = b.iter().position(|&c| c == b'\n' || c == b'\r') else {
+            return Some(std::mem::take(&mut self.0));
+        };
+        let skip = 1 + usize::from(b[i] == b'\r' && b.get(i + 1) == Some(&b'\n'));
+        let line = &self.0[..i];
+        self.0 = &self.0[i + skip..];
+        Some(line)
+    }
+}
+
 impl Addition {
     /// Build only the appended fragment. Indent arbitrary minutes and quote
     /// subtitles literally so embedded links cannot request any assets.
@@ -238,8 +258,8 @@ impl Addition {
                 {
                     return None;
                 }
-                let mut body = String::new();
-                for line in text.replace("\r\n", "\n").replace('\r', "\n").lines() {
+                let mut body = String::with_capacity(text.len() + 16);
+                for line in NormalizedLines(text) {
                     body.push_str("    ");
                     body.push_str(line);
                     body.push('\n');
@@ -264,7 +284,7 @@ impl Addition {
                 if text.trim().is_empty() || text.len() > NOTE_BYTES {
                     return None;
                 }
-                for line in text.replace("\r\n", "\n").replace('\r', "\n").lines() {
+                for line in NormalizedLines(text) {
                     body.push_str("\n> ");
                     for c in line.chars() {
                         if c.is_ascii_punctuation() {
@@ -322,7 +342,6 @@ impl<'a> References<'a> {
     }
 
     fn parse(source: &'a str, mut indexed: Option<&mut ReferenceLines<'a>>) -> Self {
-        let mut row = 0;
         let mut refs = Self {
             source,
             images: Vec::new(),
@@ -330,10 +349,20 @@ impl<'a> References<'a> {
             points: Vec::new(),
             media: Vec::new(),
         };
-        let mut offset = 0;
-        let mut fence = None;
-        for line in source.split_inclusive(['\r', '\n']) {
-            let trimmed = line.trim_start();
+        if !source.contains("](") {
+            return refs;
+        }
+        let (mut row, mut offset, mut fence, mut labels) = (0, 0, None, Vec::new());
+        let process = |line: &'a str| {
+            let trimmed = if line
+                .as_bytes()
+                .first()
+                .is_some_and(|&b| b > b' ' && b < 0x80)
+            {
+                line
+            } else {
+                line.trim_start()
+            };
             if let Some((first, width)) = fence {
                 if trimmed.bytes().take_while(|c| *c == first).count() >= width
                     && trimmed[width..]
@@ -348,11 +377,16 @@ impl<'a> References<'a> {
             } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
                 let first = trimmed.as_bytes()[0];
                 fence = Some((first, trimmed.bytes().take_while(|c| *c == first).count()));
-            } else {
-                refs.inline(line, offset, row, indexed.as_deref_mut());
+            } else if line.contains("](") {
+                refs.inline(line, offset, row, &mut labels, indexed.as_deref_mut());
             }
             row += usize::from(line.ends_with('\n'));
             offset += line.len();
+        };
+        if source.contains('\r') {
+            source.split_inclusive(['\r', '\n']).for_each(process);
+        } else {
+            source.split_inclusive('\n').for_each(process);
         }
         refs
     }
@@ -362,10 +396,11 @@ impl<'a> References<'a> {
         line: &'a str,
         offset: usize,
         row: usize,
+        labels: &mut Vec<Option<usize>>,
         mut indexed: Option<&mut ReferenceLines<'a>>,
     ) {
         let bytes = line.as_bytes();
-        let mut labels = Vec::new();
+        labels.clear();
         let mut code = 0;
         let mut i = 0;
         while i < bytes.len() {
@@ -410,26 +445,28 @@ impl<'a> References<'a> {
                             dest.strip_prefix("attachment:").filter(|v| valid_digest(v))
                             && rest.starts_with(dest)
                         {
-                            if let Some(lines) = &mut indexed {
-                                lines.frames.push((row, &line[label_start..i], digest));
-                            } else {
-                                self.images
-                                    .push((offset + start..offset + start + dest.len(), digest));
+                            match &mut indexed {
+                                Some(l) => l.frames.push((row, &line[label_start..i], digest)),
+                                None => self
+                                    .images
+                                    .push((offset + start..offset + start + dest.len(), digest)),
                             }
                         }
                     } else if let Some(link) = TimeLink::parse(dest) {
-                        if let Some(lines) = &mut indexed {
-                            lines.times.push((row, link));
-                        } else {
-                            self.media.push(link.media.clone());
-                            self.times.push(link);
+                        match &mut indexed {
+                            Some(l) => l.times.push((row, link)),
+                            None => {
+                                self.media.push(link.media.clone());
+                                self.times.push(link);
+                            }
                         }
                     } else if let Some(link) = PointLink::parse(dest) {
-                        if let Some(lines) = &mut indexed {
-                            lines.points.push((row, link));
-                        } else {
-                            self.media.push(Some(link.media.clone()));
-                            self.points.push(link);
+                        match &mut indexed {
+                            Some(l) => l.points.push((row, link)),
+                            None => {
+                                self.media.push(Some(link.media.clone()));
+                                self.points.push(link);
+                            }
                         }
                     }
                     i = start + end;

@@ -92,10 +92,8 @@ impl NetworkScope {
     pub fn authorized(source: Url, policy: Arc<dyn ConnectionPolicy>) -> Result<Self> {
         policy.check_url(&source)?;
         Ok(Self {
-            source,
-            private_peers: OnceLock::new(),
             policy: Some(policy),
-            url_check: None,
+            ..Self::new(source)
         })
     }
 
@@ -157,11 +155,11 @@ pub fn validate_parsed_stream_url(parsed: Url) -> Result<Url> {
         );
     }
     match parsed.host() {
-        Some(Host::Ipv4(v4)) if address_kind(IpAddr::V4(v4)) == AddressKind::Forbidden => {
-            bail!("forbidden IPv4 stream host: {v4}");
+        Some(Host::Ipv4(ip)) if address_kind(ip.into()) == AddressKind::Forbidden => {
+            bail!("forbidden IPv4 stream host: {ip}");
         }
-        Some(Host::Ipv6(v6)) if address_kind(IpAddr::V6(v6)) == AddressKind::Forbidden => {
-            bail!("forbidden IPv6 stream host: {v6}");
+        Some(Host::Ipv6(ip)) if address_kind(ip.into()) == AddressKind::Forbidden => {
+            bail!("forbidden IPv6 stream host: {ip}");
         }
         Some(Host::Ipv4(_) | Host::Ipv6(_)) => {}
         Some(Host::Domain(d)) if !d.is_empty() => {}
@@ -264,22 +262,25 @@ pub struct TimedSocket {
 }
 
 impl TimedSocket {
-    pub(super) fn new(
+    pub(super) fn from_connected(
         tcp: TcpStream,
         deadline: Option<Instant>,
         idle_timeout: Duration,
         initial_timeout: Duration,
-    ) -> Self {
-        Self {
+    ) -> io::Result<Self> {
+        tcp.set_nodelay(true)?;
+        let mut sock = Self {
             tcp,
             deadline,
             idle_timeout,
-            last_read_timeout: Some(initial_timeout),
-            last_write_timeout: Some(initial_timeout),
+            last_read_timeout: None,
+            last_write_timeout: None,
             read_recheck: None,
             #[cfg(windows)]
             read_cancel: None,
-        }
+        };
+        sock.set_timeouts(initial_timeout)?;
+        Ok(sock)
     }
 
     pub fn into_tcp(self) -> TcpStream {
@@ -290,13 +291,18 @@ impl TimedSocket {
         self.deadline
     }
 
-    fn restore_deadline(&mut self, cancel: &HttpCancel, deadline: Option<Instant>) -> Result<()> {
-        let timeout = remaining_timeout(cancel, deadline, self.idle_timeout)?;
-        self.deadline = deadline;
+    fn set_timeouts(&mut self, timeout: Duration) -> io::Result<()> {
         self.tcp.set_read_timeout(Some(timeout))?;
         self.tcp.set_write_timeout(Some(timeout))?;
         self.last_read_timeout = Some(timeout);
         self.last_write_timeout = Some(timeout);
+        Ok(())
+    }
+
+    fn restore_deadline(&mut self, cancel: &HttpCancel, deadline: Option<Instant>) -> Result<()> {
+        let timeout = remaining_timeout(cancel, deadline, self.idle_timeout)?;
+        self.deadline = deadline;
+        self.set_timeouts(timeout)?;
         Ok(())
     }
 
@@ -313,31 +319,24 @@ impl TimedSocket {
             .transpose()
     }
 
-    fn should_update_timeout(prev: Option<Duration>, left: Duration) -> bool {
-        match prev {
-            None => true,
-            Some(p) => {
-                p.abs_diff(left) >= TIMEOUT_SYNC_STEP || (left <= TIMEOUT_SYNC_STEP && p != left)
+    fn sync_timeout(&mut self, write: bool) -> io::Result<()> {
+        let Some(left) = self.remaining()? else {
+            return Ok(());
+        };
+        let slot = if write {
+            &mut self.last_write_timeout
+        } else {
+            &mut self.last_read_timeout
+        };
+        if slot.is_none_or(|p| {
+            p.abs_diff(left) >= TIMEOUT_SYNC_STEP || (left <= TIMEOUT_SYNC_STEP && p != left)
+        }) {
+            if write {
+                self.tcp.set_write_timeout(Some(left))?;
+            } else {
+                self.tcp.set_read_timeout(Some(left))?;
             }
-        }
-    }
-
-    fn sync_read_timeout(&mut self) -> io::Result<()> {
-        if let Some(left) = self.remaining()?
-            && Self::should_update_timeout(self.last_read_timeout, left)
-        {
-            self.tcp.set_read_timeout(Some(left))?;
-            self.last_read_timeout = Some(left);
-        }
-        Ok(())
-    }
-
-    fn sync_write_timeout(&mut self) -> io::Result<()> {
-        if let Some(left) = self.remaining()?
-            && Self::should_update_timeout(self.last_write_timeout, left)
-        {
-            self.tcp.set_write_timeout(Some(left))?;
-            self.last_write_timeout = Some(left);
+            *slot = Some(left);
         }
         Ok(())
     }
@@ -395,12 +394,12 @@ impl TimedSocket {
     }
 
     pub(super) fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.sync_read_timeout()?;
+        self.sync_timeout(false)?;
         self.tcp.peek(buf)
     }
 
     fn read_socket(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.sync_read_timeout()?;
+        self.sync_timeout(false)?;
         #[cfg(windows)]
         if let Some(cancel) = &self.read_cancel {
             self.wait_readable(cancel)?;
@@ -442,17 +441,16 @@ impl Read for TimedSocket {
         }
         if self
             .read_recheck
-            .as_ref()
+            .take()
             .is_some_and(|(_, owner)| owner.is_cancelled())
         {
             return Err(io::ErrorKind::ConnectionAborted.into());
         }
-        self.read_recheck = None;
         self.last_read_timeout = None;
         match result {
-            Err(error)
+            Err(e)
                 if matches!(
-                    error.kind(),
+                    e.kind(),
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
@@ -465,7 +463,7 @@ impl Read for TimedSocket {
 
 impl Write for TimedSocket {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.sync_write_timeout()?;
+        self.sync_timeout(true)?;
         self.tcp.write(buf)
     }
 
@@ -480,6 +478,13 @@ pub enum Transport {
 }
 
 impl Transport {
+    fn socket_mut(&mut self) -> &mut TimedSocket {
+        match self {
+            Self::Plain(s) => s,
+            Self::Tls(s) => &mut s.sock,
+        }
+    }
+
     pub fn tcp_stream(&self) -> &TcpStream {
         match self {
             Self::Plain(s) => &s.tcp,
@@ -495,44 +500,27 @@ impl Transport {
     /// Rejects closed sockets, unexpected buffered plaintext, and socket errors,
     /// while cleanly consuming TLS 1.3 post-handshake messages (e.g. NewSessionTicket).
     pub fn is_idle_reusable(&mut self) -> bool {
-        match self {
-            Self::Plain(sock) => {
-                if sock.tcp.set_nonblocking(true).is_err() {
-                    return false;
-                }
-                let mut byte = [0u8; 1];
-                let alive = matches!(
-                    sock.tcp.peek(&mut byte),
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock
-                );
-                if alive && sock.tcp.set_nonblocking(false).is_err() {
-                    return false;
-                }
-                alive
-            }
+        if self.tcp_stream().set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut byte = [0u8; 1];
+        let probe = match self {
+            Self::Plain(sock) => sock.tcp.peek(&mut byte),
             Self::Tls(tls) => {
                 tls.sock.deadline = None;
-                if tls.sock.tcp.set_nonblocking(true).is_err() {
-                    return false;
-                }
-                let mut byte = [0u8; 1];
                 // A reuse probe deliberately performs a nonblocking read.
                 #[cfg(windows)]
                 let cancel = tls.sock.read_cancel.take();
-                let alive = matches!(
-                    tls.read(&mut byte),
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock
-                );
+                let res = tls.read(&mut byte);
                 #[cfg(windows)]
                 {
                     tls.sock.read_cancel = cancel;
                 }
-                if alive && tls.sock.tcp.set_nonblocking(false).is_err() {
-                    return false;
-                }
-                alive
+                res
             }
-        }
+        };
+        let alive = matches!(probe, Err(err) if err.kind() == io::ErrorKind::WouldBlock);
+        alive && self.tcp_stream().set_nonblocking(false).is_ok()
     }
 
     pub(super) fn recheck_read_at(&mut self, at: Instant, owner: &HttpCancel) -> io::Result<()> {
@@ -543,25 +531,14 @@ impl Transport {
                 Ok(())
             };
         }
-        let socket = match self {
-            Self::Plain(s) => s,
-            Self::Tls(s) => &mut s.sock,
-        };
-        socket.read_recheck = Some((at, owner.clone()));
+        self.socket_mut().read_recheck = Some((at, owner.clone()));
         Ok(())
     }
 
     pub fn set_body_deadline(&mut self, deadline: Option<Instant>) -> io::Result<()> {
-        let socket = match self {
-            Self::Plain(s) => s,
-            Self::Tls(s) => &mut s.sock,
-        };
+        let socket = self.socket_mut();
         socket.deadline = deadline;
-        socket.tcp.set_read_timeout(Some(socket.idle_timeout))?;
-        socket.tcp.set_write_timeout(Some(socket.idle_timeout))?;
-        socket.last_read_timeout = Some(socket.idle_timeout);
-        socket.last_write_timeout = Some(socket.idle_timeout);
-        Ok(())
+        socket.set_timeouts(socket.idle_timeout)
     }
 }
 
@@ -655,10 +632,9 @@ fn resolve_authorized_addresses(
 ) -> Result<Vec<SocketAddr>> {
     let port = url.port_or_known_default().unwrap_or(80);
     let literal = host.parse::<IpAddr>().ok();
-    let ips = if let Some(ip) = literal {
-        vec![ip]
-    } else {
-        resolve()?
+    let ips = match literal {
+        Some(ip) => vec![ip],
+        None => resolve()?,
     };
     if require_all
         && ips
@@ -668,16 +644,15 @@ fn resolve_authorized_addresses(
         return Err(anyhow::Error::new(HttpClientError::Denied)
             .context("proxy destination resolves to a disallowed address"));
     }
-    let ips = if literal.is_some() {
+    let addrs: Vec<_> = if literal.is_some() {
         ips
     } else {
         filter_resolved_ips(ips)
-    };
-    let addrs: Vec<_> = ips
-        .into_iter()
-        .map(|ip| SocketAddr::new(ip, port))
-        .filter(|&addr| scope.permits(url, addr))
-        .collect();
+    }
+    .into_iter()
+    .map(|ip| SocketAddr::new(ip, port))
+    .filter(|&addr| scope.permits(url, addr))
+    .collect();
     if addrs.is_empty() {
         return Err(anyhow::Error::new(HttpClientError::Denied)
             .context("blocked disallowed or empty HTTP destination"));
@@ -691,23 +666,33 @@ struct ConnectOptions {
     allow_http_forward_proxy: bool,
 }
 
-pub fn connect_transport(
+fn connect_with(
     url: &Url,
     scope: &NetworkScope,
     cancel: &HttpCancel,
     deadline: Option<Instant>,
-) -> Result<(Transport, SocketRegistration)> {
-    let (transport, reg, _) = connect_authorized_with_resolver(
+    allow_http_forward_proxy: bool,
+) -> Result<(Transport, SocketRegistration, HttpProxyMode)> {
+    connect_authorized_with_resolver(
         url,
         scope,
         cancel,
         deadline,
         ConnectOptions {
             negotiate_tls: true,
-            allow_http_forward_proxy: false,
+            allow_http_forward_proxy,
         },
         &resolve_system,
-    )?;
+    )
+}
+
+pub fn connect_transport(
+    url: &Url,
+    scope: &NetworkScope,
+    cancel: &HttpCancel,
+    deadline: Option<Instant>,
+) -> Result<(Transport, SocketRegistration)> {
+    let (transport, reg, _) = connect_with(url, scope, cancel, deadline, false)?;
     Ok((transport, reg))
 }
 
@@ -720,17 +705,7 @@ pub fn connect_http_transport(
     cancel: &HttpCancel,
     deadline: Option<Instant>,
 ) -> Result<(Transport, SocketRegistration, HttpProxyMode)> {
-    connect_authorized_with_resolver(
-        url,
-        scope,
-        cancel,
-        deadline,
-        ConnectOptions {
-            negotiate_tls: true,
-            allow_http_forward_proxy: true,
-        },
-        &resolve_system,
-    )
+    connect_with(url, scope, cancel, deadline, true)
 }
 
 /// Formats an HTTP/1.1 request-target according to [`HttpProxyMode`].
@@ -765,16 +740,14 @@ fn connect_authorized_with_resolver(
         policy.check_url(url)?;
         policy.cancel().link(cancel)?;
     }
-    let connect_deadline = if scope.policy.is_some() {
-        Some(Instant::now() + remaining_timeout(cancel, deadline, CONNECT_TIMEOUT)?)
-    } else {
-        deadline
-    };
+    let connect_deadline = scope
+        .policy
+        .is_some()
+        .then(|| remaining_timeout(cancel, deadline, CONNECT_TIMEOUT).map(|d| Instant::now() + d))
+        .transpose()?
+        .or(deadline);
     let raw_host = url.host_str().ok_or_else(|| anyhow!("missing URL host"))?;
-    let host = raw_host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(raw_host);
+    let host = raw_host.trim_start_matches('[').trim_end_matches(']');
     let port = url.port_or_known_default().unwrap_or(80);
     let idle_timeout = if scope.policy.is_some() {
         Duration::from_secs(30)
@@ -782,8 +755,7 @@ fn connect_authorized_with_resolver(
         IO_TIMEOUT
     };
 
-    let mut checked_addrs = None;
-    let mut proxy_mode = HttpProxyMode::Direct;
+    let (mut checked_addrs, mut proxy_mode) = (None, HttpProxyMode::Direct);
     let proxy_ctx = proxy::ProxyConnectOptions {
         idle_timeout,
         cancel,
@@ -848,19 +820,18 @@ fn connect_authorized_with_resolver(
                 resolve(host, cancel, connect_deadline, scope)
             })?,
         };
-        let mut connected = None;
-        let mut last_err: Option<anyhow::Error> = None;
+        let (mut connected, mut last_err) = (None, None);
         for &addr in &addrs {
             match connect_tcp(addr, cancel, connect_deadline) {
                 Ok(sock) => {
                     if scope.source.origin() == url.origin() {
                         scope.private_peers.get_or_init(|| {
-                            if address_kind(addr.ip()) == AddressKind::Public
+                            let kind = address_kind(addr.ip());
+                            if kind == AddressKind::Public
                                 || (is_domain && is_public_or_tun_domain_ip(addr.ip()))
                             {
                                 return Vec::new();
                             }
-                            let kind = address_kind(addr.ip());
                             addrs
                                 .iter()
                                 .map(|a| a.ip().to_canonical())
@@ -874,27 +845,25 @@ fn connect_authorized_with_resolver(
                     connected = Some(sock);
                     break;
                 }
-                Err(err) => {
+                Err(err)
                     if matches!(
                         err.downcast_ref::<HttpClientError>(),
                         Some(HttpClientError::Cancelled | HttpClientError::Timeout)
-                    ) {
-                        return Err(err);
-                    }
-                    last_err = Some(err);
+                    ) =>
+                {
+                    return Err(err);
                 }
+                Err(err) => last_err = Some(err),
             }
         }
-        let sock = match connected {
-            Some(sock) => sock,
-            None => return Err(last_err.unwrap_or_else(|| anyhow!("HTTP connection failed"))),
-        };
+        let sock = connected
+            .ok_or_else(|| last_err.unwrap_or_else(|| anyhow!("HTTP connection failed")))?;
         let reg = cancel.register(&sock)?;
         let timeout = remaining_timeout(cancel, deadline, idle_timeout)?;
-        sock.set_nodelay(true)?;
-        sock.set_read_timeout(Some(timeout))?;
-        sock.set_write_timeout(Some(timeout))?;
-        (TimedSocket::new(sock, deadline, idle_timeout, timeout), reg)
+        (
+            TimedSocket::from_connected(sock, deadline, idle_timeout, timeout)?,
+            reg,
+        )
     };
     // The request token belongs to the (possibly shared) transfer. Using
     // the policy's source token would miss the last reader's withdrawal.
@@ -1026,11 +995,16 @@ mod tests {
         ));
     }
 
+    fn loopback_pair() -> (TcpStream, TcpStream) {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        (client, peer)
+    }
+
     #[test]
     fn cancelling_registered_socket_wakes_the_reader() {
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let mut reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (_sender, _) = listener.accept().unwrap();
+        let (mut reader, _sender) = loopback_pair();
         let cancel = HttpCancel::default();
         let registration = cancel.register(&reader).unwrap();
         let (done, result) = std::sync::mpsc::channel();
@@ -1046,11 +1020,12 @@ mod tests {
 
     #[cfg(windows)]
     fn windows_read_pair(idle: Duration) -> (TimedSocket, TcpStream) {
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (peer, _) = listener.accept().unwrap();
+        let (client, peer) = loopback_pair();
         client.set_read_timeout(Some(idle)).unwrap();
-        (TimedSocket::new(client, None, idle, idle), peer)
+        (
+            TimedSocket::from_connected(client, None, idle, idle).unwrap(),
+            peer,
+        )
     }
 
     #[cfg(windows)]
@@ -1184,50 +1159,40 @@ mod tests {
         assert!(cancel.register_callback(Arc::new(|| {})).is_err());
     }
 
-    #[test]
-    fn set_body_deadline_resets_both_read_and_write_socket_timeouts() {
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let _accepted = listener.accept().unwrap();
-        tcp.set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
-        tcp.set_write_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
-        let mut transport = Transport::Plain(TimedSocket::new(
+    fn short_timed_socket(ms: u64) -> (TimedSocket, TcpStream) {
+        let (tcp, peer) = loopback_pair();
+        let short = Duration::from_millis(ms);
+        let timed = TimedSocket::from_connected(
             tcp,
-            Some(Instant::now() + Duration::from_millis(20)),
+            Some(Instant::now() + short),
             Duration::from_secs(20),
-            Duration::from_millis(20),
-        ));
-        transport.set_body_deadline(None).unwrap();
-        let Transport::Plain(timed) = transport else {
-            unreachable!();
-        };
+            short,
+        )
+        .unwrap();
+        (timed, peer)
+    }
+
+    fn assert_idle_timeouts_restored(timed: &TimedSocket) {
         assert!(timed.deadline.is_none());
         assert!(timed.tcp.read_timeout().unwrap().unwrap() >= Duration::from_secs(15));
         assert!(timed.tcp.write_timeout().unwrap().unwrap() >= Duration::from_secs(15));
     }
 
     #[test]
+    fn set_body_deadline_resets_both_read_and_write_socket_timeouts() {
+        let (timed, _peer) = short_timed_socket(20);
+        let mut transport = Transport::Plain(timed);
+        transport.set_body_deadline(None).unwrap();
+        assert_idle_timeouts_restored(transport.socket_mut());
+    }
+
+    #[test]
     fn restore_deadline_resets_shrunken_handshake_socket_timeouts_to_idle_timeout() {
-        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let _accepted = listener.accept().unwrap();
-        tcp.set_read_timeout(Some(Duration::from_millis(25)))
+        let (mut timed, _peer) = short_timed_socket(25);
+        timed
+            .restore_deadline(&HttpCancel::default(), None)
             .unwrap();
-        tcp.set_write_timeout(Some(Duration::from_millis(25)))
-            .unwrap();
-        let cancel = HttpCancel::default();
-        let mut timed = TimedSocket::new(
-            tcp,
-            Some(Instant::now() + Duration::from_millis(25)),
-            Duration::from_secs(20),
-            Duration::from_millis(25),
-        );
-        timed.restore_deadline(&cancel, None).unwrap();
-        assert!(timed.deadline.is_none());
-        assert!(timed.tcp.read_timeout().unwrap().unwrap() >= Duration::from_secs(15));
-        assert!(timed.tcp.write_timeout().unwrap().unwrap() >= Duration::from_secs(15));
+        assert_idle_timeouts_restored(&timed);
     }
 
     #[test]

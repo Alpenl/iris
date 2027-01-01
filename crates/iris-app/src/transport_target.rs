@@ -99,16 +99,12 @@ impl TransportTargets {
         if matches!(command.action(), Action::Toggle | Action::Replay) {
             let s = self.slot(id);
             let from = s.transition.as_ref().map_or(s.phase, |t| t.destination);
-            let destination = if from == Phase::Playing && command.action() == Action::Toggle {
+            let dest = if from == Phase::Playing && command.action() == Action::Toggle {
                 Phase::Paused
             } else {
                 Phase::Playing
             };
-            s.transition = Some(Transition {
-                command,
-                destination,
-                applied: false,
-            });
+            self.start_transition(command, dest);
         }
         if let Some(next) = self.sequence.checked_add(1) {
             self.sequence = next;
@@ -281,20 +277,20 @@ impl TransportTargets {
                 .any(|(c, _)| matches!(c.action(), Action::Toggle | Action::Replay))
     }
 
-    pub fn excluded(&mut self, command: Command) {
+    fn start_transition(&mut self, command: Command, destination: Phase) {
         self.slot(command.id()).transition = Some(Transition {
             command,
-            destination: Phase::Paused,
+            destination,
             applied: false,
         });
     }
 
+    pub fn excluded(&mut self, command: Command) {
+        self.start_transition(command, Phase::Paused);
+    }
+
     pub fn resuming(&mut self, command: Command) {
-        self.slot(command.id()).transition = Some(Transition {
-            command,
-            destination: Phase::Playing,
-            applied: false,
-        });
+        self.start_transition(command, Phase::Playing);
     }
 
     /// Record the exact automatic pause only after a successful enqueue.

@@ -57,7 +57,6 @@ impl Target {
     /// annotations or committing a change. A library path is never a grant.
     pub fn marker_digest(self, entry: &iris_core::library::Entry) -> Option<String> {
         use iris_core::library::Location;
-        use std::fmt::Write as _;
         if self.mode != ProfileMode::Normal
             || self.session == 0
             || entry.key != self.media
@@ -68,11 +67,7 @@ impl Target {
         let Location::Local(file) = &entry.location else {
             return None;
         };
-        let mut digest = String::with_capacity(64);
-        for byte in file.digest {
-            write!(digest, "{byte:02x}").ok()?;
-        }
-        Some(digest)
+        Some(iris_base::text::hex_encode(&file.digest))
     }
 
     /// Use the confirmed frame time even at EOF, where the visible seek bar
@@ -118,11 +113,9 @@ impl Target {
             let position_ms = u64::from_le_bytes(read(&mut data)?);
             let mut text = || {
                 let size = usize::from(u16::from_le_bytes(read(&mut data)?));
-                let bytes = data.split_off(..size)?;
-                std::str::from_utf8(bytes).ok()
+                std::str::from_utf8(data.split_off(..size)?).ok()
             };
-            let id = text()?.to_owned();
-            let label = text()?.to_owned();
+            let (id, label) = (text()?.to_owned(), text()?.to_owned());
             let color = match text()? {
                 "" => None,
                 name => Some(ColorLabel::parse(name)?),
@@ -161,9 +154,8 @@ pub enum Control {
 }
 
 fn sequence() -> Option<u64> {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .ok()
+    static NEXT: iris_base::rt::CheckedIdCounter = iris_base::rt::CheckedIdCounter::new(1);
+    NEXT.next()
 }
 
 /// Reserve the order of a user's open before looking up the content identity.
@@ -500,12 +492,9 @@ impl Resume {
             return false;
         }
         if let Some((revision, value)) = record {
-            let Some(candidates) = decode(&value) else {
+            let Some(candidates) = (revision != 0).then(|| decode(&value)).flatten() else {
                 return false;
             };
-            if revision == 0 {
-                return false;
-            }
             self.revision = Some(revision);
             self.candidates = candidates;
         }
@@ -738,10 +727,10 @@ impl Resume {
     }
 
     fn merge(&mut self, revision: u64, value: &[u8]) -> bool {
-        if revision <= self.revision.unwrap_or(0) {
-            return false;
-        }
-        let Some(remote) = decode(value) else {
+        let Some(remote) = (revision > self.revision.unwrap_or(0))
+            .then(|| decode(value))
+            .flatten()
+        else {
             return false;
         };
         let mut merged = self.candidates.clone();
@@ -863,7 +852,8 @@ pub fn saved(record: &[u8]) -> Option<Progress> {
 const RECORD_SIZE: usize = 2 * 12 + 16 * 8;
 
 fn encode(progress: &[Progress]) -> Vec<u8> {
-    let mut bytes = vec![1];
+    let mut bytes = Vec::with_capacity(1 + progress.len() * RECORD_SIZE);
+    bytes.push(1);
     for p in progress {
         for time in [p.position, p.duration] {
             bytes.extend(time.as_secs().to_le_bytes());

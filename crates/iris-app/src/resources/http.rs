@@ -154,17 +154,20 @@ pub fn http_scope(
             .check_address(&target, peer)
             .map_err(|_| ReadError::Denied)?;
     }
-    let literal = match target.host() {
-        Some(Host::Ipv4(ip)) => Some(ip.into()),
-        Some(Host::Ipv6(ip)) => Some(ip.into()),
+    if let Some(ip) = match target.host() {
+        Some(Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
+        Some(Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
         _ => None,
-    };
-    if let Some(ip) = literal {
+    } {
         policy
             .check_address(&target, SocketAddr::new(ip, port))
             .map_err(|_| ReadError::Denied)?;
     }
     NetworkScope::authorized(target, Arc::new(policy)).map_err(|_| ReadError::Denied)
+}
+
+fn validate_header(name: &str, value: &str) -> Result<(), ReadError> {
+    validate_header_pairs(std::iter::once((name, value))).map_err(|_| ReadError::Denied)
 }
 
 impl Remote {
@@ -178,15 +181,13 @@ impl Remote {
         {
             return Err(ReadError::Denied);
         }
-        validate_header_pairs(std::iter::once(("If-Match", selection.etag)))
-            .map_err(|_| ReadError::Denied)?;
+        validate_header("If-Match", selection.etag)?;
         if let Some(preemptive) = selection
             .auth
             .preemptive_header()
             .map_err(|_| ReadError::Denied)?
         {
-            validate_header_pairs(std::iter::once(("Authorization", preemptive.as_str())))
-                .map_err(|_| ReadError::Denied)?;
+            validate_header("Authorization", &preemptive)?;
         }
         Ok(Self {
             scope,
@@ -240,12 +241,19 @@ impl Remote {
         ]))
     }
 
+    fn auth_lock(&self) -> std::sync::MutexGuard<'_, Option<AuthSession>> {
+        self.auth_session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_auth_session(&self, session: Option<AuthSession>) {
+        *self.auth_lock() = session;
+    }
+
     pub(super) fn clear_cache(&self) {
         self.cache.clear();
-        *self
-            .auth_session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.set_auth_session(None);
     }
 
     fn initial_headers(
@@ -254,10 +262,7 @@ impl Remote {
     ) -> Result<(BTreeMap<String, String>, bool), ReadError> {
         let mut headers = BTreeMap::from([("If-Match".to_owned(), self.etag.clone())]);
         let cached = {
-            let mut guard = self
-                .auth_session
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut guard = self.auth_lock();
             match guard.as_mut() {
                 Some(AuthSession::Basic(header)) => Some((header.expose().to_owned(), true)),
                 Some(AuthSession::Digest { challenge, next_nc }) => {
@@ -279,19 +284,19 @@ impl Remote {
                 None => None,
             }
         };
-        let (auth_header, sent_basic) = if let Some((value, sent_basic)) = cached {
-            (Some(value), sent_basic)
-        } else {
-            let preemptive = self
-                .auth
-                .preemptive_header()
-                .map_err(|_| ReadError::Denied)?;
-            let sent_basic = preemptive.is_some();
-            (preemptive, sent_basic)
+        let (auth_header, sent_basic) = match cached {
+            Some((value, sent_basic)) => (Some(value), sent_basic),
+            None => {
+                let preemptive = self
+                    .auth
+                    .preemptive_header()
+                    .map_err(|_| ReadError::Denied)?;
+                let sent_basic = preemptive.is_some();
+                (preemptive, sent_basic)
+            }
         };
         if let Some(value) = auth_header {
-            validate_header_pairs(std::iter::once(("Authorization", value.as_str())))
-                .map_err(|_| ReadError::Denied)?;
+            validate_header("Authorization", &value)?;
             headers.insert("Authorization".to_owned(), value);
         }
         Ok((headers, sent_basic))
@@ -307,13 +312,10 @@ impl Remote {
                 .auth
                 .authorize_digest(&challenge, "GET", request_uri, 1)
                 .map_err(|_| ReadError::Denied)?;
-            *self
-                .auth_session
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(AuthSession::Digest {
+            self.set_auth_session(Some(AuthSession::Digest {
                 challenge,
                 next_nc: 2,
-            });
+            }));
             value
         } else {
             let value = self
@@ -323,15 +325,11 @@ impl Remote {
             if value.starts_with("Basic ")
                 && let Ok(secret) = SecretString::new(value.clone())
             {
-                *self
-                    .auth_session
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(AuthSession::Basic(secret));
+                self.set_auth_session(Some(AuthSession::Basic(secret)));
             }
             value
         };
-        validate_header_pairs(std::iter::once(("Authorization", auth_value.as_str())))
-            .map_err(|_| ReadError::Denied)?;
+        validate_header("Authorization", &auth_value)?;
         Ok(BTreeMap::from([
             ("If-Match".to_owned(), self.etag.clone()),
             ("Authorization".to_owned(), auth_value),
@@ -370,48 +368,12 @@ impl Remote {
             let (early, late) = if a.1 <= b.1 { (a, b) } else { (b, a) };
             (early.1 < deadline).then_some((early.1, &late.0))
         });
-        let request_uri = http_request_target(self.scope.source(), &HttpProxyMode::Direct);
-        let (headers, sent_basic) = self.initial_headers(&request_uri)?;
-        let mut stream = open_stream_once_checked(
-            Request {
-                method: "GET",
-                url: self.scope.source().clone(),
-                headers: &headers,
-                body: None,
-                range: Some(&range),
-            },
-            &self.scope,
-            cancel,
-            deadline,
-            recheck,
-        )
-        .map_err(request_error)?;
-
-        // Single-retry RFC 7616 Digest / Basic challenge-response on the exact
-        // same approved NetworkScope (zero redirect following, zero retry loop).
-        // Never resend identical Basic credentials that were just rejected.
-        if stream.status == 401 && self.auth.is_authenticated() && !sent_basic {
-            let www_auth = stream.headers.get("www-authenticate").cloned();
-            drop(stream);
-            if cancel.is_cancelled() {
-                return Err(ReadError::Revoked);
-            }
-            if Instant::now() >= deadline {
-                return Err(ReadError::Expired);
-            }
-            let Some(www_auth) = www_auth else {
-                *self
-                    .auth_session
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = None;
-                return Err(ReadError::Denied);
-            };
-            let retry_headers = self.challenge_headers(&www_auth, &request_uri)?;
-            stream = open_stream_once_checked(
+        let open = |mut headers: BTreeMap<String, String>| {
+            let res = open_stream_once_checked(
                 Request {
                     method: "GET",
                     url: self.scope.source().clone(),
-                    headers: &retry_headers,
+                    headers: &headers,
                     body: None,
                     range: Some(&range),
                 },
@@ -420,14 +382,37 @@ impl Remote {
                 deadline,
                 recheck,
             )
-            .map_err(request_error)?;
+            .map_err(request_error);
+            if let Some(mut auth) = headers.remove("Authorization") {
+                iris_base::text::zeroize_string(&mut auth);
+            }
+            res
+        };
+        let request_uri = http_request_target(self.scope.source(), &HttpProxyMode::Direct);
+        let (headers, sent_basic) = self.initial_headers(&request_uri)?;
+        let mut stream = open(headers)?;
+
+        // Single-retry RFC 7616 Digest / Basic challenge-response on the exact
+        // same approved NetworkScope (zero redirect following, zero retry loop).
+        // Never resend identical Basic credentials that were just rejected.
+        if stream.status == 401 && self.auth.is_authenticated() && !sent_basic {
+            let www_auth = stream.headers.get("www-authenticate").cloned();
+            drop(stream);
+            // Clear any stale cached session immediately so a failed or absent
+            // challenge cannot leave a rejected Digest nonce pinned in memory.
+            self.set_auth_session(None);
+            if cancel.is_cancelled() {
+                return Err(ReadError::Revoked);
+            }
+            if Instant::now() >= deadline {
+                return Err(ReadError::Expired);
+            }
+            let www_auth = www_auth.ok_or(ReadError::Denied)?;
+            stream = open(self.challenge_headers(&www_auth, &request_uri)?)?;
         }
 
         if matches!(stream.status, 401 | 403) {
-            *self
-                .auth_session
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = None;
+            self.set_auth_session(None);
         }
 
         let ttl = response::fresh_for(&stream.headers);
@@ -448,5 +433,14 @@ impl Remote {
                 .remember(reader, &ticket, bytes.start, &body, started + ttl);
         }
         Ok(body)
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    impl super::Remote {
+        pub(in crate::resources) fn has_auth_session(&self) -> bool {
+            self.auth_lock().is_some()
+        }
     }
 }

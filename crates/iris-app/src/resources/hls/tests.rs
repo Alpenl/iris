@@ -47,14 +47,26 @@ fn source(addr: SocketAddr, path: &str, size: usize, id: ResourceId) -> ReadSour
     .unwrap()
 }
 
+fn exp(secs: u64) -> Instant {
+    Instant::now() + Duration::from_secs(secs)
+}
+
+fn no_store(addr: SocketAddr, path: &str, size: usize, id: ResourceId) -> ReadSource {
+    source(addr, path, size, id).no_store()
+}
+
 fn grant(source: &ReadSource) -> ReadHandle {
     source
-        .grant(
-            ReadPurpose::Open,
-            0..source.size(),
-            Instant::now() + Duration::from_secs(10),
-        )
+        .grant(ReadPurpose::Open, 0..source.size(), exp(10))
         .unwrap()
+}
+
+fn vod_pair(listener: &TcpListener, second_size: usize) -> ([ReadSource; 3], Segments) {
+    let sources = selections(listener, second_size);
+    let vod = open(listener, &sources[0])
+        .approve(vec![grant(&sources[1]), grant(&sources[2])])
+        .unwrap();
+    (sources, vod)
 }
 
 fn name(bytes: &[u8]) -> String {
@@ -148,15 +160,14 @@ fn open(listener: &TcpListener, root: &ReadSource) -> Plan {
 fn selections(listener: &TcpListener, second_size: usize) -> [ReadSource; 3] {
     let addr = listener.local_addr().unwrap();
     [
-        source(addr, ROOT, MANIFEST.len(), ID).no_store(),
-        source(addr, &name(ONE), ONE.len(), ResourceId { object: 2, ..ID }).no_store(),
-        source(
+        no_store(addr, ROOT, MANIFEST.len(), ID),
+        no_store(addr, &name(ONE), ONE.len(), ResourceId { object: 2, ..ID }),
+        no_store(
             addr,
             &name(TWO),
             second_size,
             ResourceId { object: 3, ..ID },
-        )
-        .no_store(),
+        ),
     ]
 }
 
@@ -166,8 +177,7 @@ fn only_reviewed_segments_reach_the_viewer_once_and_authorization_outlives_deliv
     let [root, first, second] = selections(&listener, TWO.len());
     let plan = open(&listener, &root);
     assert!(plan.authorized_by(&root));
-    let [reopened, _, _] = selections(&listener, TWO.len());
-    assert!(!plan.authorized_by(&reopened));
+    assert!(!plan.authorized_by(&selections(&listener, TWO.len())[0]));
     assert_eq!(plan.duration(), Duration::from_secs(4));
     assert_eq!(plan.names(), [name(ONE), name(TWO)]);
     let vod = plan.approve(vec![grant(&first), grant(&second)]).unwrap();
@@ -193,27 +203,24 @@ fn only_reviewed_segments_reach_the_viewer_once_and_authorization_outlives_deliv
 #[test]
 fn a_lost_destination_withdraws_remaining_segments_without_touching_sibling_grants() {
     let listener = listener();
-    let [root, first, second] = selections(&listener, TWO.len());
+    let ([_, first, second], vod) = vod_pair(&listener, TWO.len());
     let sibling = grant(&first);
-    let vod = open(&listener, &root)
-        .approve(vec![grant(&first), grant(&second)])
-        .unwrap();
     let result = serve(&listener, &[(&name(ONE), ONE, Reply::Exact)], || {
-        let permit = std::cell::Cell::new(true);
-        let mut reported = Vec::new();
-        let result = vod.read_checked(
+        let (permit, mut reported) = (std::cell::Cell::new(true), Vec::new());
+        let res = vod.read_checked(
             || permit.get(),
             |bytes| {
                 reported.push(bytes);
                 permit.set(false);
             },
         );
-        (result, reported)
+        (res, reported)
     });
     assert_eq!(result, (Err(ReadError::Revoked), vec![ONE.len() as u64]));
-    assert_eq!(vod.check(), Err(ReadError::Revoked));
-    assert_eq!(sibling.check(), Ok(()));
-    assert_eq!(grant(&second).check(), Ok(()));
+    assert_eq!(
+        (vod.check(), sibling.check(), grant(&second).check()),
+        (Err(ReadError::Revoked), Ok(()), Ok(()))
+    );
 }
 
 #[test]
@@ -222,10 +229,7 @@ fn same_validator_with_replaced_bytes_or_one_missing_final_pes_loses_the_entire_
     replaced[500] ^= 1;
     for body in [replaced.as_slice(), &TWO[..TWO.len() - transport::PACKET]] {
         let listener = listener();
-        let [root, first, second] = selections(&listener, body.len());
-        let vod = open(&listener, &root)
-            .approve(vec![grant(&first), grant(&second)])
-            .unwrap();
+        let (_, vod) = vod_pair(&listener, body.len());
         let result = serve(
             &listener,
             &[
@@ -242,12 +246,11 @@ fn same_validator_with_replaced_bytes_or_one_missing_final_pes_loses_the_entire_
 #[test]
 fn whole_responses_do_not_trigger_fallback_or_fetch_the_next_segment() {
     let listener = listener();
-    let [root, first, second] = selections(&listener, TWO.len());
-    let vod = open(&listener, &root)
-        .approve(vec![grant(&first), grant(&second)])
-        .unwrap();
-    let result = serve(&listener, &[(&name(ONE), ONE, Reply::Whole)], || vod.read());
-    assert_eq!(result, Err(ReadError::InvalidResponse));
+    let (_, vod) = vod_pair(&listener, TWO.len());
+    assert_eq!(
+        serve(&listener, &[(&name(ONE), ONE, Reply::Whole)], || vod.read()),
+        Err(ReadError::InvalidResponse)
+    );
     assert!(!vod.is_active());
 }
 
@@ -256,8 +259,7 @@ fn withdrawing_a_future_segment_while_another_waits_interrupts_only_this_open() 
     for only_grant in [false, true] {
         let listener = listener();
         let [root, first, second] = selections(&listener, TWO.len());
-        let sibling = grant(&first);
-        let reader = grant(&second);
+        let (sibling, reader) = (grant(&first), grant(&second));
         let token = reader.cancellation();
         let withdraw = || {
             if only_grant {
@@ -269,14 +271,15 @@ fn withdrawing_a_future_segment_while_another_waits_interrupts_only_this_open() 
         let vod = open(&listener, &root)
             .approve(vec![grant(&first), reader])
             .unwrap();
-        let result = serve(
-            &listener,
-            &[(&name(ONE), ONE, Reply::Withdraw(&withdraw))],
-            || vod.read(),
+        assert_eq!(
+            serve(
+                &listener,
+                &[(&name(ONE), ONE, Reply::Withdraw(&withdraw))],
+                || vod.read()
+            ),
+            Err(ReadError::Revoked)
         );
-        assert_eq!(result, Err(ReadError::Revoked));
-        assert_eq!(sibling.check(), Ok(()));
-        assert_eq!(grant(&root).check(), Ok(()));
+        assert_eq!((sibling.check(), grant(&root).check()), (Ok(()), Ok(())));
         if only_grant {
             assert_eq!(grant(&second).check(), Ok(()));
         }
@@ -287,12 +290,12 @@ fn withdrawing_a_future_segment_while_another_waits_interrupts_only_this_open() 
 fn no_manifest_request_for_wrong_purpose_range_mode_or_unapproved_origin() {
     let listener = listener();
     let addr = listener.local_addr().unwrap();
-    let root = source(addr, ROOT, MANIFEST.len(), ID).no_store();
-    let expiry = Instant::now() + Duration::from_secs(10);
+    let root = no_store(addr, ROOT, MANIFEST.len(), ID);
+    let expiry = exp(10);
     for handle in [
         grant(&source(addr, ROOT, MANIFEST.len(), ID)),
-        grant(&source(addr, "movie.txt", MANIFEST.len(), ID).no_store()),
-        grant(&source(addr, "movie.m3u8?test", MANIFEST.len(), ID).no_store()),
+        grant(&no_store(addr, "movie.txt", MANIFEST.len(), ID)),
+        grant(&no_store(addr, "movie.m3u8?test", MANIFEST.len(), ID)),
         grant(&ReadSource::from_bytes(ID, MANIFEST.into()).no_store()),
         root.grant(ReadPurpose::Open, 1..root.size(), expiry)
             .unwrap(),
@@ -303,7 +306,7 @@ fn no_manifest_request_for_wrong_purpose_range_mode_or_unapproved_origin() {
     ] {
         assert_eq!(Plan::open(handle).err(), Some(ReadError::Denied));
     }
-    let oversized = source(addr, ROOT, MAX_MANIFEST_BYTES + 1, ID).no_store();
+    let oversized = no_store(addr, ROOT, MAX_MANIFEST_BYTES + 1, ID);
     assert_eq!(
         Plan::open(grant(&oversized)).err(),
         Some(ReadError::LimitExceeded)
@@ -335,14 +338,11 @@ fn no_manifest_request_for_wrong_purpose_range_mode_or_unapproved_origin() {
 
 #[test]
 fn every_grant_is_bound_to_the_reviewed_leaf_origin_and_owner_before_fetch() {
-    let network = listener();
+    let (network, other) = (listener(), listener());
     let addr = network.local_addr().unwrap();
-    let other = listener();
     let [root, first, second] = selections(&network, TWO.len());
-    let id = *second.identity();
-    let leaf = name(TWO);
-    let mut wrong = Vec::new();
-    for invalid in [
+    let (id, leaf) = (*second.identity(), name(TWO));
+    let mut wrong: Vec<_> = [
         ResourceId { profile: 33, ..id },
         ResourceId { source: 33, ..id },
         ResourceId { object: 0, ..id },
@@ -360,27 +360,20 @@ fn every_grant_is_bound_to_the_reviewed_leaf_origin_and_owner_before_fetch() {
             object: first.identity().object,
             ..id
         },
-    ] {
-        wrong.push(grant(&source(addr, &leaf, TWO.len(), invalid).no_store()));
-    }
+    ]
+    .into_iter()
+    .map(|invalid| grant(&no_store(addr, &leaf, TWO.len(), invalid)))
+    .collect();
     wrong.extend([
-        grant(&source(addr, &format!("deeper/{leaf}"), TWO.len(), id).no_store()),
-        grant(&source(addr, &format!("{leaf}?other"), TWO.len(), id).no_store()),
+        grant(&no_store(addr, &format!("deeper/{leaf}"), TWO.len(), id)),
+        grant(&no_store(addr, &format!("{leaf}?other"), TWO.len(), id)),
         grant(&source(addr, &leaf, TWO.len(), id)),
-        grant(&source(other.local_addr().unwrap(), &leaf, TWO.len(), id).no_store()),
+        grant(&no_store(other.local_addr().unwrap(), &leaf, TWO.len(), id)),
         second
-            .grant(
-                ReadPurpose::Open,
-                1..second.size(),
-                Instant::now() + Duration::from_secs(10),
-            )
+            .grant(ReadPurpose::Open, 1..second.size(), exp(10))
             .unwrap(),
         second
-            .grant(
-                ReadPurpose::Download,
-                0..second.size(),
-                Instant::now() + Duration::from_secs(10),
-            )
+            .grant(ReadPurpose::Download, 0..second.size(), exp(10))
             .unwrap(),
     ]);
     for reader in wrong {
@@ -401,7 +394,7 @@ fn every_grant_is_bound_to_the_reviewed_leaf_origin_and_owner_before_fetch() {
         (1, ReadError::InvalidResponse),
         (MAX_SEGMENT_BYTES + 1, ReadError::LimitExceeded),
     ] {
-        let invalid = source(addr, &leaf, len, id).no_store();
+        let invalid = no_store(addr, &leaf, len, id);
         assert_eq!(
             open(&network, &root)
                 .approve(vec![grant(&first), grant(&invalid)])
@@ -422,46 +415,45 @@ fn aggregate_cost_is_checked_before_any_segment_and_deadlines_cannot_expand() {
         "#EXT-X-ENDLIST",
         &format!("#EXTINF:2,\n{extra}\n#EXT-X-ENDLIST"),
     );
-    let root = source(addr, ROOT, manifest.len(), ID).no_store();
+    let root = no_store(addr, ROOT, manifest.len(), ID);
     let plan = serve(
         &listener,
         &[(ROOT, manifest.as_bytes(), Reply::Exact)],
         || Plan::open(grant(&root)),
     )
     .unwrap();
+    let size = MAX_SEGMENT_BYTES / transport::PACKET * transport::PACKET;
     let group = plan
         .names()
         .iter()
         .enumerate()
         .map(|(i, leaf)| {
-            let size = MAX_SEGMENT_BYTES / transport::PACKET * transport::PACKET;
-            grant(
-                &source(
-                    addr,
-                    leaf,
-                    size,
-                    ResourceId {
-                        object: i as u64 + 2,
-                        ..ID
-                    },
-                )
-                .no_store(),
-            )
+            grant(&no_store(
+                addr,
+                leaf,
+                size,
+                ResourceId {
+                    object: i as u64 + 2,
+                    ..ID
+                },
+            ))
         })
         .collect();
     assert_eq!(plan.approve(group).err(), Some(ReadError::LimitExceeded));
 
     let [root, first, second] = selections(&listener, TWO.len());
     let plan = open(&listener, &root);
-    let expiry = Instant::now() + Duration::from_secs(5);
+    let expiry = exp(5);
     let second = second
         .grant(ReadPurpose::Open, 0..second.size(), expiry)
         .unwrap();
     let vod = plan.approve(vec![grant(&first), second]).unwrap();
     assert_eq!(vod.segments[0].scope.expires(), expiry);
     vod.cancel();
-    assert_eq!(vod.read(), Err(ReadError::Revoked));
-    assert_eq!(grant(&first).check(), Ok(()));
+    assert_eq!(
+        (vod.read(), grant(&first).check()),
+        (Err(ReadError::Revoked), Ok(()))
+    );
 }
 
 #[test]
@@ -471,13 +463,14 @@ fn split_audio_video_tracks_enforce_shared_session_expiry_and_digest_verificatio
     let video_hash = hex_encode(&content_sha256(&video_payload));
     let audio_hash = hex_encode(&content_sha256(&audio_payload));
 
-    let v_id = ResourceId { object: 10, ..ID };
-    let a_id = ResourceId { object: 11, ..ID };
+    let (v_id, a_id) = (
+        ResourceId { object: 10, ..ID },
+        ResourceId { object: 11, ..ID },
+    );
     let v_src = ReadSource::from_bytes(v_id, std::sync::Arc::clone(&video_payload)).no_store();
     let a_src = ReadSource::from_bytes(a_id, std::sync::Arc::clone(&audio_payload)).no_store();
 
-    let soon = Instant::now() + Duration::from_secs(5);
-    let later = Instant::now() + Duration::from_secs(30);
+    let (soon, later) = (exp(5), exp(30));
     let v_handle = v_src
         .grant(ReadPurpose::Open, 0..v_src.size(), later)
         .unwrap();
@@ -485,22 +478,26 @@ fn split_audio_video_tracks_enforce_shared_session_expiry_and_digest_verificatio
         .grant(ReadPurpose::Open, 0..a_src.size(), soon)
         .unwrap();
     let tracks = SplitTracks::approve(v_handle, a_handle).unwrap();
-    assert_eq!(tracks.video.expires(), soon);
-    assert_eq!(tracks.audio.expires(), soon);
+    assert_eq!(
+        (tracks.video.expires(), tracks.audio.expires()),
+        (soon, soon)
+    );
     let (v, a) = tracks
         .read_verified(&video_hash, &audio_hash, || Ok(()))
         .unwrap();
-    assert_eq!(v.as_slice(), &*video_payload);
-    assert_eq!(a.as_slice(), &*audio_payload);
+    assert_eq!(
+        (v.as_slice(), a.as_slice()),
+        (&*video_payload, &*audio_payload)
+    );
 
     // Cross-account, same-object, or wrong-digest track pairings must fail closed.
-    let foreign_src = ReadSource::from_bytes(
+    let foreign = ReadSource::from_bytes(
         ResourceId { account: 9, ..a_id },
         std::sync::Arc::clone(&audio_payload),
     )
     .no_store();
     assert_eq!(
-        SplitTracks::approve(grant(&v_src), grant(&foreign_src)).err(),
+        SplitTracks::approve(grant(&v_src), grant(&foreign)).err(),
         Some(ReadError::Denied)
     );
     assert_eq!(
@@ -529,11 +526,10 @@ fn bounded_live_hls_window_reads_once_stops_on_revocation_and_rejects_unbounded_
         .replace("#EXT-X-PLAYLIST-TYPE:VOD\n", "")
         .replace("#EXT-X-ENDLIST\n", "")
         .replace("#EXT-X-ENDLIST", "");
-    let root = source(addr, "live.m3u8", live_manifest.len(), ID).no_store();
-    let first = source(addr, &name(ONE), ONE.len(), ResourceId { object: 2, ..ID }).no_store();
-    let second = source(addr, &name(TWO), TWO.len(), ResourceId { object: 3, ..ID }).no_store();
+    let root = no_store(addr, "live.m3u8", live_manifest.len(), ID);
+    let first = no_store(addr, &name(ONE), ONE.len(), ResourceId { object: 2, ..ID });
+    let second = no_store(addr, &name(TWO), TWO.len(), ResourceId { object: 3, ..ID });
 
-    // VOD delivery is not permitted for a bounded live window.
     assert!(
         playlist::parse(live_manifest.as_bytes())
             .unwrap()
@@ -546,8 +542,7 @@ fn bounded_live_hls_window_reads_once_stops_on_revocation_and_rejects_unbounded_
         || Plan::open(grant(&root)),
     )
     .unwrap();
-    assert_eq!(plan.live_sequence(), Some(0));
-    assert_eq!(plan.names().len(), 2);
+    assert_eq!((plan.live_sequence(), plan.names().len()), (Some(0), 2));
 
     let window = plan.approve(vec![grant(&first), grant(&second)]).unwrap();
     let bytes = serve(
@@ -560,14 +555,12 @@ fn bounded_live_hls_window_reads_once_stops_on_revocation_and_rejects_unbounded_
     )
     .unwrap();
     assert_eq!(bytes.1.len(), ONE.len() + TWO.len());
-    // Finite single-use window cannot silently re-buffer or record a second time.
     assert_eq!(window.read(), Err(ReadError::Denied));
     assert_eq!(
         LiveCursor::start(&window, || true, |_| {}).err(),
         Some(ReadError::Denied)
     );
 
-    // Over-limit segment count (> MAX_LIVE_WINDOW_SEGMENTS) is rejected upfront.
     let mut oversized = String::from(
         "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:10\n",
     );

@@ -1,5 +1,5 @@
 //! Host-selected new files. Keep the directory and staged object open across interruptions.
-use super::{FileStamp, is_symlink_or_reparse};
+use super::{FileStamp, has_single_link, open_directory, same_directory};
 use ring::digest::{Context, SHA256};
 #[cfg(unix)]
 use std::{
@@ -10,7 +10,7 @@ use std::{
     },
 };
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, ErrorKind, Read, Seek, Write},
     path::{Component, Path, PathBuf},
 };
@@ -98,33 +98,6 @@ fn open_at(directory: &File, path: &Path, create: bool) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn open_directory(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-            FILE_SHARE_WRITE,
-        };
-        options
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
-    }
-    let file = options.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_dir() || is_symlink_or_reparse(&meta) {
-        return Err(changed());
-    }
-    Ok(file)
-}
-
 impl NewFile {
     /// Capture immediately on selection. The caller must use a trusted picker result.
     pub fn selected(path: &Path) -> io::Result<Self> {
@@ -185,16 +158,7 @@ impl NewFile {
 
     fn check_directory(&self) -> io::Result<()> {
         let current = open_directory(self.folder())?;
-        #[cfg(unix)]
-        let same = {
-            use std::os::unix::fs::MetadataExt;
-            let a = self.directory.metadata()?;
-            let b = current.metadata()?;
-            a.dev() == b.dev() && a.ino() == b.ino()
-        };
-        #[cfg(windows)]
-        let same = super::same_file(&self.directory, &current)?;
-        if !same {
+        if !same_directory(&self.directory, &current)? {
             return Err(changed());
         }
         Ok(())
@@ -285,35 +249,15 @@ fn verify_file(file: &NamedTempFile) -> io::Result<FileStamp> {
     Ok(stamp)
 }
 
-fn single_link(file: &File) -> io::Result<bool> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok(file.metadata()?.nlink() == 1)
-    }
-    #[cfg(windows)]
-    {
-        Ok(windows_info(file)?.nNumberOfLinks == 1)
-    }
-}
-
-#[cfg(windows)]
-fn windows_info(
-    file: &File,
-) -> io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the open handle and caller-owned structure outlive the call.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(info)
-}
-
 impl PendingFile {
+    fn file(&self) -> io::Result<&NamedTempFile> {
+        self.file.as_ref().ok_or(ErrorKind::BrokenPipe.into())
+    }
+
+    fn file_mut(&mut self) -> io::Result<&mut NamedTempFile> {
+        self.file.as_mut().ok_or(ErrorKind::BrokenPipe.into())
+    }
+
     pub fn confirmed(&self) -> u64 {
         self.confirmed
     }
@@ -321,8 +265,8 @@ impl PendingFile {
     /// Cheap preflight before each request. Resume and delivery also rehash the bytes.
     pub fn check(&self) -> io::Result<()> {
         self.destination.check()?;
-        let file = self.file.as_ref().ok_or(ErrorKind::BrokenPipe)?;
-        if !single_link(file.as_file())? {
+        let file = self.file()?;
+        if !has_single_link(file.as_file())? {
             return Err(changed());
         }
         if verify_file(file)?.len() != self.confirmed {
@@ -333,9 +277,7 @@ impl PendingFile {
 
     /// Advance only after syncing the entire chunk. A short write must not shift the next offset.
     pub fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.append_with(bytes, |file| {
-            file.write_all(bytes).and_then(|()| file.sync_data())
-        })
+        self.append_with(bytes, |f| f.write_all(bytes).and_then(|()| f.sync_data()))
     }
 
     fn append_with(
@@ -344,19 +286,15 @@ impl PendingFile {
         write: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> io::Result<()> {
         self.check()?;
-        let end = self
-            .confirmed
+        let confirmed = self.confirmed;
+        let end = confirmed
             .checked_add(bytes.len() as u64)
             .filter(|&n| n <= self.size)
             .ok_or(ErrorKind::InvalidInput)?;
-        let file = self
-            .file
-            .as_mut()
-            .ok_or(ErrorKind::BrokenPipe)?
-            .as_file_mut();
-        file.seek(io::SeekFrom::Start(self.confirmed))?;
+        let file = self.file_mut()?.as_file_mut();
+        file.seek(io::SeekFrom::Start(confirmed))?;
         if let Err(error) = write(file) {
-            file.set_len(self.confirmed)?;
+            file.set_len(confirmed)?;
             return Err(error);
         }
         self.digest.update(bytes);
@@ -370,12 +308,9 @@ impl PendingFile {
 
     fn verified(&mut self, allowed: impl FnMut() -> bool) -> io::Result<([u8; 32], FileStamp)> {
         self.check()?;
-        let file = self
-            .file
-            .as_mut()
-            .ok_or(ErrorKind::BrokenPipe)?
-            .as_file_mut();
-        let (digest, before) = checkpoint::digest_prefix(file, self.confirmed, allowed)?;
+        let confirmed = self.confirmed;
+        let file = self.file_mut()?.as_file_mut();
+        let (digest, before) = checkpoint::digest_prefix(file, confirmed, allowed)?;
         let actual = digest.finish();
         if actual.as_ref() != self.digest.clone().finish().as_ref() {
             return Err(ErrorKind::InvalidData.into());
@@ -388,6 +323,29 @@ impl PendingFile {
         Ok((bytes, before))
     }
 
+    fn verify_complete(
+        &mut self,
+        sync: bool,
+        allowed: &mut impl FnMut() -> bool,
+    ) -> io::Result<([u8; 32], FileStamp)> {
+        if self.confirmed != self.size {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        if sync {
+            self.file()?.as_file().sync_all()?;
+        }
+        let (hash, stamp) = self.verified(&mut *allowed)?;
+        if self.expected_sha256.is_some_and(|e| hash != e) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        if !allowed() {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        self.check()?;
+        FileStamp::verify(self.file()?.path(), Some(&stamp))?;
+        Ok((hash, stamp))
+    }
+
     /// Borrow a complete private input for a path-only local decoder. Never
     /// publishes or transfers ownership. Keep this stage alive until the
     /// decoder has joined. Recheck the grant, stage and stamp before opening.
@@ -395,50 +353,13 @@ impl PendingFile {
         &mut self,
         mut allowed: impl FnMut() -> bool,
     ) -> io::Result<(&Path, FileStamp)> {
-        if self.confirmed != self.size {
-            return Err(ErrorKind::UnexpectedEof.into());
-        }
-        let (hash, stamp) = self.verified(&mut allowed)?;
-        if self
-            .expected_sha256
-            .is_some_and(|expected| hash != expected)
-        {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        if !allowed() {
-            return Err(ErrorKind::Interrupted.into());
-        }
-        self.check()?;
-        let path = self.file.as_ref().ok_or(ErrorKind::BrokenPipe)?.path();
-        FileStamp::verify(path, Some(&stamp))?;
-        Ok((path, stamp))
+        let (_, stamp) = self.verify_complete(false, &mut allowed)?;
+        Ok((self.file()?.path(), stamp))
     }
 
     /// A successful no-clobber move is the commit point. Never retry a completed save.
     pub fn publish(&mut self, mut allowed: impl FnMut() -> bool) -> io::Result<[u8; 32]> {
-        if self.confirmed != self.size {
-            return Err(ErrorKind::UnexpectedEof.into());
-        }
-        self.file
-            .as_ref()
-            .ok_or(ErrorKind::BrokenPipe)?
-            .as_file()
-            .sync_all()?;
-        let (hash, stamp) = self.verified(&mut allowed)?;
-        if self
-            .expected_sha256
-            .is_some_and(|expected| hash != expected)
-        {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        if !allowed() {
-            return Err(ErrorKind::Interrupted.into());
-        }
-        self.check()?;
-        FileStamp::verify(
-            self.file.as_ref().ok_or(ErrorKind::BrokenPipe)?.path(),
-            Some(&stamp),
-        )?;
+        let (hash, _) = self.verify_complete(true, &mut allowed)?;
         if !allowed() {
             return Err(ErrorKind::Interrupted.into());
         }
@@ -449,7 +370,7 @@ impl PendingFile {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn commit(&mut self) -> io::Result<()> {
         let dir = self.destination.directory.as_raw_fd();
-        let from = leaf(self.file.as_ref().ok_or(ErrorKind::BrokenPipe)?.path())?;
+        let from = leaf(self.file()?.path())?;
         let to = leaf(&self.destination.path)?;
         // SAFETY: both leaf names and our pinned directory fd outlive the syscall.
         // Unsupported filesystems fail closed; never fall back to plain rename.
@@ -487,12 +408,9 @@ impl Drop for PendingFile {
         if let Some(file) = &self.file {
             // A renamed directory is still ours. Do not follow its replacement
             // or clean up an unrelated object at a reused staging name.
-            use std::os::unix::fs::MetadataExt;
             let dir = &self.destination.directory;
             if let Ok(current) = open_at(dir, file.path(), false)
-                && let (Ok(a), Ok(b)) = (file.as_file().metadata(), current.metadata())
-                && a.dev() == b.dev()
-                && a.ino() == b.ino()
+                && same_directory(file.as_file(), &current).unwrap_or(false)
                 && let Ok(name) = leaf(file.path())
             {
                 // SAFETY: the parent fd and verified relative name are live.

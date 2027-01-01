@@ -1,7 +1,9 @@
 //! Bounded HLS playback from already approved local resources. Only the host
 //! sees the playlist and selects each separate grant. No URL resolution,
 //! retries, speculative segment requests, cache or offline rights.
-use super::{CancelToken, Data, ReadError, ReadHandle, ReadPurpose, ReadScope, related};
+#[cfg(test)]
+use super::ReadPurpose;
+use super::{CancelToken, Data, ReadError, ReadHandle, related};
 #[cfg(test)]
 use iris_base::{fs_util::new_file::content_sha256, text::hex_encode};
 use std::{
@@ -30,15 +32,38 @@ pub struct Plan {
     playlist: playlist::Playlist,
 }
 
+fn register_revoke(
+    cancel: &CancelToken,
+    wake: impl Fn() + Send + Sync + 'static,
+) -> Result<iris_base::rt::CancelCallbackRegistration> {
+    cancel
+        .register_callback(std::sync::Arc::new(wake))
+        .map_err(|_| ReadError::Revoked)
+}
+
+fn bind_group<'a>(
+    root: Option<&ReadHandle>,
+    handles: impl IntoIterator<Item = &'a mut ReadHandle>,
+    expires: Instant,
+) -> Result<CancelToken> {
+    let cancel = CancelToken::new();
+    let now = Instant::now();
+    if let Some(root) = root {
+        root.link_bidirectional(&cancel)?;
+    }
+    for handle in handles {
+        handle.link_bidirectional(&cancel)?;
+        handle.narrow_expiry(expires, now)?;
+    }
+    Ok(cancel)
+}
+
 fn target(reader: &ReadHandle) -> Result<(&Url, SocketAddr)> {
     reader.check()?;
-    if reader.purpose() != ReadPurpose::Open
-        || reader.cacheable()
-        || reader.range() != (0..reader.size())
+    if !reader.is_open_full()
         || reader.identity().account != 0
         || reader.identity().source == 0
         || reader.identity().object == 0
-        || reader.identity().revision == 0
     {
         return Err(ReadError::Denied);
     }
@@ -140,27 +165,7 @@ impl Plan {
         // Narrow the in-flight deadline as well. Losing one authority must
         // interrupt a blocked read on any other, without touching the owner's
         // session or a different grant for the same source.
-        let cancel = CancelToken::new();
-        for handle in std::iter::once(&self.root).chain(&segments) {
-            // CancelToken links are weak and cancellation is idempotent.
-            // Include direct grant withdrawal as well as source revocation.
-            handle
-                .cancel
-                .link(&cancel)
-                .map_err(|_| ReadError::Revoked)?;
-            cancel
-                .link(&handle.cancel)
-                .map_err(|_| ReadError::Revoked)?;
-        }
-        for segment in &mut segments {
-            segment.scope = ReadScope::new(
-                segment.size(),
-                segment.purpose(),
-                segment.range(),
-                expires,
-                Instant::now(),
-            )?;
-        }
+        let cancel = bind_group(Some(&self.root), &mut segments, expires)?;
         let vod = Segments {
             plan: self,
             segments,
@@ -204,9 +209,7 @@ impl Segments {
         &self,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<iris_base::rt::CancelCallbackRegistration> {
-        self.cancel
-            .register_callback(std::sync::Arc::new(wake))
-            .map_err(|_| ReadError::Revoked)
+        register_revoke(&self.cancel, wake)
     }
 
     pub fn cancel(&self) {
@@ -326,29 +329,15 @@ impl SplitTracks {
     pub fn approve(mut video: ReadHandle, mut audio: ReadHandle) -> Result<Self> {
         video.check()?;
         audio.check()?;
-        let vid = video.identity();
-        let aid = audio.identity();
-        if vid.profile != aid.profile
-            || vid.account != aid.account
-            || vid.source != aid.source
-            || vid.representation != aid.representation
-            || vid.object == aid.object
-            || vid.revision == 0
-            || aid.revision == 0
-            || video.purpose() != ReadPurpose::Open
-            || audio.purpose() != ReadPurpose::Open
-            || video.cacheable()
-            || audio.cacheable()
-            || video.range() != (0..video.size())
-            || audio.range() != (0..audio.size())
+        if !video.is_open_full()
+            || !audio.is_open_full()
             || video.size() == 0
             || audio.size() == 0
+            || !video.same_scope_as(&audio)
         {
             return Err(ReadError::Denied);
         }
-        if matches!(&video.source.data, Data::Http(_))
-            || matches!(&audio.source.data, Data::Http(_))
-        {
+        if matches!(&video.source.data, Data::Http(_)) {
             let (v_url, v_peer) = target(&video)?;
             let (a_url, a_peer) = target(&audio)?;
             if v_peer != a_peer
@@ -367,19 +356,7 @@ impl SplitTracks {
             return Err(ReadError::LimitExceeded);
         }
         let expires = video.scope.expires().min(audio.scope.expires());
-        let cancel = CancelToken::new();
-        for handle in [&video, &audio] {
-            handle
-                .cancel
-                .link(&cancel)
-                .map_err(|_| ReadError::Revoked)?;
-            cancel
-                .link(&handle.cancel)
-                .map_err(|_| ReadError::Revoked)?;
-        }
-        let now = Instant::now();
-        video.scope = ReadScope::new(video.size(), video.purpose(), video.range(), expires, now)?;
-        audio.scope = ReadScope::new(audio.size(), audio.purpose(), audio.range(), expires, now)?;
+        let cancel = bind_group(None, [&mut video, &mut audio], expires)?;
         Ok(Self {
             video,
             audio,
@@ -400,9 +377,7 @@ impl SplitTracks {
         &self,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<iris_base::rt::CancelCallbackRegistration> {
-        self.cancel
-            .register_callback(std::sync::Arc::new(wake))
-            .map_err(|_| ReadError::Revoked)
+        register_revoke(&self.cancel, wake)
     }
 
     pub fn cancel(&self) {
@@ -418,26 +393,16 @@ impl SplitTracks {
         check: impl Fn() -> Result<()>,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         self.check()?;
-        let mut video_bytes = Vec::new();
-        let mut audio_bytes = Vec::new();
+        let (mut video_bytes, mut audio_bytes, mut remaining) =
+            (Vec::new(), Vec::new(), MAX_VOD_BYTES);
         let result = (|| {
-            related::append_verified(
-                &self.audio,
-                &self.video,
-                video_digest,
-                &mut video_bytes,
-                MAX_VOD_BYTES,
-                &check,
-            )?;
-            let remaining = MAX_VOD_BYTES.saturating_sub(video_bytes.len());
-            related::append_verified(
-                &self.video,
-                &self.audio,
-                audio_digest,
-                &mut audio_bytes,
-                remaining,
-                &check,
-            )?;
+            for (root, member, digest, out) in [
+                (&self.audio, &self.video, video_digest, &mut video_bytes),
+                (&self.video, &self.audio, audio_digest, &mut audio_bytes),
+            ] {
+                related::append_verified(root, member, digest, out, remaining, &check)?;
+                remaining -= out.len();
+            }
             self.check()?;
             check()
         })();

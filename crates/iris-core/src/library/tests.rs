@@ -307,3 +307,80 @@ fn adding_one_file_leaves_its_neighbors_alone_and_keeps_known_work() {
     assert_eq!(library.add(file("renamed", 3, 3)).unwrap(), key);
     assert!(library.get(key).unwrap().available);
 }
+
+#[test]
+fn try_update_rolls_back_all_indices_and_search_matches_mixed_ascii_unicode_order() {
+    let mut library = catalog();
+    let a = library.add(file("item 10.mkv", 1, 1)).unwrap();
+    let b = library.add(file("Item 2.mkv", 2, 2)).unwrap();
+    let c = library.add(file("Äpfel.mkv", 3, 3)).unwrap();
+    library.mark(a, Mark::Opened).unwrap();
+    let remote = library
+        .observe_remote(
+            ResourceId {
+                profile: 7,
+                account: 1,
+                source: 1,
+                object: 77,
+                revision: 1,
+                representation: 0,
+            },
+            "Remote".into(),
+        )
+        .unwrap();
+
+    // Failed commit must roll back replacement of an existing path, remote relink, and mark(Opened).
+    let err: Result<(), &'static str> = library.try_update(
+        |lib| {
+            lib.add(file("item 10.mkv", 99, 99)).unwrap();
+            lib.mark(b, Mark::Opened).unwrap();
+            lib.relink_remote(
+                remote,
+                ResourceId {
+                    profile: 7,
+                    account: 1,
+                    source: 1,
+                    object: 88,
+                    revision: 2,
+                    representation: 0,
+                },
+                Some("Renamed".into()),
+            )
+            .unwrap();
+            Ok(())
+        },
+        |_, changed| {
+            assert!(changed.len() >= 3);
+            assert!(changed.windows(2).all(|w| w[0] < w[1]));
+            Err("abort")
+        },
+    );
+    assert_eq!(err, Err("abort"));
+    assert_eq!(library.len(), 4);
+    assert_eq!(
+        library
+            .local_by_path(Path::new("media/item 10.mkv"))
+            .map(|e| e.key),
+        Some(a)
+    );
+    assert!(library.get(a).unwrap().available);
+    assert_eq!(library.get(b).unwrap().last_opened, None);
+    assert_eq!(library.get(remote).unwrap().title, "Remote");
+    // max_last_opened rolled back so the next Mark::Opened receives 2, not 3.
+    library.mark(c, Mark::Opened).unwrap();
+    assert_eq!(library.get(c).unwrap().last_opened, Some(2));
+
+    // ASCII fast-path and Unicode fallback preserve identical natural ordering.
+    let ordered: Vec<_> = library
+        .search(Scope::Local, "", Filter::All, Sort::Name, false)
+        .into_iter()
+        .map(|e| e.title.as_str())
+        .collect();
+    assert_eq!(ordered, ["Item 2.mkv", "item 10.mkv", "Äpfel.mkv"]);
+    let filtered: Vec<_> = library
+        .search(Scope::Local, "ITEM 2", Filter::All, Sort::Name, false)
+        .into_iter()
+        .map(|e| e.title.as_str())
+        .collect();
+    assert_eq!(filtered, ["Item 2.mkv"]);
+}

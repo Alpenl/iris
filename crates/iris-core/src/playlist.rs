@@ -176,15 +176,13 @@ impl Playlist {
     }
 
     pub fn get(&self, selected: Selection) -> Result<&Track, PlaylistError> {
-        let position = self.position(selected)?;
-        Ok(&self.rows[position].track)
+        Ok(&self.rows[self.position(selected)?].track)
     }
 
     fn check(&self, expected: ListVersion) -> Result<(), PlaylistError> {
-        if self.version != expected {
-            return Err(PlaylistError::Stale);
-        }
-        Ok(())
+        (self.version == expected)
+            .then_some(())
+            .ok_or(PlaylistError::Stale)
     }
 
     fn position(&self, selected: Selection) -> Result<usize, PlaylistError> {
@@ -196,13 +194,12 @@ impl Playlist {
     }
 
     fn insertion(&self, before: Option<RowId>) -> Result<usize, PlaylistError> {
-        match before {
-            Some(row) => self.position(Selection {
+        before.map_or(Ok(self.rows.len()), |row| {
+            self.position(Selection {
                 version: self.version,
                 row,
-            }),
-            None => Ok(self.rows.len()),
-        }
+            })
+        })
     }
 
     fn bump(&mut self) -> Result<(), PlaylistError> {
@@ -252,16 +249,14 @@ impl Playlist {
             .checked_add(tracks.len() as u64)
             .ok_or(PlaylistError::Limit)?;
         self.bump()?;
-        self.rows.splice(
-            position..position,
-            tracks
-                .into_iter()
-                .enumerate()
-                .map(|(offset, track)| PlaylistRow {
-                    id: RowId(previous + offset as u64 + 1),
-                    track,
-                }),
-        );
+        let rows = tracks
+            .into_iter()
+            .enumerate()
+            .map(|(i, track)| PlaylistRow {
+                id: RowId(previous + i as u64 + 1),
+                track,
+            });
+        self.rows.splice(position..position, rows);
         self.last_row = last;
         Ok(())
     }

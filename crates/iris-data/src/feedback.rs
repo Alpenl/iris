@@ -6,7 +6,7 @@ use iris_base::{
     fs_util::{
         FileStamp, atomic_write_private_checked, new_file::NewFile, read_stamped_file_bounded,
     },
-    text::has_control_or_bidi,
+    text::has_unsafe_line_char,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -60,10 +60,7 @@ impl Draft {
 }
 
 fn valid(text: &str) -> bool {
-    !text.trim().is_empty()
-        && text.chars().nth(4000).is_none()
-        && !has_control_or_bidi(text)
-        && !text.contains(['\u{2028}', '\u{2029}'])
+    !text.trim().is_empty() && text.chars().nth(4000).is_none() && !has_unsafe_line_char(text)
 }
 
 fn owner(db: &Database<'_>, profile: u64, session: u64) -> Result<(), DbError> {

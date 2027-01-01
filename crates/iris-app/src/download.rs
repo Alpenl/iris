@@ -76,6 +76,12 @@ struct Transfer {
 /// The old reader is revoked and retained solely to compare the authority.
 pub struct PausedDownload(Transfer);
 
+fn map_file_err(reader: &ReadHandle, resumed: bool, error: io::Error) -> DownloadError {
+    check_resumable(reader, resumed)
+        .err()
+        .unwrap_or_else(|| error.into())
+}
+
 fn require_download(mode: ProfileMode, reader: &ReadHandle) -> Result<(), ReadError> {
     if mode != ProfileMode::Normal {
         return Err(ReadError::Denied);
@@ -86,6 +92,14 @@ fn require_download(mode: ProfileMode, reader: &ReadHandle) -> Result<(), ReadEr
     }
     if reader.range() != (0..reader.size()) {
         return Err(ReadError::InvalidRange);
+    }
+    Ok(())
+}
+
+fn check_resumable(reader: &ReadHandle, require: bool) -> Result<(), DownloadError> {
+    reader.check()?;
+    if require && !reader.cacheable() {
+        return Err(DownloadError::NotResumable);
     }
     Ok(())
 }
@@ -149,19 +163,11 @@ impl Download {
         if !receipt.matches(&target, binding, reader.size()) {
             return Err(ReadError::Changed.into());
         }
-        let file = target.reopen(receipt, binding, reader.size(), || {
-            reader.check().is_ok() && reader.cacheable()
-        });
-        let file = match file {
-            Ok(file) => file,
-            Err(error) => {
-                reader.check()?;
-                if !reader.cacheable() {
-                    return Err(DownloadError::NotResumable);
-                }
-                return Err(error.into());
-            }
-        };
+        let file = target
+            .reopen(receipt, binding, reader.size(), || {
+                reader.check().is_ok() && reader.cacheable()
+            })
+            .map_err(|e| map_file_err(&reader, true, e))?;
         let pending = ReopenedDownload(Some(Transfer {
             reader,
             file,
@@ -296,10 +302,7 @@ impl<'a> RangeReply<'a> {
 
 impl Transfer {
     fn next_range(&self) -> Result<(u64, usize), DownloadError> {
-        self.reader.check()?;
-        if self.resumed && !self.reader.cacheable() {
-            return Err(DownloadError::NotResumable);
-        }
+        check_resumable(&self.reader, self.resumed)?;
         self.file.check()?;
         let offset = self.file.confirmed();
         let remaining = self
@@ -330,10 +333,7 @@ impl Transfer {
             if bytes.len() != length {
                 return Err(ReadError::InvalidResponse.into());
             }
-            reader.check()?;
-            if self.resumed && !reader.cacheable() {
-                return Err(DownloadError::NotResumable);
-            }
+            check_resumable(reader, self.resumed)?;
             file.append(bytes)?;
             reader.check()?;
         }
@@ -343,17 +343,9 @@ impl Transfer {
                 total: reader.size(),
             });
         }
-        let valid = || reader.check().is_ok() && (!self.resumed || reader.cacheable());
-        let sha256 = match file.publish(valid) {
-            Ok(hash) => hash,
-            Err(error) => {
-                reader.check()?;
-                if self.resumed && !reader.cacheable() {
-                    return Err(DownloadError::NotResumable);
-                }
-                return Err(error.into());
-            }
-        };
+        let sha256 = file
+            .publish(|| reader.check().is_ok() && (!self.resumed || reader.cacheable()))
+            .map_err(|e| map_file_err(reader, self.resumed, e))?;
         Ok(DownloadStep::Saved {
             bytes: reader.size(),
             sha256,
@@ -454,10 +446,7 @@ impl PausedDownload {
             .0
             .file
             .verify_prefix(|| reader.check().is_ok() && reader.cacheable());
-        reader.check()?;
-        if !reader.cacheable() {
-            return Err(DownloadError::NotResumable);
-        }
+        check_resumable(&reader, true)?;
         verified?;
         self.0.resumed = self.confirmed() != 0;
         self.0.reader = reader;

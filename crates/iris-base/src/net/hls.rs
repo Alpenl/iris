@@ -163,18 +163,13 @@ pub fn parse_lines(input: &str, opts: HlsLineOptions) -> Result<ParsedHlsLines<'
     let mut lines = body.lines();
     let header_ok = if opts.trim_ascii_whitespace {
         loop {
-            match lines.next() {
-                Some(raw) => {
-                    if !raw.bytes().all(|b| b >= 0x20 || b == b'\t') {
-                        return Err(HlsError::InvalidSyntax("invalid HLS line"));
-                    }
-                    let trimmed = raw.trim_ascii();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    break trimmed.eq_ignore_ascii_case("#EXTM3U");
-                }
-                None => break false,
+            let Some(raw) = lines.next() else { break false };
+            if !raw.bytes().all(|b| b >= 0x20 || b == b'\t') {
+                return Err(HlsError::InvalidSyntax("invalid HLS line"));
+            }
+            let trimmed = raw.trim_ascii();
+            if !trimmed.is_empty() {
+                break trimmed.eq_ignore_ascii_case("#EXTM3U");
             }
         }
     } else {
@@ -187,9 +182,7 @@ pub fn parse_lines(input: &str, opts: HlsLineOptions) -> Result<ParsedHlsLines<'
 }
 
 fn classify_line<'a>(raw: &'a str, opts: HlsLineOptions) -> Result<HlsLine<'a>, HlsError> {
-    if let Some(limit) = opts.max_line_bytes
-        && raw.len() > limit
-    {
+    if opts.max_line_bytes.is_some_and(|cap| raw.len() > cap) {
         return Err(HlsError::InvalidSyntax("HLS line exceeds byte limit"));
     }
     let line = if opts.trim_ascii_whitespace {
@@ -197,22 +190,20 @@ fn classify_line<'a>(raw: &'a str, opts: HlsLineOptions) -> Result<HlsLine<'a>, 
             return Err(HlsError::InvalidSyntax("invalid HLS line"));
         }
         raw.trim_ascii()
+    } else if raw.trim_ascii() != raw {
+        return Err(HlsError::InvalidSyntax("invalid HLS line whitespace"));
     } else {
-        if raw.trim_ascii() != raw {
-            return Err(HlsError::InvalidSyntax("invalid HLS line whitespace"));
-        }
         raw
     };
-    if opts.reject_unicode_controls && crate::text::has_control_or_bidi(line) {
+    if opts.reject_unicode_controls && has_control_or_bidi(line) {
         return Err(HlsError::InvalidSyntax("invalid HLS control character"));
     }
     if line.is_empty() {
-        return Ok(HlsLine::Empty);
-    }
-    if line.starts_with("#EXT") {
+        Ok(HlsLine::Empty)
+    } else if line.starts_with("#EXT") {
         let (name, value) = line
             .split_once(':')
-            .map_or((line, None), |(name, value)| (name, Some(value)));
+            .map_or((line, None), |(n, v)| (n, Some(v)));
         Ok(HlsLine::Tag {
             raw: line,
             name,
@@ -401,7 +392,7 @@ pub fn parse_extinf(value: &str, max_title_bytes: Option<usize>) -> Result<(u64,
 pub fn parse_byterange(value: &str) -> Result<(u64, Option<u64>), HlsError> {
     let (len, offset) = value
         .split_once('@')
-        .map_or((value, None), |(len, offset)| (len, Some(offset)));
+        .map_or((value, None), |(l, o)| (l, Some(o)));
     let len = parse_decimal_u64(len)
         .map_err(|_| HlsError::NumberInvalid("invalid HLS byte range length"))?;
     if len == 0 {
@@ -432,17 +423,15 @@ pub fn parse_resolution(value: &str) -> Result<(u32, u32), HlsError> {
     let (w, h) = value
         .split_once('x')
         .ok_or(HlsError::InvalidSyntax("invalid HLS resolution"))?;
-    let w = parse_decimal_u64(w)
-        .map_err(|_| HlsError::NumberInvalid("invalid HLS width"))
-        .and_then(|n| {
-            u32::try_from(n).map_err(|_| HlsError::InvalidSyntax("HLS width overflow"))
-        })?;
-    let h = parse_decimal_u64(h)
-        .map_err(|_| HlsError::NumberInvalid("invalid HLS height"))
-        .and_then(|n| {
-            u32::try_from(n).map_err(|_| HlsError::InvalidSyntax("HLS height overflow"))
-        })?;
-    Ok((w, h))
+    let dim = |raw, bad, ovf| {
+        parse_decimal_u64(raw)
+            .map_err(|_| HlsError::NumberInvalid(bad))
+            .and_then(|n| u32::try_from(n).map_err(|_| HlsError::InvalidSyntax(ovf)))
+    };
+    Ok((
+        dim(w, "invalid HLS width", "HLS width overflow")?,
+        dim(h, "invalid HLS height", "HLS height overflow")?,
+    ))
 }
 
 #[cfg(test)]

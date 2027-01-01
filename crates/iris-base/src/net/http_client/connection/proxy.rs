@@ -54,8 +54,12 @@ impl fmt::Display for HttpConnectRejected {
 impl std::error::Error for HttpConnectRejected {}
 
 pub(super) fn basic_proxy_auth_header(auth: &ProxyAuth) -> String {
-    let token = STANDARD.encode(format!("{}:{}", auth.username, auth.password));
-    format!("Basic {token}")
+    let mut raw = format!("{}:{}", auth.username, auth.password).into_bytes();
+    let mut token = STANDARD.encode(&raw);
+    crate::text::zeroize_bytes(&mut raw);
+    let header = format!("Basic {token}");
+    crate::text::zeroize_string(&mut token);
+    header
 }
 
 const MAX_CONNECT_HEADER_BYTES: usize = 16 * 1024;
@@ -71,6 +75,12 @@ pub(crate) enum ProxyProto {
 pub(crate) struct ProxyAuth {
     pub username: String,
     pub password: String,
+}
+
+impl Drop for ProxyAuth {
+    fn drop(&mut self) {
+        crate::text::zeroize_string(&mut self.password);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -121,11 +131,8 @@ impl ProxyEndpoint {
         } else {
             self.host.clone()
         };
-        if self.auth.is_some() {
-            format!("{scheme}://***@{host_fmt}:{}", self.port)
-        } else {
-            format!("{scheme}://{host_fmt}:{}", self.port)
-        }
+        let auth = if self.auth.is_some() { "***@" } else { "" };
+        format!("{scheme}://{auth}{host_fmt}:{}", self.port)
     }
 
     pub(crate) fn is_loopback_host(&self) -> bool {
@@ -167,10 +174,7 @@ impl ProxyState {
 
     fn resolve_for_url(&self, url: &Url) -> Option<ProxyEndpoint> {
         let raw_host = url.host_str()?;
-        let host = raw_host
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(raw_host);
+        let host = raw_host.trim_start_matches('[').trim_end_matches(']');
         let port = url.port_or_known_default().unwrap_or(80);
         if is_always_direct_target(host) {
             return None;
@@ -188,29 +192,23 @@ impl ProxyState {
     }
 
     fn resolve_system_proxy(&self, scheme: &str, host: &str, port: u16) -> Option<ProxyEndpoint> {
-        if let Some(env_no_proxy) = read_env_ci("NO_PROXY", "no_proxy")
+        if let Some(env_no_proxy) = read_env_ci("NO_PROXY")
             && matches_no_proxy_rules(host, port, &env_no_proxy)
         {
             return None;
         }
         let is_secure = matches!(scheme, "https" | "wss");
-        let env_keys: &[(&str, &str)] = if is_secure {
-            &[
-                ("HTTPS_PROXY", "https_proxy"),
-                ("ALL_PROXY", "all_proxy"),
-                ("HTTP_PROXY", "http_proxy"),
-            ]
+        let env_keys: &[&str] = if is_secure {
+            &["HTTPS_PROXY", "ALL_PROXY", "HTTP_PROXY"]
         } else {
-            &[("HTTP_PROXY", "http_proxy"), ("ALL_PROXY", "all_proxy")]
+            &["HTTP_PROXY", "ALL_PROXY"]
         };
-        for &(upper, lower) in env_keys {
-            if let Some(val) = read_env_ci(upper, lower)
-                && let Some(ep) = parse_proxy_endpoint(&val)
-            {
+        for &key in env_keys {
+            if let Some(ep) = read_env_ci(key).and_then(|val| parse_proxy_endpoint(&val)) {
                 return Some(ep);
             }
         }
-        let os_snap = self.cached_os_proxy();
+        let os_snap = self.cached_os_proxy_with(probe_os_system_proxy);
         if matches_no_proxy_rules(host, port, &os_snap.no_proxy) {
             return None;
         }
@@ -225,36 +223,28 @@ impl ProxyState {
         }
     }
 
-    fn cached_os_proxy(&self) -> Arc<OsProxySnapshot> {
-        self.cached_os_proxy_with(probe_os_system_proxy)
-    }
-
     fn cached_os_proxy_with(
         &self,
         probe: impl FnOnce() -> OsProxySnapshot,
     ) -> Arc<OsProxySnapshot> {
-        let now = Instant::now();
-        {
+        let check_cache = || {
             let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some((expires, ref snap)) = guard.os_cache
-                && now < expires
-            {
-                return Arc::clone(snap);
-            }
+            guard
+                .os_cache
+                .as_ref()
+                .filter(|(expires, _)| Instant::now() < *expires)
+                .map(|(_, snap)| Arc::clone(snap))
+        };
+        if let Some(snap) = check_cache() {
+            return snap;
         }
         // Singleflight: serialize OS proxy probes so cache expiry never stampedes OS queries.
         let _probe_guard = self
             .probe_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        {
-            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some((expires, ref snap)) = guard.os_cache
-                && now < expires
-            {
-                return Arc::clone(snap);
-            }
+        if let Some(snap) = check_cache() {
+            return snap;
         }
         let fresh = Arc::new(probe());
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -308,17 +298,11 @@ pub(crate) fn parse_proxy_endpoint(raw: &str) -> Option<ProxyEndpoint> {
         return None;
     }
     let host = match parsed.host()? {
-        Host::Ipv4(v4) => {
-            if address_kind(IpAddr::V4(v4)) == AddressKind::Forbidden {
-                return None;
-            }
-            v4.to_string()
-        }
-        Host::Ipv6(v6) => {
-            let ip = IpAddr::V6(v6).to_canonical();
-            if address_kind(ip) == AddressKind::Forbidden || v6.is_unicast_link_local() {
-                return None;
-            }
+        Host::Ipv4(v4) if address_kind(IpAddr::V4(v4)) != AddressKind::Forbidden => v4.to_string(),
+        Host::Ipv6(v6)
+            if address_kind(IpAddr::V6(v6).to_canonical()) != AddressKind::Forbidden
+                && !v6.is_unicast_link_local() =>
+        {
             v6.to_string()
         }
         Host::Domain(d) => {
@@ -328,26 +312,16 @@ pub(crate) fn parse_proxy_endpoint(raw: &str) -> Option<ProxyEndpoint> {
             }
             clean
         }
+        _ => return None,
     };
     let auth = if !parsed.username().is_empty() || parsed.password().is_some() {
-        let user = percent_decode_str(parsed.username())
-            .decode_utf8()
-            .ok()?
-            .into_owned();
-        let pass = percent_decode_str(parsed.password().unwrap_or_default())
-            .decode_utf8()
-            .ok()?
-            .into_owned();
-        if user.len() > 255
-            || pass.len() > 255
-            || user.bytes().any(|b| b < 0x20 || b == 0x7f)
-            || pass.bytes().any(|b| b < 0x20 || b == 0x7f)
-        {
-            return None;
-        }
+        let decode = |s| {
+            let text = percent_decode_str(s).decode_utf8().ok()?.into_owned();
+            (text.len() <= 255 && !text.bytes().any(|b| b < 0x20 || b == 0x7f)).then_some(text)
+        };
         Some(ProxyAuth {
-            username: user,
-            password: pass,
+            username: decode(parsed.username())?,
+            password: decode(parsed.password().unwrap_or_default())?,
         })
     } else {
         None
@@ -375,13 +349,8 @@ fn ends_with_ci(s: &str, suffix: &str) -> bool {
 
 #[inline]
 fn matches_domain_suffix_ci(host: &str, pat: &str) -> bool {
-    if host.len() == pat.len() {
-        host.eq_ignore_ascii_case(pat)
-    } else {
-        host.len() > pat.len()
-            && host.as_bytes()[host.len() - pat.len() - 1] == b'.'
-            && host.as_bytes()[host.len() - pat.len()..].eq_ignore_ascii_case(pat.as_bytes())
-    }
+    ends_with_ci(host, pat)
+        && (host.len() == pat.len() || host.as_bytes()[host.len() - pat.len() - 1] == b'.')
 }
 
 #[inline]
@@ -390,6 +359,7 @@ fn may_be_ip_literal(host: &str) -> bool {
 }
 
 pub(crate) fn is_always_direct_target(host: &str) -> bool {
+    const SUFFIXES: &[&str] = &[".localhost", ".local", ".lan", ".internal", ".home.arpa"];
     let clean = host.trim_end_matches('.');
     if clean.is_empty() {
         return true;
@@ -399,13 +369,7 @@ pub(crate) fn is_always_direct_target(host: &str) -> bool {
     {
         return address_kind(ip) != AddressKind::Public;
     }
-    !clean.as_bytes().contains(&b'.')
-        || clean.eq_ignore_ascii_case("localhost")
-        || ends_with_ci(clean, ".localhost")
-        || ends_with_ci(clean, ".local")
-        || ends_with_ci(clean, ".lan")
-        || ends_with_ci(clean, ".internal")
-        || ends_with_ci(clean, ".home.arpa")
+    !clean.as_bytes().contains(&b'.') || SUFFIXES.iter().any(|s| ends_with_ci(clean, s))
 }
 
 #[cfg(test)]
@@ -446,20 +410,20 @@ fn matches_no_proxy_rules(host: &str, port: u16, no_proxy: &str) -> bool {
         return false;
     }
     let clean_host = host.trim_end_matches('.');
-    let host_ip = if may_be_ip_literal(clean_host) {
-        clean_host
-            .parse::<IpAddr>()
-            .ok()
-            .map(|ip| ip.to_canonical())
-    } else {
-        None
-    };
+    let host_ip = may_be_ip_literal(clean_host)
+        .then(|| {
+            clean_host
+                .parse::<IpAddr>()
+                .ok()
+                .map(|ip| ip.to_canonical())
+        })
+        .flatten();
     let host_has_dot = clean_host.as_bytes().contains(&b'.');
-    for raw_rule in no_proxy.split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace()) {
-        let rule = raw_rule.trim();
-        if rule.is_empty() {
-            continue;
-        }
+    for rule in no_proxy
+        .split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace())
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
         if rule == "*" {
             return true;
         }
@@ -481,29 +445,29 @@ fn matches_no_proxy_rules(host: &str, port: u16, no_proxy: &str) -> bool {
             return true;
         }
         let (rule_host, rule_port) = split_rule_host_port(rule);
-        if let Some(rp) = rule_port
-            && rp != port
-        {
+        if rule_port.is_some_and(|rp| rp != port) {
             continue;
         }
-        if let Some(suffix) = rule_host.strip_prefix("*.")
-            && !suffix.contains('*')
+        if let Some(ip) = host_ip
+            && may_be_ip_literal(rule_host)
+            && rule_host
+                .parse::<IpAddr>()
+                .is_ok_and(|rip| rip.to_canonical() == ip)
         {
-            let pat = suffix.trim_start_matches('.').trim_end_matches('.');
-            if !pat.is_empty() && matches_domain_suffix_ci(clean_host, pat) {
-                return true;
-            }
-            continue;
+            return true;
         }
-        if rule_host.contains('*') {
+        let matched = if let Some(raw) = rule_host
+            .strip_prefix("*.")
+            .or(Some(rule_host))
+            .filter(|s| !s.contains('*'))
+        {
+            let pat = raw.trim_matches('.');
+            !pat.is_empty() && matches_domain_suffix_ci(clean_host, pat)
+        } else {
             let pat = rule_host.trim_end_matches('.');
-            if !pat.is_empty() && wildcard_match_ci(pat.as_bytes(), clean_host.as_bytes()) {
-                return true;
-            }
-            continue;
-        }
-        let pat = rule_host.trim_start_matches('.').trim_end_matches('.');
-        if !pat.is_empty() && matches_domain_suffix_ci(clean_host, pat) {
+            !pat.is_empty() && wildcard_match_ci(pat.as_bytes(), clean_host.as_bytes())
+        };
+        if matched {
             return true;
         }
     }
@@ -545,34 +509,21 @@ fn canonicalize_cidr(net_ip: IpAddr, prefix: u32) -> Option<(IpAddr, u32)> {
 fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix: u32) -> bool {
     match (ip, net) {
         (IpAddr::V4(a), IpAddr::V4(b)) if prefix <= 32 => {
-            let mask = if prefix == 0 {
-                0
-            } else {
-                u32::MAX << (32 - prefix)
-            };
+            let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
             (u32::from(a) & mask) == (u32::from(b) & mask)
         }
         (IpAddr::V6(a), IpAddr::V6(b)) if prefix <= 128 => {
-            let mask = if prefix == 0 {
-                0
-            } else {
-                u128::MAX << (128 - prefix)
-            };
+            let mask = u128::MAX.checked_shl(128 - prefix).unwrap_or(0);
             (u128::from(a) & mask) == (u128::from(b) & mask)
         }
         _ => false,
     }
 }
 
-fn read_env_ci(upper_key: &str, lower_key: &str) -> Option<String> {
-    std::env::var(upper_key)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .or_else(|| {
-            std::env::var(lower_key)
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        })
+fn read_env_ci(upper_key: &str) -> Option<String> {
+    [upper_key, &upper_key.to_ascii_lowercase()]
+        .into_iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
 }
 
 fn connect_proxy_socket(
@@ -582,11 +533,8 @@ fn connect_proxy_socket(
     connect_deadline: Option<Instant>,
     scope: &NetworkScope,
 ) -> Result<Option<(TimedSocket, SocketRegistration)>> {
-    let proxy_addrs = resolve_proxy_addrs(proxy, cancel, connect_deadline, scope)?;
-    let mut connected = None;
-    let mut all_refused = true;
-    let mut last_error = None;
-    for addr in proxy_addrs {
+    let (mut connected, mut all_refused, mut last_error) = (None, true, None);
+    for addr in resolve_proxy_addrs(proxy, cancel, connect_deadline, scope)? {
         match connect_tcp(addr, cancel, connect_deadline) {
             Ok(tcp) => {
                 connected = Some(tcp);
@@ -601,12 +549,9 @@ fn connect_proxy_socket(
                 {
                     return Err(err);
                 }
-                let refused = err
+                all_refused &= err
                     .downcast_ref::<io::Error>()
-                    .is_some_and(|ioe| ioe.kind() == io::ErrorKind::ConnectionRefused);
-                if !refused {
-                    all_refused = false;
-                }
+                    .is_some_and(|e| e.kind() == io::ErrorKind::ConnectionRefused);
                 last_error = Some(err);
             }
         }
@@ -626,10 +571,7 @@ fn connect_proxy_socket(
     let handshake_end =
         Instant::now() + remaining_timeout(cancel, connect_deadline, CONNECT_TIMEOUT)?;
     let timeout = remaining_timeout(cancel, Some(handshake_end), idle_timeout)?;
-    tcp.set_nodelay(true)?;
-    tcp.set_read_timeout(Some(timeout))?;
-    tcp.set_write_timeout(Some(timeout))?;
-    let timed = TimedSocket::new(tcp, Some(handshake_end), idle_timeout, timeout);
+    let timed = TimedSocket::from_connected(tcp, Some(handshake_end), idle_timeout, timeout)?;
     Ok(Some((timed, registration)))
 }
 
@@ -642,52 +584,50 @@ pub(crate) struct ProxyConnectOptions<'a> {
     pub(crate) scope: &'a NetworkScope,
 }
 
+fn connect_proxy_with(
+    proxy: &ProxyEndpoint,
+    opts: &ProxyConnectOptions<'_>,
+    handshake: impl FnOnce(&mut TimedSocket) -> Result<()>,
+) -> Result<Option<(TimedSocket, SocketRegistration)>> {
+    let Some((mut timed, registration)) = connect_proxy_socket(
+        proxy,
+        opts.idle_timeout,
+        opts.cancel,
+        opts.connect_deadline,
+        opts.scope,
+    )?
+    else {
+        return Ok(None);
+    };
+    handshake(&mut timed)?;
+    timed.restore_deadline(opts.cancel, opts.body_deadline)?;
+    Ok(Some((timed, registration)))
+}
+
 pub(crate) fn connect_via_proxy(
     proxy: &ProxyEndpoint,
     target_host: &str,
     target_port: u16,
     opts: &ProxyConnectOptions<'_>,
 ) -> Result<Option<(TimedSocket, SocketRegistration)>> {
-    let Some((mut timed, registration)) = connect_proxy_socket(
-        proxy,
-        opts.idle_timeout,
-        opts.cancel,
-        opts.connect_deadline,
-        opts.scope,
-    )?
-    else {
-        return Ok(None);
-    };
-
-    match proxy.proto {
-        ProxyProto::HttpConnect => {
-            handshake_http_connect(&mut timed, proxy, target_host, target_port, opts.cancel)
+    connect_proxy_with(proxy, opts, |timed| {
+        match proxy.proto {
+            ProxyProto::HttpConnect => {
+                handshake_http_connect(timed, proxy, target_host, target_port, opts.cancel)
+            }
+            ProxyProto::Socks5 => {
+                handshake_socks5(timed, proxy, target_host, target_port, opts.cancel)
+            }
         }
-        ProxyProto::Socks5 => {
-            handshake_socks5(&mut timed, proxy, target_host, target_port, opts.cancel)
-        }
-    }
-    .context(HttpPhase::ProxyConnect)?;
-    timed.restore_deadline(opts.cancel, opts.body_deadline)?;
-    Ok(Some((timed, registration)))
+        .context(HttpPhase::ProxyConnect)
+    })
 }
 
 pub(super) fn connect_http_forward_proxy(
     proxy: &ProxyEndpoint,
     opts: &ProxyConnectOptions<'_>,
 ) -> Result<Option<(TimedSocket, SocketRegistration)>> {
-    let Some((mut timed, registration)) = connect_proxy_socket(
-        proxy,
-        opts.idle_timeout,
-        opts.cancel,
-        opts.connect_deadline,
-        opts.scope,
-    )?
-    else {
-        return Ok(None);
-    };
-    timed.restore_deadline(opts.cancel, opts.body_deadline)?;
-    Ok(Some((timed, registration)))
+    connect_proxy_with(proxy, opts, |_| Ok(()))
 }
 
 fn resolve_proxy_addrs(
@@ -735,12 +675,17 @@ fn handshake_http_connect(
         "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
     );
     if let Some(auth) = &proxy.auth {
+        let mut hdr = basic_proxy_auth_header(auth);
         req.push_str("Proxy-Authorization: ");
-        req.push_str(&basic_proxy_auth_header(auth));
+        req.push_str(&hdr);
         req.push_str("\r\n");
+        crate::text::zeroize_string(&mut hdr);
     }
     req.push_str("\r\n");
-    stream.write_all(req.as_bytes())?;
+    let mut req_bytes = req.into_bytes();
+    let write_res = stream.write_all(&req_bytes);
+    crate::text::zeroize_bytes(&mut req_bytes);
+    write_res?;
     stream.flush()?;
 
     // Peek chunks and consume only up to `\r\n\r\n` so zero tunneled TLS/payload
@@ -801,43 +746,38 @@ fn handshake_socks5(
     target_port: u16,
     cancel: &HttpCancel,
 ) -> Result<()> {
-    if let Some(auth) = &proxy.auth {
-        stream.write_all(&[0x05, 0x02, 0x00, 0x02])?;
-        stream.flush()?;
-        let mut choice = [0u8; 2];
-        stream.read_exact(&mut choice)?;
-        if choice[0] != 0x05 {
-            bail!("invalid SOCKS5 greeting version: {}", choice[0]);
-        }
-        match choice[1] {
-            0x00 => {}
-            0x02 => {
-                let ub = auth.username.as_bytes();
-                let pb = auth.password.as_bytes();
-                let mut pkt = Vec::with_capacity(3 + ub.len() + pb.len());
-                pkt.push(0x01);
-                pkt.push(ub.len() as u8);
-                pkt.extend_from_slice(ub);
-                pkt.push(pb.len() as u8);
-                pkt.extend_from_slice(pb);
-                stream.write_all(&pkt)?;
-                stream.flush()?;
-                let mut auth_rep = [0u8; 2];
-                stream.read_exact(&mut auth_rep)?;
-                if auth_rep[0] != 0x01 || auth_rep[1] != 0x00 {
-                    bail!("SOCKS5 proxy authentication rejected");
-                }
-            }
-            _ => bail!("SOCKS5 proxy offered no acceptable auth method"),
-        }
+    let greeting: &[u8] = if proxy.auth.is_some() {
+        &[0x05, 0x02, 0x00, 0x02]
     } else {
-        stream.write_all(&[0x05, 0x01, 0x00])?;
-        stream.flush()?;
-        let mut choice = [0u8; 2];
-        stream.read_exact(&mut choice)?;
-        if choice != [0x05, 0x00] {
-            bail!("SOCKS5 proxy requires authentication or returned bad greeting");
+        &[0x05, 0x01, 0x00]
+    };
+    stream.write_all(greeting)?;
+    stream.flush()?;
+    let mut choice = [0u8; 2];
+    stream.read_exact(&mut choice)?;
+    if choice[0] != 0x05 {
+        bail!("invalid SOCKS5 greeting version: {}", choice[0]);
+    }
+    match (choice[1], &proxy.auth) {
+        (0x00, _) => {}
+        (0x02, Some(auth)) => {
+            let (ub, pb) = (auth.username.as_bytes(), auth.password.as_bytes());
+            let mut pkt = Vec::with_capacity(3 + ub.len() + pb.len());
+            pkt.extend_from_slice(&[0x01, ub.len() as u8]);
+            pkt.extend_from_slice(ub);
+            pkt.push(pb.len() as u8);
+            pkt.extend_from_slice(pb);
+            let write_res = stream.write_all(&pkt);
+            crate::text::zeroize_bytes(&mut pkt);
+            write_res?;
+            stream.flush()?;
+            let mut rep = [0u8; 2];
+            stream.read_exact(&mut rep)?;
+            if rep != [0x01, 0x00] {
+                bail!("SOCKS5 proxy authentication rejected");
+            }
         }
+        _ => bail!("SOCKS5 proxy offered no acceptable auth method"),
     }
 
     if cancel.is_cancelled() {
@@ -859,8 +799,7 @@ fn handshake_socks5(
         }
         // `ATYP = 0x03` (`SOCKS5h`) forwards the raw domain name to the proxy so
         // local Fake-IP DNS is bypassed and proxy domain routing rules apply.
-        req.push(0x03);
-        req.push(hb.len() as u8);
+        req.extend_from_slice(&[0x03, hb.len() as u8]);
         req.extend_from_slice(hb);
     }
     req.extend_from_slice(&target_port.to_be_bytes());
@@ -883,23 +822,18 @@ fn handshake_socks5(
         };
         return Err(io::Error::from(kind).into());
     }
-    match head[3] {
-        0x01 => {
-            let mut tail = [0u8; 6];
-            stream.read_exact(&mut tail)?;
-        }
-        0x04 => {
-            let mut tail = [0u8; 18];
-            stream.read_exact(&mut tail)?;
-        }
+    let drain_len = match head[3] {
+        0x01 => 6,
+        0x04 => 18,
         0x03 => {
             let mut dlen = [0u8; 1];
             stream.read_exact(&mut dlen)?;
-            let mut tail = vec![0u8; usize::from(dlen[0]) + 2];
-            stream.read_exact(&mut tail)?;
+            usize::from(dlen[0]) + 2
         }
         other => bail!("SOCKS5 reply returned unknown ATYP 0x{other:02x}"),
-    }
+    };
+    let mut tail = [0u8; 257];
+    stream.read_exact(&mut tail[..drain_len])?;
     Ok(())
 }
 

@@ -220,10 +220,21 @@ impl Command {
     }
 
     pub fn matches(self, query: &str) -> bool {
-        let en = self.en().to_ascii_lowercase();
+        let (mut buf, mut owned) = ([0u8; 64], String::new());
         query.split_whitespace().all(|term| {
-            let term = term.to_ascii_lowercase();
-            self.id().contains(&term) || self.zh().contains(&term) || en.contains(&term)
+            let lower = if term.len() <= buf.len() {
+                buf[..term.len()].copy_from_slice(term.as_bytes());
+                buf[..term.len()].make_ascii_lowercase();
+                std::str::from_utf8(&buf[..term.len()]).expect("valid utf8")
+            } else {
+                owned.clear();
+                owned.push_str(term);
+                owned.make_ascii_lowercase();
+                owned.as_str()
+            };
+            self.id().contains(lower)
+                || self.zh().contains(lower)
+                || iris_base::text::contains_lowercased_needle(self.en(), lower)
         })
     }
 

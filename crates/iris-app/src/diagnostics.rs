@@ -220,14 +220,8 @@ impl Diagnostics {
             return;
         }
         match channel {
-            Channel::Usage => {
-                self.usage = Arc::default();
-                self.usage_status = status;
-            }
-            Channel::Errors => {
-                self.errors = Arc::default();
-                self.error_status = status;
-            }
+            Channel::Usage => (self.usage, self.usage_status) = (Arc::default(), status),
+            Channel::Errors => (self.errors, self.error_status) = (Arc::default(), status),
         }
     }
 

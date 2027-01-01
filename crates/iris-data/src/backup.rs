@@ -250,14 +250,10 @@ impl Preview {
 
     fn copy(&mut self, profile: &Profile) -> Result<()> {
         self.verify(profile)?;
+        let (session, current, folder, database) =
+            (self.session, self.current, &self.folder, self.database);
         self.transfer.copy(&self.originals, Some(profile), || {
-            validate(
-                profile,
-                self.session,
-                self.current,
-                &self.folder,
-                self.database,
-            )
+            validate(profile, session, current, folder, database)
         })
     }
 

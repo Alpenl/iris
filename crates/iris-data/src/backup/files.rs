@@ -35,40 +35,20 @@ fn open_directory(path: &Path) -> Result<Option<fs::File>> {
     if !directory(path)? {
         return Ok(None);
     }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        };
-        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_dir() || fs_util::is_symlink_or_reparse(&meta) {
-        return Err(DbError::Stale);
-    }
-    Ok(Some(file))
+    fs_util::open_directory(path)
+        .map(Some)
+        .map_err(|err| match err.kind() {
+            ErrorKind::AlreadyExists | ErrorKind::NotADirectory | ErrorKind::InvalidInput => {
+                DbError::Stale
+            }
+            _ => err.into(),
+        })
 }
 
 fn same_directory(root: &Path, pinned: Option<&fs::File>) -> Result<()> {
-    let current = open_directory(root)?;
-    let same = match (pinned, current) {
+    let same = match (pinned, open_directory(root)?) {
         (None, None) => true,
-        (Some(a), Some(b)) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let (a, b) = (a.metadata()?, b.metadata()?);
-                a.dev() == b.dev() && a.ino() == b.ino()
-            }
-            #[cfg(windows)]
-            {
-                fs_util::same_file(a, &b)?
-            }
-        }
+        (Some(a), Some(b)) => fs_util::same_directory(a, &b)?,
         _ => false,
     };
     if same { Ok(()) } else { Err(DbError::Stale) }
@@ -201,11 +181,11 @@ impl Originals {
             if selected.is_some_and(|set| !set.contains(name)) {
                 continue;
             }
-            let prior = if pinned.is_some() {
-                stamp(&root.join(name))?
-            } else {
-                None
-            };
+            let prior = pinned
+                .is_some()
+                .then(|| stamp(&root.join(name)))
+                .transpose()?
+                .flatten();
             if let Some(existing) = prior {
                 if existing.len() != original.len()
                     || read(&root, name, existing).map_err(|_| DbError::Conflict)?

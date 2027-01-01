@@ -118,11 +118,31 @@ fn validate_bookmarks(items: &[String]) -> Result<(), DbError> {
     }
     let mut seen = BTreeSet::new();
     for uri in items {
-        let key = favorite_key(uri)?;
-        if !seen.insert(key) {
+        let _ = favorite_key(uri)?;
+        if !seen.insert(uri.as_str()) {
             return Err(DbError::Corrupt);
         }
     }
+    Ok(())
+}
+
+fn read_validated<T: serde::de::DeserializeOwned + Serialize + 'static>(
+    mut file: DeviceFile<'_>,
+    validate: impl FnOnce(&T) -> std::io::Result<()>,
+) -> Result<Option<T>, DbError> {
+    let saved = file.read::<T>()?;
+    if let Some(ref value) = saved {
+        validate(value)?;
+    }
+    Ok(saved)
+}
+
+fn commit_device_file<T: serde::de::DeserializeOwned + Serialize + 'static>(
+    mut file: DeviceFile<'_>,
+    value: &T,
+) -> Result<(), DbError> {
+    let _ = file.read::<T>()?;
+    file.commit(value)?;
     Ok(())
 }
 
@@ -147,65 +167,51 @@ pub fn export_selective(
     let target_path = folder.join(leaf);
     let profile = db.profile();
 
-    let mut report = SelectiveBackupReport::default();
-    let settings = if sections.settings {
-        let config = Config::open(profile)?;
-        report.settings = true;
-        Some(config.preferences().clone())
-    } else {
-        None
-    };
-    let shortcuts = if sections.shortcuts {
-        let mut file = DeviceFile::keymap(profile)?;
-        let saved = file.read::<SavedKeymap>()?;
-        if let Some(ref map) = saved {
-            map.validate()?;
-            report.shortcuts = true;
-        }
-        saved
-    } else {
-        None
-    };
-    let presets = if sections.presets {
-        let mut file = DeviceFile::presets(profile)?;
-        let saved = file.read::<SavedPresets>()?;
-        if let Some(ref list) = saved {
-            list.validate()?;
-            report.presets = 1;
-        }
-        saved
-    } else {
-        None
-    };
-    let bookmarks = if sections.bookmarks {
-        let items = db.list_favorites()?;
-        validate_bookmarks(&items)?;
-        report.bookmarks = items.len();
-        Some(items)
-    } else {
-        None
-    };
     let payload = Bundle {
         version: BUNDLE_VERSION,
-        settings,
-        shortcuts,
-        presets,
-        bookmarks,
+        settings: sections
+            .settings
+            .then(|| Config::open(profile).map(|c| c.preferences().clone()))
+            .transpose()?,
+        shortcuts: sections
+            .shortcuts
+            .then(|| read_validated(DeviceFile::keymap(profile)?, SavedKeymap::validate))
+            .transpose()?
+            .flatten(),
+        presets: sections
+            .presets
+            .then(|| read_validated(DeviceFile::presets(profile)?, SavedPresets::validate))
+            .transpose()?
+            .flatten(),
+        bookmarks: sections
+            .bookmarks
+            .then(|| {
+                let items = db.list_favorites()?;
+                validate_bookmarks(&items)?;
+                Ok::<_, DbError>(items)
+            })
+            .transpose()?,
     };
     if !payload.sections().any() {
         return Err(DbError::Invalid);
     }
+    let mut report = SelectiveBackupReport {
+        settings: payload.settings.is_some(),
+        shortcuts: payload.shortcuts.is_some(),
+        presets: usize::from(payload.presets.is_some()),
+        bookmarks: payload.bookmarks.as_ref().map_or(0, Vec::len),
+        bytes: 0,
+    };
     let digest = payload.digest()?;
     let bytes = bounded_json::encode(&Archive { payload, digest }, SELECTIVE_BACKUP_LIMIT)
         .map_err(|_| DbError::Limit)?;
-    let size = bytes.len() as u64;
+    report.bytes = bytes.len() as u64;
     let _guard = profile.publish_guard()?;
     let target = NewFile::selected(&target_path)?;
-    target.check_space(size)?;
-    let mut pending = target.stage(size, None)?;
+    target.check_space(report.bytes)?;
+    let mut pending = target.stage(report.bytes, None)?;
     pending.append(&bytes)?;
     pending.publish(|| true)?;
-    report.bytes = size;
     Ok(report)
 }
 
@@ -222,55 +228,40 @@ pub fn restore_selective(
     }
     let _ = db.writable_stamp()?;
     let (bundle, bytes) = read_archive(source)?;
-    let settings = bundle.settings.filter(|_| sections.settings);
-    let shortcuts = bundle.shortcuts.filter(|_| sections.shortcuts);
-    let presets = bundle.presets.filter(|_| sections.presets);
-    let bookmarks = bundle.bookmarks.filter(|_| sections.bookmarks);
+    let (settings, shortcuts, presets, bookmarks) = (
+        bundle.settings.filter(|_| sections.settings),
+        bundle.shortcuts.filter(|_| sections.shortcuts),
+        bundle.presets.filter(|_| sections.presets),
+        bundle.bookmarks.filter(|_| sections.bookmarks),
+    );
     if settings.is_none() && shortcuts.is_none() && presets.is_none() && bookmarks.is_none() {
         return Err(DbError::Invalid);
     }
-    if let Some(ref prefs) = settings {
-        prefs.validate().map_err(|_| DbError::Corrupt)?;
-    }
-    if let Some(ref map) = shortcuts {
-        map.validate().map_err(|_| DbError::Corrupt)?;
-    }
-    if let Some(ref list) = presets {
-        list.validate().map_err(|_| DbError::Corrupt)?;
-    }
-    if let Some(ref items) = bookmarks {
-        validate_bookmarks(items)?;
-    }
+    let check = |r: Option<std::io::Result<()>>| r.transpose().map_err(|_| DbError::Corrupt);
+    check(settings.as_ref().map(Preferences::validate))?;
+    check(shortcuts.as_ref().map(SavedKeymap::validate))?;
+    check(presets.as_ref().map(SavedPresets::validate))?;
+    bookmarks.as_deref().map(validate_bookmarks).transpose()?;
 
-    let profile = db.profile();
-    let session = db.session_id();
+    let (profile, session) = (db.profile(), db.session_id());
     let mut report = SelectiveBackupReport {
         bytes,
-        ..SelectiveBackupReport::default()
+        ..Default::default()
     };
     if let Some(ref prefs) = settings {
-        let mut config = Config::open(profile)?;
-        config.replace_all(prefs)?;
+        Config::open(profile)?.replace_all(prefs)?;
         report.settings = true;
     }
     if let Some(ref map) = shortcuts {
-        let mut file = DeviceFile::keymap(profile)?;
-        let _ = file.read::<SavedKeymap>()?;
-        file.commit(map)?;
+        commit_device_file(DeviceFile::keymap(profile)?, map)?;
         report.shortcuts = true;
     }
     if let Some(ref list) = presets {
-        let mut file = DeviceFile::presets(profile)?;
-        let _ = file.read::<SavedPresets>()?;
-        file.commit(list)?;
+        commit_device_file(DeviceFile::presets(profile)?, list)?;
         report.presets = 1;
     }
     if let Some(ref items) = bookmarks {
-        for uri in items {
-            if db.set_favorite(session, uri, true)? {
-                report.bookmarks += 1;
-            }
-        }
+        report.bookmarks = db.add_favorites_batch(session, items)?;
     }
     Ok(report)
 }

@@ -67,46 +67,51 @@ pub fn sanitize_header_value(value: &str) -> String {
     {
         return trimmed.to_owned();
     }
-    let filtered: String = trimmed
+    trimmed
         .chars()
         .filter(|&c| c == '\t' || ((c as u32) >= 0x20 && c != '\x7f'))
-        .collect();
-    let retrimmed = filtered.trim_matches([' ', '\t']);
-    if retrimmed.len() == filtered.len() {
-        filtered
-    } else {
-        retrimmed.to_owned()
-    }
+        .collect::<String>()
+        .trim_matches([' ', '\t'])
+        .to_owned()
 }
 
-#[inline]
 fn is_forbidden_request_header(name: &str) -> bool {
-    match name.len() {
-        2 => name.eq_ignore_ascii_case("te"),
-        4 => name.eq_ignore_ascii_case("host"),
-        6 => name.eq_ignore_ascii_case("expect"),
-        7 => name.eq_ignore_ascii_case("upgrade") || name.eq_ignore_ascii_case("trailer"),
-        10 => name.eq_ignore_ascii_case("connection"),
-        14 => name.eq_ignore_ascii_case("content-length"),
-        16 => name.eq_ignore_ascii_case("proxy-connection"),
-        17 => name.eq_ignore_ascii_case("transfer-encoding"),
-        19 => name.eq_ignore_ascii_case("proxy-authorization"),
-        _ => false,
-    }
+    [
+        "te",
+        "host",
+        "expect",
+        "upgrade",
+        "trailer",
+        "connection",
+        "content-length",
+        "proxy-connection",
+        "transfer-encoding",
+        "proxy-authorization",
+    ]
+    .iter()
+    .any(|h| name.eq_ignore_ascii_case(h))
 }
 
-#[inline]
 fn is_managed_wire_header(name: &str) -> bool {
-    match name.len() {
-        4 => name.eq_ignore_ascii_case("host"),
-        10 => name.eq_ignore_ascii_case("connection"),
-        14 => name.eq_ignore_ascii_case("content-length"),
-        15 => name.eq_ignore_ascii_case("accept-encoding"),
-        16 => name.eq_ignore_ascii_case("proxy-connection"),
-        17 => name.eq_ignore_ascii_case("transfer-encoding"),
-        19 => name.eq_ignore_ascii_case("proxy-authorization"),
-        _ => false,
-    }
+    [
+        "host",
+        "connection",
+        "content-length",
+        "accept-encoding",
+        "proxy-connection",
+        "transfer-encoding",
+        "proxy-authorization",
+    ]
+    .iter()
+    .any(|h| name.eq_ignore_ascii_case(h))
+}
+
+fn invalid_data(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+fn unexpected_eof(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, msg)
 }
 
 fn host_header(url: &Url) -> String {
@@ -133,27 +138,19 @@ pub fn validate_header_pairs<'a, I>(
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
-    let mut count = 0usize;
-    let mut total = 0usize;
+    let (mut count, mut total) = (0usize, 0usize);
     for (name, value) in headers {
         count += 1;
+        total = total.saturating_add(name.len() + value.len() + 4);
         if count > 128 {
             return Err((name, HeaderValidationError::QuotaExceeded));
         }
-        total = total.saturating_add(name.len() + value.len() + 4);
         if name.is_empty() || !name.bytes().all(is_tchar) {
             return Err((name, HeaderValidationError::InvalidName));
         }
-        let mut non_ascii = false;
-        for b in value.bytes() {
-            if b == 0x7f || (b < 0x20 && b != b'\t') {
-                return Err((name, HeaderValidationError::InvalidValue));
-            }
-            if b >= 0x80 {
-                non_ascii = true;
-            }
-        }
-        if non_ascii && value.chars().any(|c| u32::from(c) > 255) {
+        if value.bytes().any(|b| b == 0x7f || (b < 0x20 && b != b'\t'))
+            || (!value.is_ascii() && value.chars().any(|c| u32::from(c) > 255))
+        {
             return Err((name, HeaderValidationError::InvalidValue));
         }
         if is_forbidden_request_header(name) {
@@ -174,19 +171,16 @@ pub fn validate_request_headers(
     headers: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>> {
     validate_header_pairs(headers.iter().map(|(k, v)| (k.as_str(), v.as_str()))).map_err(
-        |(name, kind)| match kind {
-            HeaderValidationError::QuotaExceeded => {
-                anyhow::anyhow!("HTTP request headers exceed quota")
-            }
-            HeaderValidationError::InvalidName => {
-                anyhow::anyhow!("invalid HTTP request header name")
-            }
-            HeaderValidationError::InvalidValue => {
+        |(name, kind)| {
+            use HeaderValidationError::*;
+            match kind {
+                QuotaExceeded => anyhow::anyhow!("HTTP request headers exceed quota"),
+                InvalidName => anyhow::anyhow!("invalid HTTP request header name"),
                 // The value itself may be a credential; name the header only.
-                anyhow::anyhow!("invalid HTTP request header value for {name}")
-            }
-            HeaderValidationError::ForbiddenHeader => {
-                anyhow::anyhow!("forbidden hop-by-hop or framing HTTP header: {name}")
+                InvalidValue => anyhow::anyhow!("invalid HTTP request header value for {name}"),
+                ForbiddenHeader => {
+                    anyhow::anyhow!("forbidden hop-by-hop or framing HTTP header: {name}")
+                }
             }
         },
     )?;
@@ -205,10 +199,10 @@ fn attach_origin_basic_auth(url: &Url, clean: &mut BTreeMap<String, String>) {
         let mut credentials: Vec<u8> = percent_decode_str(url.username()).collect();
         credentials.push(b':');
         credentials.extend(percent_decode_str(url.password().unwrap_or_default()));
-        clean.insert(
-            "Authorization".into(),
-            format!("Basic {}", STANDARD.encode(credentials)),
-        );
+        let mut encoded = STANDARD.encode(&credentials);
+        crate::text::zeroize_bytes(&mut credentials);
+        clean.insert("Authorization".into(), format!("Basic {encoded}"));
+        crate::text::zeroize_string(&mut encoded);
     }
 }
 
@@ -270,20 +264,11 @@ impl<R: Read> ChunkedReader<R> {
         loop {
             let buf = self.inner.fill_buf()?;
             if buf.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated chunk framing",
-                ));
+                return Err(unexpected_eof("truncated chunk framing"));
             }
-            let take = buf
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(buf.len(), |i| i + 1);
+            let take = memchr::memchr(b'\n', buf).map_or(buf.len(), |i| i + 1);
             if self.line_buf.len() + take > MAX_CHUNK_LINE_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "chunk line too long",
-                ));
+                return Err(invalid_data("chunk line too long"));
             }
             self.line_buf.extend_from_slice(&buf[..take]);
             self.inner.consume(take);
@@ -292,10 +277,7 @@ impl<R: Read> ChunkedReader<R> {
             }
         }
         if !self.line_buf.ends_with(b"\r\n") {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "missing chunk line CRLF",
-            ));
+            return Err(invalid_data("missing chunk line CRLF"));
         }
         self.line_buf.truncate(self.line_buf.len() - 2);
         Ok(&self.line_buf)
@@ -335,29 +317,22 @@ impl<R: Read> Read for ChunkedReader<R> {
                 let mut end = [0; 2];
                 self.inner.read_exact(&mut end)?;
                 if end != *b"\r\n" {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "missing chunk CRLF",
-                    ));
+                    return Err(invalid_data("missing chunk CRLF"));
                 }
             }
             self.need_crlf = false;
             let line = self.read_line_capped()?;
-            let mut hex = line.split(|&b| b == b';').next().unwrap_or_default();
             // RFC 9112 §7.1.1 allows BWS (SP / HTAB) after chunk-size before `;` or CRLF.
-            while let Some(&last) = hex.last() {
-                if last == b' ' || last == b'\t' {
-                    hex = &hex[..hex.len() - 1];
-                } else {
-                    break;
-                }
-            }
+            let hex = line
+                .split(|&b| b == b';')
+                .next()
+                .unwrap_or_default()
+                .trim_ascii_end();
             let hex = std::str::from_utf8(hex)
                 .ok()
                 .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
-            let size = u64::from_str_radix(hex, 16)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
+                .ok_or_else(|| invalid_data("bad chunk size"))?;
+            let size = u64::from_str_radix(hex, 16).map_err(|_| invalid_data("bad chunk size"))?;
             if size == 0 {
                 for _ in 0..64 {
                     if self.read_line_capped()?.is_empty() {
@@ -365,20 +340,14 @@ impl<R: Read> Read for ChunkedReader<R> {
                         return Ok(0);
                     }
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "too many chunk trailers",
-                ));
+                return Err(invalid_data("too many chunk trailers"));
             }
             self.remaining = size;
         }
         let cap = (out.len() as u64).min(self.remaining) as usize;
         let n = self.inner.read(&mut out[..cap])?;
         if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated chunk",
-            ));
+            return Err(unexpected_eof("truncated chunk"));
         }
         self.remaining -= n as u64;
         self.need_crlf = self.remaining == 0;
@@ -407,25 +376,20 @@ impl HttpBody {
     /// has been completely drained with no trailing buffered bytes, replacing
     /// `self` with `HttpBody::Empty`.
     pub fn try_into_reusable_transport(&mut self) -> Option<connection::Transport> {
-        let reusable = match self {
-            Self::Fixed(reader, 0) => {
-                let cursor = &reader.get_ref().0;
-                (cursor.position() as usize) == cursor.get_ref().len()
+        let drained = |c: &Cursor<Vec<u8>>| (c.position() as usize) == c.get_ref().len();
+        let ok = match self {
+            Self::Fixed(r, 0) => drained(r.get_ref().0),
+            Self::Chunked(b) => {
+                b.is_eof() && b.inner.buffer().is_empty() && drained(b.inner.get_ref().get_ref().0)
             }
-            Self::Chunked(body) => {
-                body.is_eof()
-                    && body.inner.buffer().is_empty()
-                    && (body.inner.get_ref().get_ref().0.position() as usize)
-                        == body.inner.get_ref().get_ref().0.get_ref().len()
-            }
-            Self::Empty | Self::Fixed(_, _) | Self::CloseDelimited(_) => false,
+            _ => false,
         };
-        if !reusable {
+        if !ok {
             return None;
         }
         match std::mem::replace(self, Self::Empty) {
-            Self::Fixed(reader, 0) => Some(reader.into_inner().1),
-            Self::Chunked(body) => body.into_reusable_transport(),
+            Self::Fixed(r, 0) => Some(r.into_inner().1),
+            Self::Chunked(b) => b.into_reusable_transport(),
             _ => None,
         }
     }
@@ -453,10 +417,7 @@ impl Read for HttpBody {
                 }
                 let n = body.read(&mut out[..cap])?;
                 if n == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated HTTP body",
-                    ));
+                    return Err(unexpected_eof("truncated HTTP body"));
                 }
                 *left -= n as u64;
                 Ok(n)
@@ -495,7 +456,15 @@ pub fn open_stream(
     cancel: &HttpCancel,
     deadline: Option<Instant>,
 ) -> Result<HttpStream> {
-    open_stream_with_credentials(req, scope.source(), scope, cancel, deadline)
+    open_stream_inner(
+        req,
+        scope.source(),
+        scope,
+        cancel,
+        deadline,
+        Some(MAX_REDIRECTS),
+        None,
+    )
 }
 /// A user-approved transfer must not follow even a same-origin redirect.
 pub fn open_stream_once(
@@ -605,26 +574,22 @@ fn parse_response_head_from(
             cursor.scan_offset = end;
             continue;
         }
-        let mut values = BTreeMap::<String, String>::new();
-        let mut set_cookies = Vec::new();
+        let (mut values, mut set_cookies) = (BTreeMap::<String, String>::new(), Vec::new());
         for h in parsed.headers {
             let val = sanitize_header_value(&String::from_utf8_lossy(h.value));
             let name = h.name.to_ascii_lowercase();
             // RFC 9110 §5.3: `Set-Cookie` must never be folded with `", "`.
             if name == "set-cookie" {
                 set_cookies.push(val);
-                continue;
-            }
-            if let Some(prev) = values.get_mut(&name) {
-                match name.as_str() {
-                    "content-length" | "content-range" | "content-type" | "location" => {
-                        bail!("duplicate HTTP {name} header");
-                    }
-                    _ => {
-                        prev.push_str(", ");
-                        prev.push_str(&val);
-                    }
+            } else if let Some(prev) = values.get_mut(&name) {
+                if matches!(
+                    name.as_str(),
+                    "content-length" | "content-range" | "content-type" | "location"
+                ) {
+                    bail!("duplicate HTTP {name} header");
                 }
+                prev.push_str(", ");
+                prev.push_str(&val);
             } else {
                 values.insert(name, val);
             }
@@ -644,22 +609,17 @@ fn parse_response_head_from(
     }
 }
 
-fn open_stream_with_credentials(
-    req: Request<'_>,
-    credential_origin: &Url,
-    scope: &NetworkScope,
-    cancel: &HttpCancel,
-    deadline: Option<Instant>,
-) -> Result<HttpStream> {
-    open_stream_inner(
-        req,
-        credential_origin,
-        scope,
-        cancel,
-        deadline,
-        Some(MAX_REDIRECTS),
-        None,
-    )
+struct ZeroizeHeaders(BTreeMap<String, String>);
+impl ZeroizeHeaders {
+    fn clear(&mut self) {
+        self.0.values_mut().for_each(crate::text::zeroize_string);
+        self.0.clear();
+    }
+}
+impl Drop for ZeroizeHeaders {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 fn open_stream_inner(
@@ -684,21 +644,23 @@ fn open_stream_inner(
     }
     // Validate caller headers unconditionally even when cross-origin stripping drops them.
     let validated = validate_request_headers(headers)?;
-    let mut cur_headers = if url.origin() == credential_origin.origin() {
+    let mut cur_headers = ZeroizeHeaders(if url.origin() == credential_origin.origin() {
         let mut clean = validated;
         attach_origin_basic_auth(credential_origin, &mut clean);
         clean
     } else {
         BTreeMap::new()
-    };
+    });
     if range.is_some() {
-        cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("range"));
+        cur_headers
+            .0
+            .retain(|k, _| !k.eq_ignore_ascii_case("range"));
     }
     let (mut cur_url, mut cur_body) = (url, body);
     let header_deadline = deadline.unwrap_or_else(|| Instant::now() + CONNECT_TIMEOUT + IO_TIMEOUT);
 
     for redirect in 0..=redirect_limit.unwrap_or(0) {
-        let (mut transport, registration, proxy_mode) =
+        let (mut transport, registration, mut proxy_mode) =
             connect_http_transport(&cur_url, scope, cancel, Some(header_deadline))?;
         if let Some((at, remaining)) = recheck {
             transport.recheck_read_at(at, remaining)?;
@@ -713,13 +675,14 @@ fn open_stream_inner(
                 let _ = write!(wire, ":{p}\r\n");
             }
         }
-        if let HttpProxyMode::ForwardProxy { proxy_auth } = &proxy_mode {
+        if let HttpProxyMode::ForwardProxy { proxy_auth } = &mut proxy_mode {
             wire.push_str("Proxy-Connection: close\r\n");
-            if let Some(auth) = proxy_auth {
+            if let Some(auth) = proxy_auth.as_mut() {
                 let _ = write!(wire, "Proxy-Authorization: {auth}\r\n");
+                crate::text::zeroize_string(auth);
             }
         }
-        if header_ci(&cur_headers, "User-Agent").is_none() {
+        if header_ci(&cur_headers.0, "User-Agent").is_none() {
             wire.push_str(concat!(
                 "User-Agent: Iris/",
                 env!("CARGO_PKG_VERSION"),
@@ -730,7 +693,7 @@ fn open_stream_inner(
             let _ = write!(wire, "Range: {range}\r\n");
         }
         wire.push_str("Accept-Encoding: identity\r\n");
-        for (k, v) in &cur_headers {
+        for (k, v) in &cur_headers.0 {
             if !is_managed_wire_header(k) {
                 let _ = write!(wire, "{k}: {v}\r\n");
             }
@@ -740,27 +703,26 @@ fn open_stream_inner(
         }
         wire.push_str("Connection: close\r\n\r\n");
         let mut wire_bytes = wire.into_bytes();
-        if let Some(payload) = cur_body.filter(|b| !b.is_empty()) {
-            if payload.len() <= 16 * 1024 {
-                wire_bytes.extend_from_slice(payload);
-                transport.write_all(&wire_bytes)?;
-            } else {
-                transport.write_all(&wire_bytes)?;
-                transport.write_all(payload)?;
+        let write_result = match cur_body.filter(|b| !b.is_empty()) {
+            Some(p) if p.len() <= 16 * 1024 => {
+                wire_bytes.extend_from_slice(p);
+                transport.write_all(&wire_bytes)
             }
-        } else {
-            transport.write_all(&wire_bytes)?;
-        }
+            Some(p) => transport
+                .write_all(&wire_bytes)
+                .and_then(|()| transport.write_all(p)),
+            None => transport.write_all(&wire_bytes),
+        };
+        crate::text::zeroize_bytes(&mut wire_bytes);
+        write_result?;
         transport.flush()?;
 
-        let (mut raw, mut tmp) = (Vec::with_capacity(2048), [0u8; 4096]);
-        let mut head_cursor = ResponseHeadCursor::default();
-        let ParsedResponseHead {
-            status,
-            header_end,
-            headers: resp_headers,
-            set_cookies,
-        } = loop {
+        let (mut raw, mut tmp, mut head_cursor) = (
+            Vec::with_capacity(2048),
+            [0u8; 4096],
+            ResponseHeadCursor::default(),
+        );
+        let head = loop {
             remaining_timeout(cancel, Some(header_deadline), IO_TIMEOUT)?;
             if raw.len() >= MAX_RESPONSE_HEADER_BYTES {
                 bail!("HTTP response headers exceed limit");
@@ -779,8 +741,8 @@ fn open_stream_inner(
         };
 
         if let Some(limit) = redirect_limit
-            && matches!(status, 301 | 302 | 303 | 307 | 308)
-            && let Some(loc) = resp_headers.get("location").filter(|s| !s.is_empty())
+            && matches!(head.status, 301 | 302 | 303 | 307 | 308)
+            && let Some(loc) = head.headers.get("location").filter(|s| !s.is_empty())
         {
             if redirect == limit {
                 bail!("exceeded maximum HTTP redirects ({limit})");
@@ -793,12 +755,14 @@ fn open_stream_inner(
             if changed_origin {
                 cur_headers.clear();
             }
-            if (status == 303 && !matches!(cur_method.as_str(), "GET" | "HEAD"))
-                || (matches!(status, 301 | 302) && cur_method == "POST")
+            if (head.status == 303 && !matches!(cur_method.as_str(), "GET" | "HEAD"))
+                || (matches!(head.status, 301 | 302) && cur_method == "POST")
             {
                 cur_method = "GET".into();
                 cur_body = None;
-                cur_headers.retain(|k, _| !k.eq_ignore_ascii_case("content-type"));
+                cur_headers
+                    .0
+                    .retain(|k, _| !k.eq_ignore_ascii_case("content-type"));
             }
             if changed_origin && cur_body.is_some_and(|b| !b.is_empty()) {
                 bail!("refusing to forward a request body across HTTP origins");
@@ -808,19 +772,20 @@ fn open_stream_inner(
         }
 
         transport.set_body_deadline(deadline)?;
-        let content_len = resp_headers
+        let content_len = head
+            .headers
             .get("content-length")
             .map(|s| parse_decimal_u64(s).context("invalid HTTP Content-Length"))
             .transpose()?;
         let mut prefix = Cursor::new(raw);
-        prefix.set_position(header_end as u64);
+        prefix.set_position(head.header_end as u64);
         let chained = prefix.chain(transport);
-        let is_chunked = match resp_headers.get("transfer-encoding").map(String::as_str) {
+        let is_chunked = match head.headers.get("transfer-encoding").map(String::as_str) {
             Some(te) if te.eq_ignore_ascii_case("chunked") => true,
             Some(_) => bail!("unsupported HTTP Transfer-Encoding"),
             None => false,
         };
-        let body = if cur_method == "HEAD" || matches!(status, 204 | 304) {
+        let body = if cur_method == "HEAD" || matches!(head.status, 204 | 304) {
             HttpBody::Empty
         } else if is_chunked {
             HttpBody::Chunked(Box::new(ChunkedReader::new(chained)))
@@ -830,10 +795,10 @@ fn open_stream_inner(
             HttpBody::CloseDelimited(chained)
         };
         return Ok(HttpStream {
-            status,
+            status: head.status,
             url: cur_url,
-            headers: resp_headers,
-            set_cookies,
+            headers: head.headers,
+            set_cookies: head.set_cookies,
             body,
             _socket: registration,
         });
@@ -890,7 +855,7 @@ pub fn fetch_subtitle_bytes(
     cancel: &HttpCancel,
 ) -> Result<Vec<u8>> {
     let deadline = Instant::now() + CONNECT_TIMEOUT + IO_TIMEOUT;
-    let mut response = open_stream_with_credentials(
+    let mut response = open_stream_inner(
         Request {
             method: "GET",
             url,
@@ -902,6 +867,8 @@ pub fn fetch_subtitle_bytes(
         scope,
         cancel,
         Some(deadline),
+        Some(MAX_REDIRECTS),
+        None,
     )?;
     if response.status != 200 {
         bail!("subtitle HTTP fetch failed with status {}", response.status);
@@ -945,20 +912,16 @@ pub fn fetch_range(
     if response.status != 206 {
         bail!("range request returned HTTP {}", response.status);
     }
-    let content_range = response
+    let (bounds, total) = response
         .headers
         .get("content-range")
-        .context("missing Content-Range")?;
-    let (bounds, total) = content_range
+        .context("missing Content-Range")?
         .strip_prefix("bytes ")
         .and_then(|v| v.split_once('/'))
         .context("invalid Content-Range")?;
     let (first, last) = bounds.split_once('-').context("invalid Content-Range")?;
-    let (first, last, total) = (
-        parse_decimal_u64(first).context("invalid Content-Range")?,
-        parse_decimal_u64(last).context("invalid Content-Range")?,
-        parse_decimal_u64(total).context("invalid Content-Range")?,
-    );
+    let num = |s| parse_decimal_u64(s).context("invalid Content-Range");
+    let (first, last, total) = (num(first)?, num(last)?, num(total)?);
     if first != start || last < first || last > end || last >= total {
         bail!("unexpected Content-Range");
     }
@@ -1052,7 +1015,7 @@ mod tests {
         let other_origin = validate_stream_url("https://b.example/sub.vtt").unwrap();
         assert!(origin_headers(&url, &one("Cookie", "a\nb")).is_err());
         assert!(
-            super::open_stream_with_credentials(
+            super::open_stream_inner(
                 Request {
                     method: "GET",
                     url: other_origin.clone(),
@@ -1063,6 +1026,8 @@ mod tests {
                 &url,
                 &NetworkScope::new(other_origin),
                 &HttpCancel::default(),
+                None,
+                Some(super::MAX_REDIRECTS),
                 None,
             )
             .is_err(),
@@ -1105,6 +1070,13 @@ mod tests {
         }
     }
 
+    fn read_http_head(socket: &std::net::TcpStream) -> String {
+        let mut reader = BufReader::new(socket);
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") && reader.read_line(&mut request).unwrap() > 0 {}
+        request
+    }
+
     fn bounded_response(method: &str, reply: &[u8], keep_open: bool) -> Result<Vec<u8>> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = Url::parse(&format!("http://{}/latest.json", listener.local_addr()?))?;
@@ -1114,11 +1086,7 @@ mod tests {
             let server = scope.spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
-                let mut reader = BufReader::new(&socket);
-                let mut request = String::new();
-                while !request.ends_with("\r\n\r\n") {
-                    assert_ne!(reader.read_line(&mut request).unwrap(), 0);
-                }
+                assert!(read_http_head(&socket).ends_with("\r\n\r\n"));
                 socket.write_all(reply).unwrap();
                 keep_open.then_some(socket)
             });
@@ -1197,10 +1165,7 @@ mod tests {
         let url = format!("http://{}/photo", listener.local_addr()?);
         let server = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            let mut reader = BufReader::new(&socket);
-            while reader.read_line(&mut line).unwrap() > 0 && !line.ends_with("\r\n\r\n") {}
-            assert!(line.contains(&format!(
+            assert!(read_http_head(&socket).contains(&format!(
                 "Range: bytes={start}-{}\r\n",
                 start + len as u64 - 1
             )));
@@ -1334,6 +1299,19 @@ mod tests {
         server.join().unwrap();
     }
 
+    fn serve_reply(path: &str, reply: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}{path}", listener.local_addr().unwrap());
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.read(&mut [0; 2048]);
+                socket.write_all(reply).unwrap();
+            });
+            test_fetch_head(&url, &BTreeMap::new(), max_bytes)
+        })
+    }
+
     #[test]
     fn redirects_revalidate_schemes_and_private_hosts_before_connecting() {
         let second = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1344,20 +1322,9 @@ mod tests {
         let other_port = format!("http://{}/other", second.local_addr().unwrap());
         second.set_nonblocking(true).unwrap();
         for location in ["ftp://localhost/unsupported", &other_host, &other_port] {
-            let origin = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}/media", origin.local_addr().unwrap());
-            thread::scope(|scope| {
-                scope.spawn(|| {
-                    let (mut socket, _) = origin.accept().unwrap();
-                    let _ = socket.read(&mut [0; 2048]);
-                    write!(
-                        socket,
-                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
-                    )
-                    .unwrap();
-                });
-                assert!(test_fetch_head(&url, &BTreeMap::new(), 32).is_err());
-            });
+            let reply =
+                format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n");
+            assert!(serve_reply("/media", reply.as_bytes(), 32).is_err());
             assert!(
                 matches!(second.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
             );
@@ -1372,18 +1339,7 @@ mod tests {
             &b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 3\r\n\r\ndata"[..],
             &b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\ndata"[..],
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            thread::scope(|scope| {
-                scope.spawn(move || {
-                    let (mut socket, _) = listener.accept().unwrap();
-                    let _ = socket.read(&mut [0; 2048]).unwrap();
-                    socket.write_all(response).unwrap();
-                });
-                assert!(
-                    test_fetch_head(&format!("http://{addr}/audio"), &BTreeMap::new(), 64).is_err()
-                );
-            });
+            assert!(serve_reply("/audio", response, 64).is_err());
         }
     }
 

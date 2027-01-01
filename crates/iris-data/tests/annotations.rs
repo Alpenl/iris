@@ -25,22 +25,80 @@ fn sha(bytes: &[u8]) -> String {
     iris_base::text::hex_encode(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 
+fn temp_profile() -> (tempfile::TempDir, Profile) {
+    let tmp = tempfile::tempdir().unwrap();
+    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    (tmp, profile)
+}
+
+fn new_draft(db: &Database<'_>, target: NoteTarget, text: &str) -> Draft {
+    let mut draft = Draft::new(db, target).unwrap();
+    draft.markdown = text.to_owned();
+    draft
+}
+
+fn save_note(
+    db: &mut Database<'_>,
+    target: NoteTarget,
+    text: &str,
+) -> iris_data::annotations::Note {
+    new_draft(db, target, text).save(db).unwrap()
+}
+
+fn find_work(profile: &Profile, ext: &str) -> std::path::PathBuf {
+    fs::read_dir(profile.works_dir().unwrap())
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().extension().is_some_and(|e| e == ext))
+        .unwrap()
+        .path()
+}
+
+fn ch<'a>(
+    collection: Collection,
+    key: &'a str,
+    expected: Option<u64>,
+    value: &'a [u8],
+) -> Change<'a> {
+    Change {
+        collection,
+        key,
+        expected,
+        value,
+    }
+}
+
+fn sample_jpeg() -> (Vec<u8>, String) {
+    let mut image = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(8, 4)
+        .write_to(&mut image, image::ImageFormat::Jpeg)
+        .unwrap();
+    let bytes = image.into_inner();
+    let digest = sha(&bytes);
+    (bytes, digest)
+}
+
+fn zip_entry(bytes: &[u8], name: &str) -> Vec<u8> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut data = Vec::new();
+    zip.by_name(name).unwrap().read_to_end(&mut data).unwrap();
+    data
+}
+
 #[test]
 fn undo_redo_and_filter_use_the_current_cut_and_never_rewrite_media() {
-    let tmp = tempfile::tempdir().unwrap();
+    let (tmp, profile) = temp_profile();
     let original = tmp.path().join("example.jpg");
     fs::write(&original, b"original").unwrap();
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
     let mut db = Database::open(&profile).unwrap();
     let key = media(&db);
-    let mut left = MarkHistory::default();
-    let mut right = MarkHistory::default();
+    let (mut left, mut right) = (MarkHistory::default(), MarkHistory::default());
     let empty = db.photo_marks(key).unwrap();
     let mut marks = left.set(&mut db, empty, Mark::Rating(5)).unwrap();
-    assert!(matches!(
-        right.set(&mut db, empty, Mark::Rating(2)),
-        Err(DbError::Conflict)
-    ));
+    assert_eq!(
+        right.set(&mut db, empty, Mark::Rating(2)).err(),
+        Some(DbError::Conflict)
+    );
     marks = left
         .set(&mut db, marks, Mark::Color(Some(ColorLabel::Orange)))
         .unwrap();
@@ -51,8 +109,7 @@ fn undo_redo_and_filter_use_the_current_cut_and_never_rewrite_media() {
         .set(&mut db, marks, Mark::Color(Some(ColorLabel::Blue)))
         .unwrap();
     let restored = left.undo(&mut db).unwrap();
-    assert!(!restored.value().rejected());
-    assert_eq!(restored.value().color(), Some(ColorLabel::Blue));
+    assert!(!restored.value().rejected() && restored.value().color() == Some(ColorLabel::Blue));
     left.redo(&mut db).unwrap();
     let replaced = MediaKey {
         revision: ContentRevision(10),
@@ -74,25 +131,23 @@ fn undo_redo_and_filter_use_the_current_cut_and_never_rewrite_media() {
 
 #[test]
 fn peer_rating_round_trip_blocks_only_stale_edits_and_preserves_the_fresh_redo() {
-    let tmp = tempfile::tempdir().unwrap();
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (_tmp, profile) = temp_profile();
     let mut db = Database::open(&profile).unwrap();
     let key = media(&db);
-    let mut left = MarkHistory::default();
-    let mut right = MarkHistory::default();
+    let (mut left, mut right) = (MarkHistory::default(), MarkHistory::default());
     let initial = db.photo_marks(key).unwrap();
     let first = left.set(&mut db, initial, Mark::Rating(3)).unwrap();
     let peer = right.set(&mut db, first, Mark::Rating(2)).unwrap();
     let back = right.set(&mut db, peer, Mark::Rating(3)).unwrap();
-    assert!(matches!(
-        left.set(&mut db, first, Mark::Rating(5)),
-        Err(DbError::Conflict)
-    ));
+    assert_eq!(
+        left.set(&mut db, first, Mark::Rating(5)).err(),
+        Some(DbError::Conflict)
+    );
     let next = left.set(&mut db, back, Mark::Rating(4)).unwrap();
     left.set(&mut db, next, Mark::Rating(5)).unwrap();
     assert_eq!(left.undo(&mut db).unwrap().value().rating(), 4);
     assert_eq!(left.undo(&mut db).unwrap().value().rating(), 3);
-    assert!(matches!(left.undo(&mut db), Err(DbError::Conflict)));
+    assert_eq!(left.undo(&mut db).err(), Some(DbError::Conflict));
     assert_eq!(db.photo_marks(key).unwrap().value().rating(), 3);
     assert_eq!(left.redo(&mut db).unwrap().value().rating(), 4);
     assert_eq!(left.redo(&mut db).unwrap().value().rating(), 5);
@@ -100,19 +155,15 @@ fn peer_rating_round_trip_blocks_only_stale_edits_and_preserves_the_fresh_redo()
 
 #[test]
 fn simultaneous_editors_keep_a_conflict_copy_and_recover_a_draft_on_restart() {
-    let tmp = tempfile::tempdir().unwrap();
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (tmp, profile) = temp_profile();
     let mut db = Database::open(&profile).unwrap();
-    let mut draft = Draft::new(&db, NoteTarget::General).unwrap();
-    draft.markdown = "初稿".to_owned();
-    let note = draft.save(&mut db).unwrap();
-    let mut a = note.edit().unwrap();
-    let mut b = note.edit().unwrap();
+    let note = save_note(&mut db, NoteTarget::General, "初稿");
+    let (mut a, mut b) = (note.edit().unwrap(), note.edit().unwrap());
     a.markdown = "窗口一".to_owned();
     b.markdown = "窗口二".to_owned();
     let saved = a.save(&mut db).unwrap();
     let earlier = tmp.path().join("outdated.zip");
-    assert!(matches!(note.export(&db, &earlier), Err(DbError::Conflict)));
+    assert_eq!(note.export(&db, &earlier), Err(DbError::Conflict));
     assert!(!earlier.exists());
     let other = b.save(&mut db).unwrap();
     assert_eq!(other.conflict_of(), Some(saved.id()));
@@ -123,7 +174,7 @@ fn simultaneous_editors_keep_a_conflict_copy_and_recover_a_draft_on_restart() {
     drop(profile);
     let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
     let mut db = Database::open(&profile).unwrap();
-    assert!(matches!(b.save(&mut db), Err(DbError::Stale)));
+    assert_eq!(b.save(&mut db).err(), Some(DbError::Stale));
     assert_eq!(db.search_notes("窗口").unwrap().matches.len(), 2);
     assert_eq!(db.note(saved.id()).unwrap().markdown(), "窗口一");
     assert_eq!(db.note(other.id()).unwrap().markdown(), "窗口二");
@@ -141,25 +192,16 @@ fn simultaneous_editors_keep_a_conflict_copy_and_recover_a_draft_on_restart() {
 
 #[test]
 fn portable_note_keeps_original_bytes_quoted_text_links_and_verified_jpeg() {
-    let tmp = tempfile::tempdir().unwrap();
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (tmp, profile) = temp_profile();
     let mut db = Database::open(&profile).unwrap();
-    let mut image = Cursor::new(Vec::new());
-    image::DynamicImage::new_rgb8(8, 4)
-        .write_to(&mut image, image::ImageFormat::Jpeg)
-        .unwrap();
-    let bytes = image.into_inner();
-    let digest = sha(&bytes);
+    let (bytes, digest) = sample_jpeg();
     let uri = "file:///fixture/A.mkv";
     let key = sha(uri.as_bytes());
     let body = format!(
         "# 标题\r\n[时间](#t=1234&media={key})\r\n> 字幕\r\n> 转写\r\n![帧](attachment:{digest})\r\n"
     );
     let mut draft = Draft::import(&db, &key, body.clone(), Some((media(&db), uri))).unwrap();
-    assert!(matches!(
-        draft.attach(&db, &digest, b"other"),
-        Err(DbError::Corrupt)
-    ));
+    assert_eq!(draft.attach(&db, &digest, b"other"), Err(DbError::Corrupt));
     draft.attach(&db, &digest, &bytes).unwrap();
     let note = draft.save(&mut db).unwrap();
     assert_eq!(note.target(), NoteTarget::Media(media(&db)));
@@ -168,41 +210,35 @@ fn portable_note_keeps_original_bytes_quoted_text_links_and_verified_jpeg() {
     let output = tmp.path().join("selected.zip");
     assert!(note.export(&db, &output).unwrap().is_empty());
     let archive = fs::read(&output).unwrap();
-    assert!(matches!(note.export(&db, &output), Err(DbError::Conflict)));
+    assert_eq!(note.export(&db, &output), Err(DbError::Conflict));
     assert_eq!(fs::read(&output).unwrap(), archive);
-    let mut zip = zip::ZipArchive::new(Cursor::new(archive)).unwrap();
-    let mut member = |name: &str| {
-        let mut data = Vec::new();
-        zip.by_name(name).unwrap().read_to_end(&mut data).unwrap();
-        data
-    };
-    assert_eq!(member("original.md"), body.as_bytes());
+    assert_eq!(zip_entry(&archive, "original.md"), body.as_bytes());
     assert_eq!(
-        member("note.md"),
+        zip_entry(&archive, "note.md"),
         References::read(&body).portable().as_bytes()
     );
-    assert_eq!(member(&format!("attachments/{digest}.jpg")), bytes);
-    let mut unmatched = Draft::import(
+    assert_eq!(
+        zip_entry(&archive, &format!("attachments/{digest}.jpg")),
+        bytes
+    );
+    let unmatched = Draft::import(
         &db,
         &key,
         body.clone(),
         Some((media(&db), "file:///fixture/B.mkv")),
     )
+    .unwrap()
+    .save(&mut db)
     .unwrap();
-    let unmatched = unmatched.save(&mut db).unwrap();
     assert_eq!(unmatched.target(), NoteTarget::Unmatched(key));
-    let missing = tmp.path().join("missing.zip");
     assert_eq!(
-        unmatched.export(&db, &missing).unwrap(),
+        unmatched
+            .export(&db, &tmp.path().join("missing.zip"))
+            .unwrap(),
         [FrameIssue::Missing(digest.clone())]
     );
     assert_eq!(unmatched.markdown(), body);
-    let attachment = fs::read_dir(profile.works_dir().unwrap())
-        .unwrap()
-        .flatten()
-        .find(|e| e.path().extension().is_some_and(|e| e == "jpg"))
-        .unwrap()
-        .path();
+    let attachment = find_work(&profile, "jpg");
     fs::write(&attachment, b"corrupted").unwrap();
     assert_eq!(note.frame(&db, &digest), Err(DbError::Corrupt));
     let damaged = tmp.path().join("damaged.zip");
@@ -216,37 +252,26 @@ fn portable_note_keeps_original_bytes_quoted_text_links_and_verified_jpeg() {
         .unwrap()
         .read_to_string(&mut report)
         .unwrap();
-    assert!(report.contains(&digest) && report.contains("Damaged"));
-    assert!(!report.contains(uri));
+    assert!(report.contains(&digest) && report.contains("Damaged") && !report.contains(uri));
     assert!(zip.by_name(&format!("attachments/{digest}.jpg")).is_err());
-    assert!(matches!(
-        draft.attach(&db, &digest, &bytes),
-        Err(DbError::Corrupt)
-    ));
+    assert_eq!(draft.attach(&db, &digest, &bytes), Err(DbError::Corrupt));
     assert_eq!(fs::read(&attachment).unwrap(), b"corrupted");
 }
 
 #[test]
 fn external_edits_stop_publication_and_leave_both_texts_recoverable() {
-    let tmp = tempfile::tempdir().unwrap();
-    let p = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (tmp, p) = temp_profile();
     let mut db = Database::open(&p).unwrap();
-    let mut draft = Draft::new(&db, NoteTarget::General).unwrap();
-    draft.markdown = "original".into();
+    let mut draft = new_draft(&db, NoteTarget::General, "original");
     let note = draft.save(&mut db).unwrap();
-    let original = fs::read_dir(p.works_dir().unwrap())
-        .unwrap()
-        .flatten()
-        .find(|e| e.path().extension().is_some_and(|e| e == "md"))
-        .unwrap()
-        .path();
+    let original = find_work(&p, "md");
     fs::write(&original, "external").unwrap();
     draft.markdown = "unsaved".into();
-    assert!(matches!(draft.save(&mut db), Err(DbError::Corrupt)));
-    assert!(matches!(
+    assert_eq!(draft.save(&mut db).err(), Some(DbError::Corrupt));
+    assert_eq!(
         note.export(&db, &tmp.path().join("stale.zip")),
         Err(DbError::Corrupt)
-    ));
+    );
     assert_eq!(fs::read_to_string(&original).unwrap(), "external");
     assert_eq!(db.drafts().unwrap().open[0].markdown, "unsaved");
     assert!(db.recoverable_originals().unwrap().contains(&original));
@@ -254,48 +279,49 @@ fn external_edits_stop_publication_and_leave_both_texts_recoverable() {
     assert_eq!(detached.markdown, "external");
     let recovered = detached.save(&mut db).unwrap();
     let copy = draft.save_as_copy(&mut db).unwrap();
-    assert_eq!(copy.conflict_of(), Some(note.id()));
-    assert_eq!(copy.markdown(), "unsaved");
+    assert_eq!(
+        (copy.conflict_of(), copy.markdown()),
+        (Some(note.id()), "unsaved")
+    );
     let search = db.search_notes("EXTERNAL").unwrap();
-    assert_eq!(search.unavailable, [note.id()]);
-    assert_eq!(search.matches, [recovered.id()]);
+    assert_eq!(
+        (search.unavailable, search.matches),
+        (vec![note.id()], vec![recovered.id()])
+    );
     assert_eq!(fs::read_to_string(&original).unwrap(), "external");
 }
 
 #[test]
 fn unknown_fields_and_stale_checkpoints_are_never_silently_overwritten() {
-    let tmp = tempfile::tempdir().unwrap();
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (_tmp, profile) = temp_profile();
     let mut db = Database::open(&profile).unwrap();
-    let key = media(&db);
     let mut editor = MarkHistory::default();
-    let initial = db.photo_marks(key).unwrap();
+    let initial = db.photo_marks(media(&db)).unwrap();
     editor.set(&mut db, initial, Mark::Rating(2)).unwrap();
     let (mark_id, mark) = db.list(Collection::PhotoMarks, "").unwrap().pop().unwrap();
     let unknown = br#"{"rating":2,"color":null,"rejected":false,"versions":[1,0,0],"future":1}"#;
-    let mut draft = Draft::new(&db, NoteTarget::General).unwrap();
-    draft.markdown = "draft".into();
+    let mut draft = new_draft(&db, NoteTarget::General, "draft");
     draft.checkpoint(&mut db).unwrap();
     let (checkpoint_id, checkpoint) = db.list(Collection::NoteDrafts, "").unwrap().pop().unwrap();
     db.commit(
         db.session_id(),
         &[
-            Change {
-                collection: Collection::PhotoMarks,
-                key: &mark_id,
-                expected: Some(mark.revision),
-                value: unknown,
-            },
-            Change {
-                collection: Collection::NoteDrafts,
-                key: &checkpoint_id,
-                expected: Some(checkpoint.revision),
-                value: br#"{"Future":0}"#,
-            },
+            ch(
+                Collection::PhotoMarks,
+                &mark_id,
+                Some(mark.revision),
+                unknown,
+            ),
+            ch(
+                Collection::NoteDrafts,
+                &checkpoint_id,
+                Some(checkpoint.revision),
+                br#"{"Future":0}"#,
+            ),
         ],
     )
     .unwrap();
-    assert!(matches!(editor.undo(&mut db), Err(DbError::Corrupt)));
+    assert_eq!(editor.undo(&mut db).err(), Some(DbError::Corrupt));
     assert_eq!(
         db.get(Collection::PhotoMarks, &mark_id)
             .unwrap()
@@ -306,8 +332,7 @@ fn unknown_fields_and_stale_checkpoints_are_never_silently_overwritten() {
     draft.markdown.push_str(" recovered");
     draft.checkpoint(&mut db).unwrap();
     let recovery = db.drafts().unwrap();
-    assert_eq!(recovery.damaged_rows, 1);
-    assert_eq!(recovery.open.len(), 1);
+    assert_eq!((recovery.damaged_rows, recovery.open.len()), (1, 1));
     assert_eq!(recovery.open[0].markdown, "draft recovered");
     assert_eq!(
         db.get(Collection::NoteDrafts, &checkpoint_id)
@@ -320,14 +345,16 @@ fn unknown_fields_and_stale_checkpoints_are_never_silently_overwritten() {
 
 #[test]
 fn document_limits_and_profile_boundaries_preserve_the_last_recoverable_text() {
-    let tmp = tempfile::tempdir().unwrap();
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (tmp, profile) = temp_profile();
     let mut db = Database::open(&profile).unwrap();
-    let mut draft = Draft::new(&db, NoteTarget::General).unwrap();
-    draft.markdown = "📝".repeat(iris_core::annotations::NOTE_BYTES / 4);
+    let mut draft = new_draft(
+        &db,
+        NoteTarget::General,
+        &"📝".repeat(iris_core::annotations::NOTE_BYTES / 4),
+    );
     draft.checkpoint(&mut db).unwrap();
     draft.markdown.push('a');
-    assert!(matches!(draft.save(&mut db), Err(DbError::Limit)));
+    assert_eq!(draft.save(&mut db).err(), Some(DbError::Limit));
     assert_eq!(
         db.drafts().unwrap().open[0].markdown.len(),
         iris_core::annotations::NOTE_BYTES
@@ -336,11 +363,11 @@ fn document_limits_and_profile_boundaries_preserve_the_last_recoverable_text() {
         profile: ProfileId(db.profile_id() + 1),
         ..media(&db)
     };
-    assert!(matches!(db.photo_marks(foreign), Err(DbError::Stale)));
-    assert!(matches!(
-        Draft::new(&db, NoteTarget::Media(foreign)),
-        Err(DbError::Stale)
-    ));
+    assert_eq!(db.photo_marks(foreign).err(), Some(DbError::Stale));
+    assert_eq!(
+        Draft::new(&db, NoteTarget::Media(foreign)).err(),
+        Some(DbError::Stale)
+    );
     draft.markdown.truncate(4);
     let note = draft.save(&mut db).unwrap();
     let output = profile.root().unwrap().join("library-backup.zip");
@@ -348,24 +375,24 @@ fn document_limits_and_profile_boundaries_preserve_the_last_recoverable_text() {
     assert!(!output.exists());
     let unrelated = tmp.path().join("unrelated.md");
     fs::write(&unrelated, "untouched").unwrap();
-    assert!(matches!(
-        db.recover_original(&unrelated),
-        Err(DbError::Invalid)
-    ));
+    assert_eq!(
+        db.recover_original(&unrelated).err(),
+        Some(DbError::Invalid)
+    );
 }
 
 #[cfg(unix)]
 #[test]
 fn symlinks_cannot_redirect_works_or_an_explicit_export() {
     use std::os::unix::fs::symlink;
-    let tmp = tempfile::tempdir().unwrap();
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (tmp, profile) = temp_profile();
     let mut db = Database::open(&profile).unwrap();
-    let mut draft = Draft::new(&db, NoteTarget::General).unwrap();
-    draft.markdown = "protected".into();
+    let mut draft = new_draft(&db, NoteTarget::General, "protected");
     let note = draft.save(&mut db).unwrap();
-    let target = tmp.path().join("elsewhere");
-    let link = tmp.path().join("selected.zip");
+    let (target, link) = (
+        tmp.path().join("elsewhere"),
+        tmp.path().join("selected.zip"),
+    );
     symlink(&target, &link).unwrap();
     assert_eq!(note.export(&db, &link), Err(DbError::Conflict));
     assert!(!target.exists());
@@ -382,11 +409,9 @@ fn symlinks_cannot_redirect_works_or_an_explicit_export() {
 #[test]
 fn frame_insertion_survives_a_profile_restart_and_exports_without_a_guest() {
     use iris_core::{annotations::Addition, history::TimeLink};
-    let tmp = tempfile::tempdir().unwrap();
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (tmp, profile) = temp_profile();
     let mut db = Database::open(&profile).unwrap();
-    let mut draft = Draft::new(&db, NoteTarget::Media(media(&db))).unwrap();
-    draft.markdown = "原文".into();
+    let mut draft = new_draft(&db, NoteTarget::Media(media(&db)), "原文");
     draft.checkpoint(&mut db).unwrap();
     let offset = draft.markdown.len();
     let target = draft.insertion_target(&db, offset).unwrap();
@@ -402,12 +427,7 @@ fn frame_insertion_survives_a_profile_restart_and_exports_without_a_guest() {
         Err(DbError::Corrupt)
     );
     assert_eq!(draft.markdown, "原文");
-    let mut image = Cursor::new(Vec::new());
-    image::DynamicImage::new_rgb8(8, 4)
-        .write_to(&mut image, image::ImageFormat::Jpeg)
-        .unwrap();
-    let bytes = image.into_inner();
-    let digest = sha(&bytes);
+    let (bytes, digest) = sample_jpeg();
     draft
         .insert(&mut db, target, offset, frame(bytes.clone()))
         .unwrap();
@@ -421,28 +441,22 @@ fn frame_insertion_survives_a_profile_restart_and_exports_without_a_guest() {
     assert_eq!(note.frame(&db, &digest).unwrap().unwrap(), bytes);
     let output = tmp.path().join("frame-export.zip");
     assert!(note.export(&db, &output).unwrap().is_empty());
-    let mut zip = zip::ZipArchive::new(Cursor::new(fs::read(output).unwrap())).unwrap();
-    let mut recovered = Vec::new();
-    zip.by_name(&format!("attachments/{digest}.jpg"))
-        .unwrap()
-        .read_to_end(&mut recovered)
-        .unwrap();
-    assert_eq!(recovered, bytes);
+    assert_eq!(
+        zip_entry(
+            &fs::read(output).unwrap(),
+            &format!("attachments/{digest}.jpg")
+        ),
+        bytes
+    );
 }
 
 #[test]
 fn deliveries_only_commit_the_exact_chosen_revision_and_never_expose_markdown() {
     use iris_core::annotations::Addition;
-    let tmp = tempfile::tempdir().unwrap();
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (_tmp, profile) = temp_profile();
     let mut db = Database::open(&profile).unwrap();
-    let mut draft = Draft::new(&db, NoteTarget::General).unwrap();
-    draft.markdown = "已有记录".into();
-    let selected = draft.save(&mut db).unwrap();
-    let other = Draft::new(&db, NoteTarget::General)
-        .unwrap()
-        .save(&mut db)
-        .unwrap();
+    let selected = save_note(&mut db, NoteTarget::General, "已有记录");
+    let other = save_note(&mut db, NoteTarget::General, "");
     let target = selected.append_target().unwrap();
     let minutes = || Addition::Minutes("[do not seek](#t=9)\n第二行".into());
     let revision = db.append_note(target, minutes()).unwrap();
@@ -472,15 +486,11 @@ fn deliveries_only_commit_the_exact_chosen_revision_and_never_expose_markdown() 
 #[test]
 fn media_additions_checkpoint_only_the_selected_draft_and_reject_late_replies() {
     use iris_core::{annotations::Addition, history::TimeLink};
-    let tmp = tempfile::tempdir().unwrap();
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (_tmp, profile) = temp_profile();
     let mut db = Database::open(&profile).unwrap();
-    let key = media(&db);
-    let mut draft = Draft::new(&db, NoteTarget::Media(key)).unwrap();
-    draft.markdown = "manual".into();
+    let mut draft = new_draft(&db, NoteTarget::Media(media(&db)), "manual");
     let saved = draft.save(&mut db).unwrap();
-    let mut a = saved.edit().unwrap();
-    let mut b = saved.edit().unwrap();
+    let (mut a, mut b) = (saved.edit().unwrap(), saved.edit().unwrap());
     a.markdown.push_str(" A");
     b.markdown.push_str(" B");
     a.checkpoint(&mut db).unwrap();
@@ -512,11 +522,9 @@ fn media_additions_checkpoint_only_the_selected_draft_and_reject_late_replies() 
 #[test]
 fn active_editor_rejects_a_moved_caret_and_keeps_both_sides_of_a_utf8_insert() {
     use iris_core::{annotations::Addition, history::TimeLink};
-    let tmp = tempfile::tempdir().unwrap();
-    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    let (_tmp, profile) = temp_profile();
     let mut db = Database::open(&profile).unwrap();
-    let mut draft = Draft::new(&db, NoteTarget::Media(media(&db))).unwrap();
-    draft.markdown = "前后".into();
+    let mut draft = new_draft(&db, NoteTarget::Media(media(&db)), "前后");
     draft.checkpoint(&mut db).unwrap();
     let target = draft.insertion_target(&db, 3).unwrap();
     assert!(draft.insertion_target(&db, 1).is_err());
@@ -538,8 +546,9 @@ fn active_editor_rejects_a_moved_caret_and_keeps_both_sides_of_a_utf8_insert() {
     draft.markdown.pop();
     let revision = draft.insert(&mut db, target, 3, item()).unwrap();
     assert_eq!(draft.append_target(&db).unwrap().revision, revision);
-    assert!(draft.markdown.starts_with("前\n\n[00:00](#t=325&"));
-    assert!(draft.markdown.ends_with("★\n\n后"));
+    assert!(
+        draft.markdown.starts_with("前\n\n[00:00](#t=325&") && draft.markdown.ends_with("★\n\n后")
+    );
     assert_eq!(
         draft.insert(&mut db, target, 3, item()),
         Err(DbError::Conflict)
@@ -548,4 +557,127 @@ fn active_editor_rejects_a_moved_caret_and_keeps_both_sides_of_a_utf8_insert() {
     let note = draft.save(&mut db).unwrap();
     assert_eq!(db.note(note.id()).unwrap().markdown(), draft.markdown);
     assert!(db.drafts().unwrap().open.is_empty());
+}
+
+#[test]
+fn filter_marks_batch_scan_preserves_order_and_fail_closed_semantics() {
+    use iris_core::annotations::PhotoRatingFilter;
+    let (_tmp, profile) = temp_profile();
+    let mut db = Database::open(&profile).unwrap();
+    let pid = ProfileId(db.profile_id());
+    let key = |content| MediaKey {
+        profile: pid,
+        content: ContentId(content),
+        revision: ContentRevision(1),
+    };
+
+    // Insert 80 candidates (>= 64 triggers sequential scan) plus an unrelated corrupt row
+    // and a non-canonical leading-zero key "01.1" that must never shadow "1.1".
+    let candidates: Vec<_> = (1..=80).map(key).collect();
+    let mark = |r| {
+        format!(r#"{{"rating":{r},"color":"green","rejected":false,"versions":[1,1,0]}}"#)
+            .into_bytes()
+    };
+    let (m5, m2) = (mark(5), mark(2));
+    db.commit(
+        db.session_id(),
+        &[
+            ch(Collection::PhotoMarks, "1.1", None, &m5),
+            ch(
+                Collection::PhotoMarks,
+                "01.1",
+                None,
+                b"corrupt-noncanonical",
+            ),
+            ch(Collection::PhotoMarks, "40.1", None, &m2),
+            ch(Collection::PhotoMarks, "75.1", None, &m5),
+            ch(Collection::PhotoMarks, "999.1", None, b"{corrupt-unlisted"),
+        ],
+    )
+    .unwrap();
+
+    let filter = PhotoFilter {
+        rating: PhotoRatingFilter::AtLeast(4),
+        color: PhotoColorFilter::Label(ColorLabel::Green),
+        hide_rejected: true,
+    };
+    assert_eq!(
+        db.filter_marks(&candidates, filter).unwrap(),
+        vec![key(1), key(75)]
+    );
+
+    for (override_idx, expected) in [
+        (None, DbError::Corrupt),
+        (
+            Some(MediaKey {
+                content: ContentId(0),
+                ..key(5)
+            }),
+            DbError::Invalid,
+        ),
+        (
+            Some(MediaKey {
+                profile: ProfileId(pid.0 ^ 1),
+                ..key(5)
+            }),
+            DbError::Stale,
+        ),
+    ] {
+        let mut batch = candidates.clone();
+        if let Some(bad) = override_idx {
+            batch[5] = bad;
+        }
+        batch.push(key(999));
+        assert_eq!(db.filter_marks(&batch, filter), Err(expected));
+    }
+}
+
+#[test]
+fn notes_about_and_recover_original_skip_unrelated_files_and_reject_indexed() {
+    use iris_data::annotations::Latest;
+
+    let (_tmp, profile) = temp_profile();
+    let mut db = Database::open(&profile).unwrap();
+    let m1 = media(&db);
+    let m2 = MediaKey {
+        content: ContentId(m1.content.0 + 1),
+        ..m1
+    };
+
+    let n1 = save_note(&mut db, NoteTarget::Media(m1), "bound to m1");
+    let _n2 = save_note(&mut db, NoteTarget::Media(m2), "bound to m2");
+
+    // Even if m2's file is missing on disk, notes_about(m1, None) skips m2 without reading it.
+    let works = profile.works_dir().unwrap();
+    let find_note = |body: &str| {
+        fs::read_dir(&works)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| fs::read_to_string(p).ok().as_deref() == Some(body))
+            .unwrap()
+    };
+    let (m1_file, m2_file) = (find_note("bound to m1"), find_note("bound to m2"));
+    fs::remove_file(&m2_file).unwrap();
+
+    let found = db.notes_about(m1, None).unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(matches!(&found[0], Latest::Saved(note) if note.id() == n1.id()));
+
+    // Indexed file cannot be recovered as detached original; arbitrary detached .md
+    // (including 32-byte non-hex stem + 64-hex digest) can.
+    assert_eq!(db.recover_original(&m1_file).err(), Some(DbError::Invalid));
+    let detached = works.join("detached-copy.md");
+    fs::write(&detached, b"detached text").unwrap();
+    let recovered = db.recover_original(&detached).unwrap();
+    assert_eq!(recovered.markdown, "detached text");
+    let non_hex_32 = works.join(format!(
+        "{}-{}.md",
+        "NOT-HEX-PREFIX-32-BYTES-LONG!!!!",
+        "a".repeat(64)
+    ));
+    fs::write(&non_hex_32, b"non-hex stem text").unwrap();
+    assert_eq!(
+        db.recover_original(&non_hex_32).unwrap().markdown,
+        "non-hex stem text"
+    );
 }

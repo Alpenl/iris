@@ -1,6 +1,8 @@
 //! Canonical physical keys. Keep the portable primary modifier until we know
 //! which host is interpreting the binding, including for conflict previews.
 use super::{Command, Error, catalog::Scope};
+use iris_base::text::is_unsafe_line_char;
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Host {
@@ -35,10 +37,6 @@ fn modifier(name: &str) -> Option<u8> {
         "shift" => Some(SHIFT),
         _ => None,
     }
-}
-
-pub(super) fn unsafe_char(c: char) -> bool {
-    iris_base::text::is_control_or_bidi(c) || matches!(c, '\u{2028}' | '\u{2029}')
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -79,7 +77,7 @@ impl Chord {
     /// Parse the existing single-stroke keymap syntax. A trailing "--" is
     /// a minus key, not an empty chord or the start of another shortcut.
     pub fn parse(raw: &str) -> Result<Self, Error> {
-        if raw.chars().any(unsafe_char) {
+        if raw.chars().any(is_unsafe_line_char) {
             return Err(Error::Invalid);
         }
         let raw = raw.trim();
@@ -107,24 +105,19 @@ impl Chord {
         alt: bool,
         shift: bool,
     ) -> Result<Self, Error> {
-        let mut flags = 0;
-        for (set, flag) in [
-            (platform, PLATFORM),
-            (control, CONTROL),
-            (alt, ALT),
-            (shift, SHIFT),
-        ] {
-            if set {
-                flags |= flag;
-            }
-        }
+        let flags = (u8::from(platform) * PLATFORM)
+            | (u8::from(control) * CONTROL)
+            | (u8::from(alt) * ALT)
+            | (u8::from(shift) * SHIFT);
         Self::normalize(if key == " " { "space" } else { key }, flags)
     }
 
     fn normalize(raw: &str, mut flags: u8) -> Result<Self, Error> {
         if raw.is_empty()
             || (raw != "-" && raw.contains('-'))
-            || raw.chars().any(|c| c.is_whitespace() || unsafe_char(c))
+            || raw
+                .chars()
+                .any(|c| c.is_whitespace() || is_unsafe_line_char(c))
         {
             return Err(Error::Invalid);
         }
@@ -174,12 +167,27 @@ impl Chord {
         &self.key
     }
 
-    pub(super) fn on(&self, host: Host) -> Self {
-        let mut key = self.clone();
-        if key.flags & SECONDARY != 0 {
-            key.flags = (key.flags & !SECONDARY) | host.primary();
+    fn flags_on(&self, host: Host) -> u8 {
+        if self.flags & SECONDARY != 0 {
+            (self.flags & !SECONDARY) | host.primary()
+        } else {
+            self.flags
         }
-        key
+    }
+
+    pub(super) fn on(&self, host: Host) -> Self {
+        Self {
+            flags: self.flags_on(host),
+            key: self.key.clone(),
+        }
+    }
+
+    pub(super) fn resolve_on(&self, host: Host) -> Cow<'_, Self> {
+        if self.flags & SECONDARY == 0 {
+            Cow::Borrowed(self)
+        } else {
+            Cow::Owned(self.on(host))
+        }
     }
 
     pub fn portable(&self, host: Host) -> String {
@@ -207,7 +215,7 @@ impl Chord {
     /// else they are words joined by a plus.
     pub fn display(&self, host: Host) -> String {
         let mac = host == Host::Mac;
-        let flags = self.on(host).flags;
+        let flags = self.flags_on(host);
         let mut label = String::new();
         let modifiers = if mac {
             [(CONTROL, "⌃"), (ALT, "⌥"), (SHIFT, "⇧"), (PLATFORM, "⌘")]
@@ -238,10 +246,16 @@ impl Chord {
             "pageup" => "PgUp",
             "pagedown" => "PgDn",
             key if key.is_ascii() => {
-                label.push_str(&key[..1].to_ascii_uppercase());
+                label.push(key.as_bytes()[0].to_ascii_uppercase() as char);
                 &key[1..]
             }
-            key => key,
+            key => {
+                let mut chars = key.chars();
+                if let Some(first) = chars.next() {
+                    label.extend(first.to_uppercase());
+                }
+                chars.as_str()
+            }
         };
         label.push_str(name);
         label
@@ -290,29 +304,29 @@ impl Chord {
     }
 
     pub(super) fn permits(&self, cmd: Command, focus: Focus, host: Host) -> bool {
+        const TEXT_KEYS: &[&str] = &[
+            "a",
+            "c",
+            "v",
+            "x",
+            "y",
+            "z",
+            "backspace",
+            "delete",
+            "left",
+            "right",
+            "up",
+            "down",
+            "home",
+            "end",
+            "insert",
+        ];
         let workspace = matches!(cmd.scope(), Scope::Workspace | Scope::Global);
         match focus {
             Focus::Text => {
                 workspace
                     && self.flags & ALT == 0
-                    && (self.flags & host.primary() != 0
-                        && !matches!(
-                            self.key.as_str(),
-                            "a" | "c"
-                                | "v"
-                                | "x"
-                                | "y"
-                                | "z"
-                                | "backspace"
-                                | "delete"
-                                | "left"
-                                | "right"
-                                | "up"
-                                | "down"
-                                | "home"
-                                | "end"
-                                | "insert"
-                        )
+                    && (self.flags & host.primary() != 0 && !TEXT_KEYS.contains(&self.key.as_str())
                         || self.flags & !SHIFT == 0
                             && self
                                 .key

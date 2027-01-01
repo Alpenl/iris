@@ -29,11 +29,8 @@ impl Transport {
         if bytes.is_empty() || !bytes.len().is_multiple_of(PACKET) {
             return Err(Invalid);
         }
-        let mut map = None;
-        let mut program = None;
-        let mut clock = false;
-        let mut video = pes::Stream::default();
-        let mut audio = pes::Stream::default();
+        let (mut map, mut program, mut clock) = (None, None, false);
+        let (mut video, mut audio) = (pes::Stream::default(), pes::Stream::default());
         for (index, packet) in bytes.as_chunks::<PACKET>().0.iter().enumerate() {
             if index.is_multiple_of(256) {
                 check()?;

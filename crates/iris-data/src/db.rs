@@ -191,6 +191,14 @@ impl<'p> Database<'p> {
         self.lease.check(self.stamp.as_ref().ok_or(DbError::Stale)?)
     }
 
+    pub(crate) fn check_live(&self) -> Result<(), DbError> {
+        self.check()
+    }
+
+    pub(crate) fn conn_for_read(&self) -> &Connection {
+        &self.conn
+    }
+
     pub(crate) fn writable_stamp(&self) -> Result<FileStamp, DbError> {
         self.check()?;
         if self.read_only {
@@ -209,15 +217,14 @@ impl<'p> Database<'p> {
         self.check()?;
         let row: Option<(i64, Vec<u8>)> = self
             .conn
-            .query_row(
-                "SELECT revision, value FROM records WHERE collection=?1 AND key=?2",
-                params![collection as i64, key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            .prepare_cached("SELECT revision, value FROM records WHERE collection=?1 AND key=?2")?
+            .query_row(params![collection as i64, key], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?;
-        row.map(|(revision, value)| {
+        row.map(|(rev, value)| {
             Ok(Record {
-                revision: from_sql_int(revision)?,
+                revision: from_sql_int(rev)?,
                 value,
             })
         })
@@ -249,6 +256,38 @@ impl<'p> Database<'p> {
         self.scan(collection, prefix, after, Some(limit))
     }
 
+    /// Stream records matching a literal prefix while borrowing SQLite's row
+    /// memory directly, avoiding intermediate `String`/`Vec<u8>` allocations.
+    pub(crate) fn for_each_prefix(
+        &self,
+        collection: Collection,
+        prefix: &str,
+        mut visit: impl FnMut(&str, u64, &[u8]) -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        if !prefix.is_empty() {
+            check_key(prefix)?;
+        }
+        self.check()?;
+        let upper = schema::prefix_upper_bound(prefix);
+        let mut stmt = self.conn.prepare_cached(if upper.is_some() {
+            "SELECT key, revision, value FROM records WHERE collection=?1 AND key>=?2 AND key<?3 ORDER BY key"
+        } else {
+            "SELECT key, revision, value FROM records WHERE collection=?1 AND key>=?2 ORDER BY key"
+        })?;
+        let mut rows = match upper.as_deref() {
+            Some(end) => stmt.query(params![collection as i64, prefix, end])?,
+            None => stmt.query(params![collection as i64, prefix])?,
+        };
+        while let Some(row) = rows.next()? {
+            visit(
+                row.get_ref(0)?.as_str().map_err(|_| DbError::Corrupt)?,
+                from_sql_int(row.get(1)?)?,
+                row.get_ref(2)?.as_blob().map_err(|_| DbError::Corrupt)?,
+            )?;
+        }
+        Ok(())
+    }
+
     fn scan(
         &self,
         collection: Collection,
@@ -267,24 +306,21 @@ impl<'p> Database<'p> {
         }
         self.check()?;
         let limit = page.unwrap_or(BATCH_ROWS);
-        let mut query = self.conn.prepare(
-            "SELECT key, revision, value FROM records
-             WHERE collection=?1 AND key>=?2 AND key>?3 ORDER BY key LIMIT ?4",
-        )?;
         let fetch = i64::try_from(limit + 1).map_err(|_| DbError::Limit)?;
-        let mut rows = query.query(params![
-            collection as i64,
-            prefix,
-            after.unwrap_or(""),
-            fetch
-        ])?;
-        let mut answer = Vec::new();
-        let mut bytes = 0;
+        let upper = schema::prefix_upper_bound(prefix);
+        let mut query = self.conn.prepare_cached(if upper.is_some() {
+            "SELECT key, revision, value FROM records WHERE collection=?1 AND key>=?2 AND key<?3 AND key>?4 ORDER BY key LIMIT ?5"
+        } else {
+            "SELECT key, revision, value FROM records WHERE collection=?1 AND key>=?2 AND key>?3 ORDER BY key LIMIT ?4"
+        })?;
+        let cursor = after.unwrap_or("");
+        let mut rows = match upper.as_deref() {
+            Some(end) => query.query(params![collection as i64, prefix, end, cursor, fetch])?,
+            None => query.query(params![collection as i64, prefix, cursor, fetch])?,
+        };
+        let (mut answer, mut bytes) = (Vec::new(), 0);
         while let Some(row) = rows.next()? {
-            let key: String = row.get(0)?;
-            if !key.starts_with(prefix) {
-                break;
-            }
+            let key = row.get_ref(0)?.as_str().map_err(|_| DbError::Corrupt)?;
             let value = row.get_ref(2)?.as_blob().map_err(|_| DbError::Corrupt)?;
             bytes += key.len() + value.len();
             if bytes > BATCH_BYTES || answer.len() == limit {
@@ -294,7 +330,7 @@ impl<'p> Database<'p> {
                 return Err(DbError::Limit);
             }
             answer.push((
-                key,
+                key.to_owned(),
                 Record {
                     revision: from_sql_int(row.get(1)?)?,
                     value: value.to_vec(),
@@ -302,6 +338,47 @@ impl<'p> Database<'p> {
             ));
         }
         Ok(answer)
+    }
+
+    fn check_writable(&self, session: u64) -> Result<(), DbError> {
+        if session != self.session_id() {
+            return Err(DbError::Stale);
+        }
+        if self.read_only {
+            return Err(DbError::ReadOnly);
+        }
+        Ok(())
+    }
+
+    /// Execute one write transaction under the profile publisher guard and
+    /// lease checks, always updating or detaching `self.stamp` when storage
+    /// was modified or an error occurred.
+    fn mutate_tx<T>(
+        &mut self,
+        session: u64,
+        f: impl FnOnce(
+            &mut Connection,
+            u64,
+            &dyn Fn() -> Result<(), DbError>,
+        ) -> Result<(T, bool), DbError>,
+    ) -> Result<T, DbError> {
+        self.check_writable(session)?;
+        let _guard = self.profile().publish_guard()?;
+        self.check()?;
+        let lease = &self.lease;
+        let stamp = self.stamp.ok_or(DbError::Stale)?;
+        let check_identity = || lease.check_identity(&stamp);
+        let result = f(&mut self.conn, lease.profile.id(), &check_identity);
+        // A rollback can also touch the file after dirty pages spill. Report
+        // the actual transaction result even if the file disappears after it,
+        // and prevent further access through a detached handle.
+        if matches!(result, Ok((_, true))) || result.is_err() {
+            self.stamp = lease
+                .current_stamp()
+                .ok()
+                .filter(|new| new.object_id() == stamp.object_id());
+        }
+        result.map(|(value, _)| value)
     }
 
     /// Each touched record gets the returned revision. A previous session
@@ -324,33 +401,31 @@ impl<'p> Database<'p> {
             return Err(DbError::Stale);
         }
         validate(changes)?;
-        let _guard = self.profile().publish_guard()?;
-        self.check()?;
-        let lease = &self.lease;
-        let stamp = self.stamp.ok_or(DbError::Stale)?;
-        let result = schema::commit(&mut self.conn, lease.profile.id(), changes, || {
-            preflight()?;
-            lease.check_identity(&stamp)
-        });
-        // A rollback can also touch the file after dirty pages spill. Report
-        // the actual transaction result even if the file disappears after it,
-        // and prevent further access through a detached handle.
-        self.stamp = lease
-            .current_stamp()
-            .ok()
-            .filter(|new| new.object_id() == stamp.object_id());
-        result
+        self.mutate_tx(session, |conn, profile, check| {
+            Ok((
+                schema::commit(conn, profile, changes, || {
+                    preflight()?;
+                    check()
+                })?,
+                true,
+            ))
+        })
     }
 
     /// Count records whose key begins with a literal case-sensitive prefix.
     pub fn count_prefix(&self, collection: Collection, prefix: &str) -> Result<usize, DbError> {
         check_key(prefix)?;
         self.check()?;
-        let count: i64 = self.conn.query_row(
-            "SELECT count(*) FROM records WHERE collection=?1 AND substr(key, 1, length(?2))=?2",
-            params![collection as i64, prefix],
-            |row| row.get(0),
-        )?;
+        let upper = schema::prefix_upper_bound(prefix);
+        let mut stmt = self.conn.prepare_cached(if upper.is_some() {
+            "SELECT count(*) FROM records WHERE collection=?1 AND key>=?2 AND key<?3"
+        } else {
+            "SELECT count(*) FROM records WHERE collection=?1 AND key>=?2"
+        })?;
+        let count: i64 = match upper.as_deref() {
+            Some(end) => stmt.query_row(params![collection as i64, prefix, end], |r| r.get(0))?,
+            None => stmt.query_row(params![collection as i64, prefix], |r| r.get(0))?,
+        };
         usize::try_from(count).map_err(|_| DbError::Limit)
     }
 
@@ -367,27 +442,11 @@ impl<'p> Database<'p> {
             return Err(DbError::Stale);
         }
         check_key(prefix)?;
-        if self.read_only {
-            return Err(DbError::ReadOnly);
-        }
-        let _guard = self.profile().publish_guard()?;
-        self.check()?;
-        let lease = &self.lease;
-        let stamp = self.stamp.ok_or(DbError::Stale)?;
-        let result = schema::delete_prefix(
-            &mut self.conn,
-            lease.profile.id(),
-            collection as i64,
-            prefix,
-            || lease.check_identity(&stamp),
-        );
-        if matches!(result, Ok(n) if n > 0) || result.is_err() {
-            self.stamp = lease
-                .current_stamp()
-                .ok()
-                .filter(|new| new.object_id() == stamp.object_id());
-        }
-        result
+        self.mutate_tx(session, |conn, profile, check_identity| {
+            let deleted =
+                schema::delete_prefix(conn, profile, collection as i64, prefix, check_identity)?;
+            Ok((deleted, deleted > 0))
+        })
     }
 
     /// Delete saved playback progress (`progress/`), preserving folder skips
@@ -411,49 +470,58 @@ impl<'p> Database<'p> {
         path: &str,
         now_ms: u64,
     ) -> Result<(), DbError> {
-        let old = self.list(Collection::Queue, "recent/")?;
-        // A clock set back must not hide the file that was just opened.
-        let latest = old
-            .iter()
-            .filter_map(|(key, _)| key.split('/').nth(1)?.parse::<u64>().ok())
-            .max()
-            .unwrap_or(0);
-        let at = now_ms.max(latest.saturating_add(1));
-        let key = format!("recent/{at:020}/{media}");
-        self.commit(
-            session,
-            &[Change {
-                collection: Collection::Queue,
-                key: &key,
-                expected: None,
-                value: path.as_bytes(),
-            }],
-        )?;
-        let suffix = format!("/{media}");
-        let (same, other): (Vec<_>, Vec<_>) = old
-            .into_iter()
-            .partition(|(key, rec)| key.ends_with(&suffix) || rec.value == path.as_bytes());
-        let surplus = (other.len() + 1).saturating_sub(RECENT_LIMIT);
-        for (key, _) in same.into_iter().chain(other.into_iter().take(surplus)) {
-            self.delete_prefix(session, Collection::Queue, &key)?;
-        }
-        Ok(())
+        self.mutate_tx(session, |conn, profile, check_identity| {
+            schema::touch_recent_tx(
+                conn,
+                profile,
+                media,
+                path.as_bytes(),
+                now_ms,
+                check_identity,
+            )?;
+            Ok(((), true))
+        })
     }
 
     /// Recent local files, newest first, each with its raw progress record.
     pub fn recent(&self) -> Result<Vec<Recent>, DbError> {
+        self.check()?;
+        let mut scan = self.conn.prepare_cached(
+            "SELECT key, value FROM records
+             WHERE collection=?1 AND key>='recent/' AND key<'recent0' ORDER BY key DESC",
+        )?;
+        let mut lookup = self
+            .conn
+            .prepare_cached("SELECT value FROM records WHERE collection=?1 AND key=?2")?;
+        let mut rows = scan.query([Collection::Queue as i64])?;
         let mut items = Vec::new();
-        for (key, rec) in self.list(Collection::Queue, "recent/")?.into_iter().rev() {
-            let Ok(path) = String::from_utf8(rec.value) else {
+        let mut prog_key = String::with_capacity(64);
+        let mut bytes = 0usize;
+        while let Some(row) = rows.next()? {
+            let key = row.get_ref(0)?.as_str().map_err(|_| DbError::Corrupt)?;
+            let value = row.get_ref(1)?.as_blob().map_err(|_| DbError::Corrupt)?;
+            bytes += key.len() + value.len();
+            if bytes > BATCH_BYTES || items.len() == BATCH_ROWS {
+                return Err(DbError::Limit);
+            }
+            let Ok(path) = std::str::from_utf8(value) else {
                 continue;
             };
             let progress = match key.splitn(3, '/').nth(2) {
-                Some(media) => self
-                    .get(Collection::Progress, &format!("progress/{media}"))?
-                    .map(|rec| rec.value),
+                Some(media) => {
+                    prog_key.clear();
+                    prog_key.push_str("progress/");
+                    prog_key.push_str(media);
+                    check_key(&prog_key)?;
+                    lookup
+                        .query_row(params![Collection::Progress as i64, &prog_key], |r| {
+                            r.get::<_, Vec<u8>>(0)
+                        })
+                        .optional()?
+                }
                 None => None,
             };
-            items.push((path, progress));
+            items.push((path.to_owned(), progress));
         }
         Ok(items)
     }
@@ -466,49 +534,34 @@ impl<'p> Database<'p> {
         session: u64,
         mut should_prune: impl FnMut(&str) -> bool,
     ) -> Result<usize, DbError> {
-        if session != self.session_id() {
-            return Err(DbError::Stale);
-        }
-        if self.read_only {
-            return Err(DbError::ReadOnly);
-        }
-        self.check()?;
+        self.check_writable(session)?;
         let mut targets = Vec::new();
-        for (key, rec) in self.list(Collection::Queue, "recent/")? {
-            if let Ok(text) = std::str::from_utf8(&rec.value) {
-                let target = text.trim();
-                if !target.is_empty() && should_prune(target) {
-                    targets.push((Collection::Queue as i64, key));
+        for (collection, prefix, require_uri) in [
+            (Collection::Queue, "recent/", false),
+            (Collection::Progress, "progress/", true),
+        ] {
+            self.for_each_prefix(collection, prefix, |key, _, value| {
+                if let Ok(text) = std::str::from_utf8(value) {
+                    let target = text.trim();
+                    let eligible = if require_uri {
+                        target.starts_with("file://") || target.starts_with('/')
+                    } else {
+                        !target.is_empty()
+                    };
+                    if eligible && should_prune(target) {
+                        targets.push((collection as i64, key.to_owned()));
+                    }
                 }
-            }
-        }
-        for (key, rec) in self.list(Collection::Progress, "progress/")? {
-            if let Ok(text) = std::str::from_utf8(&rec.value) {
-                let target = text.trim();
-                if (target.starts_with("file://") || target.starts_with('/'))
-                    && should_prune(target)
-                {
-                    targets.push((Collection::Progress as i64, key));
-                }
-            }
+                Ok(())
+            })?;
         }
         if targets.is_empty() {
             return Ok(0);
         }
-        let _guard = self.profile().publish_guard()?;
-        self.check()?;
-        let lease = &self.lease;
-        let stamp = self.stamp.ok_or(DbError::Stale)?;
-        let result = schema::delete_keys(&mut self.conn, lease.profile.id(), &targets, || {
-            lease.check_identity(&stamp)
-        });
-        if matches!(result, Ok(n) if n > 0) || result.is_err() {
-            self.stamp = lease
-                .current_stamp()
-                .ok()
-                .filter(|new| new.object_id() == stamp.object_id());
-        }
-        result
+        self.mutate_tx(session, |conn, profile, check_identity| {
+            let deleted = schema::delete_keys(conn, profile, &targets, check_identity)?;
+            Ok((deleted, deleted > 0))
+        })
     }
 
     /// Check whether a media URI or absolute path is bookmarked as a favorite.
@@ -519,11 +572,14 @@ impl<'p> Database<'p> {
 
     /// List all bookmarked favorite URIs/paths in ascending key order.
     pub fn list_favorites(&self) -> Result<Vec<String>, DbError> {
-        Ok(self
-            .list(Collection::Library, FAVORITE_PREFIX)?
-            .into_iter()
-            .filter_map(|(key, _)| key.strip_prefix(FAVORITE_PREFIX).map(str::to_owned))
-            .collect())
+        let mut out = Vec::new();
+        self.for_each_prefix(Collection::Library, FAVORITE_PREFIX, |key, _, _| {
+            if let Some(uri) = key.strip_prefix(FAVORITE_PREFIX) {
+                out.push(uri.to_owned());
+            }
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     /// Toggle a favorite bookmark. Returns `Ok(true)` if storage changed,
@@ -534,45 +590,45 @@ impl<'p> Database<'p> {
         uri: &str,
         favorite: bool,
     ) -> Result<bool, DbError> {
-        if session != self.session_id() {
-            return Err(DbError::Stale);
-        }
-        if self.read_only {
-            return Err(DbError::ReadOnly);
-        }
+        self.check_writable(session)?;
         let key = favorite_key(uri)?;
-        if favorite {
-            if self.get(Collection::Library, &key)?.is_some() {
-                return Ok(false);
-            }
-            self.commit(
-                session,
-                &[Change {
-                    collection: Collection::Library,
-                    key: &key,
-                    expected: None,
-                    value: b"1",
-                }],
-            )?;
-            Ok(true)
-        } else {
-            let _guard = self.profile().publish_guard()?;
+        let col = Collection::Library as i64;
+        self.mutate_tx(session, |conn, profile, check| {
+            let n = if favorite {
+                schema::insert_absent_tx(conn, profile, col, &[key], b"1", check)?
+            } else {
+                schema::delete_keys(conn, profile, &[(col, key)], check)?
+            };
+            Ok((n > 0, n > 0))
+        })
+    }
+
+    /// Atomically add all absent favorite bookmarks in one transaction.
+    pub(crate) fn add_favorites_batch(
+        &mut self,
+        session: u64,
+        uris: &[String],
+    ) -> Result<usize, DbError> {
+        self.check_writable(session)?;
+        let keys: Vec<_> = uris
+            .iter()
+            .map(|u| favorite_key(u))
+            .collect::<Result<_, _>>()?;
+        if keys.is_empty() {
             self.check()?;
-            let lease = &self.lease;
-            let stamp = self.stamp.ok_or(DbError::Stale)?;
-            let targets = [(Collection::Library as i64, key)];
-            let deleted =
-                schema::delete_keys(&mut self.conn, lease.profile.id(), &targets, || {
-                    lease.check_identity(&stamp)
-                })?;
-            if deleted > 0 {
-                self.stamp = lease
-                    .current_stamp()
-                    .ok()
-                    .filter(|new| new.object_id() == stamp.object_id());
-            }
-            Ok(deleted > 0)
+            return Ok(0);
         }
+        self.mutate_tx(session, |conn, profile, check| {
+            let n = schema::insert_absent_tx(
+                conn,
+                profile,
+                Collection::Library as i64,
+                &keys,
+                b"1",
+                check,
+            )?;
+            Ok((n, n > 0))
+        })
     }
 }
 
@@ -637,7 +693,7 @@ fn sql_int(value: u64) -> Result<i64, DbError> {
     i64::try_from(value).map_err(|_| DbError::Limit)
 }
 
-fn from_sql_int(value: i64) -> Result<u64, DbError> {
+pub(crate) fn from_sql_int(value: i64) -> Result<u64, DbError> {
     u64::try_from(value).map_err(|_| DbError::Corrupt)
 }
 

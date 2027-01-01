@@ -15,12 +15,7 @@ impl AppLocale {
 
     /// Parses a persisted preference value (`"system" | "zh" | "en"`).
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "system" => Some(Self::System),
-            "zh" => Some(Self::ZhHans),
-            "en" => Some(Self::En),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|l| l.code() == raw)
     }
 
     /// Canonical preference value (`"system" | "zh" | "en"`).
@@ -87,9 +82,9 @@ pub fn resolve_locale(pref: AppLocale, system_tag: Option<&str>) -> UiLocale {
         AppLocale::En => UiLocale::En,
         AppLocale::System => match system_tag.and_then(primary_language_subtag) {
             Some(lang)
-                if lang.eq_ignore_ascii_case("zh")
-                    || lang.eq_ignore_ascii_case("zho")
-                    || lang.eq_ignore_ascii_case("chi") =>
+                if ["zh", "zho", "chi"]
+                    .iter()
+                    .any(|c| lang.eq_ignore_ascii_case(c)) =>
             {
                 UiLocale::ZhHans
             }
@@ -134,26 +129,16 @@ pub fn detect_env_locale_tag() -> Option<String> {
 }
 
 fn detect_env_locale_tag_from(get: impl Fn(&str) -> Option<String>) -> Option<String> {
-    for key in ["IRIS_LOCALE", "LC_ALL", "LC_MESSAGES"] {
-        if let Some(val) = get(key) {
+    for key in ["IRIS_LOCALE", "LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"] {
+        let Some(val) = get(key) else { continue };
+        let candidate = if key == "LANGUAGE" {
+            val.split(':').map(str::trim).find(|s| !s.is_empty())
+        } else {
             let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    if let Some(val) = get("LANGUAGE") {
-        for part in val.split(':') {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    if let Some(val) = get("LANG") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
+            (!trimmed.is_empty()).then_some(trimmed)
+        };
+        if let Some(tag) = candidate {
+            return Some(tag.to_owned());
         }
     }
     None

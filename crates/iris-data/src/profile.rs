@@ -7,10 +7,7 @@ use std::{
     fs::{self, File},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
-    sync::{
-        Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Mutex, MutexGuard},
 };
 
 pub(crate) const LEGACY_SETTINGS: &str = "settings.conf";
@@ -54,9 +51,9 @@ impl Drop for ProfileLock {
 }
 
 pub(crate) fn next_session() -> io::Result<u64> {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .map_err(|_| io::Error::other("session sequence exhausted"))
+    static NEXT: iris_base::rt::CheckedIdCounter = iris_base::rt::CheckedIdCounter::new(1);
+    NEXT.next()
+        .ok_or_else(|| io::Error::other("session sequence exhausted"))
 }
 
 fn new_id() -> io::Result<u64> {
@@ -74,16 +71,23 @@ fn validate_directory(path: &Path, private: bool) -> io::Result<()> {
         return Err(ErrorKind::InvalidInput.into());
     }
     if private {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o777 != 0o700 {
-                return Err(ErrorKind::PermissionDenied.into());
-            }
+        validate_private_dir_meta(path, &meta)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_private_dir_meta(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o777 != 0o700 {
+            return Err(ErrorKind::PermissionDenied.into());
         }
-        if path.canonicalize()? != path {
-            return Err(ErrorKind::InvalidInput.into());
-        }
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    if path.canonicalize()? != path {
+        return Err(ErrorKind::InvalidInput.into());
     }
     Ok(())
 }
@@ -104,22 +108,6 @@ fn private_directory(path: &Path) -> io::Result<bool> {
     Ok(created)
 }
 
-#[cfg(windows)]
-fn multiple_links(path: &Path) -> io::Result<bool> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let file = fs_util::open_regular_file(path)?.ok_or(ErrorKind::NotFound)?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the no-follow file handle remains open and info is a writable
-    // instance of the structure required by this API.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(info.nNumberOfLinks != 1)
-}
-
 pub(crate) fn single_file(path: &Path) -> io::Result<Option<fs::Metadata>> {
     let meta = match path.symlink_metadata() {
         Ok(meta) => meta,
@@ -137,13 +125,16 @@ pub(crate) fn single_file(path: &Path) -> io::Result<Option<fs::Metadata>> {
         }
     }
     #[cfg(windows)]
-    if multiple_links(path)? {
-        return Err(ErrorKind::InvalidInput.into());
+    {
+        let file = fs_util::open_regular_file(path)?.ok_or(ErrorKind::NotFound)?;
+        if !fs_util::has_single_link(&file)? {
+            return Err(ErrorKind::InvalidInput.into());
+        }
     }
     Ok(Some(meta))
 }
 
-fn validate_file(path: &Path) -> io::Result<()> {
+pub(crate) fn validate_file(path: &Path) -> io::Result<()> {
     if single_file(path)?.is_some_and(|meta| meta.permissions().readonly()) {
         return Err(ErrorKind::PermissionDenied.into());
     }
@@ -173,9 +164,8 @@ fn read_id(path: &Path) -> io::Result<(u64, FileStamp)> {
     let id = text
         .strip_prefix("iris-next-v1\n")
         .and_then(|s| s.strip_suffix('\n'))
-        .and_then(|s| s.parse::<u64>().ok())
+        .and_then(iris_base::text::parse_canonical_u64)
         .filter(|id| (1..=i64::MAX as u64).contains(id))
-        .filter(|id| text == format!("iris-next-v1\n{id}\n"))
         .ok_or(ErrorKind::InvalidData)?;
     Ok((id, stamp))
 }
@@ -208,20 +198,19 @@ impl Profile {
         }
         validate_directory(parent, false)?;
         let parent = parent.canonicalize()?;
-        if parent.ancestors().any(|ancestor| {
-            let named = |path: &Path, name: &str| {
-                path.file_name()
-                    .is_some_and(|part| part.eq_ignore_ascii_case(std::ffi::OsStr::new(name)))
-            };
-            ["portable_data", STANDARD, PORTABLE]
-                .iter()
-                .any(|name| named(ancestor, name))
-                || (named(ancestor, "iris")
-                    && (ancestor == parent
-                        || ancestor.parent().is_some_and(|base| {
-                            ["Application Support", ".config", "Roaming", "Local"]
-                                .iter()
-                                .any(|name| named(base, name))
+        let named = |path: &Path, names: &[&str]| {
+            path.file_name().is_some_and(|part| {
+                names
+                    .iter()
+                    .any(|n| part.eq_ignore_ascii_case(std::ffi::OsStr::new(n)))
+            })
+        };
+        if parent.ancestors().any(|a| {
+            named(a, &["portable_data", STANDARD, PORTABLE])
+                || (named(a, &["iris"])
+                    && (a == parent
+                        || a.parent().is_some_and(|b| {
+                            named(b, &["Application Support", ".config", "Roaming", "Local"])
                         })))
         }) {
             return Err(ErrorKind::InvalidInput.into());
@@ -336,6 +325,21 @@ impl Profile {
         private_directory(&path)?;
         self.root()?;
         Ok(path)
+    }
+
+    /// Validate an existing `works` directory without creating one.
+    pub(crate) fn validated_works_dir(&self) -> io::Result<Option<PathBuf>> {
+        let path = self.root()?.join("works");
+        let meta = match path.symlink_metadata() {
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+            Ok(meta) => meta,
+        };
+        if !meta.is_dir() || fs_util::is_symlink_or_reparse(&meta) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        validate_private_dir_meta(&path, &meta)?;
+        Ok(Some(path))
     }
 
     /// Only for the crate's fixed file names, never an imported or user path.

@@ -20,22 +20,12 @@ pub(super) fn append_verified(
     limit: usize,
     check: impl Fn() -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
-    let parent = root.identity();
-    let item = member.identity();
     if !valid_digest(expected)
-        || parent.profile != item.profile
-        || parent.account != item.account
-        || parent.source != item.source
-        || parent.representation != item.representation
-        || parent.object == item.object
-        || std::mem::discriminant(&root.source.data) != std::mem::discriminant(&member.source.data)
-        || [root, member].iter().any(|handle| {
-            handle.purpose() != ReadPurpose::Open
-                || handle.cacheable()
-                || handle.range() != (0..handle.size())
-                || handle.size() == 0
-                || handle.identity().revision == 0
-        })
+        || !root.same_scope_as(member)
+        || !root.is_open_full()
+        || !member.is_open_full()
+        || root.size() == 0
+        || member.size() == 0
     {
         return Err(ReadError::Denied);
     }
@@ -97,17 +87,12 @@ impl RelatedSelection {
         limit: usize,
     ) -> Result<Self, ReadError> {
         root.check_revision()?;
-        if root.purpose() != ReadPurpose::Open
-            || root.cacheable()
-            || root.range() != (0..root.size())
-            || root.size() == 0
-            || root.identity().revision == 0
-        {
+        if !root.is_open_full() || root.size() == 0 {
             return Err(ReadError::Denied);
         }
-        let parent = root.identity();
-        let mut total = 0usize;
-        let mut seen_objects = Vec::new();
+        let (mut total, mut seen_objects) = (0usize, Vec::new());
+        let cancel = CancelToken::new();
+        root.link_bidirectional(&cancel)?;
         for member in &members {
             let Some(handle) = &member.handle else {
                 continue;
@@ -116,43 +101,21 @@ impl RelatedSelection {
                 return Err(ReadError::Denied);
             }
             handle.check_revision()?;
-            let item = handle.identity();
-            if item.profile != parent.profile
-                || item.account != parent.account
-                || item.source != parent.source
-                || item.representation != parent.representation
-                || item.object == parent.object
-                || item.revision == 0
-                || handle.purpose() != ReadPurpose::Open
-                || handle.cacheable()
-                || handle.range() != (0..handle.size())
+            let object = handle.identity().object;
+            if !root.same_scope_as(handle)
+                || !handle.is_open_full()
                 || handle.size() == 0
-                || std::mem::discriminant(&root.source.data)
-                    != std::mem::discriminant(&handle.source.data)
-                || seen_objects.contains(&item.object)
+                || seen_objects.contains(&object)
             {
                 return Err(ReadError::Denied);
             }
-            seen_objects.push(item.object);
+            seen_objects.push(object);
             let size = usize::try_from(handle.size()).map_err(|_| ReadError::LimitExceeded)?;
             total = total
                 .checked_add(size)
                 .filter(|&sum| sum <= limit)
                 .ok_or(ReadError::LimitExceeded)?;
-        }
-        let cancel = CancelToken::new();
-        root.cancel.link(&cancel).map_err(|_| ReadError::Revoked)?;
-        cancel.link(&root.cancel).map_err(|_| ReadError::Revoked)?;
-        for member in &members {
-            if let Some(handle) = &member.handle {
-                handle
-                    .cancel
-                    .link(&cancel)
-                    .map_err(|_| ReadError::Revoked)?;
-                cancel
-                    .link(&handle.cancel)
-                    .map_err(|_| ReadError::Revoked)?;
-            }
+            handle.link_bidirectional(&cancel)?;
         }
         Ok(Self {
             root,
@@ -227,15 +190,12 @@ impl RenewingReader {
         }
         handle.check()?;
         view.link(&handle.cancel).map_err(|_| ReadError::Revoked)?;
-        let identity = *handle.identity();
-        let size = handle.size();
-        let purpose = handle.purpose();
         Ok(Self {
+            identity: *handle.identity(),
+            size: handle.size(),
+            purpose: handle.purpose(),
             current: handle,
             view,
-            identity,
-            size,
-            purpose,
             margin,
             renewals: 0,
             max_renewals,
@@ -300,37 +260,33 @@ impl RenewingReader {
         &mut self,
         renew: &mut impl FnMut(&ResourceId) -> Result<ReadHandle, ReadError>,
     ) -> Result<(), ReadError> {
-        if self.view.is_cancelled() {
-            self.terminated = true;
-            return Err(ReadError::Revoked);
-        }
-        if self.renewals >= self.max_renewals {
-            self.terminated = true;
-            return Err(ReadError::Expired);
-        }
-        let next = match renew(&self.identity) {
-            Ok(handle) => handle,
-            Err(error) => {
-                self.terminated = true;
-                return Err(error);
+        let result = (|| {
+            if self.view.is_cancelled() {
+                return Err(ReadError::Revoked);
             }
-        };
-        if next.identity() != &self.identity
-            || next.size() != self.size
-            || next.purpose() != self.purpose
-            || next.range() != self.current.range()
-            || next.check().is_err()
-        {
+            if self.renewals >= self.max_renewals {
+                return Err(ReadError::Expired);
+            }
+            let next = renew(&self.identity)?;
+            if next.identity() != &self.identity
+                || next.size() != self.size
+                || next.purpose() != self.purpose
+                || next.range() != self.current.range()
+                || next.check().is_err()
+            {
+                return Err(ReadError::Denied);
+            }
+            self.view
+                .link(&next.cancel)
+                .map_err(|_| ReadError::Revoked)?;
+            self.current = next;
+            self.renewals += 1;
+            Ok(())
+        })();
+        if result.is_err() {
             self.terminated = true;
-            return Err(ReadError::Denied);
         }
-        if self.view.link(&next.cancel).is_err() {
-            self.terminated = true;
-            return Err(ReadError::Revoked);
-        }
-        self.current = next;
-        self.renewals += 1;
-        Ok(())
+        result
     }
 }
 

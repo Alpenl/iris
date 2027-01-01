@@ -21,7 +21,8 @@ use ring::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
+    fmt::Write as _,
     fs,
     io::{self, Cursor, Write},
     path::{Path, PathBuf},
@@ -34,8 +35,89 @@ const JSON_LIMIT: usize = 2 << 20; // 256 KiB Markdown, including worst-case JSO
 pub(crate) const IMAGE_LIMIT: usize = 4 << 20;
 pub(crate) const FRAME_BUDGET: usize = 128 << 20;
 
-fn decode<T: DeserializeOwned + Serialize>(row: &Record) -> Result<T> {
-    bounded_json::decode_exact(&row.value, JSON_LIMIT).map_err(|_| DbError::Corrupt)
+fn has_frame_ref(markdown: &str, digest: &str) -> bool {
+    References::read(markdown)
+        .frames()
+        .any(|name| name == digest)
+}
+
+fn change<'a>(
+    collection: Collection,
+    key: &'a str,
+    expected: Option<u64>,
+    value: &'a [u8],
+) -> Change<'a> {
+    Change {
+        collection,
+        key,
+        expected,
+        value,
+    }
+}
+
+fn publish_doc(db: &Database<'_>, card: Card, markdown: &str) -> Result<(Document, Vec<u8>)> {
+    let doc = Document {
+        card,
+        digest: sha(markdown.as_bytes()),
+    };
+    let index = encode(&doc)?;
+    publish_immutable(db, &doc.file_name(), markdown.as_bytes(), None)?;
+    Ok((doc, index))
+}
+
+fn decode_picture(
+    db: &Database<'_>,
+    card: &Card,
+    digest: &str,
+) -> Result<Option<image::RgbaImage>> {
+    Ok(read_frame(&works(db)?, card, digest)?.map(|frame| frame.pixels.into_rgba8()))
+}
+
+fn load_open_checkpoint(
+    db: &Database<'_>,
+    id: NoteId,
+    expected_rev: u64,
+) -> Result<(Card, Option<u64>, String)> {
+    let key = id.key();
+    let row = db
+        .get(Collection::NoteDrafts, &key)?
+        .filter(|r| r.revision == expected_rev)
+        .ok_or(DbError::Conflict)?;
+    match Checkpoint::read(db, &key, &row)? {
+        Checkpoint::Open {
+            card, base, text, ..
+        } => Ok((card, base, text)),
+        Checkpoint::Saved(_) => Err(DbError::Conflict),
+    }
+}
+
+fn verify_note_card(db: &Database<'_>, key: &str, card: &Card, row: &Record) -> Result<Document> {
+    let doc = Document::read(db, key, row)?;
+    if doc.card != *card {
+        return Err(DbError::Conflict);
+    }
+    doc.contents(db)?;
+    Ok(doc)
+}
+
+fn decode_bytes<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
+    bounded_json::decode_exact(bytes, JSON_LIMIT).map_err(|_| DbError::Corrupt)
+}
+
+fn decode_marks_bytes(revision: u64, bytes: &[u8]) -> Result<(PhotoMarks, [u64; 3])> {
+    let data: StoredMarks = decode_bytes(bytes)?;
+    if data.versions.iter().any(|&v| v > revision) {
+        return Err(DbError::Corrupt);
+    }
+    let color = data
+        .color
+        .as_deref()
+        .map(|c| ColorLabel::parse(c).ok_or(DbError::Corrupt))
+        .transpose()?;
+    Ok((
+        PhotoMarks::new(data.rating, color, data.rejected).ok_or(DbError::Corrupt)?,
+        data.versions,
+    ))
 }
 
 fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
@@ -44,20 +126,19 @@ fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
 
 fn check_media(db: &Database<'_>, key: MediaKey) -> Result<()> {
     if key.profile.0 != db.profile_id() {
-        return Err(DbError::Stale);
+        Err(DbError::Stale)
+    } else if key.content.0 == 0 || key.revision.0 == 0 {
+        Err(DbError::Invalid)
+    } else {
+        Ok(())
     }
-    if key.content.0 == 0 || key.revision.0 == 0 {
-        return Err(DbError::Invalid);
-    }
-    Ok(())
 }
 
 fn check_session(db: &Database<'_>, session: u64) -> Result<()> {
     if db.session_id() != session {
         return Err(DbError::Stale);
     }
-    db.revision()?;
-    Ok(())
+    db.revision().map(drop)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -103,14 +184,15 @@ impl MarkSnapshot {
         let version = &mut versions[field(change.target())];
         *version = version.checked_add(1).ok_or(DbError::Limit)?;
         let bytes = encode_marks(marks, versions)?;
+        let key = mark_key(self.media);
         let revision = db.commit(
             self.session,
-            &[Change {
-                collection: Collection::PhotoMarks,
-                key: &mark_key(self.media),
-                expected: self.revision,
-                value: &bytes,
-            }],
+            &[self::change(
+                Collection::PhotoMarks,
+                &key,
+                self.revision,
+                &bytes,
+            )],
         )?;
         Ok(Self {
             marks,
@@ -141,18 +223,8 @@ impl Database<'_> {
             match self.get(Collection::PhotoMarks, &mark_key(media))? {
                 None => (None, PhotoMarks::default(), [0; 3]),
                 Some(row) => {
-                    let data: StoredMarks = decode(&row)?;
-                    if data.versions.iter().any(|v| *v > row.revision) {
-                        return Err(DbError::Corrupt);
-                    }
-                    let color = data
-                        .color
-                        .as_deref()
-                        .map(|c| ColorLabel::parse(c).ok_or(DbError::Corrupt))
-                        .transpose()?;
-                    let value = PhotoMarks::new(data.rating, color, data.rejected)
-                        .ok_or(DbError::Corrupt)?;
-                    (Some(row.revision), value, data.versions)
+                    let (value, versions) = decode_marks_bytes(row.revision, &row.value)?;
+                    (Some(row.revision), value, versions)
                 }
             };
         Ok(MarkSnapshot {
@@ -172,12 +244,80 @@ impl Database<'_> {
         if !filter.valid() {
             return Err(DbError::Invalid);
         }
-        let mut matches = Vec::new();
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        check_media(self, candidates[0])?;
+        self.check_live()?;
+        let default_matches = filter.matches(PhotoMarks::default());
+        let mut by_key = None;
+        if candidates.len() >= 64 {
+            let cap = i64::try_from(candidates.len()).unwrap_or(i64::MAX - 1) + 1;
+            let rows: i64 = self
+                .conn_for_read()
+                .prepare_cached(
+                    "SELECT count(*) FROM (SELECT 1 FROM records WHERE collection=?1 LIMIT ?2)",
+                )?
+                .query_row(rusqlite::params![Collection::PhotoMarks as i64, cap], |r| {
+                    r.get(0)
+                })?;
+            if rows < cap {
+                let mut map = HashMap::with_capacity(rows as usize);
+                if rows > 0 {
+                    self.for_each_prefix(Collection::PhotoMarks, "", |key, rev, blob| {
+                        if let Some((c, r)) = key.split_once('.')
+                            && let (Some(c), Some(r)) = (
+                                iris_base::text::parse_canonical_u64(c),
+                                iris_base::text::parse_canonical_u64(r),
+                            )
+                        {
+                            map.insert((c, r), decode_marks_bytes(rev, blob).map(|v| v.0));
+                        }
+                        Ok(())
+                    })?;
+                }
+                by_key = Some(map);
+            }
+        }
+        let mut stmt = by_key
+            .is_none()
+            .then(|| {
+                self.conn_for_read().prepare_cached(
+                    "SELECT revision, value FROM records WHERE collection=?1 AND key=?2",
+                )
+            })
+            .transpose()?;
+        let (mut matches, mut key) = (Vec::new(), String::with_capacity(44));
         for &media in candidates {
-            if filter.matches(self.photo_marks(media)?.marks) {
+            check_media(self, media)?;
+            let marks = if let Some(map) = &by_key {
+                map.get(&(media.content.0, media.revision.0))
+                    .copied()
+                    .transpose()?
+            } else {
+                key.clear();
+                let _ = write!(&mut key, "{}.{}", media.content.0, media.revision.0);
+                let mut rows = stmt
+                    .as_mut()
+                    .unwrap()
+                    .query(rusqlite::params![Collection::PhotoMarks as i64, &key])?;
+                rows.next()?
+                    .map(|r| {
+                        Ok::<_, DbError>(
+                            decode_marks_bytes(
+                                crate::db::from_sql_int(r.get(0).map_err(|_| DbError::Corrupt)?)?,
+                                r.get_ref(1)?.as_blob().map_err(|_| DbError::Corrupt)?,
+                            )?
+                            .0,
+                        )
+                    })
+                    .transpose()?
+            };
+            if marks.map_or(default_matches, |m| filter.matches(m)) {
                 matches.push(media);
             }
         }
+        self.check_live()?;
         Ok(matches)
     }
 }
@@ -395,11 +535,11 @@ struct Document {
 
 impl Document {
     fn read(db: &Database<'_>, key: &str, record: &Record) -> Result<Self> {
-        Self::checked(db.profile_id(), key, record)
+        Self::checked_bytes(db.profile_id(), key, &record.value)
     }
 
-    fn checked(profile: u64, key: &str, record: &Record) -> Result<Self> {
-        let doc: Self = decode(record)?;
+    fn checked_bytes(profile: u64, key: &str, bytes: &[u8]) -> Result<Self> {
+        let doc: Self = decode_bytes(bytes)?;
         doc.card.validate(profile)?;
         if key != doc.card.id.key() || !valid_digest(&doc.digest) {
             return Err(DbError::Corrupt);
@@ -412,15 +552,12 @@ impl Document {
     }
 
     fn contents(&self, db: &Database<'_>) -> Result<String> {
-        // A preview of a damaged index must not recreate a missing directory.
-        let root = db.profile().root()?.join("works");
-        if !root
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.is_dir() && !fs_util::is_symlink_or_reparse(&meta))
-        {
-            return Err(DbError::Corrupt);
-        }
-        let path = works(db)?.join(self.file_name());
+        let root = existing_works_for_read(db)?;
+        self.contents_in(&root)
+    }
+
+    fn contents_in(&self, works_root: &Path) -> Result<String> {
+        let path = works_root.join(self.file_name());
         crate::profile::single_file(&path)
             .map_err(|_| DbError::Corrupt)?
             .ok_or(DbError::Corrupt)?;
@@ -432,6 +569,17 @@ impl Document {
         }
         Ok(text)
     }
+}
+
+fn existing_works_for_read(db: &Database<'_>) -> Result<PathBuf> {
+    // A preview of a damaged index must not recreate a missing directory.
+    let root = db.profile().root()?.join("works");
+    let meta = root.symlink_metadata().map_err(|_| DbError::Corrupt)?;
+    if !meta.is_dir() || fs_util::is_symlink_or_reparse(&meta) {
+        return Err(DbError::Corrupt);
+    }
+    crate::profile::validate_private_dir_meta(&root, &meta)?;
+    Ok(root)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -448,11 +596,11 @@ enum Checkpoint {
 
 impl Checkpoint {
     fn read(db: &Database<'_>, key: &str, row: &Record) -> Result<Self> {
-        Self::checked(db.profile_id(), key, row)
+        Self::checked_bytes(db.profile_id(), key, &row.value)
     }
 
-    fn checked(profile: u64, key: &str, row: &Record) -> Result<Self> {
-        let value: Self = decode(row)?;
+    fn checked_bytes(profile: u64, key: &str, bytes: &[u8]) -> Result<Self> {
+        let value: Self = decode_bytes(bytes)?;
         if let Self::Open {
             id,
             card,
@@ -486,7 +634,7 @@ pub(crate) fn work_files(
 ) -> Result<Option<WorkFiles>> {
     let (card, markdown, text) = match collection {
         Collection::Notes => {
-            let doc = Document::checked(profile, key, record)?;
+            let doc = Document::checked_bytes(profile, key, &record.value)?;
             let name = doc.file_name();
             let text = read_text(&name)?;
             if text.len() > NOTE_BYTES || sha(text.as_bytes()) != doc.digest {
@@ -494,7 +642,7 @@ pub(crate) fn work_files(
             }
             (doc.card, Some(name), text)
         }
-        Collection::NoteDrafts => match Checkpoint::checked(profile, key, record)? {
+        Collection::NoteDrafts => match Checkpoint::checked_bytes(profile, key, &record.value)? {
             Checkpoint::Saved(_) => return Ok(None),
             Checkpoint::Open { card, text, .. } => (card, None, text),
         },
@@ -549,10 +697,10 @@ impl Note {
 
     fn verify(&self, db: &Database<'_>) -> Result<()> {
         check_session(db, self.session)?;
-        let current = db.note(self.id())?;
-        if current.revision != self.revision
-            || current.doc.card != self.doc.card
-            || current.doc.digest != self.doc.digest
+        let cur = db.note(self.id())?;
+        if cur.revision != self.revision
+            || cur.doc.card != self.doc.card
+            || cur.doc.digest != self.doc.digest
         {
             return Err(DbError::Conflict);
         }
@@ -667,13 +815,7 @@ impl Draft {
         preflight: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         check_session(db, self.session)?;
-        let doc = Document {
-            card: self.card.clone(),
-            digest: sha(self.markdown.as_bytes()),
-        };
-        let index = encode(&doc)?;
-        let name = doc.file_name();
-        publish_immutable(db, &name, self.markdown.as_bytes(), None)?;
+        let (doc, index) = publish_doc(db, self.card.clone(), &self.markdown)?;
         let root = works(db)?;
         let mut files = Vec::new();
         for digest in frames {
@@ -682,18 +824,14 @@ impl Draft {
             frame_bytes(&root, &doc.card, digest)?.ok_or(DbError::Stale)?;
             files.push((path, stamp));
         }
-        let path = root.join(name);
+        let path = root.join(doc.file_name());
         let stamp = fs_util::FileStamp::read(&path)?.ok_or(DbError::Stale)?;
         doc.contents(db)?;
         files.push((path, stamp));
+        let key = self.card.id.key();
         db.commit_checked(
             self.session,
-            &[Change {
-                collection: Collection::Notes,
-                key: &self.card.id.key(),
-                expected: None,
-                value: &index,
-            }],
+            &[change(Collection::Notes, &key, None, &index)],
             || {
                 preflight()?;
                 for (path, stamp) in &files {
@@ -716,13 +854,12 @@ impl Draft {
         let mut expected = self.checkpoint_revision;
         let key = id.key();
         let current = db.get(Collection::NoteDrafts, &key)?;
-        if current.as_ref().map(|row| row.revision) != expected
+        if current.as_ref().map(|r| r.revision) != expected
             || current
                 .as_ref()
-                .is_some_and(|row| Checkpoint::read(db, &key, row).is_err())
+                .is_some_and(|r| Checkpoint::read(db, &key, r).is_err())
         {
-            id = NoteId::fresh()?;
-            expected = None;
+            (id, expected) = (NoteId::fresh()?, None);
         }
         self.write_checkpoint(db, id, expected, || Ok(()))
     }
@@ -740,14 +877,10 @@ impl Draft {
             base: self.base,
             text: self.markdown.clone(),
         })?;
+        let key = id.key();
         let revision = db.commit_checked(
             self.session,
-            &[Change {
-                collection: Collection::NoteDrafts,
-                key: &id.key(),
-                expected,
-                value: &bytes,
-            }],
+            &[change(Collection::NoteDrafts, &key, expected, &bytes)],
             preflight,
         )?;
         self.checkpoint = id;
@@ -775,46 +908,31 @@ impl Draft {
         let current = db.get(Collection::Notes, &key)?;
         let previous = current
             .as_ref()
-            .map(|row| Document::read(db, &key, row))
+            .map(|row| verify_note_card(db, &key, &card, row))
             .transpose()?;
-        if let Some(doc) = &previous {
-            if doc.card != card {
-                return Err(DbError::Conflict);
-            }
-            doc.contents(db)?;
-        }
         let mut expected = self.base;
         if current.as_ref().map(|row| row.revision) != self.base {
             card.conflict_of = Some(card.id);
             card.id = NoteId::fresh()?;
             expected = None;
         }
-        let doc = Document {
-            card,
-            digest: sha(self.markdown.as_bytes()),
-        };
-        let index = encode(&doc)?;
+        let (doc, index) = publish_doc(db, card, &self.markdown)?;
         let receipt = encode(&Checkpoint::Saved(doc.card.id))?;
-        publish_immutable(db, &doc.file_name(), self.markdown.as_bytes(), None)?;
         if let Some(old) = &previous {
             old.contents(db)?;
         }
         doc.contents(db)?;
+        let (doc_key, cp_key) = (doc.card.id.key(), self.checkpoint.key());
         let revision = db.commit(
             self.session,
             &[
-                Change {
-                    collection: Collection::Notes,
-                    key: &doc.card.id.key(),
-                    expected,
-                    value: &index,
-                },
-                Change {
-                    collection: Collection::NoteDrafts,
-                    key: &self.checkpoint.key(),
-                    expected: self.checkpoint_revision,
-                    value: &receipt,
-                },
+                change(Collection::Notes, &doc_key, expected, &index),
+                change(
+                    Collection::NoteDrafts,
+                    &cp_key,
+                    self.checkpoint_revision,
+                    &receipt,
+                ),
             ],
         )?;
         self.base = Some(revision);
@@ -835,10 +953,7 @@ impl Draft {
         if self.markdown.len() > NOTE_BYTES || bytes.len() > IMAGE_LIMIT {
             return Err(DbError::Limit);
         }
-        if !References::read(&self.markdown)
-            .frames()
-            .any(|name| name == digest)
-        {
+        if !has_frame_ref(&self.markdown, digest) {
             return Err(DbError::Invalid);
         }
         verify_jpeg(digest, bytes)?;
@@ -857,7 +972,7 @@ impl Draft {
         if !valid_digest(digest) {
             return Err(DbError::Invalid);
         }
-        Ok(read_frame(&works(db)?, &self.card, digest)?.map(|frame| frame.pixels.into_rgba8()))
+        decode_picture(db, &self.card, digest)
     }
 }
 
@@ -881,6 +996,7 @@ pub struct NoteSearch {
     pub damaged_index_rows: usize,
 }
 
+#[derive(Default)]
 pub struct DraftRecovery {
     pub open: Vec<Draft>,
     pub damaged_rows: usize,
@@ -913,85 +1029,114 @@ impl Database<'_> {
         })
     }
 
+    fn stream_notes(
+        &self,
+        mut want_doc: impl FnMut(&Document) -> bool,
+        mut on_note: impl FnMut(Note),
+    ) -> Result<Unreadable> {
+        let mut missed = Unreadable::default();
+        let (profile, session) = (self.profile_id(), self.session_id());
+        let mut works_root: Option<Result<PathBuf>> = None;
+        self.for_each_prefix(Collection::Notes, "", |key, revision, bytes| {
+            let Ok(doc) = Document::checked_bytes(profile, key, bytes) else {
+                missed.damaged_index_rows += 1;
+                return Ok(());
+            };
+            if !want_doc(&doc) {
+                return Ok(());
+            }
+            let text = works_root
+                .get_or_insert_with(|| existing_works_for_read(self))
+                .as_ref()
+                .map_err(|e| *e)
+                .and_then(|dir| doc.contents_in(dir));
+            match text {
+                Ok(markdown) => on_note(Note {
+                    session,
+                    revision,
+                    doc,
+                    markdown,
+                }),
+                Err(DbError::Corrupt) => missed.notes.push(doc.card.id),
+                Err(err) => return Err(err),
+            }
+            Ok(())
+        })?;
+        if matches!(works_root, Some(Ok(_))) {
+            self.profile().root()?;
+        }
+        Ok(missed)
+    }
+
     /// Every readable saved note containing `query`, in no particular order.
     pub fn visit_notes(&self, query: &str, mut visit: impl FnMut(Note)) -> Result<Unreadable> {
         let needle = CaseInsensitiveNeedle::new(query);
         let mut scratch = String::new();
-        let mut missed = Unreadable::default();
-        for (key, row) in self.list(Collection::Notes, "")? {
-            let Ok(doc) = Document::read(self, &key, &row) else {
-                missed.damaged_index_rows += 1;
-                continue;
-            };
-            match doc.contents(self) {
-                Ok(markdown) => {
-                    if needle.is_empty() || needle.matches_with_scratch(&markdown, &mut scratch) {
-                        visit(Note {
-                            session: self.session_id(),
-                            revision: row.revision,
-                            doc,
-                            markdown,
-                        });
-                    }
+        self.stream_notes(
+            |_| true,
+            |note| {
+                if needle.is_empty() || needle.matches_with_scratch(&note.markdown, &mut scratch) {
+                    visit(note);
                 }
-                Err(DbError::Corrupt) => missed.notes.push(doc.card.id),
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(missed)
+            },
+        )
     }
 
     /// Notes bound to this file, or whose current text links into it by
     /// digest. Each note appears once, interrupted edits first, newest first.
     pub fn notes_about(&self, media: MediaKey, digest: Option<&str>) -> Result<Vec<Latest>> {
         check_media(self, media)?;
-        let about = |target: NoteTarget, text: &str| {
+        let searchable_digest = digest.filter(|d| valid_digest(d));
+        let matches = |target: NoteTarget, text: &str| {
             target == NoteTarget::Media(media)
-                || digest.is_some_and(|digest| {
-                    References::read(text)
-                        .media
-                        .iter()
-                        .any(|link| link.as_deref() == Some(digest))
+                || searchable_digest.is_some_and(|d| {
+                    text.contains(d)
+                        && References::read(text)
+                            .media
+                            .iter()
+                            .any(|link| link.as_deref() == Some(d))
                 })
         };
         let mut drafts = self.drafts()?.open;
         drafts.sort_by_key(|draft| std::cmp::Reverse(draft.revision()));
-        // An edit in progress supersedes the saved text, even when it no
-        // longer points at this file.
-        let mut edited = HashSet::new();
-        let mut found = Vec::new();
+        let (mut edited, mut found, mut saved) = (HashSet::new(), Vec::new(), Vec::new());
         for draft in drafts {
-            if edited.insert(draft.id()) && about(draft.target(), &draft.markdown) {
+            if edited.insert(draft.id()) && matches(draft.target(), &draft.markdown) {
                 found.push(Latest::Draft(draft));
             }
         }
-        let mut saved = Vec::new();
-        self.visit_notes("", |note| {
-            if !edited.contains(&note.id()) && about(note.target(), note.markdown()) {
-                saved.push(note);
-            }
-        })?;
+        self.stream_notes(
+            |doc| {
+                !edited.contains(&doc.card.id)
+                    && (searchable_digest.is_some()
+                        || doc.card.target() == NoteTarget::Media(media))
+            },
+            |note| {
+                if matches(note.target(), &note.markdown) {
+                    saved.push(note);
+                }
+            },
+        )?;
         saved.sort_by_key(|note| std::cmp::Reverse(note.revision));
         found.extend(saved.into_iter().map(Latest::Saved));
         Ok(found)
     }
 
     pub fn drafts(&self) -> Result<DraftRecovery> {
-        let mut recovery = DraftRecovery {
-            open: Vec::new(),
-            damaged_rows: 0,
-        };
-        for (key, row) in self.list(Collection::NoteDrafts, "")? {
-            match Checkpoint::read(self, &key, &row) {
+        let mut recovery = DraftRecovery::default();
+        let profile = self.profile_id();
+        let session = self.session_id();
+        self.for_each_prefix(Collection::NoteDrafts, "", |key, revision, bytes| {
+            match Checkpoint::checked_bytes(profile, key, bytes) {
                 Ok(Checkpoint::Open {
                     id,
                     card,
                     base,
                     text,
                 }) => recovery.open.push(Draft {
-                    session: self.session_id(),
+                    session,
                     checkpoint: id,
-                    checkpoint_revision: Some(row.revision),
+                    checkpoint_revision: Some(revision),
                     card,
                     base,
                     markdown: text,
@@ -999,7 +1144,8 @@ impl Database<'_> {
                 Ok(Checkpoint::Saved(_)) => {}
                 Err(_) => recovery.damaged_rows += 1,
             }
-        }
+            Ok(())
+        })?;
         Ok(recovery)
     }
 
@@ -1007,22 +1153,21 @@ impl Database<'_> {
     /// Recovery is explicit. An unfamiliar file is never rebound by its name.
     pub fn recoverable_originals(&self) -> Result<Vec<PathBuf>> {
         // Looking for a missing original must not create a works directory.
-        match fs::symlink_metadata(self.profile().root()?.join("works")) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
-            Ok(_) => {}
-        }
-        let root = works(self)?;
+        let Some(root) = self.profile().validated_works_dir()? else {
+            return Ok(Vec::new());
+        };
+        let profile = self.profile_id();
         let mut indexed = BTreeSet::new();
-        for (key, row) in self.list(Collection::Notes, "")? {
-            if let Ok(doc) = Document::read(self, &key, &row)
-                && doc.contents(self).is_ok()
+        self.for_each_prefix(Collection::Notes, "", |key, _, bytes| {
+            if let Ok(doc) = Document::checked_bytes(profile, key, bytes)
+                && doc.contents_in(&root).is_ok()
             {
                 indexed.insert(root.join(doc.file_name()));
             }
-        }
+            Ok(())
+        })?;
         let mut files = Vec::new();
-        for entry in fs::read_dir(root)? {
+        for entry in fs::read_dir(&root)? {
             let entry = entry?;
             let path = entry.path();
             if path.extension().is_some_and(|e| e == "md")
@@ -1032,6 +1177,7 @@ impl Database<'_> {
                 files.push(path);
             }
         }
+        self.profile().root()?;
         files.sort();
         Ok(files)
     }
@@ -1039,11 +1185,31 @@ impl Database<'_> {
     /// Copy a selected, detached text to a new general draft. Old filenames
     /// cannot authorize media binding or access to a different note's frames.
     pub fn recover_original(&self, path: &Path) -> Result<Draft> {
-        if path.parent() != Some(works(self)?.as_path())
-            || !self
-                .recoverable_originals()?
-                .iter()
-                .any(|candidate| candidate == path)
+        self.check_live()?;
+        let root = self
+            .profile()
+            .validated_works_dir()?
+            .ok_or(DbError::Invalid)?;
+        if path.parent() != Some(root.as_path())
+            || !path.extension().is_some_and(|e| e == "md")
+            || !path
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_file() && !fs_util::is_symlink_or_reparse(&meta))
+        {
+            return Err(DbError::Invalid);
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && let Some((id_hex, digest_hex)) =
+                name.strip_suffix(".md").and_then(|s| s.split_once('-'))
+            && id_hex.len() == 32
+            && id_hex
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && valid_digest(digest_hex)
+            && let Some(row) = self.get(Collection::Notes, id_hex)?
+            && let Ok(doc) = Document::read(self, id_hex, &row)
+            && doc.file_name() == name
+            && doc.contents_in(&root).is_ok()
         {
             return Err(DbError::Invalid);
         }
@@ -1072,8 +1238,8 @@ fn persist_new(
     fs_util::FileStamp::verify(staged.path(), Some(&stamp))?;
     staged
         .persist_noclobber(target)
-        .map_err(|err| DbError::from(err.error))?;
-    Ok(())
+        .map_err(|err| DbError::from(err.error))
+        .map(drop)
 }
 
 fn publish_immutable(
@@ -1174,12 +1340,14 @@ fn read_frame(root: &Path, card: &Card, digest: &str) -> Result<Option<VerifiedF
     {
         return Ok(None);
     }
-    let bytes =
+    let Some(bytes) =
         fs_util::read_regular_file_bounded(&path, IMAGE_LIMIT).map_err(|err| match err.kind() {
             io::ErrorKind::InvalidInput | io::ErrorKind::IsADirectory => DbError::Corrupt,
             _ => DbError::from(err),
-        })?;
-    let Some(bytes) = bytes else { return Ok(None) };
+        })?
+    else {
+        return Ok(None);
+    };
     let pixels = decode_frame(digest, &bytes)?;
     Ok(Some(VerifiedFrame { bytes, pixels }))
 }
@@ -1215,10 +1383,7 @@ impl Note {
     /// verified revision. Missing and damaged files are distinct outcomes.
     pub fn frame(&self, db: &Database<'_>, digest: &str) -> Result<Option<Vec<u8>>> {
         self.verify(db)?;
-        if !References::read(&self.markdown)
-            .frames()
-            .any(|name| name == digest)
-        {
+        if !has_frame_ref(&self.markdown, digest) {
             return Err(DbError::Invalid);
         }
         frame_bytes(&works(db)?, &self.doc.card, digest)
@@ -1230,7 +1395,7 @@ impl Note {
         self.verify(db)?;
         let lines = References::lines(&self.markdown);
         let (_, _, digest) = lines.frames.get(index).ok_or(DbError::Invalid)?;
-        Ok(read_frame(&works(db)?, &self.doc.card, digest)?.map(|frame| frame.pixels.into_rgba8()))
+        decode_picture(db, &self.doc.card, digest)
     }
 
     /// Called only for an explicit destination. The portable Markdown uses
@@ -1271,9 +1436,8 @@ impl Note {
         let refs = References::read(&self.markdown);
         add("original.md", self.markdown.as_bytes())?;
         add("note.md", refs.portable().as_bytes())?;
-        let mut issues = Vec::new();
-        let mut available = FRAME_BUDGET;
-        let frames = refs.frames().collect::<Vec<_>>();
+        let (mut issues, mut available) = (Vec::new(), FRAME_BUDGET);
+        let frames: Vec<_> = refs.frames().collect();
         for &digest in &frames {
             if !active() {
                 return Err(DbError::Stale);
@@ -1296,16 +1460,14 @@ impl Note {
             frames: Vec<&'a str>,
             issues: &'a [FrameIssue],
         }
-        add(
-            "note.json",
-            &encode(&Summary {
-                revision: self.revision,
-                original_sha256: &self.doc.digest,
-                legacy_media_sha256: self.doc.card.legacy_digest.as_deref(),
-                frames,
-                issues: &issues,
-            })?,
-        )?;
+        let summary = Summary {
+            revision: self.revision,
+            original_sha256: &self.doc.digest,
+            legacy_media_sha256: self.doc.card.legacy_digest.as_deref(),
+            frames,
+            issues: &issues,
+        };
+        add("note.json", &encode(&summary)?)?;
         zip.finish().map_err(|_| DbError::Storage)?;
         let _guard = db.profile().publish_guard()?;
         persist_new(staged, &target, || {
@@ -1317,6 +1479,10 @@ impl Note {
         })?;
         Ok(issues)
     }
+}
+
+fn valid_caret(body: &str, pos: usize) -> bool {
+    body.is_char_boundary(pos) && !(body[..pos].ends_with('\r') && body[pos..].starts_with('\n'))
 }
 
 impl Card {
@@ -1358,19 +1524,19 @@ impl Card {
             .fragment(target, attachment.as_deref())
             .ok_or(DbError::Invalid)?;
         let pos = target.caret.unwrap_or(body.len());
-        if !body.is_char_boundary(pos)
-            || (body[..pos].ends_with('\r') && body[pos..].starts_with('\n'))
-        {
+        if !valid_caret(&body, pos) {
             return Err(DbError::Invalid);
         }
-        let prefix = if pos == 0 { "" } else { "\n\n" };
-        let suffix = if pos == body.len() { "" } else { "\n\n" };
+        let (prefix, suffix) = (
+            if pos == 0 { "" } else { "\n\n" },
+            if pos == body.len() { "" } else { "\n\n" },
+        );
         if body.len() + prefix.len() + fragment.len() + suffix.len() > NOTE_BYTES {
             return Err(DbError::Limit);
         }
         body.insert_str(pos, &format!("{prefix}{fragment}{suffix}"));
         if let (Addition::Frame { jpeg, .. }, Some(digest)) = (item, attachment) {
-            if !References::read(&body).frames().any(|id| id == digest) {
+            if !has_frame_ref(&body, &digest) {
                 return Err(DbError::Invalid);
             }
             verify_jpeg(&digest, &jpeg)?;
@@ -1391,17 +1557,8 @@ impl Draft {
     pub fn append_target(&self, db: &Database<'_>) -> Result<AppendTarget> {
         check_session(db, self.session)?;
         let revision = self.checkpoint_revision.ok_or(DbError::Conflict)?;
-        let key = self.checkpoint.key();
-        let row = db
-            .get(Collection::NoteDrafts, &key)?
-            .ok_or(DbError::Conflict)?;
-        if row.revision != revision
-            || !matches!(
-                Checkpoint::read(db, &key, &row)?,
-                Checkpoint::Open { card, base, text, .. }
-                    if card == self.card && base == self.base && text == self.markdown
-            )
-        {
+        let (card, base, text) = load_open_checkpoint(db, self.checkpoint, revision)?;
+        if card != self.card || base != self.base || text != self.markdown {
             return Err(DbError::Conflict);
         }
         self.card
@@ -1413,10 +1570,7 @@ impl Draft {
     /// it while the player captures a frame invalidates this choice.
     pub fn insertion_target(&self, db: &Database<'_>, caret: usize) -> Result<AppendTarget> {
         let target = self.append_target(db)?;
-        if target.media.is_none()
-            || !self.markdown.is_char_boundary(caret)
-            || (self.markdown[..caret].ends_with('\r') && self.markdown[caret..].starts_with('\n'))
-        {
+        if target.media.is_none() || !valid_caret(&self.markdown, caret) {
             return Err(DbError::Invalid);
         }
         Ok(AppendTarget {
@@ -1462,22 +1616,10 @@ impl Database<'_> {
             return Err(DbError::Stale);
         }
         let id = NoteId(target.note);
-        if let Some(draft) = target.draft {
+        let (collection, key, value, body) = if let Some(draft) = target.draft {
             let checkpoint = NoteId(draft);
-            let key = checkpoint.key();
-            let row = self
-                .get(Collection::NoteDrafts, &key)?
-                .ok_or(DbError::Conflict)?;
-            if row.revision != target.revision {
-                return Err(DbError::Conflict);
-            }
-            let Checkpoint::Open {
-                card, base, text, ..
-            } = Checkpoint::read(self, &key, &row)?
-            else {
-                return Err(DbError::Conflict);
-            };
-            if card.selection(self.session_id(), row.revision, Some(checkpoint))
+            let (card, base, text) = load_open_checkpoint(self, checkpoint, target.revision)?;
+            if card.selection(self.session_id(), target.revision, Some(checkpoint))
                 != Some(AppendTarget {
                     caret: None,
                     ..target
@@ -1485,16 +1627,13 @@ impl Database<'_> {
             {
                 return Err(DbError::Conflict);
             }
-            let prior = self.get(Collection::Notes, &id.key())?;
+            let note_key = id.key();
+            let prior = self.get(Collection::Notes, &note_key)?;
             if prior.as_ref().map(|r| r.revision) != base {
                 return Err(DbError::Conflict);
             }
             if let Some(row) = prior {
-                let doc = Document::read(self, &id.key(), &row)?;
-                if doc.card != card {
-                    return Err(DbError::Conflict);
-                }
-                doc.contents(self)?;
+                verify_note_card(self, &note_key, &card, &row)?;
             }
             let text = card.appended(self, text, target, item)?;
             let encoded = encode(&Checkpoint::Open {
@@ -1503,47 +1642,33 @@ impl Database<'_> {
                 base,
                 text: text.clone(),
             })?;
-            let revision = self.commit(
-                target.session,
-                &[Change {
-                    collection: Collection::NoteDrafts,
-                    key: &key,
-                    expected: Some(target.revision),
-                    value: &encoded,
-                }],
-            )?;
-            return Ok((revision, text));
-        }
-
-        let note = self.note(id)?;
-        if note.append_target() != Some(target) {
-            return Err(DbError::Conflict);
-        }
-        for (key, row) in self.list(Collection::NoteDrafts, "")? {
-            if matches!(Checkpoint::read(self, &key, &row)?, Checkpoint::Open { card, .. } if card.id == id)
-            {
+            (Collection::NoteDrafts, checkpoint.key(), encoded, text)
+        } else {
+            let note = self.note(id)?;
+            if note.append_target() != Some(target) {
                 return Err(DbError::Conflict);
             }
-        }
-        let card = &note.doc.card;
-        let body = card.appended(self, note.markdown.clone(), target, item)?;
-        let doc = Document {
-            card: card.clone(),
-            digest: sha(body.as_bytes()),
+            let profile = self.profile_id();
+            self.for_each_prefix(Collection::NoteDrafts, "", |key, _, bytes| {
+                if matches!(Checkpoint::checked_bytes(profile, key, bytes)?, Checkpoint::Open { card, .. } if card.id == id)
+                {
+                    return Err(DbError::Conflict);
+                }
+                Ok(())
+            })?;
+            let body = note
+                .doc
+                .card
+                .appended(self, note.markdown.clone(), target, item)?;
+            let (doc, value) = publish_doc(self, note.doc.card.clone(), &body)?;
+            note.verify(self)?;
+            doc.contents(self)?;
+            (Collection::Notes, id.key(), value, body)
         };
-        let value = encode(&doc)?;
-        publish_immutable(self, &doc.file_name(), body.as_bytes(), None)?;
-        note.verify(self)?;
-        doc.contents(self)?;
-        let revision = self.commit(
+        let rev = self.commit(
             target.session,
-            &[Change {
-                collection: Collection::Notes,
-                key: &id.key(),
-                expected: Some(target.revision),
-                value: &value,
-            }],
+            &[change(collection, &key, Some(target.revision), &value)],
         )?;
-        Ok((revision, body))
+        Ok((rev, body))
     }
 }

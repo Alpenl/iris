@@ -1,7 +1,7 @@
 //! Each list is one versioned SQLite record. Row order, high-water mark and
 //! the last confirmed selection publish together. Browsing, insertions and
 //! access capabilities are never persisted.
-use crate::db::{Change, Collection, Database, DbError, Record};
+use crate::db::{Change, Collection, Database, DbError};
 use iris_base::text::has_control_or_bidi;
 use iris_core::{
     library::{ContentId, ContentRevision, MediaKey, ProfileId},
@@ -75,13 +75,20 @@ struct Position {
     looping: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Order {
     Pause,
     Next,
     RepeatAll,
     Shuffle,
 }
+
+const ORDERS: [(Order, PlaybackMode); 4] = [
+    (Order::Pause, PlaybackMode::Pause),
+    (Order::Next, PlaybackMode::Next),
+    (Order::RepeatAll, PlaybackMode::RepeatAll),
+    (Order::Shuffle, PlaybackMode::Shuffle),
+];
 
 impl Document {
     fn snapshot(list: &Playlist, checkpoint: Option<PlaylistCheckpoint>) -> Result<Self, DbError> {
@@ -91,14 +98,11 @@ impl Document {
         let checkpoint = checkpoint
             .map(|state| {
                 state.validate(list).map_err(domain)?;
-                let order = match state.order {
-                    PlaybackMode::Pause => Order::Pause,
-                    PlaybackMode::Next => Order::Next,
-                    PlaybackMode::RepeatAll => Order::RepeatAll,
-                    PlaybackMode::Shuffle => Order::Shuffle,
-                    PlaybackMode::Loop => return Err(DbError::Invalid),
-                };
-                Ok(Position {
+                let order = ORDERS
+                    .into_iter()
+                    .find_map(|(o, m)| (m == state.order).then_some(o))
+                    .ok_or(DbError::Invalid)?;
+                Ok::<_, DbError>(Position {
                     row: state.selected.row.0,
                     order,
                     looping: state.looping,
@@ -219,17 +223,22 @@ impl PlaylistStore {
         let Some(record) = db.get(Collection::Queue, &name)? else {
             return Ok(None);
         };
-        Self::decode(db, &name, record)
+        Self::decode(db, &name, record.revision, &record.value)
     }
 
-    fn decode(db: &Database<'_>, name: &str, record: Record) -> Result<Option<Self>, DbError> {
-        let stored: Stored = serde_json::from_slice(&record.value).map_err(|_| DbError::Corrupt)?;
+    fn decode(
+        db: &Database<'_>,
+        name: &str,
+        record_revision: u64,
+        value: &[u8],
+    ) -> Result<Option<Self>, DbError> {
+        let stored: Stored = serde_json::from_slice(value).map_err(|_| DbError::Corrupt)?;
         if stored.format != FORMAT {
             return Err(DbError::Unsupported);
         }
         let id = PlaylistId(stored.id);
         let profile = ProfileId(stored.profile);
-        if id.0 == 0 || id.0 > record.revision || profile.0 != db.profile_id() || key(id) != name {
+        if id.0 == 0 || id.0 > record_revision || profile.0 != db.profile_id() || key(id) != name {
             return Err(DbError::Corrupt);
         }
         let Document::List {
@@ -249,15 +258,15 @@ impl PlaylistStore {
         };
         let rows = rows
             .into_iter()
-            .map(|row| PlaylistRow {
-                id: RowId(row.row),
+            .map(|r| PlaylistRow {
+                id: RowId(r.row),
                 track: Track {
                     media: MediaKey {
                         profile,
-                        content: ContentId(row.content),
-                        revision: ContentRevision(row.revision),
+                        content: ContentId(r.content),
+                        revision: ContentRevision(r.revision),
                     },
-                    title: row.title,
+                    title: r.title,
                 },
             })
             .collect();
@@ -266,25 +275,23 @@ impl PlaylistStore {
         if !safe_labels(&list) {
             return Err(DbError::Corrupt);
         }
-        let checkpoint = checkpoint.map(|selected| PlaylistCheckpoint {
-            selected: Selection {
-                version,
-                row: RowId(selected.row),
-            },
-            order: match selected.order {
-                Order::Pause => PlaybackMode::Pause,
-                Order::Next => PlaybackMode::Next,
-                Order::RepeatAll => PlaybackMode::RepeatAll,
-                Order::Shuffle => PlaybackMode::Shuffle,
-            },
-            looping: selected.looping,
-        });
-        if let Some(position) = checkpoint {
-            position.validate(&list).map_err(|_| DbError::Corrupt)?;
-        }
+        let checkpoint = checkpoint
+            .map(|s| {
+                let cp = PlaylistCheckpoint {
+                    selected: Selection {
+                        version,
+                        row: RowId(s.row),
+                    },
+                    order: ORDERS.into_iter().find(|(o, _)| *o == s.order).unwrap().1,
+                    looping: s.looping,
+                };
+                cp.validate(&list).map_err(|_| DbError::Corrupt)?;
+                Ok::<_, DbError>(cp)
+            })
+            .transpose()?;
         Ok(Some(Self {
             session: db.session_id(),
-            revision: record.revision,
+            revision: record_revision,
             list,
             checkpoint,
         }))
@@ -292,23 +299,17 @@ impl PlaylistStore {
 
     pub fn catalog(db: &Database<'_>) -> Result<Vec<PlaylistSummary>, DbError> {
         let mut result = Vec::new();
-        let mut after = None;
-        loop {
-            let page = db.list_page(Collection::Queue, PREFIX, after.as_deref(), 64)?;
-            if page.is_empty() {
-                return Ok(result);
+        db.for_each_prefix(Collection::Queue, PREFIX, |name, revision, value| {
+            if let Some(store) = Self::decode(db, name, revision, value)? {
+                result.push(PlaylistSummary {
+                    version: store.list.version(),
+                    name: store.list.name().to_owned(),
+                    rows: store.list.rows().len(),
+                });
             }
-            for (name, record) in page {
-                if let Some(store) = Self::decode(db, &name, record)? {
-                    result.push(PlaylistSummary {
-                        version: store.list.version(),
-                        name: store.list.name().to_owned(),
-                        rows: store.list.rows().len(),
-                    });
-                }
-                after = Some(name);
-            }
-        }
+            Ok(())
+        })?;
+        Ok(result)
     }
 
     pub fn list(&self) -> &Playlist {

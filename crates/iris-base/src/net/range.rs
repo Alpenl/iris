@@ -73,54 +73,35 @@ impl ByteRangeSpec {
     /// to EOF first (as a non-partial full stream); non-zero open ranges and suffix ranges
     /// on unsized streams are rejected.
     pub fn resolve(self, size: Option<u64>) -> Result<HttpRange, RangeError> {
-        match self {
+        let (offset, len, partial) = match self {
             Self::Suffix { len: suffix } => {
                 let total = size.filter(|&n| n != 0).ok_or(RangeError)?;
                 let len = suffix.min(total);
-                Ok(HttpRange {
-                    offset: total - len,
-                    len: Some(len),
-                    partial: true,
-                    total: size,
-                })
+                (total - len, Some(len), true)
             }
-            Self::From { start: offset } => {
-                if size.is_some_and(|n| offset >= n) {
-                    return Err(RangeError);
-                }
-                match size {
-                    Some(n) => Ok(HttpRange {
-                        offset,
-                        len: Some(n - offset),
-                        partial: true,
-                        total: size,
-                    }),
-                    None if offset == 0 => Ok(HttpRange {
-                        offset: 0,
-                        len: None,
-                        partial: false,
-                        total: None,
-                    }),
-                    None => Err(RangeError),
-                }
-            }
-            Self::Closed { start: offset, end } => {
-                if size.is_some_and(|n| offset >= n) {
+            Self::From { start } => match size {
+                Some(n) if start < n => (start, Some(n - start), true),
+                None if start == 0 => (0, None, false),
+                _ => return Err(RangeError),
+            },
+            Self::Closed { start, end } => {
+                if size.is_some_and(|n| start >= n) {
                     return Err(RangeError);
                 }
                 let end = size.map_or(end, |n| end.min(n - 1));
                 let len = end
-                    .checked_sub(offset)
+                    .checked_sub(start)
                     .and_then(|n| n.checked_add(1))
                     .ok_or(RangeError)?;
-                Ok(HttpRange {
-                    offset,
-                    len: Some(len),
-                    partial: true,
-                    total: size,
-                })
+                (start, Some(len), true)
             }
-        }
+        };
+        Ok(HttpRange {
+            offset,
+            len,
+            partial,
+            total: size,
+        })
     }
 }
 
