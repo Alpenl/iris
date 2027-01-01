@@ -145,9 +145,6 @@ impl Coordinator {
         store: &mut impl Artifacts,
     ) -> Result<Staged> {
         self.check_current(&offer)?;
-        if self.mode != Mode::Online || offer.action() != Action::Stage {
-            return Err(Failure::Disabled);
-        }
         offer.stage(store, source)
     }
 
@@ -172,6 +169,11 @@ impl Coordinator {
     }
 
     fn check_current(&self, offer: &Offer) -> Result<()> {
+        // A predownload can outlive its originating session. Recheck the
+        // current mode before both staging and switching the selected pair.
+        if self.mode != Mode::Online || offer.action() != Action::Stage {
+            return Err(Failure::Disabled);
+        }
         if offer.target() != &self.journal.target
             || self.journal.baseline()? != offer.baseline
             || !self

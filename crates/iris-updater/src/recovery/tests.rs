@@ -462,6 +462,29 @@ fn failed_trust_or_policy_never_exposes_an_offer() {
 }
 
 #[test]
+fn reopening_offline_cannot_install_a_ticket_acquired_online() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut lab = Lab::fresh(temp.path());
+    let mut online = lab.initialize();
+    let staged = lab.stage(&mut online).unwrap();
+    drop(online);
+
+    let mut offline = Coordinator::open(&lab.control(), target(), Mode::Offline).unwrap();
+    let selector = lab.control().join("update-pair.json");
+    let before = fs::read(&selector).unwrap();
+    assert_eq!(
+        offline.install(staged, READY, &mut lab),
+        Err(Failure::Disabled)
+    );
+    assert_eq!(fs::read(selector).unwrap(), before);
+    assert!(!lab.root.join("d9").exists());
+    assert_eq!(
+        offline.resume(&mut lab).unwrap(),
+        Startup::Active(lab.old())
+    );
+}
+
+#[test]
 fn first_launch_failure_reopens_both_old_slots_without_replaying_older_feeds() {
     let temp = tempfile::tempdir().unwrap();
     let mut lab = Lab::fresh(temp.path());
