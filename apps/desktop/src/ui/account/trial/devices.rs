@@ -77,9 +77,12 @@ impl Client {
         if self.service.spaces.contains_key(&space) {
             return Err(Error::Stale);
         }
+        self.service.calls += 1;
+        if self.service.constrained(now) {
+            return Ok(Outcome::NewSpacePaused);
+        }
         let key = DeviceKey::new()?;
         let copy = Recovery::new(space, self.active.local.device, &key)?;
-        self.service.calls += 1;
         self.service.spaces.insert(
             space,
             Store::new(self.active.local.device, copy.fingerprint()),
@@ -130,6 +133,7 @@ impl Client {
             .access(&self.service, Authority::Iris(space), now)?;
         let old = self.active.key(now)?.clone();
         let peer = self.other.local.device;
+        let limited = self.service.constrained(now);
         let store = self.service.store(slot, now)?;
         if !store.devices.contains(&peer) {
             return Err(Error::Stale);
@@ -155,7 +159,7 @@ impl Client {
         }
         if !changes.is_empty() {
             store
-                .put(head, changes, now)
+                .put(head, changes, now, limited)
                 .map_err(|_| Error::Unavailable)?;
         }
         store.devices.remove(&peer);

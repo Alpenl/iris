@@ -936,8 +936,57 @@ fn an_idle_backup_expires_even_when_no_client_moves_the_cursor() {
     assert_eq!(c.act(Backup, now), BackedUp);
     let store = c.service.spaces.get_mut(&space).unwrap();
     let end = now + Duration::from_secs(30 * 86_400);
+    assert!(store.can_restore(end - Duration::from_secs(1)));
+    assert!(!store.can_restore(end));
     assert_eq!(store.restore(end - Duration::from_secs(1)), Ok(()));
     assert_eq!(store.restore(end), Err(Error::Stale));
     assert!(store.backup.is_none());
     assert_eq!(store.data.rows.len(), 4);
+}
+
+#[test]
+fn budget_pressure_preserves_deletions_and_requires_a_fresh_review_after_rate_limiting() {
+    let now = Instant::now();
+    let mut c = Client::new(1, 2).unwrap();
+    assert_eq!(c.act(Google, now), SessionOnly);
+    send_favorite(&mut c, now);
+    assert_eq!(c.act(ReturnEdit, now), Committed);
+    let space = c.active.space(now).unwrap();
+    assert_eq!(c.act(SelectAll, now), Selected);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert_eq!(c.act(Pressure, now), BudgetWarning);
+    assert!(c.summary(false, now).contains("预算预警"));
+    assert_eq!(c.act(Confirm, now), EditHeld);
+    assert_eq!(c.act(ReturnEdit, now), RateLimited);
+    assert_eq!(c.active.account.pending_count(now), Some(3));
+    assert_eq!(c.service.spaces[&space].data.rows.len(), 1);
+    assert_eq!(c.act(ExportPreview, now), ExportReady);
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert_eq!(c.act(GitHub, now), SessionOnly);
+    assert_eq!(c.act(CreateSpace, now), NewSpacePaused);
+    assert_eq!(c.service.spaces.len(), 1);
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert_eq!(c.act(Pause, now), Paused);
+    assert_eq!(c.act(RemoveFavorite, now), Edited);
+    assert_eq!(c.act(Favorites, now), Selected);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert_eq!(c.act(Confirm, now), EditHeld);
+    assert_eq!(c.act(ReturnEdit, now), Committed);
+    assert!(c.service.spaces[&space].data.rows[&id(11)].deleted);
+    assert_eq!(c.active.account.pending_count(now), Some(3));
+    let end = now + Duration::from_secs(30);
+    assert!(
+        c.summary(true, end - Duration::from_secs(1))
+            .contains("Budget warning")
+    );
+    assert!(!c.summary(true, end).contains("Budget warning"));
+    assert_eq!(c.act(Confirm, end), Rejected(Error::Stale));
+    assert_eq!(c.act(SelectAll, end), Selected);
+    assert_eq!(c.act(Preview, end), Reviewed);
+    assert_eq!(c.act(Confirm, end), EditHeld);
+    assert_eq!(c.act(ReturnEdit, end), Committed);
+    assert_eq!(c.active.account.pending_count(end), Some(0));
+    assert_eq!(c.service.spaces[&space].data.rows.len(), 4);
+    assert_eq!(c.act(SwitchDevice, end), Switched);
+    assert_eq!(c.act(CreateSpace, end), Created);
 }

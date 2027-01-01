@@ -17,7 +17,7 @@ macro_rules! choices {
     };
 }
 
-choices! { 51;
+choices! { 52;
     Google => ("trial-google", "模拟登录 A · Google", "Simulate sign-in A · Google"),
     GitHub => ("trial-github", "模拟登录 B · GitHub", "Simulate sign-in B · GitHub"),
     LinkedLogin => ("trial-linked-login", "用已绑定的另一 GitHub 身份登录", "Sign in with the linked GitHub identity"),
@@ -60,6 +60,7 @@ choices! { 51;
     RevokeSource => ("trial-revoke-source", "撤回来源授权", "Revoke source access"),
     Backup => ("trial-backup", "记录模拟服务快照", "Capture mock service snapshot"),
     Restore => ("trial-restore", "恢复模拟快照并重放变更", "Restore snapshot and replay changes"),
+    Pressure => ("trial-pressure", "模拟预算预警和限流 30 秒", "Simulate a 30-second budget warning and rate limit"),
     Limit => ("trial-limit", "模拟容量已满", "Simulate full quota"),
     LiftLimit => ("trial-lift", "恢复模拟配额", "Restore mock quota"),
     RevokePeer => ("trial-revoke", "撤销另一设备...", "Revoke the other device..."),
@@ -120,6 +121,9 @@ outcomes! {
     SourceRead => ("已核对来源读取权。", "Source read access verified."),
     BackedUp => ("已保存模拟密文快照。", "Mock ciphertext snapshot saved."),
     Restored => ("已重放变更，未恢复旧权限。", "Changes replayed. Old permissions remain revoked."),
+    BudgetWarning => ("模拟预算预警 30 秒。暂停新建空间，限制增加用量的提交。", "Mock budget warning for 30 seconds. New spaces paused and growth limited."),
+    NewSpacePaused => ("模拟预算预警，暂时无法新建空间。", "New spaces paused during the mock budget warning."),
+    RateLimited => ("模拟提交已限流。修改仍在本机，稍后可重新预览。", "Mock submission rate-limited. Edits kept locally. Preview again later."),
     AtLimit => ("模拟容量已满，仍可读取或删除。", "Mock storage full. Reads and removals remain available."),
     LimitLifted => ("已恢复模拟配额。", "Mock quota restored."),
     WarnRevoke => ("将撤销另一设备并换密钥，无法追回离线副本。", "Revoke and rotate the key? Offline copies remain."),
@@ -192,6 +196,13 @@ impl Client {
         let Ok(space) = d.space(now) else {
             return result;
         };
+        if !d.offline && self.service.constrained(now) {
+            result.push_str(if english {
+                " · Budget warning"
+            } else {
+                " · 预算预警"
+            });
+        }
         if d.offline
             && let Some(replica) = d.edits.replicas.get(&space)
         {

@@ -105,6 +105,7 @@ pub enum PreviewError {
     EmptySelection,
     NoPendingChanges,
     OverQuota,
+    RateLimited,
     CommitFailed,
     InconsistentRecord,
     Stale,

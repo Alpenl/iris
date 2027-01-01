@@ -56,11 +56,15 @@ impl Store {
         if self.history.len() > MAX_HISTORY {
             self.history.drain(..self.history.len() - MAX_HISTORY);
         }
-        if self.backup.as_ref().is_some_and(|(at, backup)| {
-            now.saturating_duration_since(*at) >= RETENTION || self.expired(backup.revision)
-        }) {
+        if !self.can_restore(now) {
             self.backup = None;
         }
+    }
+
+    pub fn can_restore(&self, now: Instant) -> bool {
+        self.backup.as_ref().is_some_and(|(at, backup)| {
+            now.saturating_duration_since(*at) < RETENTION && !self.expired(backup.revision)
+        })
     }
 
     fn expired(&self, revision: Id) -> bool {
@@ -98,6 +102,7 @@ impl Store {
         base: Id,
         changes: Vec<Sealed>,
         now: Instant,
+        limited: bool,
     ) -> Result<Receipt, PreviewError> {
         self.trim(now);
         let invalid = PreviewError::InconsistentRecord;
@@ -143,6 +148,11 @@ impl Store {
             }
             let before = stored.map_or(0, Sealed::active_bytes);
             let after = row.active_bytes();
+            // Existing receipts, retrieval, removals and key rotations
+            // remain available during the simulated budget warning.
+            if limited && after > before {
+                return Err(PreviewError::RateLimited);
+            }
             if !quota.can_replace(before, after) {
                 return Err(PreviewError::OverQuota);
             }
@@ -227,9 +237,10 @@ impl Service {
             return Err(PreviewError::WrongOwner);
         }
         self.calls += 1;
+        let limited = self.constrained(now);
         self.store(slot, now)
             .map_err(|_| PreviewError::WrongOwner)?
-            .put(base, changes, now)
+            .put(base, changes, now, limited)
     }
 
     pub(super) fn remove_space(&mut self, space: Space, close: bool) -> Result<(), Error> {

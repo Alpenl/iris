@@ -87,6 +87,7 @@ fn source() -> External {
 #[derive(Default)]
 struct Service {
     calls: u64,
+    pressure_until: Option<Instant>,
     code: Option<Code>,
     grants: BTreeMap<Id, Grant>,
     owners: BTreeMap<Id, Option<Id>>,
@@ -95,6 +96,10 @@ struct Service {
 }
 
 impl Service {
+    fn constrained(&self, now: Instant) -> bool {
+        self.pressure_until.is_some_and(|until| now < until)
+    }
+
     fn subject(&self, provider: Provider) -> Result<Space, Error> {
         let mut owner = subject(provider);
         if let Some(current) = self.owners.get(&owner.account) {
@@ -310,6 +315,7 @@ impl Client {
             GrantSource => !d.granted(source(), now),
             RevokeSource | ReadSource => d.granted(source(), now),
             CreateSpace => signed && store.is_none(),
+            Pressure => signed && !self.service.constrained(now),
             Recover | SupplyCode => {
                 !open
                     && owner
@@ -343,7 +349,7 @@ impl Client {
             ReturnEdit => !d.edits.waiting.is_empty(),
             Pause => open && (d.edits.review.is_some() || !d.edits.selected.is_empty()),
             Backup => idle && store.is_some_and(|s| !s.data.rows.is_empty()),
-            Restore => idle && store.is_some_and(|s| s.backup.is_some()),
+            Restore => idle && store.is_some_and(|s| s.can_restore(now)),
             Limit => idle && store.is_some_and(|s| s.limit == store::LIMIT),
             LiftLimit => idle && store.is_some_and(|s| s.limit != store::LIMIT),
             Clear => store.is_some(),
@@ -446,6 +452,11 @@ impl Client {
                 } else {
                     Outcome::SourceRead
                 });
+            }
+            Pressure => {
+                // Fixed short window for the in-process exercise only.
+                service.pressure_until = Some(now + Duration::from_secs(30));
+                return Ok(Outcome::BudgetWarning);
             }
             CreateSpace => return self.create(now),
             SupplyCode => {

@@ -322,35 +322,36 @@ impl Device {
         let space = self.space(now).map_err(|_| Error::Stale)?;
         let local = self.stamp(space).map_err(|_| Error::Stale)?;
         let replica = self.edits.replicas.get_mut(&space).ok_or(Error::Stale)?;
-        pending
-            .delivery
-            .acknowledge(
-                &mut self.account,
-                local,
-                pending.remote,
-                now,
-                pending.response,
-                |receipt| {
-                    let mut next = replica.clone();
-                    let Some(revision) = next.revision.checked_add(1) else {
+        let result = pending.delivery.acknowledge(
+            &mut self.account,
+            local,
+            pending.remote,
+            now,
+            pending.response,
+            |receipt| {
+                let mut next = replica.clone();
+                let Some(revision) = next.revision.checked_add(1) else {
+                    return false;
+                };
+                next.revision = revision;
+                for &change in &receipt.changes {
+                    let Some(item) = next.items.values_mut().find(|v| v.change == Some(change))
+                    else {
                         return false;
                     };
-                    next.revision = revision;
-                    for &change in &receipt.changes {
-                        let Some(item) = next.items.values_mut().find(|v| v.change == Some(change))
-                        else {
-                            return false;
-                        };
-                        item.base = Some(receipt.revision);
-                        item.change = None;
-                    }
-                    next.cursor = Some(receipt.revision);
-                    *replica = next;
-                    true
-                },
-            )
-            .map_err(failure)?;
-        Ok(Outcome::Committed)
+                    item.base = Some(receipt.revision);
+                    item.change = None;
+                }
+                next.cursor = Some(receipt.revision);
+                *replica = next;
+                true
+            },
+        );
+        match result {
+            Ok(()) => Ok(Outcome::Committed),
+            Err(PreviewError::RateLimited) => Ok(Outcome::RateLimited),
+            Err(error) => Err(failure(error)),
+        }
     }
 }
 
