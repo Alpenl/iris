@@ -32,7 +32,7 @@ pub use landmarks::TimelineInfo;
 pub use preview::{SoftwareProbe, SoftwareResume, Thumbnail, poster, resume_frame};
 pub use track::TrackName;
 pub use worker::color::SourceColor;
-pub use worker::still::thumbnail;
+pub use worker::still::{EmbeddedSensor, RawFormat, thumbnail};
 pub use worker::subtitles::style::{
     DEFAULT_SECONDARY_SUB_POS, DEFAULT_SUBTITLE_BG_OPACITY, DEFAULT_SUBTITLE_BORDER_SIZE,
     DEFAULT_SUBTITLE_SHADOW_OFFSET, MAX_SECONDARY_SUB_POS, MAX_SUBTITLE_BORDER_SIZE,
@@ -126,8 +126,8 @@ pub struct Update {
     /// Stamp from the file handle that supplied a decoded, oriented still.
     /// Does not grant access to a pathname or any other load.
     pub still_revision: Option<iris_base::fs_util::FileStamp>,
-    /// Oriented sensor dimensions only when the displayed pixels come from an embedded JPEG.
-    pub embedded_sensor: Option<(u32, u32)>,
+    /// Verified container and oriented sensor dimensions for an embedded JPEG.
+    pub embedded_sensor: Option<EmbeddedSensor>,
     /// Oriented size of a still whose frame was sampled down to be shown.
     pub full_size: Option<(u32, u32)>,
     /// Latest snapshot for this load. Never merged across clocks or loads.

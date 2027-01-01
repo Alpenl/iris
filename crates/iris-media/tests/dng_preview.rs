@@ -22,7 +22,9 @@ fn dng_uses_the_oriented_embedded_jpeg_and_reports_both_sizes() {
     player.shutdown().unwrap();
     assert_eq!(update.id, id);
     assert!(update.state.still_image && update.state.paused);
-    assert_eq!(update.embedded_sensor, Some((256, 384)));
+    let sensor = update.embedded_sensor.unwrap();
+    assert_eq!(sensor.format, iris_media::RawFormat::Dng);
+    assert_eq!(sensor.size, (256, 384));
     let Some(Frame::Bgra {
         width,
         height,

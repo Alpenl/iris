@@ -68,20 +68,26 @@ fn verify(path: &Path, revision: FileStamp, stop: &CancelToken) -> Result<(), Er
     FileStamp::verify(path, Some(&revision)).map_err(|_| Error::Open)
 }
 
+pub(super) fn tile_pixels(mut pixels: Pixels, stop: &CancelToken) -> Result<Pixels, Error> {
+    let Some((size, raw)) = raster::reduce(pixels.size, pixels.raw, || stop.is_cancelled()) else {
+        checkpoint(stop)?;
+        return Err(Error::Open);
+    };
+    pixels.size = size;
+    pixels.raw = raw;
+    Ok(pixels)
+}
+
 fn finish_bgra(
-    mut pixels: Pixels,
+    pixels: Pixels,
     reduce: bool,
     stop: &CancelToken,
 ) -> Result<(u32, u32, Vec<u8>), Error> {
-    if reduce {
-        let Some((size, raw)) = raster::reduce(pixels.size, pixels.raw, || stop.is_cancelled())
-        else {
-            checkpoint(stop)?;
-            return Err(Error::Open);
-        };
-        pixels.size = size;
-        pixels.raw = raw;
-    }
+    let pixels = if reduce {
+        tile_pixels(pixels, stop)?
+    } else {
+        pixels
+    };
     match pixels.into_frame(stop)? {
         Frame::Bgra {
             width,

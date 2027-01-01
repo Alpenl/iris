@@ -46,7 +46,7 @@ enum PhotoSource {
 pub(super) struct Details {
     owner: Option<LoadId>,
     pixels: Option<(u32, u32)>,
-    pub(super) embedded_sensor: Option<(u32, u32)>,
+    pub(super) embedded_sensor: Option<iris_media::EmbeddedSensor>,
     full_size: Option<(u32, u32)>,
     source_color: Option<Arc<iris_media::SourceColor>>,
     photo_source: Option<PhotoSource>,
@@ -223,9 +223,11 @@ impl Desktop {
         if let Some((width, height)) = self.details.full_size {
             body.push_str(&format!("原图尺寸\t{width} × {height} px\n"));
         }
-        if let Some((width, height)) = self.details.embedded_sensor {
+        if let Some(sensor) = self.details.embedded_sensor {
+            let (width, height) = sensor.size;
+            let format = sensor.format.label();
             body.push_str(&format!(
-                "显示内容\tDNG 内嵌 JPEG 预览\n传感器尺寸\t{width} × {height} px\n"
+                "显示内容\t{format} 内嵌 JPEG 预览\n传感器尺寸\t{width} × {height} px\n"
             ));
         }
         if let Some(source) = self.details.source_color.as_deref() {

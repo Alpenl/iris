@@ -140,7 +140,15 @@ pub(super) fn decode(data: &[u8], stop: &CancelToken) -> Result<Option<Pixels>, 
     if stop.is_cancelled() {
         return Err(Error::Closed);
     }
-    if decoder.find_tag(DNG_VERSION).map_err(map_error)?.is_some() {
+    // A renamed RAW or an in-memory upload must not present its reduced
+    // IFD0 thumbnail as an ordinary full-resolution TIFF.
+    if decoder.find_tag(DNG_VERSION).map_err(map_error)?.is_some()
+        || (decoder.more_images() || decoder.image_ifd().find_entry(Tag::SubIfd).is_some())
+            && decoder
+                .find_tag_unsigned::<u32>(Tag::NewSubfileType)
+                .map_err(map_error)?
+                .is_some_and(|flags| flags & 1 != 0)
+    {
         return Err(Error::ImageUnsupported);
     }
     let size = decoder.dimensions().map_err(map_error)?;

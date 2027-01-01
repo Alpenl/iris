@@ -18,17 +18,18 @@ mod animation;
 #[cfg(test)]
 pub(super) use animation::Patch;
 mod bmp;
-mod dng;
 mod icc;
 mod jxl;
 mod orientation;
+mod raw;
+pub use raw::{EmbeddedSensor, RawFormat};
 #[path = "../thumbnail.rs"]
 pub mod thumbnail;
 mod tiff;
 
 // Recognized still formats whose bounded local decoder is intentionally not
 // shipped. Fail closed instead of falling through to unbounded libmpv.
-const UNSUPPORTED_IMAGE_EXTENSIONS: &[&str] = &["cr2", "nef", "arw", "avif", "heic", "heif"];
+const UNSUPPORTED_IMAGE_EXTENSIONS: &[&str] = &["avif", "heic", "heif"];
 
 pub(super) fn is_unsupported_image_extension(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
@@ -51,7 +52,7 @@ const MAX_METADATA: usize = 8 * 1024 * 1024;
 
 pub(super) struct Still {
     image: Image,
-    embedded_sensor: Option<(u32, u32)>,
+    embedded_sensor: Option<EmbeddedSensor>,
     revision: FileStamp,
 }
 
@@ -67,7 +68,7 @@ enum Purpose {
     Reference,
 }
 
-// Animations, JPEG XL and packed bitmap previews share this budget.
+// Animations, JPEG XL, RAW and packed bitmap previews share this budget.
 // Background tiles must leave room for one foreground decode across windows.
 const SINGLE_WORKSPACE: usize = 200 << 20;
 static RESERVED: AtomicUsize = AtomicUsize::new(0);
@@ -97,7 +98,7 @@ impl Drop for Reservation {
 
 struct Viewer<'a> {
     full_size: Option<(u32, u32)>,
-    embedded_sensor: Option<(u32, u32)>,
+    embedded_sensor: Option<EmbeddedSensor>,
     id: LoadId,
     revision: FileStamp,
     shared: &'a Shared,
@@ -160,6 +161,9 @@ fn apply_still_command(viewer: &mut Viewer<'_>, current: &mut Frame, command: Co
         VideoAction::RotateClockwise | VideoAction::RotateCounterclockwise
     ) {
         viewer.full_size = viewer.full_size.map(|(w, h)| (h, w));
+        if let Some(sensor) = &mut viewer.embedded_sensor {
+            sensor.size = (sensor.size.1, sensor.size.0);
+        }
     }
     true
 }
@@ -300,7 +304,7 @@ pub(super) fn photo(path: &Path, stop: &CancelToken) -> Result<Still, Error> {
 }
 
 fn native_image(path: &Path) -> bool {
-    dng::accepts(path)
+    raw::format(path).is_some()
         || path.extension().is_some_and(|ext| {
             thumbnail::still_extension(ext).is_some()
                 || ext.eq_ignore_ascii_case("gif")
@@ -373,7 +377,7 @@ fn read_image(
     if stop.is_cancelled() {
         return Err(Error::Closed);
     }
-    let is_dng = dng::accepts(path);
+    let camera = raw::format(path);
     let is_tiff = tiff::accepts(path);
     let mut header = [0; 30];
     let count = revision.len().min(header.len() as u64) as usize;
@@ -401,12 +405,12 @@ fn read_image(
     {
         return Err(Error::ImageUnsupported);
     }
-    if is_dng || is_tiff {
+    if camera.is_some() || is_tiff {
         if revision.len() > MAX_INPUT as u64 {
             return Err(Error::ImageLimit);
         }
         if !tiff::signature(header) {
-            return Err(if is_dng || tiff::is_bigtiff(header) {
+            return Err(if camera.is_some() || tiff::is_bigtiff(header) {
                 Error::ImageUnsupported
             } else {
                 Error::Open
@@ -414,16 +418,20 @@ fn read_image(
         }
     }
     let decode = thumbnail::decoder(header);
-    let animation = if is_dng || is_tiff {
+    let animation = if camera.is_some() || is_tiff {
         None
     } else {
         animation::probe(header, &mut file, revision.len(), purpose, stop)?
     };
-    if !is_dng && !is_tiff && !is_jxl && animation.is_none() && decode.is_none() {
+    if camera.is_none() && !is_tiff && !is_jxl && animation.is_none() && decode.is_none() {
         return Ok(None);
     }
     file.rewind().map_err(|_| Error::Open)?;
-    let _workspace = bmp::workspace(header, revision.len(), purpose)?;
+    let _workspace = if camera.is_some() {
+        Some(Reservation::new(revision.len() as usize, purpose)?)
+    } else {
+        bmp::workspace(header, revision.len(), purpose)?
+    };
     let bytes = snapshot(&mut file, revision.len(), stop)?;
     if !bytes.starts_with(header) {
         return Err(Error::Open);
@@ -442,8 +450,8 @@ fn read_image(
             revision,
         }));
     }
-    let (pixels, embedded_sensor) = if is_dng {
-        let image = dng::decode(&bytes, stop)?.ok_or(Error::ImageUnsupported)?;
+    let (pixels, embedded_sensor) = if let Some(format) = camera {
+        let image = raw::decode(&bytes, format, purpose, stop)?.ok_or(Error::ImageUnsupported)?;
         (image.pixels, Some(image.sensor))
     } else if is_tiff {
         let pixels = tiff::decode(&bytes, stop)?.ok_or(Error::ImageUnsupported)?;

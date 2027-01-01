@@ -301,7 +301,10 @@ fn still_commands_rotate_and_flip_pixels_and_reset_on_new_load() {
     let stamp = FileStamp::from_file(&tmp, &tmp.metadata().unwrap()).unwrap();
     let noop = || {};
     let mut viewer = Viewer {
-        embedded_sensor: None,
+        embedded_sensor: Some(EmbeddedSensor {
+            format: RawFormat::Arw,
+            size: (300, 200),
+        }),
         full_size: Some((30, 20)),
         id,
         revision: stamp,
@@ -355,6 +358,13 @@ fn still_commands_rotate_and_flip_pixels_and_reset_on_new_load() {
     publish_batch(&viewer, &current, true, vec![Receipt::Applied(cw)]);
     let update = shared.latest.lock().unwrap().take().unwrap().unwrap();
     assert!(update.video.is_none() && update.full_size == Some((20, 30)));
+    assert_eq!(
+        update.embedded_sensor,
+        Some(EmbeddedSensor {
+            format: RawFormat::Arw,
+            size: (200, 300)
+        })
+    );
     assert_eq!(update.receipts, vec![Receipt::Applied(cw)]);
     assert_eq!(
         pixels(update.frame.as_ref().unwrap()),
@@ -365,6 +375,7 @@ fn still_commands_rotate_and_flip_pixels_and_reset_on_new_load() {
     assert!(session.observe(next_id, state));
     let mut fresh = Viewer {
         id: next_id,
+        embedded_sensor: None,
         full_size: None,
         transform: Transform::default(),
         ..viewer

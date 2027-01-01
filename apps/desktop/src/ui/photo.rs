@@ -522,7 +522,7 @@ impl Desktop {
         let view = self.photo.view;
         let is_actual = view.actual(g);
 
-        // Left side: non-focusable queue counter (`4 / 5`) & DNG embedded-preview badge pill,
+        // Left side: non-focusable queue counter and RAW preview badge,
         // matching main's photo dock layout (`photos-zh.webp`).
         let queue_total = self.player.queue_order().len();
         let mut has_left_counter = false;
@@ -546,9 +546,14 @@ impl Desktop {
                 .child(count)
                 .child(self.step_dock_button(QueueStep::Next, next, cx));
         }
-        if self.details.embedded_sensor.is_some() {
-            let (aria, badge) = embedded_preview_labels(a, frame.source);
-            let compact_badge = format!("DNG {}×{}", frame.source[0], frame.source[1]);
+        if let Some(sensor) = self.details.embedded_sensor {
+            let (aria, badge) = embedded_preview_labels(a, frame.source, sensor.format);
+            let compact_badge = format!(
+                "{} {}×{}",
+                sensor.format.label(),
+                frame.source[0],
+                frame.source[1]
+            );
             if has_left_counter {
                 toolbar = toolbar.child(dock_sep(t));
             }
@@ -912,13 +917,15 @@ impl Desktop {
 fn photo_aria_label(
     a: super::kit::Appearance,
     [w, h]: [u32; 2],
-    sensor: Option<(u32, u32)>,
+    sensor: Option<iris_media::EmbeddedSensor>,
 ) -> String {
-    if let Some((sensor_w, sensor_h)) = sensor {
+    if let Some(sensor) = sensor {
+        let (sensor_w, sensor_h) = sensor.size;
+        let format = sensor.format.label();
         if a.english() {
-            format!("DNG embedded preview, {w} × {h} px, sensor {sensor_w} × {sensor_h} px")
+            format!("{format} embedded preview, {w} × {h} px, sensor {sensor_w} × {sensor_h} px")
         } else {
-            format!("DNG 内嵌预览，{w} × {h} 像素，传感器 {sensor_w} × {sensor_h} 像素")
+            format!("{format} 内嵌预览，{w} × {h} 像素，传感器 {sensor_w} × {sensor_h} 像素")
         }
     } else if a.english() {
         format!("Image, {w} × {h} px")
@@ -942,15 +949,20 @@ fn pinch_zoom_stops(delta: f32) -> f64 {
     (1. + f64::from(delta)).max(0.05).log2()
 }
 
-fn embedded_preview_labels(a: super::kit::Appearance, [w, h]: [u32; 2]) -> (String, String) {
+fn embedded_preview_labels(
+    a: super::kit::Appearance,
+    [w, h]: [u32; 2],
+    format: iris_media::RawFormat,
+) -> (String, String) {
+    let format = format.label();
     if a.english() {
         (
-            format!("DNG embedded preview {w} × {h} px"),
+            format!("{format} embedded preview {w} × {h} px"),
             format!("Embedded preview {w} × {h}"),
         )
     } else {
         (
-            format!("DNG 内嵌预览 {w} × {h} 像素"),
+            format!("{format} 内嵌预览 {w} × {h} 像素"),
             format!("内嵌预览 {w} × {h}"),
         )
     }
@@ -963,8 +975,13 @@ mod tests {
 
     #[test]
     fn photo_labels_preserve_default_chinese_and_provide_english() {
+        use iris_media::{EmbeddedSensor, RawFormat};
         let zh = Appearance::default();
         let en = Appearance::default().with_english(true);
+        let dng = EmbeddedSensor {
+            format: RawFormat::Dng,
+            size: (256, 384),
+        };
 
         assert_eq!(
             photo_aria_label(zh, [4096, 3072], None),
@@ -975,29 +992,43 @@ mod tests {
             "Image, 4096 × 3072 px"
         );
         assert_eq!(
-            photo_aria_label(zh, [128, 192], Some((256, 384))),
+            photo_aria_label(zh, [128, 192], Some(dng)),
             "DNG 内嵌预览，128 × 192 像素，传感器 256 × 384 像素"
         );
         assert_eq!(
-            photo_aria_label(en, [128, 192], Some((256, 384))),
+            photo_aria_label(en, [128, 192], Some(dng)),
             "DNG embedded preview, 128 × 192 px, sensor 256 × 384 px"
         );
         assert_eq!(zoom_status_label(zh, "100%"), "缩放比例 100%");
         assert_eq!(zoom_status_label(en, "100%"), "Zoom 100%");
         assert_eq!(
-            embedded_preview_labels(zh, [128, 192]),
+            embedded_preview_labels(zh, [128, 192], dng.format),
             (
                 "DNG 内嵌预览 128 × 192 像素".into(),
                 "内嵌预览 128 × 192".into()
             )
         );
         assert_eq!(
-            embedded_preview_labels(en, [128, 192]),
+            embedded_preview_labels(en, [128, 192], dng.format),
             (
                 "DNG embedded preview 128 × 192 px".into(),
                 "Embedded preview 128 × 192".into()
             )
         );
+        for format in [RawFormat::Nef, RawFormat::Arw, RawFormat::Cr2] {
+            let sensor = EmbeddedSensor { format, ..dng };
+            for language in [zh, en] {
+                assert!(
+                    photo_aria_label(language, [128, 192], Some(sensor))
+                        .starts_with(format.label())
+                );
+                assert!(
+                    embedded_preview_labels(language, [128, 192], format)
+                        .0
+                        .starts_with(format.label())
+                );
+            }
+        }
     }
 
     #[test]

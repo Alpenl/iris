@@ -1077,8 +1077,8 @@ impl Desktop {
             Err(Error::ImageUnsupported) => {
                 self.failed(id, window, cx);
                 self.message = Some(self.appearance.label(
-                    "暂不支持预览此图片。可打开 PNG/JPEG/WebP/GIF/APNG/TIFF、未压缩 BMP、部分静态 JPEG XL 和含内嵌预览的 DNG。可继续翻页。",
-                    "This image cannot be previewed. You can continue browsing PNG, JPEG, WebP, GIF, APNG, TIFF, uncompressed BMP, supported JPEG XL stills and DNG files with embedded previews.",
+                    "暂不支持预览此图片，可继续翻页。支持 PNG/JPEG/WebP/GIF/APNG/TIFF、未压缩 BMP、部分静态 JPEG XL 和部分 DNG/CR2/NEF/ARW 的内嵌 JPEG 预览。",
+                    "This image cannot be previewed. You can continue browsing PNG, JPEG, WebP, GIF, APNG, TIFF, uncompressed BMP, supported JPEG XL stills and embedded JPEG previews in some DNG, CR2, NEF and ARW files.",
                 ));
                 return;
             }
