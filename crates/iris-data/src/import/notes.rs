@@ -1,6 +1,7 @@
 //! Explicit selection of one frozen native note. Preferences are independent:
 //! a broken settings.conf must not make the user's original text inaccessible.
 //! No path or URL from the Markdown is ever opened.
+mod bindings;
 use super::{
     ImportError::{
         self, Conflict, Expired, InvalidSource, SourceChanged, TargetChanged, Unavailable,
@@ -17,7 +18,6 @@ use iris_base::fs_util::{self, FileStamp};
 use iris_core::{
     annotations::{NOTE_BYTES, NoteTarget, References},
     history::valid_digest,
-    library::MediaKey,
 };
 use std::{
     collections::BTreeMap,
@@ -49,6 +49,7 @@ struct Version {
     stem: String,
     lock: FileStamp,
     text: FileStamp,
+    original: String,
     images: Option<FileStamp>,
     frames: BTreeMap<String, Frame>,
 }
@@ -61,13 +62,15 @@ fn checked_child(parent: &Path, name: &str) -> Result<Option<PathBuf>> {
         _ => Err(Unavailable),
     }
 }
-fn assets(notes: &Path, stem: &str) -> Result<Option<PathBuf>> {
-    let dir = if stem == "notes" {
+fn asset_group(stem: &str) -> &'static str {
+    if stem == "notes" {
         "notes.attachments"
     } else {
         "media.attachments"
-    };
-    let Some(parent) = checked_child(notes, dir)? else {
+    }
+}
+fn assets(notes: &Path, stem: &str) -> Result<Option<PathBuf>> {
+    let Some(parent) = checked_child(notes, asset_group(stem))? else {
         return Ok(None);
     };
     checked_child(&parent, &sha(stem.as_bytes()))
@@ -150,6 +153,7 @@ impl Snapshot {
             stem: stem.to_owned(),
             lock,
             text,
+            original: sha(markdown.as_bytes()),
             images,
             frames,
         };
@@ -167,7 +171,11 @@ impl Version {
         self.source.verify()?;
         let notes = checked_child(&self.source.root, "notes")?.ok_or(SourceChanged)?;
         verify(&notes.join(format!("{}.lock", self.stem)), Some(&self.lock))?;
-        verify(&notes.join(format!("{}.md", self.stem)), Some(&self.text))?;
+        let (bytes, stamp) =
+            read(&notes.join(format!("{}.md", self.stem)), NOTE_BYTES)?.ok_or(SourceChanged)?;
+        if stamp != self.text || sha(&bytes) != self.original {
+            return Err(SourceChanged);
+        }
         if self.frames.is_empty() {
             return Ok(());
         }
@@ -217,22 +225,18 @@ pub struct Preview {
     destination: FileStamp,
     version: Version,
     draft: Draft,
+    links: bindings::Links,
     issues: Vec<FrameIssue>,
     status: Status,
     write_bytes: u64,
 }
 
-/// Supply an already authorized URI and cut, or None if the medium is
-/// unavailable. A mismatch never falls back to filename or path matching.
-pub fn preview(
-    source: &Path,
-    stem: &str,
-    db: &Database<'_>,
-    verified: Option<(MediaKey, &str)>,
-) -> Result<Preview> {
+/// Resolve against the selected profile's indexed local media. A mismatch
+/// keeps the original text and digest without guessing a filename or cut.
+pub fn preview(source: &Path, stem: &str, db: &Database<'_>) -> Result<Preview> {
     let destination = db.writable_stamp()?;
     let snapshot = Snapshot::read(source, db.profile().root()?, stem)?;
-    let draft = Draft::legacy_document(db, stem, snapshot.markdown, verified)?;
+    let (draft, links) = bindings::resolve(db, &snapshot.version, snapshot.markdown)?;
     let version = snapshot.version;
     let issues = version
         .frames
@@ -254,6 +258,7 @@ pub fn preview(
         destination,
         version,
         draft,
+        links,
         issues,
         status,
         write_bytes,
@@ -302,6 +307,31 @@ impl Preview {
     pub fn target(&self) -> NoteTarget {
         self.draft.target()
     }
+    pub fn unmatched(&self) -> bool {
+        matches!(self.target(), NoteTarget::Unmatched(_))
+    }
+    pub fn linked_times(&self) -> usize {
+        self.links.linked
+    }
+    pub fn unresolved_times(&self) -> usize {
+        self.links.unresolved
+    }
+    pub fn copy_of(&self) -> Option<NoteId> {
+        self.draft.conflict_of()
+    }
+    /// Review a separate copy after a conflict. This does not write a
+    /// checkpoint or inherit the local document's attachment directory.
+    pub fn into_copy(mut self, db: &Database<'_>) -> Result<Self> {
+        if self.status != Status::Conflict || self.copy_of().is_some() {
+            return Err(Conflict);
+        }
+        if self.session != db.session_id() || self.destination != db.writable_stamp()? {
+            return Err(TargetChanged);
+        }
+        self.draft.legacy_copy();
+        (self.status, self.write_bytes) = compare(db, &self.version, &self.draft)?;
+        Ok(self)
+    }
     pub fn issues(&self) -> &[FrameIssue] {
         &self.issues
     }
@@ -328,14 +358,10 @@ impl Preview {
 
     pub fn cancel(self) {}
 
-    /// The caller resolves the cut again for confirmation. The preview never
-    /// keeps a path or URI as evidence of continuing access to that medium.
-    pub fn confirm(
-        &mut self,
-        db: &mut Database<'_>,
-        verified: Option<(MediaKey, &str)>,
-    ) -> Result<(Outcome, NoteId)> {
-        let result = self.checked_confirm(db, verified);
+    /// Resolve the indexed binding again. The preview never keeps a media
+    /// path or URI as evidence of continuing access to that medium.
+    pub fn confirm(&mut self, db: &mut Database<'_>) -> Result<(Outcome, NoteId)> {
+        let result = self.checked_confirm(db);
         match result {
             Ok(_) => {
                 self.status = Status::AlreadyMatches;
@@ -348,11 +374,7 @@ impl Preview {
         result
     }
 
-    fn checked_confirm(
-        &self,
-        db: &mut Database<'_>,
-        verified: Option<(MediaKey, &str)>,
-    ) -> Result<(Outcome, NoteId)> {
+    fn checked_confirm(&self, db: &mut Database<'_>) -> Result<(Outcome, NoteId)> {
         if self.status == Status::Expired {
             return Err(Expired);
         }
@@ -361,11 +383,20 @@ impl Preview {
         }
         let stem = &self.version.stem;
         let snap = Snapshot::read(self.source(), db.profile().root()?, stem)?;
-        if self.version != snap.version || snap.markdown != self.draft.markdown {
+        if self.version != snap.version {
             return Err(SourceChanged);
         }
-        let draft = Draft::legacy_document(db, stem, snap.markdown, verified)?;
+        let (mut draft, links) = bindings::resolve(db, &snap.version, snap.markdown)?;
+        if let Some(parent) = self.copy_of() {
+            if draft.id() != parent || compare(db, &self.version, &draft)?.0 != Status::Conflict {
+                return Err(TargetChanged);
+            }
+            draft.legacy_copy();
+        }
         if draft.target() != self.target()
+            || draft.id() != self.note_id()
+            || links != self.links
+            || draft.markdown != self.draft.markdown
             || compare(db, &self.version, &draft)? != (self.status, self.write_bytes)
         {
             return Err(TargetChanged);
@@ -431,11 +462,8 @@ mod tests {
         fs::write(&path, "original").unwrap();
         let profile = Profile::open(temp.path(), ProfileMode::Normal).unwrap();
         let mut db = Database::open_current(&profile).unwrap();
-        let mut retry = preview(&source, "notes", &db, None).unwrap();
-        assert_eq!(
-            retry.confirm(&mut db, None),
-            Ok((Outcome::Imported, draft.id()))
-        );
+        let mut retry = preview(&source, "notes", &db).unwrap();
+        assert_eq!(retry.confirm(&mut db), Ok((Outcome::Imported, draft.id())));
         assert_eq!(db.revision(), Ok(1));
         assert_eq!(db.note(draft.id()).unwrap().markdown(), "original");
         assert!(db.recoverable_originals().unwrap().is_empty());

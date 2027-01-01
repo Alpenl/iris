@@ -823,7 +823,7 @@ impl Draft {
 
     // The frozen client has exactly one document per stem. Reuse that
     // identity within this destination even after a process interruption.
-    // Ordinary drafts and explicit conflict copies still get random IDs.
+    // Ordinary editor drafts and their conflict copies keep random IDs.
     pub(crate) fn legacy_document(
         db: &Database<'_>,
         stem: &str,
@@ -840,6 +840,25 @@ impl Draft {
         draft.card.id = NoteId(id);
         draft.card.assets = draft.card.id;
         Ok(draft)
+    }
+
+    /// An explicitly reviewed re-import keeps both the edited note and its
+    /// attachments independent. The same text and binding select the same copy
+    /// after a crash, even if the original has since been edited again.
+    pub(crate) fn legacy_copy(&mut self) {
+        let mut hash = digest::Context::new(&digest::SHA256);
+        hash.update(b"iris legacy note copy");
+        hash.update(&self.card.id.0);
+        let (content, revision) = self.card.media.unwrap_or_default();
+        hash.update(&content.to_be_bytes());
+        hash.update(&revision.to_be_bytes());
+        hash.update(self.markdown.as_bytes());
+        self.card.conflict_of = Some(self.card.id);
+        self.card
+            .id
+            .0
+            .copy_from_slice(&hash.finish().as_ref()[..16]);
+        self.card.assets = self.card.id;
     }
 
     pub(crate) fn existing_import(&self, db: &Database<'_>) -> Result<bool> {

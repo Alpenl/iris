@@ -5,6 +5,7 @@ mod frozen;
 mod metadata;
 
 pub use frozen::UnmatchedReason;
+pub(super) use frozen::local_uri_into;
 
 use super::{
     ImportError::{self, Conflict, Expired, InvalidSource, SourceChanged, TargetChanged},
@@ -201,11 +202,15 @@ pub(super) fn unresolved_reason<V>(
     }
 }
 
-fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
-    let library = LibraryIndex::open(db).map_err(|error| match error {
+pub(super) fn library(db: &Database<'_>) -> Result<LibraryIndex> {
+    LibraryIndex::open(db).map_err(|error| match error {
         IndexError::Database(err) => ImportError::from(err),
         _ => ImportError::Database(DbError::Corrupt),
-    })?;
+    })
+}
+
+fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
+    let library = library(db)?;
     let (collection, marker, list_name) = match selection {
         Selection::Annotations => return metadata::annotations(db, &library, bytes),
         Selection::FolderSkips => return metadata::skips(db, &library, bytes),

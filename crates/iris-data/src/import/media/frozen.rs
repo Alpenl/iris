@@ -287,7 +287,7 @@ pub(super) fn local_uri(path: &Path) -> Option<String> {
     local_uri_into(path, &mut uri).then_some(uri)
 }
 
-pub(super) fn local_uri_into(path: &Path, uri: &mut String) -> bool {
+pub(in crate::import) fn local_uri_into(path: &Path, uri: &mut String) -> bool {
     uri.clear();
     let Some(raw) = path.to_str() else {
         return false;

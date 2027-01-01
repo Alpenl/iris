@@ -150,7 +150,7 @@ pub(crate) fn run(args: &[OsString]) -> Option<Result<()>> {
                     Action::Annotations => "Copy ratings, colors, rejection flags and time markers to uniquely indexed local media. Existing edits are protected.",
                     Action::FolderSkips => "Copy intro and credit rules for indexed local folders only. Existing rules are protected.",
                     Action::Queue => "Copy the queue into a separate playlist. Keep repeated entries and leave playback settings unchanged.",
-                    Action::Note(_) => "Copy one note and verified frames. Missing and damaged frames are skipped. Media files will not be opened or matched.",
+                    Action::Note(_) => "Copy one note and verified frames. Match time links against indexed local media only. Missing and damaged frames are skipped. Media files will not be opened.",
                 };
                 writeln!(
                     io::stderr().lock(),
@@ -350,9 +350,7 @@ fn execute(
         }
         Action::Note(stem) => {
             let mut db = Database::open_current(&profile).map_err(database_error)?;
-            // An offline import grants no permission to open or match media.
-            let mut plan =
-                import::notes::preview(&folder, stem, &db, None).map_err(import_error)?;
+            let mut plan = import::notes::preview(&folder, stem, &db).map_err(import_error)?;
             let mut missing = 0;
             let mut damaged = 0;
             for issue in plan.issues() {
@@ -367,13 +365,13 @@ fn execute(
                 plan.source_bytes(),
                 plan.write_bytes(),
                 plan.issues().len(),
-                stem != "notes"
+                plan.unmatched()
             );
             if !approve(&details, plan.transaction_id())? {
                 plan.cancel();
                 return Ok(None);
             }
-            imported(plan.confirm(&mut db, None).map_err(import_error)?.0)
+            imported(plan.confirm(&mut db).map_err(import_error)?.0)
         }
     };
     Ok(Some(completed))
