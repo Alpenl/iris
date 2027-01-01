@@ -42,6 +42,7 @@ REQUIRED_PYTHON_SUITES = {
     "scripts/test_next_workspace.py",
     "scripts/test_legacy_snapshot.py",
     "scripts/test_component_probe.py",
+    "scripts/test_probe_settings.py",
     "scripts/test_video_probe.py",
     "scripts/test_plugin_ui_probe.py",
     "scripts/test_webdav_probe.py",
