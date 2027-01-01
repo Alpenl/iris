@@ -429,10 +429,13 @@ impl Receipts {
             }
         }
         let observer = self.motion.as_ref().and_then(Motion::line_observer);
-        if let Some(failed) = self.poll_motion(current, Instant::now()) {
-            if let Some(id) = observer {
-                client.unobserve_property(id).map_err(|_| Error::Decoder)?;
-            }
+        let outcome = self.poll_motion(current, Instant::now());
+        if let Some(id) = observer
+            && !matches!(outcome, Ok(None))
+        {
+            client.unobserve_property(id).map_err(|_| Error::Decoder)?;
+        }
+        if let Some(failed) = outcome? {
             // A native forward step can temporarily unpause the player.
             // A subsequent seek would discard its automatic pause.
             if failed == Action::FrameForward {
@@ -596,13 +599,29 @@ impl Receipts {
         self.decoding.take().map(|change| change.action)
     }
 
-    fn poll_motion(&mut self, current: &Observed, now: Instant) -> Option<Action> {
-        let motion = self.motion.as_ref()?;
+    fn poll_motion(&mut self, current: &Observed, now: Instant) -> Result<Option<Action>, Error> {
+        let Some(motion) = self.motion.as_ref() else {
+            return Ok(None);
+        };
+        // A native sub-seek shares its deadline with frame preparation.
+        // It can still be queued when the budget expires. The same client
+        // must not attribute that later Seek or Restart to the next input.
+        if now >= motion.deadline
+            && matches!(
+                motion.action,
+                Action::Subtitle(SubtitleAction::SeekLine { .. })
+            )
+            && (self.pending.is_some()
+                || current.seeking
+                || !matches!(motion.waiting, Waiting::Confirmed | Waiting::Rejected))
+        {
+            return Err(Error::Decoder);
+        }
         // Recheck the deadline even if both the reply and the restart
         // arrived in this poll. A late receipt cannot confirm a new mark.
         if now >= motion.deadline || matches!(motion.waiting, Waiting::Rejected) {
             self.pending = None;
-            return self.motion.take().map(|motion| motion.action);
+            return Ok(self.motion.take().map(|motion| motion.action));
         }
         if self.pending.is_none() && motion.settled(current) {
             // An independent A–B loop restart can also produce Seek and
@@ -620,11 +639,11 @@ impl Receipts {
                     current.state.duration,
                 ) != Some(motion.action))
             {
-                return self.motion.take().map(|motion| motion.action);
+                return Ok(self.motion.take().map(|motion| motion.action));
             }
             self.motion = None;
         }
-        None
+        Ok(None)
     }
 
     fn poll_switch(
@@ -1050,6 +1069,40 @@ mod tests {
     }
 
     #[test]
+    fn an_unconfirmed_native_line_never_releases_the_next_input_on_timeout() {
+        let now = Instant::now();
+        let current = Observed::default();
+        let action = Action::Subtitle(SubtitleAction::SeekLine {
+            revision: 1,
+            forward: true,
+        });
+        for (pending, waiting) in [
+            (true, Waiting::Seek),
+            (false, Waiting::Seek),
+            (false, Waiting::CheckingLine(LINE_OBSERVER | 3)),
+            (false, Waiting::Restart),
+            (false, Waiting::CheckingClock(4)),
+        ] {
+            let mut r = Receipts::default();
+            let id = started(&mut r, action);
+            if !pending {
+                assert_eq!(r.reply(id, 0), Reply::Done);
+            }
+            // Most of the budget was used to prepare the paused frame.
+            let deadline = now + Duration::from_millis(1);
+            r.motion = Some(Motion {
+                action,
+                origin: Duration::from_millis(1400),
+                deadline,
+                waiting,
+            });
+            assert!(r.poll_motion(&current, now).unwrap().is_none() && !r.ready());
+            assert_eq!(r.poll_motion(&current, deadline), Err(Error::Decoder));
+            assert!(!r.ready());
+        }
+    }
+
+    #[test]
     fn a_false_seeking_read_cannot_reject_a_queued_subtitle_seek() {
         let now = Instant::now();
         let mut current = Observed::default();
@@ -1084,7 +1137,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .observe(&answer(id + 1, "seeking", Value::Flag(false)));
-        assert!(r.poll_motion(&current, now).is_none() && !r.ready());
+        assert!(r.poll_motion(&current, now).unwrap().is_none() && !r.ready());
         let motion = r.motion.as_mut().unwrap();
         motion.observe(&Event::Seek);
         motion.observe(&flag(observation));
@@ -1098,24 +1151,21 @@ mod tests {
             &mut current,
             now,
         );
-        assert!(r.poll_motion(&current, now).is_none() && r.ready());
+        assert!(r.poll_motion(&current, now).unwrap().is_none() && r.ready());
         // A loop back to 2s is not a successful forward line from 4s.
         r.motion = Motion::begin(action, Duration::from_secs(4), now);
         r.motion.as_mut().unwrap().waiting = Waiting::Confirmed;
-        assert_eq!(r.poll_motion(&current, now), Some(action));
+        assert_eq!(r.poll_motion(&current, now).unwrap(), Some(action));
         current.subtitles.embedded_selected(None);
         current.subtitles.embedded_selected(Some(1));
         r.motion = Motion::begin(action, Duration::ZERO, now);
         r.motion.as_mut().unwrap().waiting = Waiting::Confirmed;
-        assert_eq!(r.poll_motion(&current, now), Some(action));
+        assert_eq!(r.poll_motion(&current, now).unwrap(), Some(action));
         r.motion = Motion::begin(action, Duration::ZERO, now);
         let motion = r.motion.as_mut().unwrap();
         motion.waiting = Waiting::CheckingLine(observation + 1);
         motion.observe(&flag(observation + 1));
-        assert_eq!(r.poll_motion(&current, now), Some(action));
-        r.motion = Motion::begin(action, Duration::ZERO, now);
-        let deadline = r.motion.as_ref().unwrap().deadline;
-        assert_eq!(r.poll_motion(&current, deadline), Some(action));
+        assert_eq!(r.poll_motion(&current, now).unwrap(), Some(action));
         assert!(r.ready());
     }
 
@@ -1299,10 +1349,13 @@ mod tests {
                 m.observe(&Event::Seek);
                 m.observe(&Event::PlaybackRestart);
                 assert_eq!(r.reply(serial, 0), Reply::Done);
-                assert_eq!(r.poll_motion(&current, expires + late), Some(action));
+                assert_eq!(
+                    r.poll_motion(&current, expires + late).unwrap(),
+                    Some(action)
+                );
                 assert!(r.ready());
                 assert_eq!(r.reply(serial, 0), Reply::Stale);
-                assert_eq!(r.poll_motion(&current, expires + late), None);
+                assert_eq!(r.poll_motion(&current, expires + late).unwrap(), None);
             }
         }
     }
@@ -1315,11 +1368,11 @@ mod tests {
             r.motion = Motion::begin(action, Duration::ZERO, now);
             r.motion.as_mut().unwrap().observe(&Event::PlaybackRestart);
             assert_eq!(r.reply(id, 0), Reply::Done);
-            assert!(r.poll_motion(&current, now).is_none() && !r.ready());
+            assert!(r.poll_motion(&current, now).unwrap().is_none() && !r.ready());
             r.motion.as_mut().unwrap().observe(&Event::Seek);
-            assert!(r.poll_motion(&current, now).is_none() && !r.ready());
+            assert!(r.poll_motion(&current, now).unwrap().is_none() && !r.ready());
             r.motion.as_mut().unwrap().observe(&Event::PlaybackRestart);
-            assert!(r.poll_motion(&current, now).is_none() && r.ready());
+            assert!(r.poll_motion(&current, now).unwrap().is_none() && r.ready());
         }
     }
 
@@ -1352,12 +1405,12 @@ mod tests {
         assert!(!m.settled(&c));
         m.observe(&Event::Seek);
         m.observe(&Event::PlaybackRestart);
-        assert!(r.poll_motion(&c, now).is_none() && !r.ready());
+        assert!(r.poll_motion(&c, now).unwrap().is_none() && !r.ready());
         assert_eq!(r.reply(id, 0), Reply::Done);
         c.seeking = true;
-        assert!(r.poll_motion(&c, now).is_none() && !r.ready());
+        assert!(r.poll_motion(&c, now).unwrap().is_none() && !r.ready());
         c.seeking = false;
-        assert!(r.poll_motion(&c, now).is_none() && r.ready());
+        assert!(r.poll_motion(&c, now).unwrap().is_none() && r.ready());
 
         let id = started(&mut r, Action::FrameBack);
         r.motion = Motion::begin(Action::FrameBack, c.state.position, now);
@@ -1372,15 +1425,15 @@ mod tests {
         r.motion = Motion::begin(Action::FrameForward, c.state.position, now);
         assert_eq!(r.reply(id, 0), Reply::Done);
         c.state.position = Duration::from_millis(50);
-        assert!(r.poll_motion(&c, now).is_none() && !r.ready());
+        assert!(r.poll_motion(&c, now).unwrap().is_none() && !r.ready());
         c.state.paused = true;
-        assert!(r.poll_motion(&c, now).is_none() && r.ready());
+        assert!(r.poll_motion(&c, now).unwrap().is_none() && r.ready());
 
         let action = Action::SeekBy(-30);
         let late = started(&mut r, action);
         r.motion = Motion::begin(action, c.state.position, now);
         assert_eq!(
-            r.poll_motion(&c, now + Duration::from_secs(4)),
+            r.poll_motion(&c, now + Duration::from_secs(4)).unwrap(),
             Some(action)
         );
         let next = started(&mut r, Action::Volume(12));
@@ -2025,9 +2078,9 @@ mod tests {
             };
             r.motion.as_mut().unwrap().observe(&ev);
             assert_eq!(r.reply(serial, 0), Reply::Done);
-            assert!(r.poll_motion(&cur, now).is_none() && !r.ready());
+            assert!(r.poll_motion(&cur, now).unwrap().is_none() && !r.ready());
             cur.seeking = false;
-            assert!(r.poll_motion(&cur, now).is_none() && r.ready());
+            assert!(r.poll_motion(&cur, now).unwrap().is_none() && r.ready());
         }
     }
 }

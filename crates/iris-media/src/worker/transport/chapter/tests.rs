@@ -92,7 +92,7 @@ fn land(r: &mut Receipts, c: &mut Observed, action: Action, index: usize, raw: f
     }
     c.state.chapter.as_mut().unwrap().ordinal = index + 1;
     assert!(!r.poll_chapter(c, now, |_, _, _| panic!()));
-    assert!(r.poll_motion(c, now).is_none() && r.ready());
+    assert!(r.poll_motion(c, now).unwrap().is_none() && r.ready());
 }
 
 #[test]
@@ -111,7 +111,7 @@ fn clock_read_cannot_overwrite_a_conflicting_observation_or_outlive_its_motion()
         r.chapter_event(&value(r.last, "time-pos", Value::Double(0.94)));
         assert!(!r.poll_chapter(&mut c, now, |_, _, _| panic!()));
         assert_eq!(
-            r.poll_motion(&c, now),
+            r.poll_motion(&c, now).unwrap(),
             expired.then_some(Action::NextChapter)
         );
         assert!(r.ready() && c.state.position == observed && r.paused_chapter.is_none());
@@ -132,7 +132,7 @@ fn an_unfinished_chapter_motion_times_out_without_publishing_the_next_start() {
     r.chapter_event(&Event::Seek);
     let deadline = now + Duration::from_secs(3);
     assert!(!r.poll_chapter(&mut c, deadline, |_, _, _| panic!()));
-    assert_eq!(r.poll_motion(&c, deadline), Some(next));
+    assert_eq!(r.poll_motion(&c, deadline).unwrap(), Some(next));
     r.settle(Some(next));
     r.chapter_event(&Event::PlaybackRestart);
     assert!(r.ready() && r.paused_chapter.is_none() && c.state.position == Duration::ZERO);
@@ -210,7 +210,7 @@ fn ordinary_paused_seek_near_a_chapter_marks_only_the_fresh_clock() {
     }
     c.property("time-pos", Value::Double(0.96));
     assert!(!r.poll_chapter(&mut c, now, |_, _, _| panic!()));
-    assert!(r.poll_motion(&c, now).is_none() && r.ready());
+    assert!(r.poll_motion(&c, now).unwrap().is_none() && r.ready());
     let at = Duration::from_millis(960);
     assert_eq!(c.state.position, at);
     assert_eq!(
@@ -391,6 +391,6 @@ fn failed_timed_out_or_malformed_reads_cannot_reactivate_the_chapter() {
             r.mark_position(&mut c, 0.94),
             Some(Duration::from_millis(940))
         );
-        assert_eq!(r.poll_motion(&c, now), None);
+        assert_eq!(r.poll_motion(&c, now).unwrap(), None);
     }
 }
