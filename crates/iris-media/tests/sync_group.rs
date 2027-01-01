@@ -355,13 +355,19 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
             "stable_drift_ms={stable:?} back_updates_ms={back_updates:?} master_counters={master_counters} back_counters={back_counters}"
         );
         group.back.speed(200);
+        let speed_start = group.back.frame.unwrap().time_ms;
         let (fast, _, fast_updates) = group.play_until(1600);
         let fast_master = group.master.counters();
         let fast_back = group.back.counters();
         assert_eq!(group.master.session.state().speed_percent, 100);
+        // A stalled observer can reach the end of this interval before
+        // the speed change. Require new pictures on both clocks and
+        // compare their actual markers as well as the reported position.
         assert!(
-            matches!(group.readings().0, Sample::Drift(ms) if ms > VIDEO_TOLERANCE),
-            "double_speed_drift_ms={fast:?} back_updates_ms={fast_updates:?} master_counters={fast_master} back_counters={fast_back}"
+            fast.last().is_some_and(|&ms| ms > VIDEO_TOLERANCE)
+                && fast_updates.last().is_some_and(|&ms| ms > speed_start)
+                && matches!(group.readings().0, Sample::Drift(ms) if ms > VIDEO_TOLERANCE),
+            "double_speed_drift_ms={fast:?} speed_start_ms={speed_start} back_updates_ms={fast_updates:?} master_counters={fast_master} back_counters={fast_back}"
         );
         group.pause(true);
         group.back.speed(100);
@@ -375,7 +381,8 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
                 "initial_error_ms":wrong, "stable_drift_ms":stable,
                 "back_updates_ms":back_updates,
                 "c3d_vs_picture_ms":pose,
-                "double_speed_drift_ms":fast, "seek_and_realign_us":elapsed.as_micros(),
+                "double_speed_drift_ms":fast, "double_speed_start_ms":speed_start,
+                "seek_and_realign_us":elapsed.as_micros(),
                 "double_speed_back_updates_ms":fast_updates,
                 "master_counters":master_counters, "back_counters":back_counters,
                 "double_speed_master_counters":fast_master, "double_speed_back_counters":fast_back,
