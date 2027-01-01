@@ -187,9 +187,9 @@ impl Draft {
         let (limit, error) = match self.purpose {
             Purpose::Time => (64, "请使用单行时间，最多 64 字节"),
             Purpose::PlaylistName { english } => (256, playlist_error(english)),
-            Purpose::Search { english } | Purpose::ViewerSearch { english } => {
-                (240, search_error(english))
-            }
+            Purpose::Search { english }
+            | Purpose::ViewerSearch { english }
+            | Purpose::TranscriptSearch { english } => (240, search_error(english)),
             Purpose::FeedDraft { english } => (
                 iris_app::feed::DRAFT_BYTES,
                 tr(
@@ -412,6 +412,7 @@ mod tests {
         for (purpose, count) in [
             (Purpose::Feedback { english: true }, 4000),
             (Purpose::ViewerSearch { english: true }, 80),
+            (Purpose::TranscriptSearch { english: true }, 80),
             (Purpose::FeedDraft { english: true }, 170),
         ] {
             let mut draft = Draft {

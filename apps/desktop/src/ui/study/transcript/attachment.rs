@@ -79,9 +79,15 @@ fn one_local_srt_selection_supplies_both_the_verified_seek_and_durable_excerpt()
             },
             digest: digest.clone(),
             lines: read(&path, duration).unwrap(),
+            query: None,
             sent: None,
         };
         assert!(doc.citation().is_none() && doc.lines.pin(1350));
+        assert_eq!(doc.lines.displayed(2500).unwrap().1.span.start, 1250);
+        assert!(doc.lines.step(2500, true));
+        assert_eq!(doc.lines.selected().unwrap().span.start, 2000);
+        assert_eq!(doc.lines.find("展品", 2500, true), Some((1, 1)));
+        assert_eq!(doc.lines.match_position(), Some((1, 1)));
         assert_eq!(doc.lines.displayed(2500).unwrap().1.span.start, 1250);
         let cap = Capability::ReadSubtitleCue;
         let guard = guard_for(&entry, &index, &mut session, cap);

@@ -4,6 +4,7 @@ use super::{Capability, ErrorCode, Host, Invocation, Origin, Track, Transcript};
 use std::io::{ErrorKind, Write};
 
 mod output;
+pub use output::cue as encode_cue;
 
 pub struct SubRip<'a, W> {
     transcript: &'a Transcript,

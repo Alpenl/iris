@@ -133,10 +133,11 @@ impl Controls {
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) {
-        use transcript::Control::{Earlier, Follow, Pin};
+        use transcript::Control::{Earlier, EndFind, Find, Follow, Pin};
         let next = match action {
             Pin => Follow,
             Follow => Pin,
+            EndFind => Find,
             _ => action,
         };
         if let Some((_, f)) = [next, action, Earlier]
@@ -234,7 +235,9 @@ impl Desktop {
             return;
         };
         (panel.key, panel.controls) = (key, controls);
-        let focus = if panel.editable(mode) {
+        let focus = if let Some(query) = panel.transcript_query() {
+            query.read(cx).focus.clone()
+        } else if panel.editable(mode) {
             panel.field.read(cx).focus.clone()
         } else {
             panel.controls.first(&[Keep, Reject, Close]).clone()
@@ -261,21 +264,39 @@ impl Desktop {
             event.keystroke.modifiers,
             panel.editable(entry.mode),
         );
+        let query = panel.transcript_query().map(|field| field.read(cx));
+        use transcript::Control::{EndFind, Find, FindNext, FindPrevious};
+        let controls = panel.controls.clone();
         if !super::foreground(window)
-            || mods.platform
-            || mods.control
             || mods.alt
             || (editable && panel.field.read(cx).draft.mark.is_some())
+            || query.is_some_and(|field| field.draft.mark.is_some())
         {
             return;
         }
-        let controls = panel.controls.clone();
+        if mods.platform || mods.control {
+            if key.key == "f" && !mods.shift && !event.is_held {
+                if let Some(field) = query {
+                    let focus = field.focus.clone();
+                    window.focus(&focus, cx);
+                } else if controls.has(Transcript(Find)) {
+                    self.study_action(&controls, Transcript(Find), window, cx);
+                } else {
+                    return;
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
         match key.key.as_str() {
             "escape" if !event.is_held => {
                 let action = if panel.discard {
                     Keep
                 } else if panel.review.is_some() {
                     Reject
+                } else if query.is_some() {
+                    Transcript(EndFind)
                 } else {
                     Close
                 };
@@ -283,6 +304,14 @@ impl Desktop {
             }
             "tab" | "f6" => {
                 let mut all: Vec<_> = controls.0.iter().map(|(_, h)| h.clone()).collect();
+                if let Some(field) = query {
+                    let at = controls
+                        .0
+                        .iter()
+                        .take_while(|(button, _)| button.place() < Place::Cue)
+                        .count();
+                    all.insert(at, field.focus.clone());
+                }
                 if editable {
                     let at = controls
                         .0
@@ -300,6 +329,12 @@ impl Desktop {
                     .position(|h| h.is_focused(window))
                     .map_or(0, |i| (i + if mods.shift { n - 1 } else { 1 }) % n);
                 window.focus(&all[next], cx);
+            }
+            "enter"
+                if !event.is_held && query.is_some_and(|field| field.focus.is_focused(window)) =>
+            {
+                let action = if mods.shift { FindPrevious } else { FindNext };
+                self.study_action(&controls, Transcript(action), window, cx);
             }
             "enter"
                 if !event.is_held && editable && panel.field.read(cx).focus.is_focused(window) =>
@@ -461,6 +496,7 @@ impl Desktop {
                     section(t)
                         .child(line(title, std::mem::take(&mut steps), t))
                         .child(content)
+                        .children(panel.transcript_query().cloned())
                         .children(tools(std::mem::take(&mut cue))),
                 );
             } else if !cue.is_empty() || !steps.is_empty() {

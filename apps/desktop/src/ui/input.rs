@@ -72,6 +72,9 @@ pub(super) enum Purpose {
     FeedDraft {
         english: bool,
     },
+    TranscriptSearch {
+        english: bool,
+    },
 }
 
 impl Purpose {
@@ -149,6 +152,16 @@ impl Purpose {
                 "Exact text, up to 240 bytes · Enter next · Shift+Enter previous · Esc close",
                 "viewer-find-hint",
                 "viewer-find-text",
+            ),
+            Self::TranscriptSearch { english } => pick(
+                english,
+                "study-srt-query",
+                "查找转写内容",
+                "Find in transcript",
+                "不区分大小写，最多 240 字节 · 回车下一句 · Shift+回车上一句 · Esc 返回",
+                "Case-insensitive, up to 240 bytes · Enter next · Shift+Enter previous · Esc return",
+                "study-srt-query-hint",
+                "study-srt-query-text",
             ),
             Self::FeedDraft { english } => pick(
                 english,

@@ -2,12 +2,16 @@
 //! Its words never go to a guest, recognition service or playback track.
 #[cfg(test)]
 mod attachment;
+mod export;
 mod lines;
 mod link;
 
-use super::{Capability, Contribution, Desktop, Mode, Panel, Target, foreground, panel::document};
+use super::{
+    Capability, Contribution, Desktop, Mode, Panel, Purpose, SingleLine, Target, foreground,
+    panel::document,
+};
 use crate::startup::Selection;
-use gpui::{Context, Div, PathPromptOptions, Stateful, Window, prelude::*};
+use gpui::{Context, Div, Entity, PathPromptOptions, Stateful, Window, prelude::*};
 use iris_app::{Command, Receipt, shortcuts::Content};
 use lines::Lines;
 pub(in crate::ui) use link::Link;
@@ -22,6 +26,11 @@ pub(super) enum Control {
     Follow,
     Jump,
     Quote,
+    Find,
+    FindPrevious,
+    FindNext,
+    EndFind,
+    ExportMatches,
     Remove,
 }
 use Control::*;
@@ -36,6 +45,11 @@ impl Control {
             Follow => ("study-srt-follow", "恢复跟随"),
             Jump => ("study-srt-jump", "定位到所选句首"),
             Quote => ("study-srt-quote", "摘录所选句"),
+            Find => ("study-srt-find", "查找转写"),
+            FindPrevious => ("study-srt-find-previous", "上一条匹配"),
+            FindNext => ("study-srt-find-next", "下一条匹配"),
+            EndFind => ("study-srt-find-close", "结束查找"),
+            ExportMatches => ("study-srt-find-export", "导出匹配句为 SRT"),
             Remove => ("study-srt-remove", "移除转写"),
         }
     }
@@ -52,6 +66,7 @@ pub(super) struct Document {
     cut: Cut,
     digest: String,
     lines: Lines,
+    query: Option<Entity<SingleLine>>,
     pub(super) sent: Option<Command>,
 }
 
@@ -80,6 +95,13 @@ pub(super) fn allowed(entry: &Contribution) -> bool {
 }
 
 impl Panel {
+    pub(super) fn transcript_query(&self) -> Option<&Entity<SingleLine>> {
+        if self.pending.is_some() || self.review.is_some() || self.discard {
+            return None;
+        }
+        self.transcript.as_ref()?.query.as_ref()
+    }
+
     pub(super) fn transcript_controls(&self, entry: &Contribution) -> Vec<Control> {
         if !allowed(entry) || self.catalog.is_none() {
             return Vec::new();
@@ -87,13 +109,24 @@ impl Panel {
         let Some(doc) = &self.transcript else {
             return vec![Choose];
         };
-        let mut actions = vec![Earlier, Later];
+        let mut actions = if doc.query.is_some() {
+            let mut find = vec![FindPrevious, FindNext, EndFind];
+            if doc.lines.match_position().is_some() {
+                find.push(ExportMatches);
+            }
+            find
+        } else {
+            vec![Earlier, Later, Find]
+        };
         if doc.lines.selected().is_some() {
-            actions.extend([Follow, Jump]);
+            if doc.query.is_none() {
+                actions.push(Follow);
+            }
+            actions.push(Jump);
             if self.row().is_some() {
                 actions.push(Quote);
             }
-        } else {
+        } else if doc.query.is_none() {
             actions.push(Pin);
         }
         actions.push(Remove);
@@ -179,6 +212,9 @@ impl Desktop {
             "跟随播放"
         };
         let mut about = vec!["本地 SRT".to_owned(), mode.to_owned()];
+        if let Some((current, count)) = doc.lines.match_position() {
+            about.push(format!("匹配 {current} / {count}"));
+        }
         let displayed = doc.lines.displayed(self.transcript_ms());
         let text = match displayed {
             Some((index, line)) => {
@@ -232,6 +268,9 @@ impl Desktop {
         if action == Remove {
             return self.clear_transcript("已移除本次转写，原文件未更改。", window, cx);
         }
+        if action == ExportMatches {
+            return self.export_transcript_matches(entry, window, cx);
+        }
         if matches!(action, Jump | Quote) {
             return self.use_transcript(entry, action, window, cx);
         }
@@ -244,6 +283,33 @@ impl Desktop {
         };
         doc.sent = None;
         panel.status = match action {
+            Find => {
+                let english = self.appearance.english();
+                doc.query =
+                    Some(cx.new(|cx| SingleLine::new(Purpose::TranscriptSearch { english }, cx)));
+                "输入关键词查找本次转写，不会修改笔记。"
+            }
+            FindPrevious | FindNext => {
+                let Some(field) = &doc.query else { return };
+                let draft = &field.read(cx).draft;
+                if draft.error.is_some() || draft.text.trim().is_empty() {
+                    doc.lines.end_search();
+                    "请先输入有效的查找文字。"
+                } else if doc
+                    .lines
+                    .find(&draft.text, ms, action == FindNext)
+                    .is_some()
+                {
+                    "已选中匹配句。可跳到句首、摘录或导出所有匹配句。"
+                } else {
+                    "没有匹配的句子，原选择不变。"
+                }
+            }
+            EndFind => {
+                doc.query = None;
+                doc.lines.end_search();
+                "已结束查找，保留当前选择。"
+            }
             Pin if !doc.lines.pin(ms) => "此处没有转写文字，请选择上一句或下一句。",
             Earlier | Later if !doc.lines.step(ms, action == Later) => "已到转写边界。",
             Follow => {
@@ -253,7 +319,9 @@ impl Desktop {
             _ => "已固定所选句，播放继续时选择不变。",
         };
         self.mount_study(window, cx);
-        if let Some(panel) = &self.study.panel {
+        if !matches!(action, Find | FindPrevious | FindNext)
+            && let Some(panel) = &self.study.panel
+        {
             panel.controls.focus_transcript(action, window, cx);
         }
     }
@@ -332,7 +400,7 @@ impl Desktop {
                             && let Some(lines) = loaded
                         {
                             let digest = catalog.digest.clone();
-                            panel.transcript = Some(Document { cut, digest, lines, sent: None });
+                            panel.transcript = Some(Document { cut, digest, lines, query: None, sent: None });
                             "正在跟随本地 SRT。选中一句后可定位，选择媒体笔记后可摘录。"
                         } else {
                             "无法读取。请选择本地 UTF-8 SRT，文件不超过 8 MiB、每句不超过 4096 字节，时间需在媒体范围内。"

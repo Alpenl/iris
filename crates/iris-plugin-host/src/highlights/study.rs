@@ -8,7 +8,7 @@ mod tests;
 
 pub use axis::SourceClock;
 pub use local::{AudioBlock, LocalPlan, LocalTranscription, ProcessedBlock};
-pub use subrip::SubRip;
+pub use subrip::{SubRip, encode_cue};
 
 use super::{
     Host, Invocation, Origin, Scene,

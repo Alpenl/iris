@@ -1,5 +1,6 @@
 //! Millisecond intervals in a file explicitly chosen for this window.
 //! No playback attachment, model task, path or note identity is retained.
+use iris_base::text::CaseInsensitiveNeedle;
 use iris_media::SubtitleTrack;
 use iris_plugin_host::highlights::study::SourceClock;
 use std::{cell::Cell, collections::BTreeSet, ops::Range, sync::Arc};
@@ -12,10 +13,30 @@ pub(super) struct Line {
 }
 
 pub(super) struct Lines {
-    rows: Vec<Line>,
+    rows: Arc<[Line]>,
     changes: Vec<(u64, u32)>,
     selected: Option<usize>,
     cursor: Cell<usize>,
+    matches: Option<Matches>,
+}
+
+/// Indexes are positions in the immutable, time-ordered source. Duplicate
+/// text and overlapping cues remain distinct, including in a saved subset.
+#[derive(Clone)]
+pub(super) struct Matches {
+    query: String,
+    rows: Arc<[Line]>,
+    indices: Arc<[usize]>,
+}
+
+impl Matches {
+    pub fn lines(&self) -> impl ExactSizeIterator<Item = &Line> {
+        self.indices.iter().map(|&i| &self.rows[i])
+    }
+
+    pub fn same_selection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.indices, &other.indices) && Arc::ptr_eq(&self.rows, &other.rows)
+    }
 }
 
 fn push_change(changes: &mut Vec<(u64, u32)>, at: u64, slot: u32) {
@@ -67,10 +88,11 @@ impl Lines {
             push_change(&mut changes, at, active.last().copied().unwrap_or(GAP));
         }
         Some(Self {
-            rows,
+            rows: rows.into(),
             changes,
             selected: None,
             cursor: Cell::new(0),
+            matches: None,
         })
     }
 
@@ -96,6 +118,69 @@ impl Lines {
 
     pub fn follow(&mut self) {
         self.selected = None;
+    }
+
+    pub fn end_search(&mut self) {
+        self.matches = None;
+    }
+
+    pub fn matches(&self, query: &str) -> Option<&Matches> {
+        self.matches
+            .as_ref()
+            .filter(|m| m.query == query.trim() && !m.indices.is_empty())
+    }
+
+    pub fn match_position(&self) -> Option<(usize, usize)> {
+        let indices = &self.matches.as_ref()?.indices;
+        let index = indices.binary_search(&self.selected?).ok()?;
+        Some((index + 1, indices.len()))
+    }
+
+    /// Search on an explicit action, never on a playback tick or an IME
+    /// update. Begin at the current line or at the nearest side of a gap.
+    pub fn find(&mut self, query: &str, ms: u64, next: bool) -> Option<(usize, usize)> {
+        let query = query.trim();
+        if query.is_empty() {
+            self.end_search();
+            return None;
+        }
+        let repeated = self.matches.as_ref().is_some_and(|m| m.query == query);
+        if !repeated {
+            let needle = CaseInsensitiveNeedle::new(query);
+            let mut scratch = String::new();
+            let indices = self
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, line)| {
+                    needle
+                        .matches_with_scratch(&line.text, &mut scratch)
+                        .then_some(i)
+                })
+                .collect();
+            self.matches = Some(Matches {
+                query: query.to_owned(),
+                rows: self.rows.clone(),
+                indices,
+            });
+        }
+        let hits = &self.matches(query)?.indices;
+        let boundary = match self.selected.or_else(|| self.active(ms)) {
+            // Include the current line in the first lookup. Repeating a
+            // lookup starts on the far side of that same occurrence.
+            Some(i) if next => i + usize::from(repeated),
+            Some(i) => i + usize::from(!repeated),
+            None => self.rows.partition_point(|line| line.span.start <= ms),
+        };
+        let before = hits.partition_point(|&i| i < boundary);
+        let at = if next {
+            before % hits.len()
+        } else {
+            before.checked_sub(1).unwrap_or(hits.len() - 1)
+        };
+        let total = hits.len();
+        self.selected = Some(hits[at]);
+        Some((at + 1, total))
     }
 
     pub fn step(&mut self, ms: u64, next: bool) -> bool {
@@ -127,6 +212,33 @@ mod tests {
 
     fn source() -> Lines {
         Lines::new(SubtitleTrack::parse("srt", SOURCE).unwrap(), 3750).unwrap()
+    }
+
+    #[test]
+    fn search_preserves_same_time_occurrences_wraps_and_uses_the_original_text() {
+        let raw = "00:00:03,000 --> 00:00:04,000\nKELVIN\n\n00:00:00,500 --> 00:00:01,000\nKelvin\n\n00:00:00,500 --> 00:00:01,500\n第二句\nkelvin";
+        let mut lines = Lines::new(SubtitleTrack::parse("srt", raw).unwrap(), 4000).unwrap();
+        assert_eq!(lines.find("Kelvin", 750, true), Some((2, 3)));
+        assert_eq!(lines.selected().unwrap().text.as_ref(), "第二句\nkelvin");
+        assert_eq!(lines.find("Kelvin", 3900, false), Some((1, 3)));
+        assert_eq!(lines.find("Kelvin", 750, false), Some((3, 3)));
+        assert_eq!(lines.selected().unwrap().text.as_ref(), "KELVIN");
+        assert_eq!(lines.find("Kelvin", 750, true), Some((1, 3)));
+        assert!(lines.matches("edited").is_none());
+        let results = lines.matches("Kelvin").unwrap().clone();
+        assert_eq!(lines.find("missing", 750, true), None);
+        assert_eq!(lines.selected().unwrap().text.as_ref(), "Kelvin");
+        assert!(lines.matches("Kelvin").is_none());
+        assert_eq!(lines.find(" ", 750, true), None);
+        lines.follow();
+        assert_eq!(lines.find("Kelvin", 2100, true), Some((3, 3)));
+        assert!(!results.same_selection(lines.matches("Kelvin").unwrap()));
+        lines.end_search();
+        lines.follow();
+        assert_eq!(lines.find("Kelvin", 2100, false), Some((2, 3)));
+        assert_eq!(lines.find("第二句", 2100, true), Some((1, 1)));
+        assert_eq!(lines.find("第二句", 2100, false), Some((1, 1)));
+        assert_eq!(lines.selected().unwrap().span, 500..1500);
     }
 
     #[test]

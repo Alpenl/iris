@@ -36,6 +36,9 @@ impl Desktop {
             || !super::foreground(window)
             || !Rc::ptr_eq(controls, &panel.controls)
             || !controls.has(action)
+            || panel
+                .transcript_query()
+                .is_some_and(|field| field.read(cx).draft.mark.is_some())
         {
             return;
         }

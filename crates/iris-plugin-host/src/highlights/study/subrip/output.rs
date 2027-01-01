@@ -10,13 +10,9 @@ fn timestamp(ms: u64) -> String {
     )
 }
 
-pub(super) fn cue(
-    bytes: &mut Vec<u8>,
-    index: usize,
-    start: u64,
-    end: u64,
-    text: &str,
-) -> io::Result<()> {
+/// Encode one inert SubRip cue into caller-owned memory. This conveys no
+/// right to open a file or to retrieve a plugin's transcript.
+pub fn cue(bytes: &mut Vec<u8>, index: usize, start: u64, end: u64, text: &str) -> io::Result<()> {
     // A blank line would terminate the cue and could introduce another
     // timestamp. Do not silently trim, split or normalize the user's text.
     if start >= end || text.contains('\r') || text.split('\n').any(|line| line.trim().is_empty()) {
