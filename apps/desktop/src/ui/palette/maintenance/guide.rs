@@ -45,7 +45,7 @@ macro_rules! define_topics {
         pub(crate) enum Topic { $( $variant ),+ }
 
         impl Topic {
-            pub const ALL: [Self; 12] = [ $( Self::$variant ),+ ];
+            pub const ALL: [Self; 14] = [ $( Self::$variant ),+ ];
             pub fn title(self, en: bool) -> &'static str {
                 let (zh, eng) = match self { $( Self::$variant => ($zh, $en) ),+ };
                 if en { eng } else { zh }
@@ -62,6 +62,8 @@ define_topics! {
     Recovery => ("maintenance-recovery-guide", "如何备份、修补与恢复", "How to back up, repair and restore"),
     Location => ("maintenance-location", "查看当前资料位置", "View profile location"),
     Backup => ("maintenance-backup-preferences", "备份已保存的偏好", "Back up saved preferences"),
+    Archive => ("maintenance-backup-library", "备份资料库和作品", "Back up the library and works"),
+    RepairWorks => ("maintenance-repair-works", "从备份找回缺失作品", "Recover missing works from a backup"),
     Preferences => ("maintenance-preview-preferences", "预览旧版偏好", "Preview preferences"),
     Favorites => ("maintenance-preview-favorites", "预览旧版收藏", "Preview favorites"),
     Progress => ("maintenance-preview-progress", "预览旧版进度和已看区间", "Preview playback progress and watched ranges"),
@@ -81,6 +83,10 @@ impl Topic {
         match self {
             Self::Location => "view profile location folder parent 资料目录 父目录",
             Self::Backup => "back up saved preferences backup settings 备份偏好 备份设置",
+            Self::Archive => "library backup works 备份资料库 备份笔记",
+            Self::RepairWorks => {
+                "repair originals recover missing works 找回作品 修补原件 补回帧图"
+            }
             Self::Progress => "import progress watched ranges resume 续播 导入进度 已看区间",
             Self::Recent => "import recent history playlist 导入最近打开 导入历史",
             Self::Note => "import legacy note markdown attachments 导入笔记 帧图 附件",
@@ -99,7 +105,8 @@ impl Topic {
     pub fn hint(self, en: bool) -> &'static str {
         let (zh, eng) = match self {
             Self::Location => ("显示本机路径", "Shows local paths"),
-            Self::Backup => ("核对后另存", "Review first"),
+            Self::Backup | Self::Archive => ("核对后另存", "Review first"),
+            Self::RepairWorks => ("只补缺失原件", "Missing files only"),
             Self::Import | Self::Recovery => ("操作说明", "Instructions"),
             _ => ("预览后确认", "Review first"),
         };
@@ -122,11 +129,13 @@ impl Topic {
             ),
             Self::Recovery => (
                 if en {
-                    "Keep the originals and the current profile identity. Replace PARENT with the parent of iris-next and BACKUP with a separate backup folder. Use existing local folders and absolute paths. Run one command in a terminal.\n\n\
+                    "Use this panel to back up the library and works, or recover missing originals from this profile's own backup. Confirm after reviewing the counts. Keep your originals and your current profile identity.\n\n\
+                 For terminal operations, quit Iris first. Replace PARENT with the parent of iris-next and BACKUP with a separate backup folder. Use existing local folders and absolute paths. Run one command at a time.\n\n\
                  Back up the library and original works to an empty folder. Keep media separately. For preferences, replace PREFS with another local folder's absolute path. The separate copy includes supported preferences and a profile identifier. It excludes accounts, permissions and device settings. Restore only if this profile's settings are missing.\n\n\
                  Repair fills in missing originals for matching records. Restore the library only if the original database is missing. Never remove existing settings or the database to force a restore. Keep both versions if they differ."
                 } else {
-                    "保留原件和当前资料身份。把 PARENT 换成包含 iris-next 的父目录，BACKUP 换成独立备份目录。两处都要用已存在的本地绝对路径。在终端中每次只运行一条命令。\n\n\
+                    "可在这里备份资料库和作品，也可从当前资料的备份找回缺失原件。请核对数量后再确认。保留原件和当前资料身份。\n\n\
+                 如使用终端，请先退出 Iris。把 PARENT 换成包含 iris-next 的父目录，BACKUP 换成独立备份目录。两处都要用已存在的本地绝对路径。每次只运行一条命令。\n\n\
                  用空目录备份资料库和作品原件，媒体另存。备份偏好时把 PREFS 换成另一个本地目录的绝对路径。偏好副本只含支持的偏好和资料标识，不含账号、授权和设备设置。仅在原资料的设置已缺失时恢复偏好。\n\n\
                  修补只补回记录匹配的缺失原件。仅在数据库已缺失时恢复资料库。切勿为恢复而删除已有设置或数据库。两边内容有差异时，保留双方并停止操作。"
                 },

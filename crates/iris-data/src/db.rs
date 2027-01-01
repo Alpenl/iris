@@ -138,7 +138,7 @@ impl<'p> Database<'p> {
     /// Publish a verified SQLite-only backup to a new absolute path outside
     /// the active profile. Returns the revision captured in the snapshot.
     pub fn backup(&self, destination: &Path) -> Result<u64, DbError> {
-        self.backup_checked(destination, || Ok(()))
+        self.backup_checked(destination, |_| Ok(()))
     }
     pub fn profile(&self) -> &'p Profile {
         self.lease.profile
@@ -203,12 +203,12 @@ impl<'p> Database<'p> {
     pub(crate) fn backup_checked(
         &self,
         destination: &Path,
-        validate: impl FnOnce() -> Result<(), DbError>,
+        validate: impl FnOnce(&Path) -> Result<(), DbError>,
     ) -> Result<u64, DbError> {
         let _guard = self.profile().publish_guard()?;
         self.check()?;
-        files::snapshot(&self.conn, destination, self.profile(), || {
-            validate()?;
+        files::snapshot(&self.conn, destination, self.profile(), |staged| {
+            validate(staged)?;
             self.check()
         })
     }

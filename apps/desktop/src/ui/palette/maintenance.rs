@@ -99,16 +99,23 @@ impl Desktop {
         let owner = (client.profile_id(), client.session_id());
         let token = CancelToken::new();
         let note = topic == Topic::Note;
-        let body = if note {
-            self.appearance.label(
+        let body = match topic {
+            Topic::Note => self.appearance.label(
                 "选择旧版 notes 目录中的一篇 .md 笔记。只读预览，按 Esc 取消。",
                 "Choose a .md file from the old notes folder. Read-only preview. Esc cancels.",
-            )
-        } else {
-            self.appearance.label(
+            ),
+            Topic::Archive => self.appearance.label(
+                "请选择独立空目录，或上次中断时的备份目录。核对后再确认。",
+                "Choose a separate empty folder or one from an interrupted backup. Review before saving.",
+            ),
+            Topic::RepairWorks => self.appearance.label(
+                "请选择当前资料的备份目录。核对后仅补回缺失原件。",
+                "Choose this profile's backup folder. Only missing originals can be recovered.",
+            ),
+            _ => self.appearance.label(
                 "选择旧资料文件夹。只读预览，不会打开媒体或更改资料。按 Esc 取消。",
                 "Choose the legacy profile folder. Preview opens no media and changes no data. Press Esc to cancel.",
-            )
+            ),
         };
         self.present_prompt(
             title,
@@ -201,6 +208,8 @@ mod tests {
             ("导入笔记", Topic::Note),
             ("导入进度", Topic::Progress),
             ("导入最近打开", Topic::Recent),
+            ("备份资料库", Topic::Archive),
+            ("找回作品", Topic::RepairWorks),
         ] {
             assert_eq!(
                 rows(standard, Page::Maintenance, query),

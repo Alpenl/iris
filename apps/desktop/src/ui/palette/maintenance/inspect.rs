@@ -5,6 +5,7 @@ use crate::startup::maintenance::selected_folder;
 use iris_base::rt::CancelToken;
 use iris_data::{
     annotations::FrameIssue,
+    backup,
     db::{Database, DbError},
     import::{
         self, ImportError, Status,
@@ -22,6 +23,9 @@ pub(super) enum Issue {
     Cancelled,
     Busy,
     Folder,
+    Archive,
+    Occupied,
+    Storage,
     Note,
     Unfinished,
     Changed,
@@ -41,6 +45,9 @@ impl Issue {
             Cancelled => ("已取消预览。", "Preview cancelled.");
             Busy => ("资料忙。关闭旧版或等待当前任务结束后重试。", "Profile busy. Close the old app or wait for pending work, then retry.");
             Folder => ("请另选独立的旧资料目录，使用本地绝对路径。", "Choose a separate local legacy folder with an absolute path.");
+            Archive => ("无法核对备份。请保留原件，使用当前资料以外的独立本地目录，并确认备份属于当前资料。", "Cannot verify this backup. Preserve the originals. Use a separate local folder and a backup belonging to this profile.");
+            Occupied => ("目标位置已有其他内容，无法覆盖。请保留双方文件，备份时可另选空目录。", "The destination contains other data. Keep both copies and choose an empty folder for a new backup.");
+            Storage => ("无法完成读写。请检查磁盘空间、文件权限和目录状态，保留原件后重试。", "Could not complete file access. Check space, permissions and folder availability. Keep the originals and retry.");
             Note => ("请选择旧版 notes 目录中的通用笔记 notes.md 或原名未改的媒体笔记。", "Choose notes.md or an original media note in the old notes folder.");
             Unfinished => ("旧版操作未完成。请在旧版中恢复后再试。", "An old operation is unfinished. Recover it in the old app first.");
             Changed => ("资料已变化，请重新预览。", "The profile changed. Preview again.");
@@ -61,9 +68,21 @@ impl From<ImportError> for Issue {
             ImportError::Unfinished => Self::Unfinished,
             ImportError::InvalidSource | ImportError::Unavailable => Self::Invalid,
             ImportError::NoPreferences => Self::Unsupported,
-            ImportError::Database(_) | ImportError::Target(_) | ImportError::Conflict => {
-                Self::Profile
-            }
+            ImportError::Database(DbError::Storage | DbError::ReadOnly)
+            | ImportError::Target(_) => Self::Storage,
+            ImportError::Database(_) | ImportError::Conflict => Self::Profile,
+        }
+    }
+}
+
+fn archive_issue(error: DbError) -> Issue {
+    match error {
+        DbError::Busy => Issue::Busy,
+        DbError::Stale => Issue::Changed,
+        DbError::Conflict => Issue::Occupied,
+        DbError::Storage | DbError::ReadOnly => Issue::Storage,
+        DbError::Corrupt | DbError::Invalid | DbError::Unsupported | DbError::Limit => {
+            Issue::Archive
         }
     }
 }
@@ -162,12 +181,16 @@ pub(in crate::ui::palette) enum Operation {
     Preferences(Box<import::Preview>),
     Media(Box<media::Preview>),
     Note(Box<notes::Preview>),
+    Archive(Box<backup::Creation>),
+    RepairWorks(Box<backup::Preview>),
 }
 
 impl Operation {
     pub(super) fn label(&self) -> (&'static str, &'static str) {
         match self {
             Self::Note(plan) if plan.copy_of().is_some() => ("另存独立副本", "Import as copy"),
+            Self::Archive(_) => ("确认备份", "Confirm backup"),
+            Self::RepairWorks(_) => ("补回缺失原件", "Recover originals"),
             _ => ("确认导入", "Confirm import"),
         }
     }
@@ -179,10 +202,55 @@ impl Operation {
         match self {
             Self::Media(mut plan) => plan.confirm(db).map(drop).map_err(Into::into),
             Self::Note(mut plan) => plan.confirm(db).map(drop).map_err(Into::into),
+            Self::Archive(plan) => plan.create(db).map(drop).map_err(archive_issue),
+            Self::RepairWorks(plan) => plan.repair(db).map(drop).map_err(archive_issue),
             // Only the active preference writer can apply this review.
             Self::Preferences(_) => Err(Issue::Profile),
         }
     }
+}
+
+fn archive_summary(report: &backup::Report, repair: bool, en: bool) -> String {
+    let backup::Report {
+        revision,
+        notes,
+        drafts,
+        missing_frames,
+        detached,
+        unrecognized,
+        skipped,
+        already_present,
+        to_copy,
+        write_bytes,
+    } = report;
+    let missing = missing_frames.len();
+    let mut text = if en {
+        format!(
+            "Revision {revision} · Notes {notes} · Saved drafts {drafts}\nOriginals to copy {to_copy} · Already present {already_present}\nMissing frames {missing} · Unindexed {detached} · Unrecognized {unrecognized}\nEstimated write size {write_bytes} bytes\n\n"
+        )
+    } else {
+        format!(
+            "修订 {revision} · 笔记 {notes} 篇 · 已保存的草稿 {drafts} 份\n需复制原件 {to_copy} 个，已有 {already_present} 个。\n帧图缺失 {missing} 张，未索引 {detached} 个，未识别 {unrecognized} 个。\n预计写入 {write_bytes} 字节。\n\n"
+        )
+    };
+    match (repair, en) {
+        (false, true) => text.push_str("Includes the library, history, indexed works and verified unindexed originals. Unrecognized files stay in place. Keep this copy private. Media files and preferences require separate backups."),
+        (false, false) => text.push_str("包含资料库、历史、已索引作品和校验通过的未索引原件。未识别文件保留在原处。请妥善保管副本。媒体和偏好需单独备份。"),
+        (true, true) => {
+            let _ = write!(text, "Skipped {skipped} changed or absent records. Only missing originals for identical current records can be recovered. Existing files and the database stay unchanged.");
+        }
+        (true, false) => {
+            let _ = write!(text, "跳过已更改或不存在的记录 {skipped} 条。只补回与当前记录完全匹配的缺失原件，不更改已有文件和数据库。");
+        }
+    }
+    if repair && *to_copy == 0 {
+        text.push_str(if en {
+            "\nNo matching missing originals."
+        } else {
+            "\n没有可补回的缺失原件。"
+        });
+    }
+    text
 }
 
 fn selected_note(path: &Path) -> Result<(&Path, &str), Issue> {
@@ -282,12 +350,29 @@ pub(super) fn read(
     } else {
         (path, None)
     };
-    let folder = selected_folder(path).ok_or(Issue::Folder)?;
+    let invalid_folder = match topic {
+        Topic::Archive | Topic::RepairWorks => Issue::Archive,
+        _ => Issue::Folder,
+    };
+    let folder = selected_folder(path).ok_or(invalid_folder)?;
     let root = db.profile().root().map_err(|_| Issue::Changed)?;
     if folder.starts_with(root) || root.starts_with(&folder) {
-        return Err(Issue::Folder);
+        return Err(invalid_folder);
     }
     let review = match topic {
+        Topic::Archive => {
+            let plan = backup::preview_create(db, &folder).map_err(archive_issue)?;
+            let text = archive_summary(plan.report(), false, en);
+            let action = (!db.is_read_only()).then(|| Operation::Archive(Box::new(plan)));
+            (text, action)
+        }
+        Topic::RepairWorks => {
+            let plan = backup::preview_repair(db, &folder).map_err(archive_issue)?;
+            let text = archive_summary(plan.report(), true, en);
+            let action =
+                (plan.report().to_copy > 0).then(|| Operation::RepairWorks(Box::new(plan)));
+            (text, action)
+        }
         Topic::Preferences => {
             let plan = import::preview(&folder, db.profile())?;
             let (bytes, changed, skipped) =

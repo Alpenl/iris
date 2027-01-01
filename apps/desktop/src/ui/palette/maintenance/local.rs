@@ -194,6 +194,17 @@ impl Desktop {
                     Issue::Changed.text(en)
                 } else if let Err(issue) = result {
                     issue.text(en)
+                } else if topic == Topic::Archive {
+                    view.appearance.label(
+                        "已备份资料库和作品。请妥善保管副本，媒体和偏好需另存。",
+                        "Library and works backed up. Keep the copy private. Save media and preferences separately.",
+                    )
+                } else if topic == Topic::RepairWorks {
+                    view.refresh_note_history(cx);
+                    view.appearance.label(
+                        "已补回匹配记录的缺失原件，资料库和已有文件未改动。",
+                        "Recovered missing originals for matching records. The database and existing files are unchanged.",
+                    )
                 } else if topic == Topic::Note {
                     view.refresh_note_history(cx);
                     view.appearance.label("已导入。可在笔记历史中查看。", "Imported. Open note history to review it.")

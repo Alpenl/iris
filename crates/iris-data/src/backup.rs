@@ -19,8 +19,8 @@ use crate::{
     db::{self, Collection, Database, DbError, Record},
     profile::single_file,
 };
-use files::{MAX_FILES, Originals, Transfer, directory};
-use iris_base::fs_util::FileStamp;
+use files::{MAX_FILES, Originals, Transfer, directory, open_directory, same_directory};
+use iris_base::fs_util::{FileStamp, new_file::NewFile};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -55,10 +55,11 @@ fn database_stamp(folder: &Path) -> Result<FileStamp> {
     FileStamp::read(&path)?.ok_or(DbError::Stale)
 }
 
-fn check_new(folder: &Path) -> Result<()> {
+fn check_new(folder: &Path, staged: Option<&Path>) -> Result<()> {
     directory(folder)?.then_some(()).ok_or(DbError::Stale)?;
     for child in folder.read_dir()? {
-        if child?.file_name() != "works" {
+        let child = child?;
+        if child.file_name() != "works" && staged.is_none_or(|path| child.path() != path) {
             return Err(DbError::Conflict);
         }
     }
@@ -142,13 +143,28 @@ impl Index {
     }
 }
 
-/// The selected folder must be empty or contain only identical originals
-/// from an interrupted copy. A previously completed backup is never replaced.
-pub fn create(db: &Database<'_>, destination: &Path) -> Result<Report> {
+/// Pin a complete, read-only review, including the empty destination and
+/// any verified files reusable after an interrupted copy. No temporary
+/// SQLite database or works directory is created during the review.
+pub struct Creation {
+    session: u64,
+    database: FileStamp,
+    selection: PathBuf,
+    folder: PathBuf,
+    destination: NewFile,
+    source_bytes: u64,
+    originals: Originals,
+    transfer: Transfer,
+    report: Report,
+}
+
+pub fn preview_create(db: &Database<'_>, destination: &Path) -> Result<Creation> {
     let profile = db.profile();
     let folder = external(profile, destination)?;
-    check_new(&folder)?;
+    check_new(&folder, None)?;
+    let destination_file = NewFile::selected(&folder.join(db::FILE))?;
     let revision = db.revision()?;
+    let database = database_stamp(profile.root()?)?;
     let mut index = Index::default();
     let source = Originals::open(&profile.root()?.join("works"), &mut index.report)?;
     db.visit_works(|collection, key, row| {
@@ -157,23 +173,75 @@ pub fn create(db: &Database<'_>, destination: &Path) -> Result<Report> {
     index.finish(&source);
     let works = folder.join("works");
     source.check_backup_destination(&works)?;
-    let mut transfer = source.plan(works.clone(), None, &mut index.report)?;
-    transfer.copy(&source, None, || {
-        if db.revision()? != revision {
-            return Err(DbError::Stale);
-        }
-        check_new(&folder)
-    })?;
-    index.report.write_bytes += database_stamp(profile.root()?)?.len();
-    index.report.revision = db.backup_checked(&folder.join(db::FILE), || {
-        if external(profile, destination)? != folder || db.revision()? != revision {
-            return Err(DbError::Stale);
-        }
-        source.verify()?;
-        source.check_backup_destination(&works)?;
-        transfer.verify()
-    })?;
-    Ok(index.report)
+    let transfer = source.plan(works, None, &mut index.report)?;
+    index.report.write_bytes = index
+        .report
+        .write_bytes
+        .checked_add(database.len())
+        .ok_or(DbError::Limit)?;
+    index.report.revision = revision;
+    let source_bytes = source.total_bytes(database)?;
+    source.verify()?;
+    transfer.verify()?;
+    destination_file.check_space(index.report.write_bytes)?;
+    if db.revision()? != revision {
+        return Err(DbError::Stale);
+    }
+    Ok(Creation {
+        session: db.session_id(),
+        database,
+        selection: destination.to_owned(),
+        folder,
+        destination: destination_file,
+        source_bytes,
+        originals: source,
+        transfer,
+        report: index.report,
+    })
+}
+
+impl Creation {
+    pub fn report(&self) -> &Report {
+        &self.report
+    }
+
+    /// Size and count include unrelated files left in the original folder.
+    pub fn source_bytes(&self) -> u64 {
+        self.source_bytes
+    }
+    pub fn source_files(&self) -> usize {
+        self.originals.files.len() + self.report.unrecognized
+    }
+
+    pub fn cancel(self) {}
+
+    pub fn create(mut self, db: &Database<'_>) -> Result<Report> {
+        let check = |staged: Option<&Path>| {
+            if db.session_id() != self.session
+                || db.revision()? != self.report.revision
+                || database_stamp(db.profile().root()?)? != self.database
+                || external(db.profile(), &self.selection)? != self.folder
+            {
+                return Err(DbError::Stale);
+            }
+            self.destination.check().map_err(|_| DbError::Stale)?;
+            check_new(&self.folder, staged).map_err(|_| DbError::Stale)
+        };
+        check(None)?;
+        let works = self.folder.join("works");
+        self.originals
+            .check_backup_destination(&works)
+            .map_err(|_| DbError::Stale)?;
+        self.destination.check_space(self.report.write_bytes)?;
+        self.transfer.copy(&self.originals, None, || check(None))?;
+        db.backup_checked(&self.folder.join(db::FILE), |staged| {
+            check(Some(staged))?;
+            self.originals.verify()?;
+            self.originals.check_backup_destination(&works)?;
+            self.transfer.verify()
+        })?;
+        Ok(self.report)
+    }
 }
 
 /// Bind both the database file and the profile opening. Equal revision
@@ -182,6 +250,7 @@ pub struct Preview {
     session: u64,
     current: Option<FileStamp>,
     folder: PathBuf,
+    pinned: std::fs::File,
     database: FileStamp,
     originals: Originals,
     transfer: Transfer,
@@ -196,6 +265,7 @@ fn preview(profile: &Profile, source: &Path, repair: Option<&Database<'_>>) -> R
         None
     };
     let folder = external(profile, source)?;
+    let pinned = open_directory(&folder)?.ok_or(DbError::Stale)?;
     let database = database_stamp(&folder)?;
     let mut index = Index::default();
     let originals = Originals::open(&folder.join("works"), &mut index.report)?;
@@ -218,6 +288,7 @@ fn preview(profile: &Profile, source: &Path, repair: Option<&Database<'_>>) -> R
         session: profile.session_id(),
         current,
         folder,
+        pinned,
         database,
         originals,
         transfer,
@@ -244,7 +315,14 @@ impl Preview {
     pub fn cancel(self) {}
 
     fn verify(&self, p: &Profile) -> Result<()> {
-        validate(p, self.session, self.current, &self.folder, self.database)?;
+        validate(
+            p,
+            self.session,
+            self.current,
+            &self.folder,
+            &self.pinned,
+            self.database,
+        )?;
         self.originals.verify()?;
         self.transfer.verify()
     }
@@ -252,8 +330,9 @@ impl Preview {
     fn copy(&mut self, p: &Profile) -> Result<()> {
         self.verify(p)?;
         let (s, cur, dir, db) = (self.session, self.current, &self.folder, self.database);
-        self.transfer
-            .copy(&self.originals, Some(p), || validate(p, s, cur, dir, db))
+        self.transfer.copy(&self.originals, Some(p), || {
+            validate(p, s, cur, dir, &self.pinned, db)
+        })
     }
 
     pub fn restore<'p>(mut self, profile: &'p Profile) -> Result<Database<'p>> {
@@ -281,10 +360,18 @@ impl Preview {
     }
 }
 
-fn validate(p: &Profile, s: u64, cur: Option<FileStamp>, dir: &Path, db: FileStamp) -> Result<()> {
-    if s != p.session_id() || !directory(dir)? || database_stamp(dir)? != db {
+fn validate(
+    p: &Profile,
+    s: u64,
+    cur: Option<FileStamp>,
+    dir: &Path,
+    pinned: &std::fs::File,
+    db: FileStamp,
+) -> Result<()> {
+    if s != p.session_id() || external(p, dir)? != dir || database_stamp(dir)? != db {
         return Err(DbError::Stale);
     }
+    same_directory(dir, Some(pinned))?;
     db::check_snapshot(&dir.join(db::FILE), db)?;
     match cur {
         None => db::require_absent(p),

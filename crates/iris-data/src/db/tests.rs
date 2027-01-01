@@ -315,7 +315,7 @@ fn failed_last_owner_check_aborts_transaction_and_snapshot_publication() {
     assert_eq!(schema::inspect(&db.conn, p.id()), Ok((schema::VERSION, 0)));
     let destination = dir.path().join("late.sqlite3");
     assert_eq!(
-        files::snapshot(&db.conn, &destination, &p, || Err(DbError::Stale)),
+        files::snapshot(&db.conn, &destination, &p, |_| Err(DbError::Stale)),
         Err(DbError::Stale)
     );
     assert!(!destination.exists());
@@ -925,7 +925,10 @@ fn bench_50k_hot_paths() {
     }
     let snap_dir = ndir.path().canonicalize().unwrap().join("backup_snap");
     fs::create_dir(&snap_dir).unwrap();
-    backup::create(&ndb, &snap_dir).unwrap();
+    backup::preview_create(&ndb, &snap_dir)
+        .unwrap()
+        .create(&ndb)
+        .unwrap();
     run("backup_preview_repair_1500_notes", || {
         assert_eq!(
             backup::preview_repair(&ndb, &snap_dir)

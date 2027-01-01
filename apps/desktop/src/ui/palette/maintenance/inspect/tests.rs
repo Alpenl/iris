@@ -158,6 +158,69 @@ fn long_lists_bound_the_visible_positions_and_explain_how_to_inspect_the_rest() 
 }
 
 #[test]
+fn reviewed_backup_then_repair_restores_only_the_absent_original_and_never_the_database() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let profile = setup(&parent);
+    let mut db = Database::open_current(&profile).unwrap();
+    let owner = (db.profile_id(), db.session_id());
+    let old = parent.join("private-folder");
+    let note = old.join("notes/notes.md");
+    fs::create_dir(old.join("notes")).unwrap();
+    fs::write(old.join("notes/notes.lock"), []).unwrap();
+    fs::write(&note, PRIVATE).unwrap();
+    let archive = parent.join("private-archive");
+    fs::create_dir(&archive).unwrap();
+    let token = CancelToken::new();
+    let review = |db: &Database<'_>, topic| read(db, owner, &archive, topic, &token, false);
+    let stale = review(&db, Topic::Archive).unwrap().1.unwrap();
+    read(&db, owner, &note, Topic::Note, &token, false)
+        .unwrap()
+        .1
+        .unwrap()
+        .commit(owner, &mut db)
+        .unwrap();
+    assert_eq!(stale.commit(owner, &mut db), Err(Issue::Changed));
+    assert!(archive.read_dir().unwrap().next().is_none());
+    let (summary, cancel) = review(&db, Topic::Archive).unwrap();
+    assert!(
+        summary.contains("笔记 1 篇") && !summary.contains("private") && !summary.contains(PRIVATE)
+    );
+    assert_eq!(cancel.unwrap().label().0, "确认备份");
+    assert!(archive.read_dir().unwrap().next().is_none());
+    let live = profile.root().unwrap().join("library.sqlite3");
+    let database = FileStamp::read(&live).unwrap();
+    review(&db, Topic::Archive)
+        .unwrap()
+        .1
+        .unwrap()
+        .commit(owner, &mut db)
+        .unwrap();
+    assert_eq!(review(&db, Topic::Archive).err(), Some(Issue::Occupied));
+    assert!(review(&db, Topic::RepairWorks).unwrap().1.is_none());
+    let works = profile.works_dir().unwrap();
+    let original = works.read_dir().unwrap().next().unwrap().unwrap().path();
+    fs::rename(&original, parent.join("displaced")).unwrap();
+    let (preview, action) = review(&db, Topic::RepairWorks).unwrap();
+    assert!(preview.contains("需复制原件 1 个") && !preview.contains(PRIVATE));
+    let action = action.unwrap();
+    assert_eq!(action.label().1, "Recover originals");
+    fs::write(&original, "local edit").unwrap();
+    assert_eq!(action.commit(owner, &mut db), Err(Issue::Changed));
+    assert_eq!(fs::read_to_string(&original).unwrap(), "local edit");
+    fs::rename(&original, parent.join("held")).unwrap();
+    review(&db, Topic::RepairWorks)
+        .unwrap()
+        .1
+        .unwrap()
+        .commit(owner, &mut db)
+        .unwrap();
+    assert_eq!(fs::read_to_string(&original).unwrap(), PRIVATE);
+    assert_eq!(FileStamp::read(&live).unwrap(), database);
+    assert!(review(&db, Topic::RepairWorks).unwrap().1.is_none());
+}
+
+#[test]
 fn indexed_progress_and_recent_items_need_a_fresh_confirmation_and_never_launch_media() {
     use iris_data::library::{AuthorizedFile, LibraryIndex};
     let temp = tempfile::tempdir().unwrap();

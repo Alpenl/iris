@@ -10,6 +10,7 @@ use iris_base::fs_util::{self, FileStamp, new_file::NewFile};
 use iris_core::{annotations::NOTE_BYTES, history::valid_digest};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -31,7 +32,7 @@ pub(super) fn directory(path: &Path) -> Result<bool> {
 
 // Keep even an empty destination pinned across user confirmation. File
 // stamps alone cannot detect a replacement when every original is missing.
-fn open_directory(path: &Path) -> Result<Option<fs::File>> {
+pub(super) fn open_directory(path: &Path) -> Result<Option<fs::File>> {
     if !directory(path)? {
         return Ok(None);
     }
@@ -45,7 +46,7 @@ fn open_directory(path: &Path) -> Result<Option<fs::File>> {
         })
 }
 
-fn same_directory(root: &Path, pinned: Option<&fs::File>) -> Result<()> {
+pub(super) fn same_directory(root: &Path, pinned: Option<&fs::File>) -> Result<()> {
     let same = match (pinned, open_directory(root)?) {
         (None, None) => true,
         (Some(a), Some(b)) => fs_util::same_directory(a, &b)?,
@@ -103,26 +104,29 @@ fn read(root: &Path, name: &str, expected: FileStamp) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[derive(Eq, PartialEq)]
 pub(super) struct Originals {
     root: PathBuf,
+    pinned: Option<fs::File>,
     pub files: BTreeMap<String, FileStamp>,
-    ignored: usize,
+    // A changed omitted file must invalidate a displayed total too. Keep
+    // its stamp and name private, never copy or interpret its contents.
+    ignored: BTreeMap<OsString, FileStamp>,
 }
 
 impl Originals {
     fn scan(root: &Path) -> Result<Self> {
         let mut found = Self {
             root: root.to_owned(),
+            pinned: open_directory(root)?,
             files: BTreeMap::new(),
-            ignored: 0,
+            ignored: BTreeMap::new(),
         };
-        if !directory(root)? {
+        if found.pinned.is_none() {
             return Ok(found);
         }
         let mut budgets = BTreeMap::new();
         for entry in root.read_dir()? {
-            if found.ignored + found.files.len() >= MAX_FILES {
+            if found.ignored.len() + found.files.len() >= MAX_FILES {
                 return Err(DbError::Limit);
             }
             let entry = entry?;
@@ -131,7 +135,8 @@ impl Originals {
                 .to_str()
                 .filter(|name| digest_and_limit(name).is_some())
             else {
-                found.ignored += 1;
+                let stamp = FileStamp::read(&entry.path())?.ok_or(DbError::Stale)?;
+                found.ignored.insert(leaf, stamp);
                 continue;
             };
             let stamp = stamp(&root.join(name))?.ok_or(DbError::Stale)?;
@@ -143,6 +148,7 @@ impl Originals {
             }
             found.files.insert(name.to_owned(), stamp);
         }
+        same_directory(root, found.pinned.as_ref())?;
         Ok(found)
     }
 
@@ -151,8 +157,17 @@ impl Originals {
         for (name, &stamp) in &found.files {
             read(root, name, stamp)?;
         }
-        report.unrecognized = found.ignored;
+        report.unrecognized = found.ignored.len();
         Ok(found)
+    }
+
+    pub fn total_bytes(&self, database: FileStamp) -> Result<u64> {
+        self.files
+            .values()
+            .chain(self.ignored.values())
+            .try_fold(database.len(), |total, stamp| {
+                total.checked_add(stamp.len()).ok_or(DbError::Limit)
+            })
     }
 
     pub fn text(&self, name: &str) -> Result<String> {
@@ -161,7 +176,9 @@ impl Originals {
     }
 
     pub fn verify(&self) -> Result<()> {
-        if &Self::scan(&self.root)? != self {
+        let current = Self::scan(&self.root)?;
+        same_directory(&self.root, self.pinned.as_ref())?;
+        if current.files != self.files || current.ignored != self.ignored {
             return Err(DbError::Stale);
         }
         Ok(())
@@ -209,7 +226,7 @@ impl Originals {
 
     pub fn check_backup_destination(&self, root: &Path) -> Result<()> {
         let present = Self::scan(root)?;
-        if present.ignored != 0
+        if !present.ignored.is_empty()
             || present
                 .files
                 .keys()

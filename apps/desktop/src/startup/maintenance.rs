@@ -1,7 +1,6 @@
 //! Offline confirmation for imports, repairs, backups and restores. A
 //! running window may only confirm operations on its own active profile.
 mod command;
-mod inventory;
 mod media;
 #[cfg(test)]
 mod tests;
@@ -9,7 +8,6 @@ mod tests;
 use super::{Mode, ProfileAction, Scope, parse_with_profile, profile::checked_parent};
 pub(super) use command::confirmed;
 use command::{Action, Request};
-use inventory::Inventory;
 use iris_base::{fs_util::new_file::checkpoint_digest, text::hex_encode};
 use iris_data::{
     Profile, ProfileMode,
@@ -249,12 +247,23 @@ fn execute(
     let completed = match request.action {
         Action::Backup => {
             let db = Database::open_read_only(&profile).map_err(database_error)?;
-            let before = Inventory::inspect(&db, &folder).map_err(database_error)?;
-            if !approve(&before.details, db.revision().map_err(database_error)?)? {
+            let plan = backup::preview_create(&db, &folder).map_err(database_error)?;
+            let backup::Report {
+                revision,
+                notes,
+                drafts,
+                ..
+            } = plan.report();
+            let details = format!(
+                "revision={revision} notes={notes} drafts={drafts} source_bytes={} files={}",
+                plan.source_bytes(),
+                plan.source_files()
+            );
+            if !approve(&details, *revision)? {
+                plan.cancel();
                 return Ok(None);
             }
-            before.verify(&db, &folder).map_err(|_| CHANGED)?;
-            summary(&backup::create(&db, &folder).map_err(database_error)?)
+            summary(&plan.create(&db).map_err(database_error)?)
         }
         Action::Restore | Action::Repair => {
             let db = if request.action == Action::Repair {

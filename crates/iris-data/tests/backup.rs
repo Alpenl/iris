@@ -3,7 +3,7 @@ use iris_core::annotations::NoteTarget;
 use iris_data::{
     Profile, ProfileMode,
     annotations::Draft,
-    backup::{create, preview_repair, preview_restore},
+    backup::{Report, preview_create, preview_repair, preview_restore},
     db::{Database, DbError},
 };
 use std::{
@@ -17,6 +17,10 @@ fn folder(parent: &Path, name: &str) -> PathBuf {
     let child = parent.join(name);
     fs::create_dir(&child).unwrap();
     child
+}
+
+fn create(db: &Database<'_>, folder: &Path) -> Result<Report, DbError> {
+    preview_create(db, folder)?.create(db)
 }
 
 fn documents(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -50,6 +54,78 @@ fn setup() -> (tempfile::TempDir, PathBuf, Profile) {
     let archive = folder(tmp.path(), "snapshot");
     let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
     (tmp, archive, profile)
+}
+
+#[test]
+fn creation_pins_a_database_and_every_source_file_without_publishing_during_review() {
+    let (tmp, archive, profile) = setup();
+    let mut db = Database::open(&profile).unwrap();
+    save(&mut db, "original");
+    let works = profile.works_dir().unwrap();
+    let ignored = works.join("unrelated.dat");
+    fs::write(&ignored, "other").unwrap();
+    let original = documents(&works);
+    let database = profile.root().unwrap().join("library.sqlite3");
+    let expected = fs::metadata(&database).unwrap().len() + 13;
+    let plan = preview_create(&db, &archive).unwrap();
+    assert_eq!(plan.source_bytes(), expected);
+    assert_eq!(plan.source_files(), 2);
+    assert_eq!(plan.report().unrecognized, 1);
+    assert_eq!(plan.report().write_bytes, expected - 5);
+    plan.cancel();
+    assert!(documents(&archive).is_empty());
+    assert_eq!(documents(&works), original);
+
+    let plan = preview_create(&db, &archive).unwrap();
+    let saved = tmp.path().join("saved.dat");
+    fs::rename(&ignored, &saved).unwrap();
+    fs::copy(&saved, &ignored).unwrap();
+    assert_eq!(plan.create(&db), Err(DbError::Stale));
+    assert!(documents(&archive).is_empty());
+
+    let plan = preview_create(&db, &archive).unwrap();
+    drop(db);
+    let held = tmp.path().join("same-revision.sqlite3");
+    fs::rename(&database, &held).unwrap();
+    fs::copy(&held, &database).unwrap();
+    let mut db = Database::open_current(&profile).unwrap();
+    assert_eq!(db.revision(), Ok(plan.report().revision));
+    assert_eq!(plan.create(&db), Err(DbError::Stale));
+    assert!(documents(&archive).is_empty());
+    let plan = preview_create(&db, &archive).unwrap();
+    save(&mut db, "other window");
+    assert_eq!(plan.create(&db), Err(DbError::Stale));
+    assert!(documents(&archive).is_empty());
+    let backup = create(&db, &archive).unwrap();
+    assert_eq!((backup.notes, backup.to_copy), (2, 2));
+    assert!(!archive.join("works/unrelated.dat").exists());
+    assert_eq!(fs::read_to_string(ignored).unwrap(), "other");
+}
+
+#[test]
+fn replacing_the_backup_root_does_not_preserve_consent_even_if_its_files_are_moved_back() {
+    let (tmp, archive, profile) = setup();
+    let mut db = Database::open(&profile).unwrap();
+    save(&mut db, "recoverable");
+    let empty = folder(&archive, "works");
+    let reviewed = preview_create(&db, &archive).unwrap();
+    fs::rename(&empty, tmp.path().join("empty")).unwrap();
+    fs::create_dir(&empty).unwrap();
+    assert_eq!(reviewed.create(&db), Err(DbError::Stale));
+    assert!(documents(&empty).is_empty());
+    create(&db, &archive).unwrap();
+    fs::rename(profile.works_dir().unwrap(), tmp.path().join("originals")).unwrap();
+    let repair = preview_repair(&db, &archive).unwrap();
+    let moved = tmp.path().join("held");
+    fs::rename(&archive, &moved).unwrap();
+    fs::create_dir(&archive).unwrap();
+    for name in ["library.sqlite3", "works"] {
+        fs::rename(moved.join(name), archive.join(name)).unwrap();
+    }
+    assert_eq!(repair.repair(&db), Err(DbError::Stale));
+    assert!(!profile.root().unwrap().join("works").exists());
+    let repair = preview_repair(&db, &archive).unwrap();
+    assert_eq!(repair.repair(&db).unwrap().to_copy, 1);
 }
 
 #[test]

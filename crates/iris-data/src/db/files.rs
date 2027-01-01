@@ -158,7 +158,7 @@ pub(super) fn snapshot(
     source: &Connection,
     destination: &Path,
     profile: &Profile,
-    check: impl FnOnce() -> Result<(), DbError>,
+    check: impl FnOnce(&Path) -> Result<(), DbError>,
 ) -> Result<u64, DbError> {
     let path = absolute(destination)?;
     let parent = path.parent().ok_or(DbError::Invalid)?;
@@ -172,7 +172,7 @@ pub(super) fn snapshot(
     reject_sidecars(&path)?;
     let temp = staged(parent, "iris-backup-")?;
     let (_, revision) = copy(source, profile.id(), &temp)?;
-    check()?;
+    check(temp.path())?;
     reject_sidecars(&path)?;
     temp.persist_noclobber(path).map_err(|e| e.error)?;
     Ok(revision)
