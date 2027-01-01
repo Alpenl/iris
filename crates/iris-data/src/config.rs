@@ -10,6 +10,7 @@ use crate::{Profile, profile::next_session};
 use iris_base::{
     bounded_json,
     fs_util::{self, FileStamp},
+    text::valid_font_name,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -308,18 +309,6 @@ preferences! {
 fn has_line_or_control(s: &str) -> bool {
     s.chars()
         .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-}
-
-fn valid_font_name(name: &str, allow_empty: bool) -> bool {
-    if name.is_empty() {
-        return allow_empty;
-    }
-    name.chars().count() <= 80
-        && name.trim() == name
-        && !has_line_or_control(name)
-        && !name
-            .get(..4)
-            .is_some_and(|p| p.eq_ignore_ascii_case("irf-"))
 }
 
 fn valid_screenshot_dir(dir: &str) -> bool {

@@ -1,6 +1,7 @@
 //! UTF-8 internally, UTF-16 only at the OS text input boundary.
-use super::Purpose;
+use super::{InlineField, Purpose};
 use iris_app::FeedbackPreview;
+use iris_base::text::{MAX_FONT_NAME_BYTES, MAX_FONT_NAME_CHARS, valid_font_name};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -82,6 +83,16 @@ fn search_error(english: bool) -> &'static str {
     }
 }
 
+fn inline_error(field: InlineField, english: bool) -> &'static str {
+    match field {
+        InlineField::Files | InlineField::Settings | InlineField::Shortcuts => {
+            search_error(english)
+        }
+        _ if english => "Use up to 80 characters. Names beginning with irf- are reserved.",
+        _ => "字体名称最多 80 个字符，不能以 irf- 开头。",
+    }
+}
+
 fn playlist_error(english: bool) -> &'static str {
     if english {
         "Use one line of up to 256 bytes."
@@ -91,12 +102,16 @@ fn playlist_error(english: bool) -> &'static str {
 }
 
 impl Draft {
-    /// A localized search label must not count as an edit or reset the IME.
-    pub fn set_search_english(&mut self, english: bool) {
-        if let Purpose::Search { english: current } = &mut self.purpose {
+    /// Changing the interface language is not an edit and must not reset the IME.
+    pub fn set_inline_english(&mut self, english: bool) {
+        if let Purpose::Inline {
+            field,
+            english: current,
+        } = &mut self.purpose
+        {
             *current = english;
             if self.error.is_some() {
-                self.error = Some(search_error(english));
+                self.error = Some(inline_error(*field, english));
             }
         }
     }
@@ -185,7 +200,22 @@ impl Draft {
         };
         let tr = |en, zh, e| if en { e } else { zh };
         let (limit, error) = match self.purpose {
-            Purpose::Time => (64, "请使用单行时间，最多 64 字节"),
+            Purpose::Time { english } => (
+                64,
+                tr(
+                    english,
+                    "请使用单行时间，最多 64 字节",
+                    "Use one line of up to 64 bytes.",
+                ),
+            ),
+            Purpose::Inline { field, english } => (
+                if field.is_font() {
+                    MAX_FONT_NAME_BYTES
+                } else {
+                    240
+                },
+                inline_error(field, english),
+            ),
             Purpose::PlaylistName { english } => (256, playlist_error(english)),
             Purpose::Search { english }
             | Purpose::ViewerSearch { english }
@@ -239,10 +269,18 @@ impl Draft {
         }
         // A replacement can form a single extended grapheme with its neighbors.
         // AccessKit stores the byte length of each grapheme in one u8.
-        if next_len > usize::from(u8::MAX) {
+        let font = matches!(self.purpose, Purpose::Inline { field, .. } if field.is_font());
+        if next_len > usize::from(u8::MAX) || font {
             let mut next = self.text.clone();
             next.replace_range(target.clone(), text);
-            if next.chars().nth(FeedbackPreview::MAX_CHARS).is_some() {
+            let max_chars = if font {
+                MAX_FONT_NAME_CHARS
+            } else {
+                FeedbackPreview::MAX_CHARS
+            };
+            if next.chars().nth(max_chars).is_some()
+                || (font && !valid_font_name(next.trim(), true))
+            {
                 self.error = Some(error);
                 return;
             }
@@ -251,6 +289,7 @@ impl Draft {
                     self.purpose,
                     Purpose::Feedback { english: true }
                         | Purpose::FeedDraft { english: true }
+                        | Purpose::Inline { english: true, .. }
                         | Purpose::PlaylistName { english: true }
                 );
                 self.error = Some(tr(
@@ -480,18 +519,58 @@ mod tests {
     }
 
     #[test]
+    fn inline_font_input_uses_the_saved_font_limits_and_keeps_the_previous_valid_text() {
+        let name = "𠮷".repeat(80);
+        for field in [
+            InlineField::InterfaceFont,
+            InlineField::MonospaceFont,
+            InlineField::SubtitleFont,
+        ] {
+            let mut draft = Draft {
+                purpose: Purpose::Inline {
+                    field,
+                    english: false,
+                },
+                ..Draft::default()
+            };
+            draft.edit(None, &name, false, None);
+            assert_eq!(draft.text, name);
+            assert!(draft.error.is_none());
+            draft.edit(None, "𠮷", false, None);
+            assert_eq!(draft.text, name);
+            assert_eq!(draft.error, Some(inline_error(field, false)));
+            draft.set_inline_english(true);
+            assert_eq!(draft.error, Some(inline_error(field, true)));
+            draft.set_selection(0..name.len());
+            draft.edit(None, "IRF-reserved", false, None);
+            assert_eq!(draft.text, name);
+            assert_eq!(draft.error, Some(inline_error(field, true)));
+            let latin = "a".repeat(80);
+            draft.set_selection(0..name.len());
+            draft.edit(None, &latin, false, None);
+            assert!(draft.error.is_none());
+            draft.edit(None, "b", false, None);
+            assert_eq!(draft.text, latin);
+            assert_eq!(draft.error, Some(inline_error(field, true)));
+        }
+    }
+
+    #[test]
     fn search_locale_changes_keep_the_mark_selection_and_validation_state() {
         let mut draft = Draft {
-            purpose: Purpose::Search { english: false },
+            purpose: Purpose::Inline {
+                field: InlineField::Settings,
+                english: false,
+            },
             ..Draft::default()
         };
         draft.edit(None, "搜索", true, Some(1..2));
         let selection = draft.selection();
         let mark = draft.mark.clone();
-        draft.set_search_english(true);
+        draft.set_inline_english(true);
         draft.edit(None, "\n", false, None);
         assert_eq!(draft.error, Some(search_error(true)));
-        draft.set_search_english(false);
+        draft.set_inline_english(false);
         assert_eq!(draft.error, Some(search_error(false)));
         assert_eq!(draft.text, "搜索");
         assert_eq!(draft.selection(), selection);

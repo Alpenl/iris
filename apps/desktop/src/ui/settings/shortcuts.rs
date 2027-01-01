@@ -131,6 +131,7 @@ pub(super) fn render_shortcuts_page(
                     t,
                     cx,
                 )
+                .on_key_down(cx.listener(SettingsWindow::handle_search_key))
                 .flex_1()
                 .min_w(px(180.)),
             )

@@ -1046,19 +1046,7 @@ impl Desktop {
             if stroke.key == "f6" {
                 self.window_activity(window, cx);
             }
-            if self.gallery.search_focused(window, cx) {
-                if stroke.key == "escape"
-                    && !key.is_held
-                    && let Some(has_draft) = self.gallery.search_escape_has_draft(cx)
-                {
-                    if has_draft {
-                        self.clear_gallery_search(window, cx);
-                    } else {
-                        self.focus_gallery_list(window, cx);
-                    }
-                    window.prevent_default();
-                    cx.stop_propagation();
-                }
+            if self.gallery_search_key(key, window, cx) {
                 return;
             }
             if key.keystroke.key == "escape" && self.tools.cancel_resize() {

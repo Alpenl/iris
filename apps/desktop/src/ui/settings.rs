@@ -24,7 +24,7 @@ pub(in crate::ui) use types::{
 };
 
 use super::{
-    input::{Purpose, SingleLine, forget_window_appearance, sync_window_appearance},
+    input::{InlineField, SingleLine, forget_window_appearance, sync_window_appearance},
     kit::{
         self, Appearance, BannerTone, Glyph, IconSize, ThemeTokens, UiSize,
         form::{StepAvailability, segmented_bar, stepper, style_segment, toggle},
@@ -216,17 +216,26 @@ impl SettingsWindow {
         .detach();
         let english = appearance.english();
 
-        let [search, shortcut_search] =
-            [(); 2].map(|()| cx.new(|cx| SingleLine::new(Purpose::Search { english }, cx)));
+        let [search, shortcut_search] = [InlineField::Settings, InlineField::Shortcuts]
+            .map(|field| cx.new(|cx| SingleLine::inline(field, english, 0, cx)));
         let search_watch = cx.observe_in(&search, window, Self::on_search_changed);
         let shortcut_watch =
             cx.observe_in(&shortcut_search, window, Self::on_shortcut_search_changed);
         let [ui_font_input, mono_font_input, sub_font_input] = [
-            custom_font_text(&initial.preferences.ui_font),
-            custom_font_text(&initial.preferences.mono_font),
-            initial.preferences.sub_font.clone(),
+            (
+                InlineField::InterfaceFont,
+                custom_font_text(&initial.preferences.ui_font),
+            ),
+            (
+                InlineField::MonospaceFont,
+                custom_font_text(&initial.preferences.mono_font),
+            ),
+            (
+                InlineField::SubtitleFont,
+                initial.preferences.sub_font.clone(),
+            ),
         ]
-        .map(|init| cx.new(|cx| font_line_entity(english, &init, cx)));
+        .map(|(field, init)| cx.new(|cx| font_line_entity(field, english, &init, cx)));
 
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -286,7 +295,7 @@ impl SettingsWindow {
             let english = self.appearance.english();
             for field in self.text_inputs() {
                 field.update(cx, |input, cx| {
-                    input.draft.set_search_english(english);
+                    input.draft.set_inline_english(english);
                     cx.notify();
                 });
             }
@@ -416,11 +425,11 @@ impl SettingsWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let next = search.read(cx).draft.text.clone();
-        if next == self.query {
+        let draft = &search.read(cx).draft;
+        if draft.mark.is_some() || draft.error.is_some() || draft.text == self.query {
             return;
         }
-        self.query = next;
+        self.query.clone_from(&draft.text);
         self.recording_shortcut = None;
         self.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
@@ -432,17 +441,20 @@ impl SettingsWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let next = search.read(cx).draft.text.clone();
-        if next == self.shortcut_query {
+        let draft = &search.read(cx).draft;
+        if draft.mark.is_some() || draft.error.is_some() || draft.text == self.shortcut_query {
             return;
         }
-        self.shortcut_query = next;
+        self.shortcut_query.clone_from(&draft.text);
         self.reconcile_ephemeral();
         cx.notify();
     }
 
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.query.is_empty() && self.search.read(cx).draft.text.is_empty() {
+        let draft = &self.search.read(cx).draft;
+        if draft.mark.is_some()
+            || (self.query.is_empty() && draft.text.is_empty() && draft.error.is_none())
+        {
             return;
         }
         self.query.clear();
@@ -536,7 +548,9 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let field = self.search.read(cx);
+        let shortcut = self.shortcut_search.read(cx);
+        let keys = shortcut.focus.is_focused(window);
+        let field = if keys { shortcut } else { self.search.read(cx) };
         if !field.focus.is_focused(window)
             || field.draft.mark.is_some()
             || event.prefer_character_input
@@ -546,12 +560,19 @@ impl SettingsWindow {
             return;
         }
         match event.keystroke.key.as_str() {
-            "escape" if !self.query.is_empty() => {
-                self.clear_search(window, cx);
+            "escape" if !field.draft.text.is_empty() || field.draft.error.is_some() => {
+                if keys {
+                    self.shortcut_search.update(cx, |input, cx| {
+                        reset_line_text(input, String::new(), cx);
+                        window.notify_text_input_changed(&input.focus);
+                    });
+                } else {
+                    self.clear_search(window, cx);
+                }
                 window.prevent_default();
                 cx.stop_propagation();
             }
-            "enter" if !self.query.trim().is_empty() => {
+            "enter" if !keys && !self.query.trim().is_empty() => {
                 if let Some(hit) =
                     catalog::search(&self.state, &self.query, self.appearance.english())
                         .into_iter()
@@ -611,7 +632,14 @@ impl SettingsWindow {
             SettingId::SubFont => (&self.sub_font_input, false),
             _ => return,
         };
-        let raw = input.read(cx).draft.text.trim().to_owned();
+        let field = input.read(cx);
+        if !field.focus.is_rendered(window)
+            || field.draft.mark.is_some()
+            || field.draft.error.is_some()
+        {
+            return;
+        }
+        let raw = field.draft.text.trim().to_owned();
         let val = if raw.is_empty() && default_iris {
             "iris".into()
         } else {
@@ -633,8 +661,11 @@ impl SettingsWindow {
         cx: &Context<Self>,
     ) -> Div {
         let searching = !self.query.trim().is_empty();
-        let search_focused = self.search.read(cx).focus.is_focused(window);
-        let clear_btn = (!self.query.is_empty()).then(|| {
+        let field = self.search.read(cx);
+        let search_focused = field.focus.is_focused(window);
+        let can_clear = field.draft.mark.is_none()
+            && (!field.draft.text.is_empty() || field.draft.error.is_some());
+        let clear_btn = can_clear.then(|| {
             let entity = cx.entity().downgrade();
             kit::Button::compact_icon(
                 "settings-search-clear",
@@ -646,7 +677,10 @@ impl SettingsWindow {
             .size(px(20.))
             .min_w(px(20.))
             .on_press(move |window, cx| {
-                let _ = entity.update(cx, |this, cx| this.clear_search(window, cx));
+                let _ = entity.update(cx, |this, cx| {
+                    this.clear_search(window, cx);
+                    window.focus(&this.search.read(cx).focus.clone(), cx);
+                });
             })
         });
 
@@ -1106,7 +1140,9 @@ impl SettingsWindow {
             SettingId::MonoFont => self.mono_font_input.clone(),
             _ => self.sub_font_input.clone(),
         };
-        let focused = input.read(cx).focus.is_focused(window);
+        let field = input.read(cx);
+        let focused = field.focus.is_focused(window);
+        let blocked = field.draft.mark.is_some() || field.draft.error.is_some();
         let input_key = input.clone();
         let e_key = cx.entity().downgrade();
         let e_apply = e_key.clone();
@@ -1128,6 +1164,8 @@ impl SettingsWindow {
                     .on_key_down(move |ev, window, cx| {
                         let draft = &input_key.read(cx).draft;
                         if !ev.is_held
+                            && !ev.prefer_character_input
+                            && !ev.keystroke.modifiers.modified()
                             && ev.keystroke.key == "enter"
                             && draft.mark.is_none()
                             && draft.error.is_none()
@@ -1148,6 +1186,12 @@ impl SettingsWindow {
                     t,
                 )
                 .h(t.control_h_md)
+                .aria_label(match id {
+                    SettingId::UiFont => tr(english, "应用界面字体", "Apply interface font"),
+                    SettingId::MonoFont => tr(english, "应用等宽字体", "Apply monospace font"),
+                    _ => tr(english, "应用字幕字体", "Apply subtitle font"),
+                })
+                .disabled(blocked)
                 .on_press(move |window, cx| {
                     let _ = e_apply.update(cx, |this, cx| {
                         this.submit_font_input(id, window, cx);
@@ -2084,19 +2128,20 @@ fn custom_font_text(raw: &str) -> String {
 }
 
 fn reset_line_text(input: &mut SingleLine, text: String, cx: &mut Context<SingleLine>) {
-    let end = text.len();
-    input.draft.text = text;
-    input.draft.set_selection(end..end);
     input.draft.mark = None;
-    input.draft.error = None;
+    input.draft.set_selection(0..input.draft.text.len());
+    input.draft.edit(None, &text, false, None);
     cx.notify();
 }
 
-fn font_line_entity(english: bool, initial: &str, cx: &mut Context<SingleLine>) -> SingleLine {
-    let mut line = SingleLine::new(Purpose::Search { english }, cx);
-    line.draft.text = initial.to_owned();
-    let end = line.draft.text.len();
-    line.draft.set_selection(end..end);
+fn font_line_entity(
+    field: InlineField,
+    english: bool,
+    initial: &str,
+    cx: &mut Context<SingleLine>,
+) -> SingleLine {
+    let mut line = SingleLine::inline(field, english, 0, cx);
+    line.draft.edit(None, initial, false, None);
     line
 }
 

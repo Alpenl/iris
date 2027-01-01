@@ -91,7 +91,7 @@ impl Desktop {
         let body = match self.tools.front() {
             Some(Tab::Notes) => self.notes_body(),
             Some(Tab::Script(key)) => self.script_panel_body(key, cx),
-            Some(Tab::Files) | None => self.files_body(cx),
+            Some(Tab::Files) | None => self.files_body(window, cx),
         };
         div()
             .id("tools-panel")

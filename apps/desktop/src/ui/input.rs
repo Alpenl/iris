@@ -49,32 +49,43 @@ fn window_appearance(window: &Window, cx: &App) -> Appearance {
         .unwrap_or_default()
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InlineField {
+    Files,
+    Settings,
+    Shortcuts,
+    InterfaceFont,
+    MonospaceFont,
+    SubtitleFont,
+}
+
+impl InlineField {
+    fn is_font(self) -> bool {
+        matches!(
+            self,
+            Self::InterfaceFont | Self::MonospaceFont | Self::SubtitleFont
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Purpose {
-    #[default]
-    Time,
-    Search {
-        english: bool,
-    },
-    Source {
-        english: bool,
-    },
-    Feedback {
-        english: bool,
-    },
+    Time { english: bool },
+    Inline { field: InlineField, english: bool },
+    Search { english: bool },
+    Source { english: bool },
+    Feedback { english: bool },
     Study,
-    PlaylistName {
-        english: bool,
-    },
-    ViewerSearch {
-        english: bool,
-    },
-    FeedDraft {
-        english: bool,
-    },
-    TranscriptSearch {
-        english: bool,
-    },
+    PlaylistName { english: bool },
+    ViewerSearch { english: bool },
+    FeedDraft { english: bool },
+    TranscriptSearch { english: bool },
+}
+
+impl Default for Purpose {
+    fn default() -> Self {
+        Self::Time { english: false }
+    }
 }
 
 impl Purpose {
@@ -89,13 +100,81 @@ impl Purpose {
             ]
         };
         match self {
-            Self::Time => [
+            Self::Time { english } => pick(
+                english,
                 "seek-field",
                 "跳转时间",
+                "Jump time",
                 "示例  01:30、90、45%、+30、-15",
+                "Examples  01:30, 90, 45%, +30, -15",
                 "time-hint",
                 "jump-text",
-            ],
+            ),
+            Self::Inline { field, english } => {
+                let (id, zh, en, hint, run) = match field {
+                    InlineField::Files => (
+                        "sidebar-search-input",
+                        "搜索文件",
+                        "Search files",
+                        "sidebar-search-hint",
+                        "sidebar-search-text",
+                    ),
+                    InlineField::Settings => (
+                        "settings-search",
+                        "搜索设置",
+                        "Search settings",
+                        "settings-search-hint",
+                        "settings-search-text",
+                    ),
+                    InlineField::Shortcuts => (
+                        "settings-shortcuts-search",
+                        "搜索快捷键",
+                        "Search shortcuts",
+                        "settings-shortcuts-hint",
+                        "settings-shortcuts-text",
+                    ),
+                    InlineField::InterfaceFont => (
+                        "settings-ui-font",
+                        "界面字体名称",
+                        "Interface font name",
+                        "settings-ui-font-hint",
+                        "settings-ui-font-text",
+                    ),
+                    InlineField::MonospaceFont => (
+                        "settings-mono-font",
+                        "等宽字体名称",
+                        "Monospace font name",
+                        "settings-mono-font-hint",
+                        "settings-mono-font-text",
+                    ),
+                    InlineField::SubtitleFont => (
+                        "settings-sub-font",
+                        "字幕字体名称",
+                        "Subtitle font name",
+                        "settings-sub-font-hint",
+                        "settings-sub-font-text",
+                    ),
+                };
+                let (zh_hint, en_hint) = match field {
+                    InlineField::Files => (
+                        "回车进入列表，Esc 清空搜索或返回列表",
+                        "Enter moves to the list. Esc clears the search or returns to the list.",
+                    ),
+                    InlineField::Settings => (
+                        "回车打开首条结果，Esc 清空搜索",
+                        "Enter opens the first result. Esc clears the search.",
+                    ),
+                    InlineField::Shortcuts => (
+                        "按名称或按键筛选，Esc 清空搜索",
+                        "Filter by name or key. Esc clears the search.",
+                    ),
+                    _ => (
+                        "输入字体名称后按回车应用",
+                        "Enter a font name and press Enter to apply.",
+                    ),
+                };
+                pick(english, id, zh, en, zh_hint, en_hint, hint, run)
+            }
             Self::Study => [
                 "study-field",
                 "学习笔记",
@@ -199,6 +278,17 @@ impl SingleLine {
             #[cfg(feature = "devtools")]
             caret_queried: false,
         }
+    }
+
+    pub(super) fn inline(
+        field: InlineField,
+        english: bool,
+        index: isize,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut line = Self::new(Purpose::Inline { field, english }, cx);
+        line.focus = line.focus.tab_index(index).tab_stop(true);
+        line
     }
 
     fn change(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -393,9 +483,12 @@ impl Render for SingleLine {
         let run_id = Rc::new(Cell::new(None));
         let published = run_id.clone();
         let [id, label, hint, hint_id, run_name] = self.draft.purpose.meta();
+        let invalid = self.draft.error.is_some();
         let message = self.draft.error.unwrap_or(hint);
-        // The palette frames its own search field and names what it searches.
-        let search = matches!(self.draft.purpose, Purpose::Search { .. });
+        let framed = matches!(
+            self.draft.purpose,
+            Purpose::Search { .. } | Purpose::Inline { .. }
+        );
         div()
             .flex()
             .flex_col()
@@ -408,6 +501,9 @@ impl Render for SingleLine {
                     .aria_label(label)
                     .aria_description(message)
                     .a11y_synthetic_children(move |tree| {
+                        if invalid {
+                            tree.parent_node().set_invalid(accesskit::Invalid::True);
+                        }
                         let id = tree.synthetic_node_id(run_name);
                         let (run, selection) = text_run(text, id, anchor, caret);
                         if tree.push_child(id, run) {
@@ -439,7 +535,7 @@ impl Render for SingleLine {
                     })
                     .track_focus(&self.focus)
                     .map(|v| {
-                        if search {
+                        if framed {
                             v.h(t.control_h_md - px(2.)).py(px(3.))
                         } else {
                             v.h(t.control_h_md + px(4.))
@@ -456,7 +552,7 @@ impl Render for SingleLine {
                                 .focus(move |v| v.border_color(t.accent))
                         }
                     })
-                    .font_family(appearance.font())
+                    .font_family(appearance.ui_font_name().to_owned())
                     .text_size(t.text_md)
                     .text_color(t.text)
                     .cursor_text()
@@ -488,27 +584,19 @@ impl Render for SingleLine {
                         ),
                     ),
             )
-            .when(!search || self.draft.error.is_some(), |v| {
+            .when(!framed || invalid, |v| {
                 v.child(
                     div()
                         .id(hint_id)
                         .role(Role::Status)
                         .aria_label(message)
-                        .when(
-                            matches!(self.draft.purpose, Purpose::Feedback { .. })
-                                && self.draft.error.is_some(),
-                            |v| {
-                                v.accessibility_id(hint_id).a11y_synthetic_children(|tree| {
-                                    tree.parent_node().set_live(accesskit::Live::Polite)
-                                })
-                            },
-                        )
-                        .text_size(t.text_sm)
-                        .text_color(if self.draft.error.is_some() {
-                            t.danger
-                        } else {
-                            t.text_dim
+                        .when(invalid, |v| {
+                            v.accessibility_id(hint_id).a11y_synthetic_children(|tree| {
+                                tree.parent_node().set_live(accesskit::Live::Polite)
+                            })
                         })
+                        .text_size(t.text_sm)
+                        .text_color(if invalid { t.danger } else { t.text_dim })
                         .child(message),
                 )
             })
@@ -628,6 +716,32 @@ impl EntityInputHandler for SingleLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_fields_have_distinct_names_and_stable_accessibility_ids_in_both_languages() {
+        let mut ids = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        for field in [
+            InlineField::Files,
+            InlineField::Settings,
+            InlineField::Shortcuts,
+            InlineField::InterfaceFont,
+            InlineField::MonospaceFont,
+            InlineField::SubtitleFont,
+        ] {
+            let [zh, en] = [false, true].map(|english| Purpose::Inline { field, english }.meta());
+            for index in [0, 3, 4] {
+                assert_eq!(zh[index], en[index]);
+                assert!(ids.insert(zh[index]));
+            }
+            for locale in [zh, en] {
+                assert!(names.insert(locale[1]));
+                assert!(!locale[2].is_empty());
+            }
+        }
+        assert_eq!(Purpose::Time { english: true }.meta()[1], "Jump time");
+        assert!(ids.insert(Purpose::Search { english: true }.meta()[0]));
+    }
 
     #[test]
     fn accessible_edit_uses_the_same_validation_and_respects_composition() {

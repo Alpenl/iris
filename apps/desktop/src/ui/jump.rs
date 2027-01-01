@@ -41,7 +41,8 @@ impl Desktop {
         self.cancel_speed(cx);
         self.cancel_preview(cx);
         let prior = window.focused(cx).unwrap_or_else(|| self.focus.clone());
-        let field = cx.new(|cx| SingleLine::new(Purpose::Time, cx));
+        let english = self.workspace_appearance(cx).english();
+        let field = cx.new(|cx| SingleLine::new(Purpose::Time { english }, cx));
         let focus = field.read(cx).focus.clone();
         window.focus(&focus, cx);
         self.jump = Some(Jump {

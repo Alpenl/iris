@@ -7,7 +7,7 @@ use std::ops::Range;
 /// The ground of a row under the pointer reaches past its text and picture.
 const BLEED: f32 = 8.;
 /// A shorter list is seen at a glance and needs no search.
-const SEARCHED: usize = 12;
+pub(super) const SEARCHED: usize = 12;
 
 pub(super) fn empty_list_view(glyph: Glyph, message: &'static str, t: ThemeTokens) -> Div {
     div()
@@ -643,7 +643,11 @@ impl Desktop {
     }
 
     /// What the column shows under the tab of the files.
-    pub(in crate::ui) fn files_body(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(in crate::ui) fn files_body(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
         let gallery = &self.gallery;
         let panel = gallery.panel.as_ref()?;
         let confirming = gallery.confirming();
@@ -723,7 +727,7 @@ impl Desktop {
         Some(
             shell
                 .children(self.gallery_place(panel, a, cx))
-                .children(self.gallery_search_field(a, cx))
+                .children(self.gallery_search_field(a, window, cx))
                 .when(self.mark_filters_available(), |el| {
                     el.child(
                         div()
@@ -782,15 +786,19 @@ impl Desktop {
             )
     }
 
-    fn gallery_search_field(&self, a: kit::Appearance, cx: &Context<Self>) -> Option<Div> {
+    fn gallery_search_field(
+        &self,
+        a: kit::Appearance,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
         let t = a.tokens();
         let search = self.gallery.search.as_ref()?;
-        let has_query = !self.gallery.search_query.is_empty();
-        let (blank, height) = {
-            let draft = &search.read(cx).draft;
-            let blank = draft.text.is_empty() && draft.mark.is_none();
-            (blank, px((32. * t.ui_scale.max(1.)).round()))
-        };
+        let field = search.read(cx);
+        let draft = &field.draft;
+        let blank = draft.text.is_empty() && draft.mark.is_none();
+        let has_query = draft.mark.is_none() && (!blank || draft.error.is_some());
+        let height = px((32. * t.ui_scale.max(1.)).round());
         if blank && self.gallery.rows.source_rows().len() < SEARCHED {
             return None;
         }
@@ -803,10 +811,15 @@ impl Desktop {
                 .py(px(6.))
                 .child(
                     div()
-                        .id("sidebar-search-input")
-                        .accessibility_id("sidebar-search-input")
+                        .id("sidebar-search-frame")
                         .w_full()
-                        .h(height)
+                        .min_h(height)
+                        .border_1()
+                        .border_color(if field.focus.is_focused(window) {
+                            t.accent
+                        } else {
+                            rgba(0)
+                        })
                         .pl(px(12.))
                         .pr(px(4.))
                         .rounded(height / 2.)
@@ -825,8 +838,7 @@ impl Desktop {
                                 .relative()
                                 .flex_1()
                                 .min_w_0()
-                                .h(px(24.))
-                                .overflow_hidden()
+                                .min_h(t.control_h_md - px(2.))
                                 .when(blank, |d| {
                                     d.child(
                                         div()

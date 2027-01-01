@@ -1,6 +1,7 @@
 //! Window-local preferences, in logical pixels. Shared by the shell, settings
 //! and gallery. No persistence or GUI toolkit dependencies here.
 #![allow(dead_code)]
+use iris_base::text::{MAX_FONT_NAME_BYTES, valid_font_name};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Colors {
@@ -227,37 +228,25 @@ const SIZES: [Metrics; 4] = [
     ),
 ];
 
-const MAX_FONT_NAME_CHARS: usize = 80;
-const MAX_FONT_NAME_BYTES: usize = u8::MAX as usize;
-
 /// Fixed-capacity validated UTF-8 font family name kept `Copy` with zero heap
 /// allocation or memory leaking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FontName {
     bytes: [u8; MAX_FONT_NAME_BYTES],
-    len: u8,
+    len: u16,
 }
 
 impl FontName {
     fn parse(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > MAX_FONT_NAME_BYTES
-            || trimmed.chars().count() > MAX_FONT_NAME_CHARS
-            || trimmed
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-            || trimmed
-                .get(..4)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("irf-"))
-        {
+        if !valid_font_name(trimmed, false) {
             return None;
         }
         let mut bytes = [0u8; MAX_FONT_NAME_BYTES];
         bytes[..trimmed.len()].copy_from_slice(trimmed.as_bytes());
         Some(Self {
             bytes,
-            len: trimmed.len() as u8,
+            len: trimmed.len() as u16,
         })
     }
 

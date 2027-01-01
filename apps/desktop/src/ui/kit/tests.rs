@@ -135,6 +135,12 @@ fn custom_font_names_validate_preserve_cjk_and_reset_cleanly() {
     let cjk_ui = base.with_ui_font(Some(&cjk));
     assert_eq!(cjk_ui.ui_font_name(), cjk);
 
+    let supplementary = "𠮷".repeat(80);
+    let supplementary_ui = base.with_ui_font(Some(&supplementary));
+    assert_eq!(supplementary_ui.ui_font_name(), supplementary);
+    let mono = base.with_mono_font(Some(&supplementary));
+    assert_eq!(mono.mono_font_name(), supplementary);
+
     let too_long = "字".repeat(81);
     assert_eq!(base.with_ui_font(Some(&too_long)).custom_ui_font(), None);
     assert_eq!(

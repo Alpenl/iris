@@ -43,6 +43,27 @@ pub fn has_unsafe_line_char(s: &str) -> bool {
     s.chars().any(is_unsafe_line_char)
 }
 
+/// Font family names in settings count Unicode scalar values, not UTF-8 bytes.
+pub const MAX_FONT_NAME_CHARS: usize = 80;
+/// Each scalar in a valid family name can require four bytes in UTF-8.
+pub const MAX_FONT_NAME_BYTES: usize = MAX_FONT_NAME_CHARS * 4;
+
+/// Validate the exact value used in preferences and the window's font model.
+/// The internal alias prefix is reserved even for user-installed fonts.
+pub fn valid_font_name(name: &str, allow_empty: bool) -> bool {
+    if name.is_empty() {
+        return allow_empty;
+    }
+    name.chars().count() <= MAX_FONT_NAME_CHARS
+        && name.trim() == name
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        && !name
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("irf-"))
+}
+
 /// Returns `true` if `ch` is disallowed in multiline text: any control character
 /// other than `\n`, `\r`, and `\t`, or any Unicode bidi formatting character.
 #[inline]

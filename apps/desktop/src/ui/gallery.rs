@@ -1,6 +1,12 @@
 //! Window-local view of the input batch. Browsing never alters playback.
 //! Only an explicit activation goes through the existing input opener.
-use super::{Desktop, controls::command_button, kit, tools::Tab};
+use super::{
+    Desktop,
+    controls::command_button,
+    input::{InlineField, SingleLine},
+    kit,
+    tools::Tab,
+};
 use gpui::{
     AccessibleAction, Context, CursorStyle, Div, FocusHandle, KeyDownEvent, MouseButton,
     MouseMoveEvent, MouseUpEvent, Orientation, Role, ScrollStrategy, Stateful,
@@ -26,6 +32,41 @@ mod state;
 enum Hide {
     Close,
     Switch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchNavigation {
+    Next,
+    Previous,
+    Clear,
+    List,
+    Leave,
+}
+
+fn search_navigation(
+    event: &KeyDownEvent,
+    composing: bool,
+    has_text: bool,
+) -> Option<SearchNavigation> {
+    let m = event.keystroke.modifiers;
+    if composing || event.prefer_character_input || m.alt || m.control || m.platform {
+        return None;
+    }
+    match event.keystroke.key.as_str() {
+        "tab" => Some(if m.shift {
+            SearchNavigation::Previous
+        } else {
+            SearchNavigation::Next
+        }),
+        "f6" if !event.is_held => Some(SearchNavigation::Leave),
+        "enter" | "down" if !event.is_held && !m.shift => Some(SearchNavigation::List),
+        "escape" if !event.is_held && !m.shift => Some(if has_text {
+            SearchNavigation::Clear
+        } else {
+            SearchNavigation::List
+        }),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +96,7 @@ enum Head {
 // GPUI traverses equal tab indices in paint order. Group each toolbar row
 // and keep the selected item's retry immediately after either list.
 const HEAD_TAB: isize = 16;
+const SEARCH_TAB: isize = HEAD_TAB + 1;
 const LIST_TAB: isize = 18;
 const LIBRARY_TAB: isize = LIST_TAB + 2;
 
@@ -132,7 +174,7 @@ pub(super) struct Gallery {
     invalid: bool,
     scroll: UniformListScrollHandle,
     scroll_drag: Option<state::ScrollDrag>,
-    search: Option<gpui::Entity<crate::ui::input::SingleLine>>,
+    search: Option<gpui::Entity<SingleLine>>,
     search_watch: Option<gpui::Subscription>,
     search_query: String,
     search_clear: FocusHandle,
@@ -169,14 +211,14 @@ impl Gallery {
             search: None,
             search_watch: None,
             search_query: String::new(),
-            search_clear: cx.focus_handle(),
+            search_clear: cx.focus_handle().tab_index(SEARCH_TAB).tab_stop(true),
         }
     }
 
     pub(super) fn update_search_language(&self, english: bool, cx: &mut Context<Desktop>) {
         if let Some(field) = &self.search {
             field.update(cx, |input, cx| {
-                input.draft.set_search_english(english);
+                input.draft.set_inline_english(english);
                 cx.notify();
             });
         }
@@ -391,9 +433,13 @@ impl Gallery {
     fn reset_search_input(&self, window: &mut Window, cx: &mut Context<Desktop>) {
         if let Some(field) = self.search.clone() {
             field.update(cx, |input, cx| {
-                if !input.draft.text.is_empty() || input.draft.mark.is_some() {
+                if !input.draft.text.is_empty()
+                    || input.draft.mark.is_some()
+                    || input.draft.error.is_some()
+                {
                     input.draft.text.clear();
                     input.draft.mark = None;
+                    input.draft.error = None;
                     input.draft.set_selection(0..0);
                     window.notify_text_input_changed(&input.focus);
                     cx.notify();
@@ -404,18 +450,6 @@ impl Gallery {
 
     pub(super) fn any_focused(&self, window: &Window, cx: &gpui::App) -> bool {
         self.focused(window) || self.search_focused(window, cx)
-    }
-
-    /// Returns `None` while IME composition is active (so Escape lets IME cancel),
-    /// `Some(true)` when the raw draft text is non-empty (including whitespace),
-    /// or `Some(false)` when the search box is empty.
-    pub(super) fn search_escape_has_draft(&self, cx: &gpui::App) -> Option<bool> {
-        let draft = &self.search.as_ref()?.read(cx).draft;
-        if draft.mark.is_some() {
-            None
-        } else {
-            Some(!draft.text.is_empty())
-        }
     }
 
     pub(super) fn dragging(&self) -> bool {
@@ -573,9 +607,8 @@ impl Desktop {
         };
         if self.gallery.search.is_none() {
             let english = self.appearance.english();
-            let field = cx.new(|cx| {
-                crate::ui::input::SingleLine::new(crate::ui::input::Purpose::Search { english }, cx)
-            });
+            let field =
+                cx.new(|cx| SingleLine::inline(InlineField::Files, english, SEARCH_TAB, cx));
             let watch = cx.observe_in(&field, window, Self::apply_gallery_search);
             self.gallery.search = Some(field);
             self.gallery.search_watch = Some(watch);
@@ -587,7 +620,7 @@ impl Desktop {
 
     fn apply_gallery_search(
         &mut self,
-        field: gpui::Entity<crate::ui::input::SingleLine>,
+        field: gpui::Entity<SingleLine>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -596,11 +629,15 @@ impl Desktop {
 
     fn filter_gallery_by_text(
         &mut self,
-        field: &gpui::Entity<crate::ui::input::SingleLine>,
+        field: &gpui::Entity<SingleLine>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let query = state::lowercase_query(&field.read(cx).draft.text);
+        let draft = &field.read(cx).draft;
+        if draft.mark.is_some() || draft.error.is_some() {
+            return;
+        }
+        let query = state::lowercase_query(&draft.text);
         if query == self.gallery.search_query {
             return;
         }
@@ -625,10 +662,65 @@ impl Desktop {
     }
 
     pub(super) fn clear_gallery_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.gallery_enabled() || self.gallery.panel.is_none() || !self.gallery.files() {
+            return;
+        }
+        if self
+            .gallery
+            .search
+            .as_ref()
+            .is_some_and(|e| e.read(cx).draft.mark.is_some())
+        {
+            return;
+        }
         self.gallery.reset_search_input(window, cx);
         if let Some(field) = self.gallery.search.clone() {
             self.filter_gallery_by_text(&field, window, cx);
+            if self.gallery.rows.source_rows().len() >= panel::SEARCHED {
+                window.focus(&field.read(cx).focus.clone(), cx);
+            } else {
+                self.focus_gallery_list(window, cx);
+            }
         }
+    }
+
+    /// While editing, only navigation can leave the field. In particular
+    /// a space or a remapped playback binding is ordinary input here.
+    pub(super) fn gallery_search_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(field) = self
+            .gallery
+            .search
+            .as_ref()
+            .map(|e| e.read(cx))
+            .filter(|f| f.focus.is_focused(window))
+        else {
+            return false;
+        };
+        let draft = &field.draft;
+        let has_text = !draft.text.is_empty() || draft.error.is_some();
+        match search_navigation(event, draft.mark.is_some(), has_text) {
+            None => return true,
+            Some(SearchNavigation::Next) => window.focus_next(cx),
+            Some(SearchNavigation::Previous) => window.focus_prev(cx),
+            Some(SearchNavigation::Clear) => self.clear_gallery_search(window, cx),
+            Some(SearchNavigation::List) => self.focus_gallery_list(window, cx),
+            Some(SearchNavigation::Leave) => self.restore_gallery_focus(
+                self.gallery
+                    .panel
+                    .as_ref()
+                    .and_then(|p| p.previous.as_ref()),
+                window,
+                cx,
+            ),
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        true
     }
 
     pub(super) fn focus_gallery_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -966,17 +1058,6 @@ impl Desktop {
                     cx.notify();
                 }
             }
-        } else if key == "f6"
-            && let Some(panel) = &self.gallery.panel
-        {
-            if !event.is_held {
-                if self.gallery.focused(window) {
-                    self.restore_gallery_focus(panel.previous.as_ref(), window, cx);
-                } else {
-                    window.focus(&panel.list, cx);
-                    cx.notify();
-                }
-            }
         } else if !self.gallery.focused(window) {
             return false;
         } else if key == "escape" {
@@ -1031,5 +1112,45 @@ impl Desktop {
         window.prevent_default();
         cx.stop_propagation();
         true
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn search_navigation_leaves_composition_and_text_keys_to_the_editor() {
+        for (key, next) in [
+            ("tab", Some(SearchNavigation::Next)),
+            ("shift-tab", Some(SearchNavigation::Previous)),
+            ("f6", Some(SearchNavigation::Leave)),
+            ("shift-f6", Some(SearchNavigation::Leave)),
+            ("down", Some(SearchNavigation::List)),
+            ("enter", Some(SearchNavigation::List)),
+            ("escape", Some(SearchNavigation::Clear)),
+            ("shift-down", None),
+            ("ctrl-enter", None),
+            ("space", None),
+            ("a", None),
+        ] {
+            let mut event = KeyDownEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            assert_eq!(search_navigation(&event, false, true), next, "{key}");
+            assert_eq!(search_navigation(&event, true, true), None, "{key}");
+            if key == "escape" {
+                assert_eq!(
+                    search_navigation(&event, false, false),
+                    Some(SearchNavigation::List)
+                );
+                event.is_held = true;
+                assert_eq!(search_navigation(&event, false, false), None);
+            }
+            event.prefer_character_input = true;
+            assert_eq!(search_navigation(&event, false, true), None, "{key}");
+        }
     }
 }
