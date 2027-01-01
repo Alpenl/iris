@@ -6,70 +6,69 @@ use std::ops::Range;
 const INDENT: &str = "  ";
 
 impl Model {
-    /// Type or paste over every selection. While composing, the final text
-    /// replaces the composed text at every caret.
     pub fn insert(&mut self, text: &str, kind: Kind) -> bool {
         let text = self.clean(text);
-        let ranges = self.targets();
-        let composed = !self.marks.is_empty();
+        let (ranges, composed) = (self.targets(), !self.marks.is_empty());
         if !composed && kind == Kind::Type && text.chars().any(char::is_whitespace) {
-            self.seal();
+            self.sealed = true;
         }
         self.marks.clear();
-        let kind = if composed { Kind::Compose } else { kind };
-        let done = self.replace(ranges, |_| text.clone(), kind);
+        let k = if composed { Kind::Compose } else { kind };
+        let done = self.replace_ranges(&ranges, self.primary, |_| text.clone(), k);
         if composed {
-            self.seal();
+            self.sealed = true;
         }
         done
     }
 
-    /// Give each caret its own line when the counts match, as copying from
-    /// several carets produces.
     pub fn paste(&mut self, text: &str) -> bool {
         let text = self.clean(text);
         let lines: Vec<&str> = text.split('\n').collect();
         let ranges = self.targets();
         self.marks.clear();
-        if ranges.len() > 1 && lines.len() == ranges.len() {
-            return self.replace(ranges, |i| lines[i].to_owned(), Kind::Other);
-        }
-        self.replace(ranges, |_| text.clone(), Kind::Other)
+        let split = ranges.len() > 1 && lines.len() == ranges.len();
+        self.replace_ranges(
+            &ranges,
+            self.primary,
+            |i| {
+                if split {
+                    lines[i].to_owned()
+                } else {
+                    text.clone()
+                }
+            },
+            Kind::Other,
+        )
     }
 
-    /// Show text an input method is still composing. `selected` is relative to
-    /// the new text.
     pub fn compose(&mut self, text: &str, selected: Option<Range<usize>>) -> bool {
-        let text = self.clean(text);
+        let (text, selected) = self.clean_with_utf16(text, selected);
         if self.marks.is_empty() {
-            self.seal();
+            self.sealed = true;
         }
         let ranges = self.targets();
-        if !self.replace(ranges, |_| text.clone(), Kind::Compose) {
+        let inner = selected.unwrap_or(text.len()..text.len());
+        let (edits, ends) = build_edits(&ranges, |_| text.clone());
+        let starts: Vec<_> = ends.iter().map(|&e| e.saturating_sub(text.len())).collect();
+        let (lo, hi) = (inner.start.min(text.len()), inner.end.min(text.len()));
+        let sels = starts
+            .iter()
+            .map(|&s| Selection::new(s + lo, s + hi))
+            .collect();
+        let p = self.primary.min(ranges.len() - 1);
+        if !self.apply(edits, Some((sels, p)), Kind::Compose) {
             return false;
         }
-        let inner = selected.unwrap_or(text.len()..text.len());
-        let ends: Vec<usize> = self.selections.iter().map(|s| s.head).collect();
         self.marks = if text.is_empty() {
             Vec::new()
         } else {
-            ends.iter().map(|end| end - text.len()..*end).collect()
+            starts.into_iter().zip(ends).map(|(s, e)| s..e).collect()
         };
-        let clamp = |at: usize| at.min(text.len());
-        let selections = ends
-            .iter()
-            .map(|end| {
-                let start = end - text.len();
-                Selection::new(start + clamp(inner.start), start + clamp(inner.end))
-            })
-            .collect();
-        self.finish(selections, self.primary);
         true
     }
 
-    /// Keep the composed text as it stands.
     pub fn commit(&mut self) -> bool {
-        self.seal();
+        self.sealed = true;
         !std::mem::take(&mut self.marks).is_empty()
     }
 
@@ -81,348 +80,312 @@ impl Model {
         }
     }
 
-    /// Point every caret at a range given relative to the main caret, as input
-    /// methods ask when they correct earlier text.
     pub fn retarget(&mut self, range: Range<usize>) {
+        let range = range.start.min(range.end)..range.start.max(range.end);
         let base = self
             .primary_mark()
             .unwrap_or_else(|| self.primary().range());
         if base == range {
             return;
         }
-        let move_by = |at: usize, from: usize, to: usize| (at + to).saturating_sub(from);
-        let mut ranges: Vec<Range<usize>> = self
-            .targets()
-            .iter()
-            .map(|r| {
-                let start = self.boundary(move_by(r.start, base.start, range.start));
-                let end = self.boundary(move_by(r.end, base.end, range.end));
-                start.min(end)..end
-            })
-            .collect();
-        if ranges.windows(2).any(|w| w[0].end > w[1].start) {
-            ranges.truncate(1);
-            ranges[0] = self.boundary(range.start)..self.boundary(range.end);
+        let sh = |at: usize, f, t| self.boundary(at.saturating_add(t).saturating_sub(f));
+        let map = |r: Range<usize>| {
+            let (s, e) = (
+                sh(r.start, base.start, range.start),
+                sh(r.end, base.end, range.end),
+            );
+            s.min(e)..e
+        };
+        let mut ranges: Vec<_> = self.targets().into_iter().map(map).collect();
+        let clash = |w: &[Range<usize>]| {
+            w[0].end > w[1].start
+                || (w[0].end == w[1].start && (w[0].is_empty() || w[1].is_empty()))
+        };
+        if ranges.windows(2).any(clash) {
+            let (s, e) = (self.boundary(range.start), self.boundary(range.end));
+            ranges.clear();
+            ranges.push(s.min(e)..e);
         }
         if !self.marks.is_empty() {
-            self.marks = ranges.clone();
+            self.marks = if ranges.iter().all(Range::is_empty) {
+                Vec::new()
+            } else {
+                ranges.clone()
+            };
         }
-        let primary = self.primary.min(ranges.len() - 1);
-        self.place(
-            ranges
-                .iter()
-                .map(|r| Selection::new(r.start, r.end))
-                .collect(),
-            primary,
-        );
+        let p = self.primary.min(ranges.len() - 1);
+        self.place(ranges.into_iter().map(Selection::from_range).collect(), p);
     }
 
-    /// Replace one range per caret and leave a caret behind each.
-    fn replace(
+    fn replace_ranges(
         &mut self,
-        ranges: Vec<Range<usize>>,
+        ranges: &[Range<usize>],
+        primary: usize,
         text: impl Fn(usize) -> String,
         kind: Kind,
     ) -> bool {
-        let primary = self.primary.min(ranges.len() - 1);
-        let before = self.selections.clone();
-        let edits: Vec<Edit> = ranges
-            .iter()
-            .enumerate()
-            .map(|(i, range)| Edit {
-                range: range.clone(),
-                text: text(i),
-            })
-            .collect();
-        let mut delta = 0isize;
-        let carets: Vec<Selection> = edits
-            .iter()
-            .map(|e| {
-                let start = e.range.start.saturating_add_signed(delta);
-                delta += e.text.len() as isize - e.range.len() as isize;
-                Selection::caret(start + e.text.len())
-            })
-            .collect();
-        let revision = self.revision;
-        if !self.apply(edits, kind) {
-            self.selections = before;
-            return false;
-        }
-        if self.revision == revision {
-            // Same text again. Only the carets move.
-            self.place(carets, primary);
-        } else {
-            self.finish(carets, primary);
-        }
-        true
+        let (edits, ends) = build_edits(ranges, text);
+        let sels = ends.into_iter().map(Selection::caret).collect();
+        self.apply(edits, Some((sels, primary.min(ranges.len() - 1))), kind)
     }
 
-    /// Delete the selection, or up to where a motion leads.
+    pub fn delete_selected(&mut self) -> bool {
+        let ranges: Vec<_> = self.selections.iter().map(Selection::range).collect();
+        self.replace_ranges(&ranges, self.primary, |_| String::new(), Kind::Delete)
+    }
+
     pub fn delete(&mut self, motion: Motion) -> bool {
         self.delete_to(|model, at| model.target(at, motion))
     }
 
     pub fn delete_to(&mut self, target: impl Fn(&Self, usize) -> usize) -> bool {
-        let mut ranges: Vec<Range<usize>> = Vec::new();
-        for s in &self.selections {
-            let mut range = s.range();
-            if range.is_empty() {
+        let mut raw = Vec::with_capacity(self.selections.len());
+        for (i, s) in self.selections.iter().enumerate() {
+            let mut r = s.range();
+            if r.is_empty() {
                 let to = target(self, s.head);
-                range = range.start.min(to)..range.end.max(to);
+                r = r.start.min(to)..r.end.max(to);
             }
-            match ranges.last_mut() {
-                Some(last) if range.start < last.end => last.end = last.end.max(range.end),
-                _ => ranges.push(range),
+            raw.push((r, i == self.primary));
+        }
+        raw.sort_by_key(|(r, _)| (r.start, r.end));
+        let mut merged: Vec<(Range<usize>, bool)> = Vec::with_capacity(raw.len());
+        for (r, main) in raw {
+            match merged.last_mut() {
+                Some((last, lm)) if r.start <= last.end => {
+                    last.end = last.end.max(r.end);
+                    *lm |= main;
+                }
+                _ => merged.push((r, main)),
             }
         }
-        self.replace(ranges, |_| String::new(), Kind::Delete)
+        let primary = merged.iter().position(|(_, m)| *m).unwrap_or(0);
+        let ranges: Vec<_> = merged.into_iter().map(|(r, _)| r).collect();
+        self.replace_ranges(&ranges, primary, |_| String::new(), Kind::Delete)
     }
 
-    /// Break the line. Lists and quotes carry on, an empty item ends the list.
     pub fn newline(&mut self) -> bool {
-        self.seal();
-        let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+        self.sealed = true;
+        let mut edits: Vec<Edit> = Vec::new();
         for s in &self.selections {
             let range = s.range();
-            let line = self.line_range(self.line_of(range.start));
+            let ix = self.line_of(range.start);
+            let line = self.line_range(ix);
             let head = &self.text[line.start..range.start];
-            let prefix = if self.kind(self.line_of(range.start)).is_code() {
-                markdown::Prefix::indent(head)
-            } else {
-                markdown::Prefix::of(head)
-            };
-            let after = &self.text[range.start..line.end];
+            let p = markdown::Prefix::of(head, self.kinds[ix].is_code());
             let ends_list = s.is_empty()
-                && prefix.is_item
-                && prefix.len == head.len()
-                && after.trim().is_empty()
+                && p.is_item
+                && p.len == head.len()
+                && self.text[range.start..line.end].trim().is_empty()
                 && edits.last().is_none_or(|(last, _)| last.end <= line.start);
             edits.push(if ends_list {
                 (line.start..range.end, String::new())
             } else {
-                (range, format!("\n{}", prefix.next))
+                (range, format!("\n{}", p.next))
             });
         }
-        let ranges = edits.iter().map(|(range, _)| range.clone()).collect();
-        let done = self.replace(ranges, |i| edits[i].1.clone(), Kind::Other);
-        self.seal();
+        let ranges: Vec<_> = edits.iter().map(|(r, _)| r.clone()).collect();
+        let done = self.replace_ranges(&ranges, self.primary, |i| edits[i].1.clone(), Kind::Other);
+        self.sealed = true;
         done
     }
 
-    /// Line blocks the carets touch, merged when they meet.
-    fn blocks(&self) -> Vec<Range<usize>> {
+    fn blocks(&self, expand_folds: bool) -> Vec<Range<usize>> {
         let mut blocks: Vec<Range<usize>> = Vec::new();
         for s in &self.selections {
-            let range = s.range();
-            let first = self.line_of(range.start);
-            let mut last = self.line_of(range.end);
-            if last > first && self.starts[last] == range.end {
+            let r = s.range();
+            let (first, mut last) = (self.line_of(r.start), self.line_of(r.end));
+            if last > first && self.starts[last] == r.end {
                 last -= 1;
             }
+            let b = if expand_folds {
+                self.expand_folded(first..last + 1)
+            } else {
+                first..last + 1
+            };
             match blocks.last_mut() {
-                Some(block) if first <= block.end => block.end = block.end.max(last + 1),
-                _ => blocks.push(first..last + 1),
+                Some(prev) if b.start <= prev.end => prev.end = prev.end.max(b.end),
+                _ => blocks.push(b),
             }
         }
         blocks
     }
 
-    /// Tab: shift whole lines for selections and list items, else add spaces.
+    fn expand_folded(&self, block: Range<usize>) -> Range<usize> {
+        let last = block.end - 1;
+        let end = match self.next_line(last) {
+            Some(n) => block.end.max(n),
+            None if self.is_folded(last) => self.line_count(),
+            None => block.end,
+        };
+        block.start..end
+    }
+
     pub fn indent(&mut self) -> bool {
-        let whole = self.selections.iter().any(|s| {
-            !s.is_empty() || markdown::Prefix::of(self.line(self.line_of(s.head))).is_item
-        });
-        if !whole {
+        let item = |s: &Selection| {
+            !s.is_empty() || markdown::Prefix::item_len(self.line(self.line_of(s.head))).is_some()
+        };
+        if !self.selections.iter().any(item) {
             return self.insert(INDENT, Kind::Other);
         }
-        let edits = self
-            .blocks()
-            .into_iter()
-            .flatten()
-            .filter(|line| !self.line_range(*line).is_empty())
-            .map(|line| Edit {
-                range: self.starts[line]..self.starts[line],
-                text: INDENT.to_owned(),
-            })
-            .collect();
-        self.apply(edits, Kind::Other)
+        let mut edits = Vec::new();
+        for l in self.blocks(false).into_iter().flatten() {
+            if !self.line_range(l).is_empty() {
+                edits.push((self.starts[l]..self.starts[l], INDENT.to_owned()));
+            }
+        }
+        self.apply(edits, None, Kind::Other)
     }
 
     pub fn outdent(&mut self) -> bool {
-        let edits = self
-            .blocks()
-            .into_iter()
-            .flatten()
-            .filter_map(|line| {
-                let text = self.line(line);
-                let width = if text.starts_with('\t') {
-                    1
-                } else {
-                    text.bytes()
-                        .take(INDENT.len())
-                        .take_while(|b| *b == b' ')
-                        .count()
-                };
-                let start = self.starts[line];
-                (width > 0).then(|| Edit {
-                    range: start..start + width,
-                    text: String::new(),
-                })
-            })
-            .collect();
-        self.apply(edits, Kind::Other)
-    }
-
-    /// Swap the touched lines with the line above or below.
-    pub fn move_lines(&mut self, down: bool) -> bool {
-        let blocks = self.blocks();
-        let (first, last) = (blocks[0].start, blocks[blocks.len() - 1].end);
-        if (down && last == self.line_count()) || (!down && first == 0) {
-            return true;
-        }
-        let selections = self.selections.clone();
-        let mut edits: Vec<Edit> = Vec::new();
-        let mut moves = Vec::new();
-        for block in &blocks {
-            let body = self.starts[block.start]..self.line_range(block.end - 1).end;
-            let other = self.line_range(if down { block.end } else { block.start - 1 });
-            let shift = other.len() as isize + 1;
-            moves.push((body.clone(), if down { shift } else { -shift }));
-            let (body_text, other_text) = (&self.text[body.clone()], &self.text[other.clone()]);
-            edits.push(if down {
-                Edit {
-                    range: body.start..other.end,
-                    text: format!("{other_text}\n{body_text}"),
-                }
-            } else {
-                Edit {
-                    range: other.start..body.end,
-                    text: format!("{body_text}\n{other_text}"),
-                }
-            });
-        }
-        // Blocks one line apart would both claim the line between them.
-        if edits.windows(2).any(|w| w[0].range.end > w[1].range.start) {
-            return true;
-        }
-        self.apply(edits, Kind::Other);
-        let moved = selections
-            .iter()
-            .map(|s| {
-                let by = moves
-                    .iter()
-                    .find(|(body, _)| body.start <= s.range().start && s.range().start <= body.end)
-                    .map_or(0, |(_, by)| *by);
-                Selection::new(
-                    s.anchor.saturating_add_signed(by),
-                    s.head.saturating_add_signed(by),
-                )
-            })
-            .collect();
-        self.finish(moved, self.primary);
-        true
-    }
-
-    /// Copy the touched lines below themselves. Carets move to the copy.
-    pub fn duplicate_lines(&mut self) -> bool {
-        let selections = self.selections.clone();
         let mut edits = Vec::new();
-        let mut copies = Vec::new();
-        let mut added = 0;
-        for block in self.blocks() {
-            let body = self.starts[block.start]..self.line_range(block.end - 1).end;
-            added += body.len() + 1;
-            copies.push((body.clone(), added));
-            edits.push(Edit {
-                range: body.end..body.end,
-                text: format!("\n{}", &self.text[body]),
-            });
+        for l in self.blocks(false).into_iter().flatten() {
+            let t = self.line(l);
+            let w = if t.starts_with('\t') {
+                1
+            } else {
+                t.bytes()
+                    .take(INDENT.len())
+                    .take_while(|&b| b == b' ')
+                    .count()
+            };
+            if w > 0 {
+                edits.push((self.starts[l]..self.starts[l] + w, String::new()));
+            }
         }
-        if !self.apply(edits, Kind::Other) {
-            return false;
-        }
-        let moved = selections
-            .iter()
-            .map(|s| {
-                let by = copies
-                    .iter()
-                    .find(|(body, _)| body.start <= s.range().start && s.range().start <= body.end)
-                    .map_or(0, |(_, by)| *by);
-                Selection::new(s.anchor + by, s.head + by)
-            })
-            .collect();
-        self.finish(moved, self.primary);
-        true
+        self.apply(edits, None, Kind::Other)
     }
 
-    /// Whole lines including one line break, also for the last line.
-    fn block_bytes(&self, block: &Range<usize>) -> Range<usize> {
-        match self.starts.get(block.end) {
-            Some(next) => self.starts[block.start]..*next,
-            None => self.starts[block.start].saturating_sub(1)..self.text.len(),
+    pub fn move_lines(&mut self, down: bool) -> bool {
+        let blocks = self.blocks(true);
+        if (down && blocks.last().unwrap().end >= self.line_count())
+            || (!down && blocks[0].start == 0)
+        {
+            return true;
         }
+        let (mut edits, mut shifts) = (Vec::new(), Vec::new());
+        for b in &blocks {
+            let ol = if down {
+                self.expand_folded(b.end..b.end + 1)
+            } else {
+                self.previous_line(b.start).unwrap_or(0)..b.start
+            };
+            let (body, other) = (self.line_span(b.clone()), self.line_span(ol));
+            let (a, b) = if down { (body, other) } else { (other, body) };
+            shifts.push((a.clone(), b.len() as isize + 1));
+            shifts.push((b.clone(), -(a.len() as isize + 1)));
+            edits.push((
+                a.start..b.end,
+                format!("{}\n{}", &self.text[b], &self.text[a]),
+            ));
+        }
+        if edits.windows(2).any(|w| w[0].0.end > w[1].0.start) {
+            return true;
+        }
+        let saved_folds: Vec<_> = self.folds.iter().map(|&at| shift_in(&shifts, at)).collect();
+        let moved = self
+            .selections
+            .iter()
+            .map(|s| Selection::new(shift_in(&shifts, s.anchor), shift_in(&shifts, s.head)))
+            .collect();
+        let ok = self.apply(edits, Some((moved, self.primary)), Kind::Other);
+        if ok && !saved_folds.is_empty() {
+            self.folds = saved_folds;
+            self.refold();
+            self.reveal_carets();
+        }
+        ok
+    }
+
+    pub fn duplicate_lines(&mut self) -> bool {
+        let (mut edits, mut shifts, mut added) = (Vec::new(), Vec::new(), 0isize);
+        for b in self.blocks(false) {
+            let body = self.line_span(b);
+            added += body.len() as isize + 1;
+            shifts.push((body.clone(), added));
+            edits.push((body.end..body.end, format!("\n{}", &self.text[body])));
+        }
+        let moved = self
+            .selections
+            .iter()
+            .map(|s| s.shift(shift_by(&shifts, s.range().start)))
+            .collect();
+        self.apply(edits, Some((moved, self.primary)), Kind::Other)
     }
 
     pub fn delete_lines(&mut self) -> bool {
-        let ranges = self.blocks().iter().map(|b| self.block_bytes(b)).collect();
-        self.replace(ranges, |_| String::new(), Kind::Other)
+        let ranges: Vec<_> = self
+            .blocks(false)
+            .into_iter()
+            .map(|b| match self.starts.get(b.end) {
+                Some(&next) => self.starts[b.start]..next,
+                None => self.starts[b.start].saturating_sub(1)..self.text.len(),
+            })
+            .collect();
+        self.replace_ranges(&ranges, self.primary, |_| String::new(), Kind::Other)
     }
 
     pub fn select_lines(&mut self) {
-        let selections = self
-            .blocks()
+        let blocks = self.blocks(false);
+        let pl = self.line_of(self.primary().range().start);
+        let primary = blocks.iter().position(|b| b.contains(&pl)).unwrap_or(0);
+        let sels = blocks
             .iter()
-            .map(|block| {
-                let end = self
-                    .starts
-                    .get(block.end)
-                    .copied()
-                    .unwrap_or(self.text.len());
-                Selection::new(self.starts[block.start], end)
+            .map(|b| {
+                let end = self.starts.get(b.end).copied().unwrap_or(self.text.len());
+                Selection::new(self.starts[b.start], end)
             })
             .collect();
-        self.select(selections, self.primary);
+        self.select(sels, primary);
     }
 
     pub fn select_all(&mut self) {
         self.select_one(Selection::new(0, self.text.len()));
     }
 
-    /// Text to copy. Carets without a selection contribute nothing.
-    pub fn copied(&self) -> String {
-        let parts: Vec<&str> = self
+    pub fn copy_text(&self) -> Option<String> {
+        let parts: Vec<_> = self
             .selections
             .iter()
             .filter(|s| !s.is_empty())
             .map(|s| &self.text[s.range()])
             .collect();
-        parts.join("\n")
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+        if !self.multiline {
+            return None;
+        }
+        let mut out = String::new();
+        for b in self.blocks(false) {
+            out.push_str(&self.text[self.line_span(b)]);
+            out.push('\n');
+        }
+        Some(out)
     }
 
-    /// Select the word under the caret, then add the next same text each time.
     pub fn select_next(&mut self) {
         if self.expand_words() {
             return;
         }
         let wanted = self.text[self.primary().range()].to_owned();
+        if wanted.is_empty() {
+            return;
+        }
         let from = self.primary().range().end;
-        let taken: Vec<Range<usize>> = self.selections.iter().map(Selection::range).collect();
+        let taken: Vec<_> = self.selections.iter().map(Selection::range).collect();
         let found = self.drop_unseen(occurrences(&self.text, &wanted, true));
-        let free = |range: &&Range<usize>| {
-            taken
-                .iter()
-                .all(|t| range.end <= t.start || t.end <= range.start)
-        };
-        let next = found
+        let free = |r: &&Range<usize>| taken.iter().all(|t| r.end <= t.start || t.end <= r.start);
+        let pick = found
             .iter()
             .filter(|r| r.start >= from)
             .find(free)
             .or_else(|| found.iter().find(free));
-        if let Some(next) = next {
-            let mut selections = self.selections.clone();
-            selections.push(Selection::new(next.start, next.end));
-            let primary = selections.len() - 1;
-            self.select(selections, primary);
+        if let Some(next) = pick {
+            let mut sels = self.selections.clone();
+            sels.push(Selection::from_range(next.clone()));
+            let p = sels.len() - 1;
+            self.select(sels, p);
         }
     }
 
@@ -430,80 +393,81 @@ impl Model {
         self.expand_words();
         let here = self.primary().range();
         let found = self.drop_unseen(occurrences(&self.text, &self.text[here.clone()], true));
-        if let Some(primary) = found.iter().position(|r| r.contains(&here.start)) {
-            let selections = found
-                .iter()
-                .map(|r| Selection::new(r.start, r.end))
-                .collect();
-            self.select(selections, primary);
+        if let Some(p) = found.iter().position(|r| r.contains(&here.start)) {
+            self.select(found.into_iter().map(Selection::from_range).collect(), p);
         }
     }
 
     fn expand_words(&mut self) -> bool {
-        if self.selections.iter().all(|s| !s.is_empty()) {
-            return false;
+        let (mut grew, mut sels) = (false, Vec::with_capacity(self.selections.len()));
+        for &s in &self.selections {
+            if !s.is_empty() {
+                sels.push(s);
+            } else {
+                let w = self.word_at(s.head);
+                grew |= !w.is_empty();
+                sels.push(Selection::from_range(w));
+            }
         }
-        let selections = self
-            .selections
-            .iter()
-            .map(|s| {
-                if s.is_empty() {
-                    let word = self.word_at(s.head);
-                    Selection::new(word.start, word.end)
-                } else {
-                    *s
-                }
-            })
-            .collect();
-        self.select(selections, self.primary);
-        true
+        if grew {
+            self.select(sels, self.primary);
+        }
+        grew
     }
 
-    /// Put a Markdown mark around every selection, or take it off again.
     pub fn toggle_wrap(&mut self, mark: &str) -> bool {
         self.expand_words();
-        let around = |s: &Selection| {
+        let remove = self.selections.iter().all(|s| {
             let r = s.range();
             self.text[..r.start].ends_with(mark) && self.text[r.end..].starts_with(mark)
-        };
-        let remove = self.selections.iter().all(around);
+        });
         let len = mark.len();
-        let mut edits = Vec::new();
-        let mut selections = Vec::new();
-        let mut delta = 0isize;
+        let step = if remove {
+            -(len as isize)
+        } else {
+            len as isize
+        };
+        let (mut edits, mut sels, mut delta) = (Vec::new(), Vec::new(), 0isize);
         for s in &self.selections {
             let r = s.range();
-            let (before, after, text) = if remove {
+            let (a, b, t) = if remove {
                 (r.start - len..r.start, r.end..r.end + len, "")
             } else {
                 (r.start..r.start, r.end..r.end, mark)
             };
-            let step = if remove {
-                -(len as isize)
-            } else {
-                len as isize
-            };
             delta += step;
-            selections.push(Selection::new(
-                s.anchor.saturating_add_signed(delta),
-                s.head.saturating_add_signed(delta),
-            ));
+            sels.push(s.shift(delta));
             delta += step;
-            for range in [before, after] {
-                edits.push(Edit {
-                    range,
-                    text: text.to_owned(),
-                });
-            }
+            edits.push((a, t.to_owned()));
+            edits.push((b, t.to_owned()));
         }
-        // Two selections may claim the same mark, as in `**a**b**`.
-        if edits.windows(2).any(|w| w[0].range.end > w[1].range.start) {
+        if edits.windows(2).any(|w| w[0].0.end > w[1].0.start) {
             return true;
         }
-        if !self.apply(edits, Kind::Other) {
-            return false;
-        }
-        self.finish(selections, self.primary);
-        true
+        self.apply(edits, Some((sels, self.primary)), Kind::Other)
     }
+}
+
+fn build_edits(ranges: &[Range<usize>], text: impl Fn(usize) -> String) -> (Vec<Edit>, Vec<usize>) {
+    let n = ranges.len();
+    let (mut d, mut edits, mut ends) = (0isize, Vec::with_capacity(n), Vec::with_capacity(n));
+    for (i, r) in ranges.iter().enumerate() {
+        let new = text(i);
+        let start = r.start.saturating_add_signed(d);
+        d += new.len() as isize - r.len() as isize;
+        ends.push(start + new.len());
+        edits.push((r.clone(), new));
+    }
+    (edits, ends)
+}
+
+fn shift_by(shifts: &[(Range<usize>, isize)], at: usize) -> isize {
+    shifts
+        .iter()
+        .find(|(r, _)| r.start <= at && at <= r.end)
+        .map_or(0, |(_, by)| *by)
+}
+
+fn shift_in(shifts: &[(Range<usize>, isize)], at: usize) -> usize {
+    at.saturating_add_signed(shift_by(shifts, at))
 }

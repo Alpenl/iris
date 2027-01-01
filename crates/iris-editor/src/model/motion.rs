@@ -1,8 +1,8 @@
 //! Caret moves that need only the text. Moves between rows live in the view.
 use super::{Model, Selection};
-use icu_segmenter::{WordSegmenter, options::WordBreakInvariantOptions};
-use std::ops::Range;
-use unicode_segmentation::UnicodeSegmentation;
+use icu_segmenter::{WordSegmenter, WordSegmenterBorrowed, options::WordBreakInvariantOptions};
+use std::{ops::Range, sync::LazyLock};
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Motion {
@@ -14,31 +14,36 @@ pub(crate) enum Motion {
     End,
 }
 
-/// Pieces between word breaks. Chinese and Japanese go through a dictionary,
-/// so a double click picks a word instead of one character.
+static WORD_SEGMENTER: LazyLock<WordSegmenterBorrowed<'static>> =
+    LazyLock::new(|| WordSegmenter::new_dictionary(WordBreakInvariantOptions::default()));
+
 fn words(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    let segmenter = WordSegmenter::new_dictionary(WordBreakInvariantOptions::default());
-    let breaks: Vec<usize> = segmenter.segment_str(text).collect();
-    (1..breaks.len()).map(move |i| (breaks[i - 1], &text[breaks[i - 1]..breaks[i]]))
+    let mut breaks = WORD_SEGMENTER.segment_str(text);
+    let mut prev = breaks.next().unwrap_or(0);
+    std::iter::from_fn(move || {
+        let next = breaks.next()?;
+        let start = std::mem::replace(&mut prev, next);
+        Some((start, &text[start..next]))
+    })
+}
+
+fn is_ws(b: &u8) -> bool {
+    matches!(b, b' ' | b'\t')
 }
 
 impl Model {
     /// Move every caret. Without `extend`, a selection collapses first.
     pub fn go(&mut self, motion: Motion, extend: bool) {
-        let selections = self
-            .selections()
-            .iter()
-            .map(|s| {
-                let range = s.range();
-                let head = match motion {
-                    Motion::Left if !extend && !s.is_empty() => range.start,
-                    Motion::Right if !extend && !s.is_empty() => range.end,
-                    _ => self.target(s.head, motion),
-                };
-                Selection::new(if extend { s.anchor } else { head }, head)
-            })
-            .collect();
-        self.select(selections, self.primary);
+        let mut sels = Vec::with_capacity(self.selections.len());
+        for s in &self.selections {
+            let head = match motion {
+                Motion::Left if !extend && !s.is_empty() => s.range().start,
+                Motion::Right if !extend && !s.is_empty() => s.range().end,
+                _ => self.target(s.head, motion),
+            };
+            sels.push(Selection::new(if extend { s.anchor } else { head }, head));
+        }
+        self.select(sels, self.primary);
     }
 
     pub fn target(&self, at: usize, motion: Motion) -> usize {
@@ -48,15 +53,17 @@ impl Model {
             Motion::WordLeft => self.previous_word(at),
             Motion::WordRight => self.next_word(at),
             Motion::Start => 0,
-            Motion::End => self.text().len(),
+            Motion::End => self.text.len(),
         };
         self.clear(to, to < at)
     }
 
     /// Step out of a concealed link, to its start with `back`.
     pub fn clear(&self, at: usize, back: bool) -> usize {
-        self.atom_around(at)
-            .map_or(at, |atom| if back { atom.start } else { atom.end })
+        self.atoms(self.line_of(at))
+            .into_iter()
+            .find(|a| a.range.start < at && at < a.range.end)
+            .map_or(at, |a| if back { a.range.start } else { a.range.end })
     }
 
     pub fn previous_grapheme(&self, at: usize) -> usize {
@@ -64,33 +71,44 @@ impl Model {
         if at == line.start {
             return at.saturating_sub(1);
         }
-        self.text()[line.start..at]
-            .grapheme_indices(true)
-            .next_back()
-            .map_or(line.start, |(i, _)| line.start + i)
+        let s = &self.text[line.start..at];
+        let b = s.as_bytes();
+        if b.len() >= 2 && b[b.len() - 1] < 0x80 && b[b.len() - 2] < 0x80 {
+            return at - 1;
+        }
+        let mut cur = GraphemeCursor::new(s.len(), s.len(), true);
+        line.start + cur.prev_boundary(s, 0).ok().flatten().unwrap_or(0)
     }
 
     pub fn next_grapheme(&self, at: usize) -> usize {
         let line = self.line_range(self.line_of(at));
         if at >= line.end {
-            return (at + 1).min(self.text().len());
+            return (at + 1).min(self.text.len());
         }
-        at + self.text()[at..line.end]
-            .graphemes(true)
-            .next()
-            .map_or(0, str::len)
+        let s = &self.text[at..line.end];
+        let b = s.as_bytes();
+        if b.len() >= 2 && b[0] < 0x80 && b[1] < 0x80 {
+            return at + 1;
+        }
+        at + s.graphemes(true).next().map_or(0, str::len)
     }
 
     /// Start of the grapheme that holds `at`.
     pub fn snap(&self, at: usize) -> usize {
         let line = self.line_range(self.line_of(at));
-        self.text()[line.clone()]
-            .grapheme_indices(true)
-            .map(|(i, _)| line.start + i)
-            .take_while(|start| *start <= at)
-            .last()
-            .filter(|_| at < line.end)
-            .unwrap_or(at)
+        if at <= line.start || at >= line.end {
+            return at;
+        }
+        let (s, rel) = (&self.text[line.clone()], at - line.start);
+        if s.as_bytes()[rel] < 0x80 && s.as_bytes()[rel - 1] < 0x80 {
+            return at;
+        }
+        let mut cur = GraphemeCursor::new(rel, s.len(), true);
+        if cur.is_boundary(s, 0).unwrap_or(true) {
+            at
+        } else {
+            line.start + cur.prev_boundary(s, 0).ok().flatten().unwrap_or(0)
+        }
     }
 
     fn previous_word(&self, at: usize) -> usize {
@@ -98,43 +116,83 @@ impl Model {
         if at == line.start {
             return at.saturating_sub(1);
         }
-        let mut found = line.start;
-        for (i, word) in words(&self.text()[line.start..at]) {
-            if !word.trim().is_empty() {
-                found = line.start + i;
-            }
+        let prefix = self.text[line.start..at].trim_end();
+        if prefix.is_empty() {
+            return line.start;
         }
-        found
+        let win = prefix
+            .as_bytes()
+            .iter()
+            .rposition(is_ws)
+            .map_or(0, |i| i + 1);
+        let hit = words(&prefix[win..])
+            .filter(|(_, w)| !w.trim().is_empty())
+            .last();
+        line.start + win + hit.map_or(0, |(i, _)| i)
     }
 
     fn next_word(&self, at: usize) -> usize {
         let line = self.line_range(self.line_of(at));
         if at == line.end {
-            return (at + 1).min(self.text().len());
+            return (at + 1).min(self.text.len());
         }
-        words(&self.text()[at..line.end])
-            .find(|(_, word)| !word.trim().is_empty())
-            .map_or(line.end, |(i, word)| at + i + word.len())
+        let rest = &self.text[at..line.end];
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() {
+            return line.end;
+        }
+        let end = trimmed
+            .as_bytes()
+            .iter()
+            .position(is_ws)
+            .unwrap_or(trimmed.len());
+        let hit = words(&trimmed[..end]).find(|(_, w)| !w.trim().is_empty());
+        hit.map_or(line.end, |(i, w)| {
+            at + rest.len() - trimmed.len() + i + w.len()
+        })
     }
 
-    /// The word around an offset. Punctuation counts when nothing else is near.
+    /// The word around an offset. Concealed links stay whole; punctuation counts as fallback.
     pub fn word_at(&self, at: usize) -> Range<usize> {
-        if let Some(atom) = self.atom_around(at) {
-            return atom;
+        let line_ix = self.line_of(at);
+        let next_w = self.text[at..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric);
+        if let Some(a) = self
+            .atoms(line_ix)
+            .into_iter()
+            .find(|a| (a.range.start <= at && at < a.range.end) || (a.range.end == at && !next_w))
+        {
+            return a.range;
         }
-        let line = self.line_range(self.line_of(at));
-        let is_word = |s: &str| s.chars().any(char::is_alphanumeric);
+        let line = self.line_range(line_ix);
+        let (s, rel) = (&self.text[line.clone()], at - line.start);
+        let b = s.as_bytes();
+        let trimmed = s[..rel].trim_end_matches([' ', '\t']).len();
+        let ws = b[..trimmed].iter().rposition(is_ws).map_or(0, |i| i + 1);
+        let tail = rel + b[rel..].iter().take_while(|x| is_ws(x)).count();
+        let we = b[tail..]
+            .iter()
+            .position(is_ws)
+            .map_or(s.len(), |i| tail + i);
+        let (base, is_word) = (line.start + ws, |p: &str| {
+            p.chars().any(char::is_alphanumeric)
+        });
         let mut fallback = at..at;
-        for (i, word) in words(&self.text()[line.clone()]) {
-            let range = line.start + i..line.start + i + word.len();
-            if range.start <= at && at < range.end {
-                if is_word(word) || fallback.is_empty() {
-                    return range;
-                }
-                return fallback;
+        for (i, w) in words(&s[ws..we]) {
+            let r = base + i..base + i + w.len();
+            if r.start <= at && at < r.end {
+                return if is_word(w) || fallback.is_empty() {
+                    r
+                } else {
+                    fallback
+                };
             }
-            if range.end == at && is_word(word) {
-                fallback = range;
+            if r.end == at && is_word(w) {
+                fallback = r;
+            } else if r.start > at {
+                break;
             }
         }
         fallback

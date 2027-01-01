@@ -1,5 +1,5 @@
 //! Search inside one document. ASCII letters match in either case.
-use super::{Edit, Kind, Model, Selection};
+use super::{Kind, Model, Selection};
 use std::ops::Range;
 
 #[derive(Default)]
@@ -12,29 +12,39 @@ impl Find {
     pub fn query(&self) -> &str {
         &self.query
     }
-
     pub fn matches(&self) -> &[Range<usize>] {
         &self.matches
     }
 }
 
 pub(super) fn occurrences(text: &str, query: &str, exact: bool) -> Vec<Range<usize>> {
-    let (text, query) = (text.as_bytes(), query.as_bytes());
-    let mut found = Vec::new();
-    if query.is_empty() {
-        return found;
+    if query.is_empty() || query.len() > text.len() {
+        return Vec::new();
     }
-    let mut at = 0;
-    while at + query.len() <= text.len() {
-        let here = &text[at..at + query.len()];
-        let same = if exact {
-            here == query
+    if exact || !query.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return text
+            .match_indices(query)
+            .map(|(i, _)| i..i + query.len())
+            .collect();
+    }
+    let (hay, pat) = (text.as_bytes(), query.as_bytes());
+    let (qlen, first) = (pat.len(), pat[0].to_ascii_lowercase());
+    let hit = |&b: &u8| {
+        if first.is_ascii_lowercase() {
+            (b | 0x20) == first
         } else {
-            here.eq_ignore_ascii_case(query)
+            b == first
+        }
+    };
+    let (mut found, mut at, limit) = (Vec::new(), 0, hay.len() - qlen);
+    while at <= limit {
+        let Some(off) = hay[at..=limit].iter().position(hit) else {
+            break;
         };
-        if same {
-            found.push(at..at + query.len());
-            at += query.len();
+        at += off;
+        if hay[at..at + qlen].eq_ignore_ascii_case(pat) {
+            found.push(at..at + qlen);
+            at += qlen;
         } else {
             at += 1;
         }
@@ -44,47 +54,75 @@ pub(super) fn occurrences(text: &str, query: &str, exact: bool) -> Vec<Range<usi
 
 impl Model {
     pub fn set_query(&mut self, query: &str) {
-        self.find.query = query.to_owned();
-        self.search();
+        if self.find.query != query {
+            self.find.query.clear();
+            self.find.query.push_str(query);
+            self.search();
+        }
     }
 
-    pub(super) fn search(&mut self) {
-        self.find.matches = self.drop_unseen(occurrences(&self.text, &self.find.query, false));
+    pub(crate) fn search(&mut self) {
+        if self.find.query.is_empty() {
+            self.find.matches.clear();
+        } else {
+            self.find.matches = self.drop_unseen(occurrences(&self.text, &self.find.query, false));
+        }
+    }
+
+    /// Incrementally refresh matches for a single-edit region `first_line..=end_line`.
+    pub(super) fn search_region(&mut self, first_line: usize, end_line: usize, delta: isize) {
+        if self.find.query.is_empty() {
+            return;
+        }
+        if self.find.query.as_bytes().contains(&b'\n') {
+            return self.search();
+        }
+        let start = self.starts[first_line];
+        let new_end = self.line_range(end_line).end;
+        let old_end = new_end.wrapping_add_signed(-delta);
+        let lo = self.find.matches.partition_point(|m| m.start < start);
+        let hi = self.find.matches.partition_point(|m| m.start <= old_end);
+        let found = occurrences(&self.text[start..new_end], &self.find.query, false)
+            .into_iter()
+            .map(|r| r.start + start..r.end + start)
+            .collect();
+        let local = self.drop_unseen(found);
+        let added = local.len();
+        self.find.matches.splice(lo..hi, local);
+        if delta != 0 {
+            for m in &mut self.find.matches[lo + added..] {
+                *m = m.start.wrapping_add_signed(delta)..m.end.wrapping_add_signed(delta);
+            }
+        }
     }
 
     /// Index of the match that is selected right now.
     pub fn current_match(&self) -> Option<usize> {
         let range = self.primary().range();
-        self.find.matches.iter().position(|m| *m == range)
+        let i = self.find.matches.partition_point(|m| m.start < range.start);
+        (self.find.matches.get(i) == Some(&range)).then_some(i)
     }
 
-    /// Select the next or previous match, wrapping at the ends. With `stay`,
-    /// a match that starts at the caret counts.
+    /// Select the next or previous match, wrapping at the ends.
     pub fn find_step(&mut self, back: bool, stay: bool) -> bool {
-        let here = self.primary().range();
-        let matches = &self.find.matches;
-        let next = if back {
-            matches
-                .iter()
-                .rev()
-                .find(|m| m.end <= here.start)
-                .or(matches.last())
-        } else {
-            matches
-                .iter()
-                .find(|m| {
-                    if stay {
-                        m.start >= here.start
-                    } else {
-                        m.start >= here.end && **m != here
-                    }
-                })
-                .or(matches.first())
-        };
-        let Some(next) = next.cloned() else {
+        let ms = &self.find.matches;
+        if ms.is_empty() {
             return false;
+        }
+        let here = self.primary().range();
+        let next = if back {
+            let i = ms.partition_point(|m| m.end <= here.start);
+            &ms[if i > 0 { i - 1 } else { ms.len() - 1 }]
+        } else {
+            let i = if stay {
+                ms.partition_point(|m| m.start < here.start)
+            } else {
+                let j = ms.partition_point(|m| m.start < here.end);
+                j + usize::from(ms.get(j) == Some(&here))
+            };
+            ms.get(i).unwrap_or(&ms[0])
         };
-        self.select_one(Selection::new(next.start, next.end));
+        self.select_one(Selection::from_range(next.clone()));
         true
     }
 
@@ -94,15 +132,17 @@ impl Model {
             self.find_step(false, true);
             return true;
         };
-        let range = self.find.matches[index].clone();
-        let text = self.clean(with);
-        if !self.apply(vec![Edit { range, text }], Kind::Other) {
-            return false;
+        let (range, text) = (self.find.matches[index].clone(), self.clean(with));
+        let end = range.start + text.len();
+        let ok = self.apply(
+            vec![(range, text)],
+            Some((vec![Selection::caret(end)], 0)),
+            Kind::Other,
+        );
+        if ok {
+            self.find_step(false, true);
         }
-        let end = self.primary().range().end;
-        self.finish(vec![Selection::caret(end)], 0);
-        self.find_step(false, true);
-        true
+        ok
     }
 
     pub fn replace_all(&mut self, with: &str) -> bool {
@@ -111,11 +151,8 @@ impl Model {
             .find
             .matches
             .iter()
-            .map(|range| Edit {
-                range: range.clone(),
-                text: text.clone(),
-            })
+            .map(|r| (r.clone(), text.clone()))
             .collect();
-        self.apply(edits, Kind::Other)
+        self.apply(edits, None, Kind::Other)
     }
 }

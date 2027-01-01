@@ -1,7 +1,7 @@
 //! Just enough Markdown to color a line, fold a section and carry on a list.
 use std::ops::Range;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum LineKind {
     Text,
     Heading(u8),
@@ -22,35 +22,45 @@ pub struct Link {
     pub target: String,
 }
 
-pub(crate) fn line_kinds(text: &str) -> Vec<LineKind> {
-    let mut fence: Option<(u8, usize)> = None;
-    text.split('\n')
-        .map(|line| {
-            let body = line.trim_start();
-            let mark = body.bytes().next().filter(|b| matches!(b, b'`' | b'~'));
-            let run = mark.map_or(0, |m| body.bytes().take_while(|b| *b == m).count());
-            match (fence, mark) {
-                (Some((open, len)), Some(m))
-                    if m == open && run >= len && body[run..].trim().is_empty() =>
-                {
-                    fence = None;
-                    LineKind::Fence
-                }
-                (Some(_), _) => LineKind::Code,
-                (None, Some(m)) if run >= 3 => {
-                    fence = Some((m, run));
-                    LineKind::Fence
-                }
-                _ => {
-                    let level = line.bytes().take_while(|b| *b == b'#').count();
-                    if (1..=6).contains(&level) && line[level..].starts_with(' ') {
-                        LineKind::Heading(level as u8)
-                    } else {
-                        LineKind::Text
-                    }
-                }
+pub(crate) fn is_fence_like(line: &str) -> bool {
+    let b = line.trim_start().as_bytes();
+    b.starts_with(b"```") || b.starts_with(b"~~~")
+}
+
+pub(crate) fn classify_line(line: &str, fence: &mut Option<(u8, usize)>) -> LineKind {
+    let bytes = line.as_bytes();
+    let plain = |&b: &u8| (0x21..0x80).contains(&b) && !matches!(b, b'`' | b'~' | b'#');
+    if fence.is_none() && bytes.first().is_some_and(plain) {
+        return LineKind::Text;
+    }
+    let body = line.trim_start();
+    let mark = body.bytes().next().filter(|b| matches!(b, b'`' | b'~'));
+    let run = mark.map_or(0, |m| body.bytes().take_while(|&b| b == m).count());
+    match (*fence, mark) {
+        (Some((o, n)), Some(m)) if m == o && run >= n && body[run..].trim().is_empty() => {
+            *fence = None;
+            LineKind::Fence
+        }
+        (Some(_), _) => LineKind::Code,
+        (None, Some(m)) if run >= 3 => {
+            *fence = Some((m, run));
+            LineKind::Fence
+        }
+        _ => {
+            let lvl = bytes.iter().take_while(|&&b| b == b'#').count();
+            if (1..=6).contains(&lvl) && bytes.get(lvl) == Some(&b' ') {
+                LineKind::Heading(lvl as u8)
+            } else {
+                LineKind::Text
             }
-        })
+        }
+    }
+}
+
+pub(crate) fn line_kinds(text: &str) -> Vec<LineKind> {
+    let mut fence = None;
+    text.split('\n')
+        .map(|l| classify_line(l, &mut fence))
         .collect()
 }
 
@@ -63,37 +73,45 @@ pub(crate) struct Prefix {
 }
 
 impl Prefix {
-    pub fn indent(line: &str) -> Self {
-        let len = line.len() - line.trim_start_matches([' ', '\t']).len();
-        Self {
-            len,
-            next: line[..len].to_owned(),
-            is_item: false,
-        }
+    fn parse(line: &str) -> Option<(usize, usize, bool, usize)> {
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let body = &line[indent..];
+        let (mark, ordered) = if matches!(body.get(..2), Some("> " | "- " | "* " | "+ ")) {
+            (2, false)
+        } else {
+            let d = body.bytes().take_while(u8::is_ascii_digit).count();
+            let sep = (1..=9).contains(&d) && matches!(body.get(d..d + 2), Some(". " | ") "));
+            sep.then_some((d + 2, true))?
+        };
+        let task = matches!(body.get(mark..mark + 4), Some("[ ] " | "[x] " | "[X] "));
+        Some((indent, mark, ordered, usize::from(task) * 4))
     }
 
-    pub fn of(line: &str) -> Self {
-        let indent = Self::indent(line);
-        let body = &line[indent.len..];
-        let digits = body.bytes().take_while(u8::is_ascii_digit).count();
-        let (mark, next) = if body.starts_with("> ") {
-            (2, "> ".to_owned())
-        } else if ["- ", "* ", "+ "].iter().any(|m| body.starts_with(m)) {
-            (2, body[..2].to_owned())
-        } else if (1..=9).contains(&digits)
-            && [". ", ") "].iter().any(|m| body[digits..].starts_with(m))
-        {
-            let number: u32 = body[..digits].parse().unwrap_or(0);
-            let end = &body[digits..digits + 2];
-            (digits + 2, format!("{}{end}", number + 1))
-        } else {
-            return indent;
+    pub fn item_len(line: &str) -> Option<usize> {
+        Self::parse(line).map(|(i, m, _, t)| i + m + t)
+    }
+
+    pub fn of(line: &str, code: bool) -> Self {
+        let Some((indent, mark, ordered, task)) = (!code).then(|| Self::parse(line)).flatten()
+        else {
+            let len = line.len() - line.trim_start_matches([' ', '\t']).len();
+            return Self {
+                len,
+                next: line[..len].to_owned(),
+                is_item: false,
+            };
         };
-        let rest = &body[mark..];
-        let task = ["[ ] ", "[x] ", "[X] "].iter().any(|t| rest.starts_with(t));
+        let body = &line[indent..];
+        let next = if ordered {
+            let n = body[..mark - 2].parse::<u32>().unwrap_or(0) + 1;
+            format!("{n}{}", &body[mark - 2..mark])
+        } else {
+            body[..mark].to_owned()
+        };
+        let check = if task > 0 { "[ ] " } else { "" };
         Self {
-            len: indent.len + mark + if task { 4 } else { 0 },
-            next: format!("{}{next}{}", indent.next, if task { "[ ] " } else { "" }),
+            len: indent + mark + task,
+            next: format!("{}{next}{check}", &line[..indent]),
             is_item: true,
         }
     }
@@ -106,7 +124,6 @@ pub(crate) enum Tone {
     Dim,
     Code,
     Link,
-    /// Takes up room but is not seen.
     Clear,
 }
 
@@ -118,72 +135,92 @@ pub(crate) struct Class {
     pub strike: bool,
 }
 
+/// Scans every Markdown link in `line` in strictly O(L) time.
+fn scan_links<'a>(line: &'a str, mut emit: impl FnMut(Range<usize>, &'a str, bool)) {
+    let (mut at, mut wiki, mut mid, mut close) = (0, Some(0), Some(0), Some(0));
+    let next = |slot: &mut Option<usize>, from: usize, pat: &str| {
+        if (*slot)? < from {
+            *slot = line[from..].find(pat).map(|i| from + i);
+        }
+        *slot
+    };
+    while (wiki.is_some() || mid.is_some())
+        && let Some(open) = line[at..].find('[').map(|i| at + i)
+    {
+        at = open + 1;
+        if line[open..].starts_with("[[") {
+            if let Some(end) = next(&mut wiki, open + 2, "]]")
+                && end > open + 2
+            {
+                emit(open..end + 2, &line[open + 2..end], true);
+                at = end + 2;
+            }
+        } else if let Some(m) = next(&mut mid, open + 1, "](") {
+            let Some(end) = next(&mut close, m + 2, ")") else {
+                mid = None;
+                continue;
+            };
+            if end > m + 2 && !line[open + 1..m].contains('[') {
+                emit(open..end + 1, &line[m + 2..end], false);
+                at = end + 1;
+            }
+        }
+    }
+}
+
 /// Links written in Markdown itself: `[[note]]`, `[text](target)` and images.
 pub fn links(line: &str) -> Vec<Link> {
     let mut found = Vec::new();
-    let mut at = 0;
-    while let Some(open) = line[at..].find('[').map(|i| at + i) {
-        at = open + 1;
-        let rest = &line[open..];
-        if let Some(body) = rest.strip_prefix("[[") {
-            if let Some(end) = body.find("]]").filter(|end| *end > 0) {
-                found.push(Link {
-                    range: open..open + end + 4,
-                    target: body[..end].to_owned(),
-                });
-                at = open + end + 4;
-            }
-        } else if let Some(middle) = rest.find("](")
-            && let Some(end) = rest[middle..].find(')').map(|i| middle + i)
-            && end > middle + 2
-            && !rest[1..middle].contains('[')
-        {
-            found.push(Link {
-                range: open..open + end + 1,
-                target: rest[middle + 2..end].to_owned(),
-            });
-            at = open + end + 1;
-        }
-    }
+    scan_links(line, |range, t, _| {
+        let target = t.to_owned();
+        found.push(Link { range, target });
+    });
     found
 }
 
-/// A link that reads as its label and moves as one character. Its brackets
-/// become the padding of a small tag.
+/// A link that reads as its label and moves as one character.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Atom {
     pub range: Range<usize>,
-    /// The part that is not drawn.
     pub hidden: Range<usize>,
     pub target: String,
     pub is_picture: bool,
 }
 
-impl Atom {
-    /// The label and its brackets.
-    pub fn tag(&self) -> Range<usize> {
-        self.range.start..self.hidden.start
+pub(crate) fn scan_concealed<'a>(
+    line: &'a str,
+    conceal: &dyn Fn(&str) -> bool,
+    mut emit: impl FnMut(Range<usize>, Range<usize>, &'a str),
+) {
+    if line.contains("](") {
+        scan_links(line, |r, t, wiki| {
+            if !wiki && conceal(t) {
+                emit(r.clone(), r.end - t.len() - 2..r.end, t);
+            }
+        });
     }
 }
 
-/// Links of a line whose target only means something to the host.
 pub(crate) fn atoms(line: &str, conceal: &dyn Fn(&str) -> bool) -> Vec<Atom> {
-    links(line)
-        .into_iter()
-        .filter(|link| !line[link.range.clone()].starts_with("[[") && conceal(&link.target))
-        .map(|link| {
-            let is_picture = line[..link.range.start].ends_with('!');
-            let start = link.range.start - usize::from(is_picture);
-            // The target follows "](" and is followed by ")".
-            let hidden = link.range.end - link.target.len() - 2..link.range.end;
-            Atom {
-                range: start..link.range.end,
-                hidden,
-                target: link.target,
-                is_picture,
-            }
-        })
-        .collect()
+    let mut found = Vec::new();
+    scan_concealed(line, conceal, |r, hidden, t| {
+        let is_picture = line[..r.start].ends_with('!');
+        let (range, target) = (r.start - usize::from(is_picture)..r.end, t.to_owned());
+        found.push(Atom {
+            range,
+            hidden,
+            target,
+            is_picture,
+        });
+    });
+    found
+}
+
+fn tone(tone: Tone) -> Class {
+    Class {
+        tone,
+        ..Class::default()
+    }
 }
 
 /// Color runs that cover the whole line. `tags` are drawn without brackets.
@@ -193,98 +230,106 @@ pub(crate) fn runs(
     links: &[Link],
     tags: &[Range<usize>],
 ) -> Vec<(usize, Class)> {
-    let mut classes = vec![Class::default(); line.len()];
+    if line.is_empty() {
+        return Vec::new();
+    }
     match kind {
-        LineKind::Fence => paint(&mut classes, 0..line.len(), |c| c.tone = Tone::Dim),
-        LineKind::Code => paint(&mut classes, 0..line.len(), |c| c.tone = Tone::Code),
-        LineKind::Heading(level) => {
-            paint(&mut classes, 0..line.len(), |c| c.bold = true);
-            paint(&mut classes, 0..level as usize, |c| {
-                *c = Class {
-                    tone: Tone::Dim,
-                    ..Class::default()
-                }
-            });
-            inline(line, &mut classes);
+        LineKind::Fence => return vec![(line.len(), tone(Tone::Dim))],
+        LineKind::Code => return vec![(line.len(), tone(Tone::Code))],
+        LineKind::Text
+            if links.is_empty()
+                && tags.is_empty()
+                && Prefix::item_len(line).is_none()
+                && !line.bytes().any(|b| matches!(b, b'`' | b'*' | b'~')) =>
+        {
+            return vec![(line.len(), Class::default())];
         }
-        LineKind::Text => {
-            let prefix = Prefix::of(line);
-            if prefix.is_item {
-                paint(&mut classes, 0..prefix.len, |c| c.tone = Tone::Dim);
-            }
-            inline(line, &mut classes);
-        }
+        _ => {}
     }
-    if !kind.is_code() {
-        for link in links {
-            paint(&mut classes, link.range.clone(), |c| c.tone = Tone::Link);
-        }
-        for tag in tags {
-            for side in [tag.start..tag.start + 1, tag.end - 1..tag.end] {
-                paint(&mut classes, side, |c| c.tone = Tone::Clear);
-            }
-        }
+
+    let (mut stack, mut heap) = ([Class::default(); 128], Vec::new());
+    let cls: &mut [Class] = if line.len() <= stack.len() {
+        &mut stack[..line.len()]
+    } else {
+        heap.resize(line.len(), Class::default());
+        &mut heap
+    };
+    if let LineKind::Heading(lvl) = kind {
+        cls.iter_mut().for_each(|c| c.bold = true);
+        cls[..lvl as usize].fill(tone(Tone::Dim));
+    } else if let Some(len) = Prefix::item_len(line) {
+        cls[..len].iter_mut().for_each(|c| c.tone = Tone::Dim);
     }
-    let mut runs: Vec<(usize, Class)> = Vec::new();
-    for class in classes {
-        match runs.last_mut() {
-            Some((len, last)) if *last == class => *len += 1,
-            _ => runs.push((1, class)),
-        }
+    inline(line, cls);
+    for l in links {
+        cls[l.range.clone()]
+            .iter_mut()
+            .for_each(|c| c.tone = Tone::Link);
     }
-    runs
+    for t in tags.iter().filter(|t| t.len() >= 2) {
+        cls[t.start].tone = Tone::Clear;
+        cls[t.end - 1].tone = Tone::Clear;
+    }
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < cls.len() {
+        let (c, start) = (cls[i], i);
+        while i < cls.len() && cls[i] == c {
+            i += 1;
+        }
+        out.push((i - start, c));
+    }
+    out
 }
 
-fn paint(classes: &mut [Class], range: Range<usize>, with: impl Fn(&mut Class)) {
-    classes[range].iter_mut().for_each(with);
-}
-
-fn inline(line: &str, classes: &mut [Class]) {
-    let bytes = line.as_bytes();
-    let mut at = 0;
+fn inline(line: &str, cls: &mut [Class]) {
+    let (bytes, mut at, mut missing) = (line.as_bytes(), 0, 0u8);
     while at < bytes.len() {
         if bytes[at] == b'\\' {
             at += 2;
             continue;
         }
-        let rest = &line.as_bytes()[at..];
-        let Some(mark) = ["`", "**", "~~", "*"]
-            .into_iter()
-            .find(|m| rest.starts_with(m.as_bytes()))
-        else {
-            at += 1;
-            continue;
+        let rest = &bytes[at..];
+        let (idx, mark) = match rest[0] {
+            b'`' => (0u8, "`"),
+            b'*' if rest.starts_with(b"**") => (1u8, "**"),
+            b'*' => (3u8, "*"),
+            b'~' if rest.starts_with(b"~~") => (2u8, "~~"),
+            _ => {
+                at += 1;
+                continue;
+            }
         };
         let open = at + mark.len();
-        // Marks are ASCII, so `open` is always a character boundary.
-        let close = line[open..].find(mark).map(|i| open + i);
-        let Some(close) = close.filter(|close| {
-            let inner = &line[open..*close];
-            !inner.is_empty()
-                && (mark == "`"
-                    || !(inner.starts_with(char::is_whitespace)
-                        || inner.ends_with(char::is_whitespace)))
-        }) else {
+        let close = (missing & (1 << idx) == 0)
+            .then(|| line[open..].find(mark).map(|i| open + i))
+            .flatten();
+        let Some(close) = close else {
+            missing |= 1 << idx;
             at = open;
             continue;
         };
+        let inner = &line[open..close];
+        let ws = inner.starts_with(char::is_whitespace) || inner.ends_with(char::is_whitespace);
+        if inner.is_empty() || (mark != "`" && ws) {
+            at = open;
+            continue;
+        }
         let end = close + mark.len();
-        paint(classes, open..close, |c| match mark {
-            "`" => c.tone = Tone::Code,
-            "**" => c.bold = true,
-            "~~" => c.strike = true,
-            _ => c.italic = true,
-        });
-        for side in [at..open, close..end] {
-            paint(classes, side, |c| c.tone = Tone::Dim);
+        for c in &mut cls[open..close] {
+            match mark {
+                "`" => c.tone = Tone::Code,
+                "**" => c.bold = true,
+                "~~" => c.strike = true,
+                _ => c.italic = true,
+            }
         }
-        if mark == "`" {
-            at = end;
-        } else {
-            // Look for more marks inside, for example code in bold text.
-            inline(&line[open..close], &mut classes[open..close]);
-            at = end;
+        for r in [at..open, close..end] {
+            cls[r].iter_mut().for_each(|c| c.tone = Tone::Dim);
         }
+        if mark != "`" {
+            inline(inner, &mut cls[open..close]);
+        }
+        at = end;
     }
 }
 
@@ -293,17 +338,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fences_hide_headings_until_they_close() {
+    fn fences_and_prefixes() {
         use LineKind::*;
-        assert_eq!(
-            line_kinds("# a\n```rust\n# b\n~~~\n```\n## c\n#d"),
-            [Heading(1), Fence, Code, Code, Fence, Heading(2), Text]
-        );
-    }
-
-    #[test]
-    fn a_prefix_knows_the_next_item() {
-        for (line, len, next, is_item) in [
+        let k = line_kinds("# a\n```rust\n# b\n~~~\n```\n## c\n#d");
+        assert_eq!(k, [Heading(1), Fence, Code, Code, Fence, Heading(2), Text]);
+        assert_eq!(line_kinds("\x0c```\n# inside\n\r```"), [Fence, Code, Fence]);
+        let cases = [
             ("- 山", 2, "- ", true),
             ("  9. x", 5, "  10. ", true),
             ("- [x] 完成", 6, "- [ ] ", true),
@@ -311,88 +351,71 @@ mod tests {
             ("  text", 2, "  ", false),
             ("2026. ", 6, "2027. ", true),
             ("-x", 0, "", false),
-        ] {
-            let found = Prefix::of(line);
-            assert_eq!(
-                (found.len, found.next.as_str(), found.is_item),
-                (len, next, is_item),
-                "{line}"
-            );
+        ];
+        for (line, len, next, item) in cases {
+            let p = Prefix::of(line, false);
+            assert_eq!((p.len, p.next.as_str(), p.is_item), (len, next, item));
+            assert_eq!(Prefix::item_len(line), item.then_some(len));
         }
     }
 
     #[test]
-    fn links_keep_their_target() {
-        let line = "见 [[光线笔记]] 和 ![最亮](frames/1.png)，[空]() [x]";
-        let found: Vec<_> = links(line)
+    fn links_atoms_tags_and_runs() {
+        let lk = |range, t: &str| Link {
+            range,
+            target: t.into(),
+        };
+        let s = "见 [[光线笔记]] 和 ![最亮](frames/1.png)，[空]() [x]";
+        let got: Vec<_> = links(s)
             .into_iter()
-            .map(|l| (line[l.range].to_owned(), l.target))
+            .map(|l| (&s[l.range], l.target))
             .collect();
         assert_eq!(
-            found,
+            got,
             [
-                ("[[光线笔记]]".to_owned(), "光线笔记".to_owned()),
-                ("[最亮](frames/1.png)".to_owned(), "frames/1.png".to_owned()),
+                ("[[光线笔记]]", "光线笔记".into()),
+                ("[最亮](frames/1.png)", "frames/1.png".into())
             ]
         );
-    }
+        assert_eq!(links("[a](b [[c]]"), [lk(6..11, "c")]);
+        assert_eq!(links("[[]][[ok]]"), [lk(4..10, "ok")]);
+        assert_eq!(links("[[a](b)"), [lk(1..7, "b")]);
 
-    #[test]
-    fn atoms_hide_only_what_the_host_owns() {
-        let line = "山[00:12](#t=1) ![帧](attachment:a) [网](https://b) [[#t]]";
-        let found: Vec<_> = atoms(line, &|target| !target.starts_with("https"))
+        let s = "山[00:12](#t=1) ![帧](attachment:a) [网](https://b) [[#t]]";
+        let got: Vec<_> = atoms(s, &|t| !t.starts_with("https"))
             .into_iter()
-            .map(|a| (&line[a.range], &line[a.hidden], a.is_picture))
+            .map(|a| (&s[a.range], &s[a.hidden], a.is_picture))
             .collect();
         assert_eq!(
-            found,
+            got,
             [
                 ("[00:12](#t=1)", "(#t=1)", false),
-                ("![帧](attachment:a)", "(attachment:a)", true),
+                ("![帧](attachment:a)", "(attachment:a)", true)
             ]
         );
-    }
 
-    #[test]
-    fn a_tag_keeps_the_room_of_its_brackets() {
-        let line = "山[00:12](#t=1) 后";
-        let tags: Vec<_> = atoms(line, &|_| true).iter().map(Atom::tag).collect();
-        assert_eq!(&line[tags[0].clone()], "[00:12]");
-        let tones: Vec<_> = runs(line, LineKind::Text, &links(line), &tags)
-            .into_iter()
-            .map(|(len, class)| (len, class.tone))
+        let s = "山[00:12](#t=1) 后";
+        let tags: Vec<_> = atoms(s, &|_| true)
+            .iter()
+            .map(|a| a.range.start..a.hidden.start)
             .collect();
-        assert_eq!(
-            tones,
-            [
-                (3, Tone::Text),
-                (1, Tone::Clear),
-                (5, Tone::Link),
-                (1, Tone::Clear),
-                (6, Tone::Link),
-                (4, Tone::Text),
-            ]
-        );
-    }
+        assert_eq!(&s[tags[0].clone()], "[00:12]");
+        let got: Vec<_> = runs(s, LineKind::Text, &links(s), &tags)
+            .into_iter()
+            .map(|(n, c)| (n, c.tone))
+            .collect();
+        use Tone::{Clear as C, Link as L, Text as T};
+        assert_eq!(got, [(3, T), (1, C), (5, L), (1, C), (6, L), (4, T)]);
 
-    #[test]
-    fn runs_cover_every_line_and_end_on_characters() {
-        for line in [
-            "",
-            "普通**粗体 `代码`**和*斜体*",
-            "# 标题 ~~删除~~",
-            "\\*山* ** 不成对 `",
-            "- [ ] **",
-            "***山***",
-            "\\山",
-        ] {
-            for kind in [line_kinds(line)[0], LineKind::Text, LineKind::Code] {
+        let cases = "\n普通**粗体 `代码`**和*斜体*\n# 标题 ~~删除~~\n\\*山* ** 不成对 `\n- [ ] **\n***山***\n\\山\n# plain\n- item\nplain";
+        for s in cases.split('\n') {
+            for k in [line_kinds(s)[0], LineKind::Text, LineKind::Code] {
                 let mut at = 0;
-                for (len, _) in runs(line, kind, &links(line), &[]) {
-                    at += len;
-                    assert!(line.is_char_boundary(at), "{line} at {at}");
+                for (n, _) in runs(s, k, &links(s), &[]) {
+                    at += n;
+                    assert!(s.is_char_boundary(at), "{s}");
                 }
-                assert_eq!(at, line.len());
+                assert_eq!(at, s.len());
             }
         }
     }

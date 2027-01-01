@@ -1,23 +1,22 @@
 //! Lays out and paints the visible part of the text.
 use super::{
-    Editor,
-    layout::{Frame, Line},
+    Editor, Top,
+    layout::{CACHE_GEN, Frame, Line},
 };
 use gpui::{
-    App, Bounds, CursorStyle, Element, ElementId, ElementInputHandler, Entity, GlobalElementId,
-    Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, PaintQuad, Pixels, ShapedLine,
-    SharedString, Size, Style as BoxStyle, TextAlign, TextRun, Window, fill, point, px, relative,
-    size,
+    App, Bounds, ContentMask, Corners, CursorStyle, Element, ElementId, ElementInputHandler,
+    Entity, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, PaintQuad,
+    Pixels, Point, ShapedLine, Style as BoxStyle, TextAlign, TextRun, Window, fill, point, px,
+    relative, size,
 };
 use std::{ops::Range, rc::Rc};
 
 pub(super) const FOLD_WIDTH: Pixels = px(20.);
-const SCROLLBAR: Pixels = px(12.);
-/// Keeps a tag clear of the text beside it and of the rows around it.
-const TAG_INSET: Size<Pixels> = size(px(2.), px(3.));
+pub(super) const SCROLLBAR: Pixels = px(12.);
+const TAG_INSET: Point<Pixels> = point(px(2.), px(3.));
 
 pub(super) struct EditorElement {
-    editor: Entity<Editor>,
+    pub editor: Entity<Editor>,
 }
 
 pub(super) struct Painted {
@@ -25,16 +24,27 @@ pub(super) struct Painted {
     lines: Vec<(Rc<Line>, Pixels)>,
     text: Bounds<Pixels>,
     under: Vec<PaintQuad>,
-    /// Tints pictures that are part of a selection.
     over: Vec<PaintQuad>,
-    carets: Vec<PaintQuad>,
-    labels: Vec<(ShapedLine, gpui::Point<Pixels>)>,
+    labels: Vec<(ShapedLine, Point<Pixels>)>,
     thumb: Option<Bounds<Pixels>>,
 }
 
 impl EditorElement {
-    pub fn new(editor: Entity<Editor>) -> Self {
-        Self { editor }
+    fn pointer(&self, hitbox: &Hitbox, w: &mut Window, cx: &App) {
+        let e = self.editor.read(cx);
+        let at = w.mouse_position();
+        let over = e
+            .frame
+            .as_ref()
+            .is_none_or(|f| at.x >= f.text.left() && at.x < f.bounds.right() - SCROLLBAR);
+        let style = if !over || (!e.model.multiline && !hitbox.is_hovered(w)) {
+            CursorStyle::Arrow
+        } else if e.drag.is_none() && e.link_at(at).is_some() {
+            CursorStyle::PointingHand
+        } else {
+            CursorStyle::IBeam
+        };
+        w.set_cursor_style(style, hitbox);
     }
 }
 
@@ -45,7 +55,6 @@ impl Element for EditorElement {
     fn id(&self) -> Option<ElementId> {
         None
     }
-
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
         None
     }
@@ -54,13 +63,21 @@ impl Element for EditorElement {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
-        let mut style = BoxStyle::default();
-        style.size.width = relative(1.).into();
-        style.size.height = relative(1.).into();
-        (window.request_layout(style, [], cx), ())
+        let f = relative(1.).into();
+        (
+            w.request_layout(
+                BoxStyle {
+                    size: size(f, f),
+                    ..Default::default()
+                },
+                [],
+                cx,
+            ),
+            (),
+        )
     }
 
     fn prepaint(
@@ -69,14 +86,14 @@ impl Element for EditorElement {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         (): &mut (),
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut App,
     ) -> Painted {
-        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        self.editor.update(cx, |editor, cx| {
-            let typing = editor.focus.is_focused(window) && window.is_window_active();
-            editor.sync_blink(typing, cx);
-            editor.lay_out(bounds, hitbox, typing, window)
+        let hitbox = w.insert_hitbox(bounds, HitboxBehavior::Normal);
+        self.editor.update(cx, |e, cx| {
+            let typing = e.focus.is_focused(w) && w.is_window_active();
+            e.sync_blink(typing, cx);
+            e.lay_out(bounds, hitbox, typing, w)
         })
     }
 
@@ -86,109 +103,84 @@ impl Element for EditorElement {
         _: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         (): &mut (),
-        painted: &mut Painted,
-        window: &mut Window,
+        p: &mut Painted,
+        w: &mut Window,
         cx: &mut App,
     ) {
-        let focus = self.editor.read(cx).focus.clone();
-        window.handle_input(
+        let (focus, lh, left_scroll, dim) = {
+            let e = self.editor.read(cx);
+            (e.focus.clone(), e.style.line_height, e.left, e.style.dim)
+        };
+        w.handle_input(
             &focus,
-            ElementInputHandler::new(painted.text, self.editor.clone()),
+            ElementInputHandler::new(p.text, self.editor.clone()),
             cx,
         );
-        let line_height = self.editor.read(cx).style.line_height;
-        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-            for quad in painted.under.drain(..) {
-                window.paint_quad(quad);
+        w.with_content_mask(Some(ContentMask { bounds }), |w| {
+            p.under.drain(..).for_each(|q| w.paint_quad(q));
+            for (label, at) in &p.labels {
+                let _ = label.paint(*at, lh, TextAlign::Left, None, w, cx);
             }
-            for (label, at) in &painted.labels {
-                let _ = label.paint(*at, line_height, TextAlign::Left, None, window, cx);
-            }
-            window.with_content_mask(
-                Some(gpui::ContentMask {
-                    bounds: Bounds::from_corners(
-                        point(painted.text.left() - px(2.), bounds.top()),
-                        bounds.bottom_right(),
-                    ),
-                }),
-                |window| {
-                    for (line, y) in &painted.lines {
-                        let origin = point(painted.text.left() - self.editor.read(cx).left, *y);
-                        if let Some((image, _)) = &line.picture {
-                            if let Some(area) = line.picture_bounds(origin) {
-                                let _ = window.paint_image(
-                                    area,
-                                    area,
-                                    gpui::Corners::all(px(6.)),
-                                    image.clone(),
-                                    0,
-                                    false,
-                                );
-                            }
-                            continue;
-                        }
-                        let _ = line.shaped.paint(
-                            origin,
-                            line_height,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
-                    }
-                    for quad in painted.over.drain(..) {
-                        window.paint_quad(quad);
-                    }
-                    for caret in painted.carets.drain(..) {
-                        window.paint_quad(caret);
-                    }
-                },
+            let tm = Bounds::from_corners(
+                point(p.text.left() - px(2.), bounds.top()),
+                bounds.bottom_right(),
             );
-            if let Some(thumb) = painted.thumb {
-                let color = self.editor.read(cx).style.dim.opacity(0.45);
-                window.paint_quad(fill(thumb, color).corner_radii(px(3.)));
+            w.with_content_mask(Some(ContentMask { bounds: tm }), |w| {
+                for (line, y) in &p.lines {
+                    let origin = point(p.text.left() - left_scroll, *y);
+                    if let Some((img, _)) = &line.picture {
+                        if let Some(a) = line.picture_bounds(origin) {
+                            let _ =
+                                w.paint_image(a, a, Corners::all(px(6.)), img.clone(), 0, false);
+                        }
+                    } else {
+                        let _ = line.shaped.paint(origin, lh, TextAlign::Left, None, w, cx);
+                    }
+                }
+                p.over.drain(..).for_each(|q| w.paint_quad(q));
+            });
+            if let Some(thumb) = p.thumb {
+                w.paint_quad(fill(thumb, dim.opacity(0.45)).corner_radii(px(3.)));
             }
         });
-        self.pointer(&painted.hitbox, window, cx);
-        super::mouse::listen(&self.editor, &painted.hitbox, window);
-    }
-}
-
-impl EditorElement {
-    fn pointer(&self, hitbox: &Hitbox, window: &mut Window, cx: &App) {
-        let editor = self.editor.read(cx);
-        let at = window.mouse_position();
-        let over_text = editor
-            .frame
-            .as_ref()
-            .is_none_or(|f| at.x >= f.text.left() && at.x < f.bounds.right() - SCROLLBAR);
-        let style = if !over_text || !editor.model.multiline && !hitbox.is_hovered(window) {
-            CursorStyle::Arrow
-        } else if editor.drag.is_none() && editor.link_at(at).is_some() {
-            CursorStyle::PointingHand
-        } else {
-            CursorStyle::IBeam
-        };
-        window.set_cursor_style(style, hitbox);
+        self.pointer(&p.hitbox, w, cx);
+        super::mouse::listen(&self.editor, &p.hitbox, w);
     }
 }
 
 impl Editor {
-    fn label(&self, text: String, color: Hsla, window: &Window) -> ShapedLine {
-        let run = TextRun {
+    fn label(&self, text: String, color: Hsla, w: &Window) -> ShapedLine {
+        let r = TextRun {
             len: text.len(),
             font: self.style.font.clone(),
             color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
+            ..Default::default()
         };
-        window.text_system().shape_line(
-            SharedString::from(text),
-            self.style.size - px(1.),
-            &[run],
-            None,
-        )
+        w.text_system()
+            .shape_line(text.into(), self.style.size - px(1.), &[r], None)
+    }
+
+    fn chrome(&self, tag: u8, id: usize, w: &Window) -> ShapedLine {
+        if let Some(s) = self.cache.borrow().labels.get(&(tag, id)) {
+            return s.clone();
+        }
+        let color = if tag == 2 {
+            self.style.text
+        } else {
+            self.style.dim
+        };
+        let text = match tag {
+            0 => "0".repeat(id),
+            1 | 2 => (id + 1).to_string(),
+            _ => if id != 0 { "›" } else { "⌄" }.into(),
+        };
+        let s = self.label(text, color, w);
+        let mut c = self.cache.borrow_mut();
+        if c.labels.len() >= CACHE_GEN {
+            c.labels.clear();
+        }
+        c.labels.insert((tag, id), s.clone());
+        s
     }
 
     fn lay_out(
@@ -196,164 +188,130 @@ impl Editor {
         bounds: Bounds<Pixels>,
         hitbox: Hitbox,
         typing: bool,
-        window: &mut Window,
+        w: &mut Window,
     ) -> Painted {
         let style = self.style.clone();
-        let line_height = style.line_height;
-        let multiline = self.model.multiline;
-        let gutter = if multiline && style.line_numbers {
-            let digits = self.model.line_count().max(100).to_string();
-            self.label(digits, style.dim, window).width() + px(20.) + FOLD_WIDTH
-        } else if multiline {
-            FOLD_WIDTH
-        } else {
+        let (lh, multi) = (style.line_height, self.model.multiline);
+        let gutter = if !multi {
             px(0.)
-        };
-        let right = if multiline {
-            SCROLLBAR + px(4.)
+        } else if style.line_numbers {
+            let digits = self.model.line_count().max(100).ilog10() as usize + 1;
+            self.chrome(0, digits, w).width() + px(20.) + FOLD_WIDTH
         } else {
-            px(2.)
+            FOLD_WIDTH
         };
-        let text = Bounds::from_corners(
-            point(bounds.left() + gutter, bounds.top()),
-            point(
-                (bounds.right() - right).max(bounds.left() + gutter + px(40.)),
-                bounds.bottom(),
-            ),
-        );
-        let height = bounds.size.height;
-        self.wrap = text.size.width;
-        if multiline {
-            self.drag_scroll(bounds, window);
-            self.settle(height, window);
+        let right = if multi { SCROLLBAR + px(4.) } else { px(2.) };
+        let tl = bounds.left() + gutter;
+        let tr = (bounds.right() - right).max(tl + px(40.));
+        let text = Bounds::from_corners(point(tl, bounds.top()), point(tr, bounds.bottom()));
+        if self.wrap != text.size.width {
+            self.wrap = text.size.width;
+            self.clear_cache();
+        }
+        if multi {
+            self.drag_scroll(bounds, w);
+            self.settle(bounds.size.height, w);
             if std::mem::take(&mut self.reveal) {
-                self.reveal_caret(height, window);
+                self.reveal_caret(bounds.size.height, w);
             }
         } else {
-            self.top = super::Top::default();
+            self.top = Top::default();
         }
 
-        let mut lines = Vec::new();
-        let mut y = bounds.top() - self.top.offset;
-        let mut next = Some(self.top.line);
+        let (mut lines, mut y, mut next) = (
+            Vec::new(),
+            bounds.top() - self.top.offset,
+            Some(self.top.line),
+        );
         while let Some(index) = next.filter(|_| y < bounds.bottom()) {
-            let line = self.shape(index, window);
-            let tall = line.height(line_height);
+            let line = self.shape(index, w);
+            let tall = line.height(lh);
             lines.push((line, y));
             y += tall;
             next = self.model.next_line(index);
         }
-        if !multiline && let Some((line, _)) = lines.first() {
-            let x = line.x(0, self.model.primary().head);
-            let room = text.size.width - px(2.);
-            let end = (line.shaped.width() - room).max(px(0.));
-            self.left = self.left.clamp(x - room, x).min(end).max(px(0.));
+        if !multi && let Some((line, _)) = lines.first() {
+            let (x, room) = (
+                line.x(0, self.model.primary().head),
+                text.size.width - px(2.),
+            );
+            let max_left = (line.shaped.width() - room).max(px(0.));
+            self.left = self.left.clamp(x - room, x).min(max_left).max(px(0.));
         }
 
         let left = text.left() - self.left;
-        let mut under = Vec::new();
-        let mut over = Vec::new();
-        let mut carets = Vec::new();
-        let mut labels = Vec::new();
-        let primary = self.model.primary();
-        let single = self.model.selections().len() == 1 && primary.is_empty();
-        let active: Vec<usize> = self
-            .model
-            .selections()
-            .iter()
-            .map(|s| self.model.line_of(s.head))
-            .collect();
+        let (mut under, mut over, mut labels) = (Vec::new(), Vec::new(), Vec::new());
+        let sels = &self.model.selections;
+        let hl_line = sels.len() > 1 || sels[0].is_empty();
+        let rect = |o, bw, bh| Bounds::new(o, size(bw, bh));
         for (line, y) in &lines {
-            let origin = point(left, *y);
-            let span = line.start..line.start + line.len;
-            let is_active = active.contains(&line.index);
-            if multiline && is_active && typing && (single || active.len() > 1) {
-                let area = Bounds::new(
-                    point(bounds.left(), *y),
-                    size(bounds.size.width, line.height(line_height)),
-                );
-                under.push(fill(area, style.current_line));
+            let (origin, span) = (point(left, *y), line.start..line.start + line.len());
+            let lo = sels.partition_point(|s| s.range().end < span.start);
+            let hi = lo + sels[lo..].partition_point(|s| s.range().start <= span.end);
+            let line_sels = &sels[lo..hi];
+            let active = line_sels
+                .iter()
+                .any(|s| (span.start..=span.end).contains(&s.head));
+            if multi && active && typing && hl_line {
+                let b = rect(point(bounds.left(), *y), bounds.size.width, line.height(lh));
+                under.push(fill(b, style.current_line));
             }
             for tag in &line.tags {
-                under.extend(
-                    line.cover(tag.clone(), false, origin, line_height)
-                        .into_iter()
-                        .map(|row| {
-                            let area = Bounds::from_corners(
-                                row.origin + point(TAG_INSET.width, TAG_INSET.height),
-                                row.bottom_right() - point(TAG_INSET.width, TAG_INSET.height),
-                            );
-                            fill(area, style.link.opacity(0.14)).corner_radii(px(4.))
-                        }),
-                );
-            }
-            let mut cover = |range: &Range<usize>, past: bool, color| {
-                if range.start > span.end || range.end < span.start {
-                    return;
+                for r in line.cover(tag.clone(), false, origin, lh) {
+                    let a =
+                        Bounds::from_corners(r.origin + TAG_INSET, r.bottom_right() - TAG_INSET);
+                    under.push(fill(a, style.link.opacity(0.14)).corner_radii(px(4.)));
                 }
-                let part =
-                    range.start.max(span.start) - span.start..range.end.min(span.end) - span.start;
-                under.extend(
-                    line.cover(part, past && range.end > span.end, origin, line_height)
-                        .into_iter()
-                        .map(|quad| fill(quad, color)),
-                );
+            }
+            let mut cover = |r: &Range<usize>, past: bool, color| {
+                if r.start <= span.end && r.end >= span.start {
+                    let p = r.start.max(span.start) - span.start..r.end.min(span.end) - span.start;
+                    for q in line.cover(p, past && r.end > span.end, origin, lh) {
+                        under.push(fill(q, color));
+                    }
+                }
             };
             if self.find_bar.is_some() {
-                // Matches are sorted, so skip straight to this line.
-                let matches = self.model.find.matches();
-                let first = matches.partition_point(|m| m.end <= span.start);
-                for found in matches[first..].iter().take_while(|m| m.start < span.end) {
+                let ms = self.model.find.matches();
+                let first = ms.partition_point(|m| m.end <= span.start);
+                for found in ms[first..].iter().take_while(|m| m.start < span.end) {
                     cover(found, false, style.matched);
                 }
             }
-            for s in self.model.selections() {
+            for s in line_sels {
                 if !s.is_empty() {
-                    cover(&s.range(), true, style.selection);
-                    let picked = s.range();
-                    if picked.start <= span.start
-                        && span.end <= picked.end
+                    let p = s.range();
+                    cover(&p, true, style.selection);
+                    if p.start <= span.start
+                        && span.end <= p.end
                         && let Some(area) = line.picture_bounds(origin)
                     {
                         over.push(fill(area, style.selection));
                     }
                 }
                 if typing && self.caret_on && (span.start..=span.end).contains(&s.head) {
-                    let column = s.head - span.start;
-                    let row = line.row_of(column);
-                    let row_height = line.row_height(line_height);
-                    let inset = (line_height * 0.14).round();
-                    let at = point(
-                        left + line.x(row, column) - px(1.),
-                        *y + row_height * row + inset,
-                    );
-                    carets.push(fill(
-                        Bounds::new(at, size(px(2.), row_height - inset * 2.)),
-                        style.caret,
-                    ));
+                    let col = s.head - span.start;
+                    let (row, rh, ins) =
+                        (line.row_of(col), line.row_height(lh), (lh * 0.14).round());
+                    let at = point(left + line.x(row, col) - px(1.), *y + rh * row + ins);
+                    over.push(fill(rect(at, px(2.), rh - ins * 2.), style.caret));
                 }
             }
-            if multiline {
-                let color = if is_active { style.text } else { style.dim };
+            if multi {
                 if style.line_numbers {
-                    let number = self.label((line.index + 1).to_string(), color, window);
-                    let x = text.left() - FOLD_WIDTH - number.width();
-                    labels.push((number, point(x, *y)));
+                    let num = self.chrome(if active { 2 } else { 1 }, line.index, w);
+                    labels.push((num.clone(), point(tl - FOLD_WIDTH - num.width(), *y)));
                 }
                 if let Some(range) = self.model.fold_range(line.index) {
                     let folded = self.model.is_folded(line.index);
-                    let sign = if folded { "›" } else { "⌄" };
-                    let sign = self.label(sign.into(), style.dim, window);
-                    let x = text.left() - FOLD_WIDTH + (FOLD_WIDTH - sign.width()) / 2.;
-                    labels.push((sign, point(x, *y)));
+                    let sign = self.chrome(3, usize::from(folded), w);
+                    let sx = tl - FOLD_WIDTH + (FOLD_WIDTH - sign.width()) / 2.;
+                    labels.push((sign, point(sx, *y)));
                     if folded {
-                        let note = format!("{} {}", range.len(), self.labels.folded);
                         let row = line.rows.len() - 1;
-                        let x = left + line.x(row, line.len) + px(16.);
-                        labels.push((
-                            self.label(note, style.dim, window),
-                            point(x, *y + line_height * row),
-                        ));
+                        let note = format!("{} {}", range.len(), self.labels.folded);
+                        let pos = point(left + line.x(row, line.len()) + px(16.), *y + lh * row);
+                        labels.push((self.label(note, style.dim, w), pos));
                     }
                 }
             }
@@ -372,27 +330,23 @@ impl Editor {
             text,
             under,
             over,
-            carets,
             labels,
             thumb,
         }
     }
 
-    /// Lines differ in height once they wrap, so the thumb counts lines.
     fn thumb(&self, bounds: Bounds<Pixels>, shown: usize) -> Option<Bounds<Pixels>> {
         let total = self.model.visible_index(self.model.last_line()) + 1;
-        if !self.model.multiline || (shown >= total && self.top == super::Top::default()) {
+        if !self.model.multiline || (shown >= total && self.top == Top::default()) {
             return None;
         }
         let track = bounds.size.height;
         let tall = (track * (shown as f32 / total as f32)).clamp(px(28.).min(track), track);
-        let first = self.model.visible_index(self.top.line) as f32;
-        let part = (first / total.saturating_sub(shown).max(1) as f32).min(1.);
+        let denom = total.saturating_sub(shown).max(1) as f32;
+        let part = (self.model.visible_index(self.top.line) as f32 / denom).min(1.);
+        let x = bounds.right() - SCROLLBAR + px(3.);
         Some(Bounds::new(
-            point(
-                bounds.right() - SCROLLBAR + px(3.),
-                bounds.top() + (track - tall) * part,
-            ),
+            point(x, bounds.top() + (track - tall) * part),
             size(px(6.), tall),
         ))
     }
