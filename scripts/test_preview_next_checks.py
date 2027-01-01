@@ -2,12 +2,16 @@
 
 import contextlib
 from copy import deepcopy
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import runpy
+import subprocess
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -242,6 +246,167 @@ class NextChecksPreviewTests(unittest.TestCase):
                 self.assertIs(report["preview_only"], True)
                 self.assertIs(report["release_authorized"], False)
                 self.assertEqual(bool(report["errors"]), raw != valid)
+
+
+class ScheduledChecksTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.runs = self.root / "runs"
+        self.jobs = self.root / "jobs"
+        self.review = self.root / "review"
+        self.argv = ["--runs", str(self.runs), "--jobs", str(self.jobs), "--sha", SHA, "--run-id", str(RUN),
+                     "--run-attempt", str(ATTEMPT), "--schedule-review", str(self.review)]
+
+        def trial(attempt, result):
+            def at(seconds):
+                return f"2027-01-01T03:4{attempt}:{seconds:02}Z"
+
+            run = run_record(event="schedule", run_attempt=attempt, conclusion=result,
+                             created_at="2027-01-01T03:41:00Z", run_started_at=at(7), updated_at=at(48))
+            rows = job_records()
+            for row in rows:
+                row.update(id=row["id"] + 100 * attempt, run_attempt=attempt, created_at=at(9),
+                           started_at=at(12), completed_at=at(40), conclusion="success")
+                if row["name"] == LINUX and result == "failure":
+                    row["conclusion"] = "timed_out"
+                if row["name"] == "advisories":
+                    row["steps"] = [dict(name=name, number=i, status="completed", conclusion="success")
+                                    for i, name in enumerate(("Cache cargo-deny binary", "Check Rust security advisories"), 1)]
+            return dict(run=run, jobs=dict(total_count=len(rows), jobs=rows))
+
+        self.latest = trial(2, "success")
+        self.retained = self.root / "retained"
+        self.retained.mkdir()
+        item = dict(id=7, expired=True, name="private-archive", workflow_run=dict(id=RUN, head_sha=SHA),
+                    size_in_bytes=8, digest="sha256:" + hashlib.sha256(b"evidence").hexdigest())
+        self.index = dict(repository=dict(full_name="Alpenl/iris", default_branch="main"),
+                          previous=[trial(1, "failure")], artifacts=dict(total_count=1, artifacts=[item]),
+                          cache={"111.1": "miss", "211.1": "hit"}, retained=[])
+        for role in ("evidence", "rollback"):
+            data = role.encode()
+            digest = hashlib.sha256(data).hexdigest()
+            (self.retained / digest).write_bytes(data)
+            row = dict(role=role, size=len(data), sha256=digest)
+            if role == "evidence":
+                row["artifact_id"] = 7
+            self.index["retained"].append(row)
+
+    def check(self, index, *, ok=False, wrong_pin=False):
+        def write(path, obj):
+            data = json.dumps(obj).encode("utf-8")
+            path.write_bytes(data)
+            return hashlib.sha256(data).hexdigest()
+
+        index["jobs_sha256"] = write(self.jobs, self.latest["jobs"])
+        index["runs_sha256"] = write(self.runs, dict(total_count=1, workflow_runs=[self.latest["run"]]))
+        pin = write(self.review, index)
+        with contextlib.redirect_stdout(io.StringIO()) as output, patch("subprocess.run", side_effect=AssertionError):
+            status = PREVIEW["main"]([*self.argv, "--review-sha256", "0"*64 if wrong_pin else pin])
+        self.assertNotIn("private-", output.getvalue())
+        report = json.loads(output.getvalue())
+        self.assertIs(report["release_authorized"], False)
+        self.assertIs(report["snapshot_consistent"], False)
+        self.assertEqual(status, int(not ok), report)
+        self.assertIs(report["schedule_review_complete"], ok, report)
+        return report
+
+    def test_retest_preserves_timeout_and_queues_and_retention_survives_expiry(self):
+        report = self.check(self.index, ok=True)
+        first, second = report["attempts"]
+        self.assertEqual(first["conclusion"], "failure")
+        self.assertEqual([j["name"] for j in first["jobs"] if j["conclusion"] == "timed_out"], [LINUX])
+        self.assertEqual(second["conclusion"], "success")
+        self.assertEqual(second["duration_seconds"], 41)
+        self.assertEqual(second["jobs"][0]["queue_seconds"], 3)
+        self.assertEqual(second["jobs"][0]["duration_seconds"], 28)
+        self.assertEqual(first["cache"], dict(hit=0, miss=1))
+        self.assertEqual(second["cache"], dict(hit=1, miss=0))
+        self.assertEqual(report["expired_artifacts"], [7])
+        self.assertEqual(report["retained_files"], 2)
+        (self.retained / self.index["retained"][0]["sha256"]).write_bytes(b"changed!")
+        failed = self.check(self.index)
+        self.assertEqual(failed["attempts"], report["attempts"])
+
+    def test_rejects_stale_or_mixed_attempts_and_unverifiable_recovery_copies(self):
+        self.check(self.index, wrong_pin=True)
+        for mutate in (
+            lambda i: i["repository"].update(default_branch="private-head"),
+            lambda i: i["previous"].clear(),
+            lambda i: i["previous"][0]["run"].update(event="push"),
+            lambda i: i["previous"][0].update(jobs=dict(total_count=0, jobs=[])),
+            lambda i: i["previous"][0]["jobs"]["jobs"][0].update(run_attempt=2),
+            lambda i: i["previous"][0]["jobs"]["jobs"][0].update(id=201),
+            lambda i: i["previous"][0]["jobs"]["jobs"][0].update(created_at="2027-01-02T03:14:00Z"),
+            lambda i: i["previous"][0]["jobs"]["jobs"][0].update(conclusion="private-failure"),
+            lambda i: i["previous"][0]["run"].update(updated_at="2027-01-01T03:41:08Z"),
+            lambda i: i["cache"].update({"211.2": "hit"}),
+            lambda i: i["cache"].clear(),
+            lambda i: i["artifacts"].update(total_count=2),
+            lambda i: i["artifacts"]["artifacts"][0].update(digest="sha256:" + "1" * 64),
+            lambda i: i["retained"].pop(),
+            lambda i: i["retained"][1].update(sha256="../private-path"),
+            lambda i: i["retained"][1].update(release_authorized=True),
+        ):
+            index = deepcopy(self.index)
+            mutate(index)
+            with self.subTest(mutate=mutate):
+                self.check(index)
+
+    def test_cache_observations_only_match_the_workflow_cache_restore_steps(self):
+        names = set()
+        for file in ("check.yml", "media-sdk.yml"):
+            text = (ROOT / ".github/workflows" / file).read_text(encoding="utf-8")
+            for step in text.split("\n      - name: ")[1:]:
+                block = step.split("\n      - ", 1)[0]
+                if re.search(r"^        uses: actions/cache(?:/restore)?@", block, re.M):
+                    names.add(block.splitlines()[0])
+        self.assertEqual(PREVIEW["CACHE_STEPS"], names)
+        self.latest["jobs"]["jobs"][-1]["steps"][0]["name"] = "Cache unrelated data"
+        self.check(self.index)
+
+    def test_green_schedule_still_needs_the_advisories_step_and_full_retry(self):
+        jobs = self.latest["jobs"]
+        jobs["jobs"][-1]["steps"][-1]["conclusion"] = "skipped"
+        report = self.check(self.index)
+        self.assertIn("Check Rust security advisories", " ".join(report["errors"]))
+        jobs["jobs"][-1]["steps"][-1]["conclusion"] = "success"
+        jobs["jobs"].pop(4)
+        jobs["total_count"] -= 1
+        self.assertIn(LINUX, " ".join(self.check(self.index)["errors"]))
+
+    @unittest.skipUnless(os.name == "posix", "the cleanup job runs on Ubuntu bash")
+    def test_closed_pr_cleanup_only_targets_this_merge_ref(self):
+        workflow = (ROOT / ".github/workflows/cleanup-pr-caches.yml").read_text(encoding="utf-8")
+        body = textwrap.dedent(workflow.split("        run: |\n", 1)[1])
+        # No executable search path, token or real gh command. fd 3 captures attempted deletions even on failure.
+        stub = r"""
+        gh() {
+          case "$*" in
+            "api --paginate repos/Alpenl/iris/actions/caches?ref=refs/pull/33/merge&per_page=100 --jq "*)
+              [[ "$LIST" == "error" ]] && return 1
+              printf '%s\n' "$LIST";;
+            "api --method DELETE repos/Alpenl/iris/actions/caches/"*)
+              printf '%s\n' "$*" >&3
+              [[ "$*" != */22 ]];;
+            *) printf 'unexpected call\n' >&3; return 1;;
+          esac
+        }
+        exec 3>&1
+        """
+        rows = ("11\trefs/pull/33/merge\n22\trefs/pull/33/merge\n33\trefs/pull/3/merge\n"
+                "44\trefs/heads/main\n55\trefs/tags/v0.0.1\ninvalid\trefs/pull/33/merge")
+        for pr, listing, ids in (("33", rows, ["11", "22"]), ("33", "error", []), ("33", "", []),
+                                 ("0", rows, []), ("33/../merge", rows, [])):
+            env = dict(PATH="", PR_NUMBER=pr, GITHUB_REPOSITORY="Alpenl/iris", LIST=listing)
+            run = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c", stub + body], cwd=self.root,
+                                 env=env, text=True, capture_output=True, timeout=10)
+            self.assertEqual(run.returncode, int(pr != "33"), run.stderr)
+            self.assertNotIn("unexpected call", run.stdout)
+            self.assertEqual([line.rsplit("/", 1)[-1] for line in run.stdout.splitlines() if line.startswith("api ")], ids)
+            if ids:
+                self.assertIn("Deleted 1 cache(s)", run.stdout)
 
 
 if __name__ == "__main__":

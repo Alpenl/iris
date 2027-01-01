@@ -183,13 +183,17 @@ def next_attempt(runs, run_id, sha):
 
 def next_job_errors(data, run_id, attempt, sha):
     """Used for both offline comparisons and live push checks. No publish authority."""
+    return _next_job_errors(data, run_id, attempt, sha, branch="main", scheduled=False)
+
+
+def _next_job_errors(data, run_id, attempt, sha, *, branch, scheduled):
     if (type(attempt) is not int or attempt < 1 or type(run_id) is not int or run_id < 1
             or not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha) or sha == "0" * 40):
         raise ValueError("expected positive run_id/attempt and full lowercase commit SHA")
     jobs = next_records(data, "jobs")
     reasons = []
     if any(not isinstance(job.get("name"), str) or job["name"] not in NEXT_REQUIRED_STEPS for job in jobs):
-        reasons.append("unexpected jobs outside the Next push workflow")
+        reasons.append("unexpected jobs outside the Next Checks workflow")
     for name, required_steps in NEXT_REQUIRED_STEPS.items():
         matches = [job for job in jobs if job.get("name") == name]
         if len(matches) != 1:
@@ -201,13 +205,15 @@ def next_job_errors(data, run_id, attempt, sha):
         elif type(job.get("run_attempt")) is not int or job["run_attempt"] != attempt:
             reasons.append(f"{name}: wrong attempt")
         workflows = ("Checks", "Build pinned media SDK") if name == "windows-media / build" else ("Checks",)
-        if job.get("head_branch") != "main" or job.get("workflow_name") not in workflows:
+        if job.get("head_branch") != branch or job.get("workflow_name") not in workflows:
             reasons.append(f"{name}: wrong branch or workflow")
         # All four native jobs select exactly one hosted runner in check.yml.
         # A display name alone is insufficient (Intel PR jobs run on Ubuntu).
         if name in NEXT_DESKTOP_RUNNERS and job.get("labels") != [NEXT_DESKTOP_RUNNERS[name]]:
             reasons.append(f"{name}: expected runner {NEXT_DESKTOP_RUNNERS[name]}")
-        expected = "skipped" if name == "advisories" else "success"
+        if scheduled and name == "advisories":
+            required_steps = ("Check Rust security advisories",)
+        expected = "skipped" if name == "advisories" and not scheduled else "success"
         if job.get("status") != "completed" or job.get("conclusion") != expected:
             reasons.append(f"{name}: {job.get('status')}/{job.get('conclusion')} (expected completed/{expected})")
         if not required_steps:
