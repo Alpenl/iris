@@ -283,7 +283,7 @@ def expected(stage):
              "text getting started", focus("palette-guide", "帮助与入门"), dialog("帮助与入门"), "palette-search ControlType.Edit 搜索命令和设置 focus=True",
              "guide local navigation", focus("palette-feedback", "离线反馈")]
     edit = [dialog("帮助与离线反馈"), "feedback-field ControlType.Edit 反馈内容 focus=True",
-            "choices cancel help pick errors preview", "note feedback-local", "note feedback-retention"]
+            "choices cancel help pick errors details preview", "note feedback-local", "note feedback-retention"]
     diagnostic = focus("feedback-errors", "本机诊断")
     privacy = focus("feedback-privacy", "自动上报与隐私")
     counts = [dialog("本机诊断"), "feedback-body ControlType.Document 本机错误计数 focus=True"]

@@ -81,6 +81,39 @@ class FeedbackUIATests(unittest.TestCase):
             with self.subTest(wrong=wrong), self.assertRaises(RuntimeError):
                 probe.validate(42, "change", output.replace(unseen, unseen.replace("draft", wrong)))
 
+    def test_email_and_version_are_reviewed_removed_and_never_logged(self):
+        code = probe.helper("delete").partition("Test-IrisRetired 'delete'")[2]
+        for step in [
+            "Test-Details '未添加' '未添加' 'enter-email environment'",
+            "Invoke-Feedback 'feedback-environment'",
+            "Test-Details '未添加' '已添加' 'enter-email remove-environment'",
+            "Invoke-Feedback 'feedback-enter-email'",
+            "Get-FeedbackPage '添加联系邮箱' 'back attach-email' '联系邮箱' ''",
+            "Assert-IrisOwner $field",
+            "$oldMail.SetValue($address)",
+            "Invoke-Feedback 'feedback-attach-email'",
+            "Test-Details $address '已添加' 'remove-email remove-environment'",
+            "Test-IrisRetired 'email-field'",
+            'Test-FeedbackReview "合成联系测试`n`n联系邮箱`n$address`n`n版本与平台`n$platform"',
+            "Invoke-Feedback 'feedback-remove-email'",
+            "Test-Details '未添加' '已添加' 'enter-email remove-environment'",
+            "Invoke-Feedback 'feedback-remove-environment'",
+            "Test-Details '未添加' '未添加' 'enter-email environment'",
+            "Test-FeedbackReview '合成联系测试' 'edit copy save export'",
+        ]:
+            before, found, code = code.partition(step)
+            self.assertTrue(found, step)
+            self.assertNotRegex(before, r"Invoke-Feedback 'feedback-(save|copy|export|replace)'")
+        output = transcript("delete")
+        self.assertNotIn("@", output)
+        self.assertNotIn("Test-IrisText $field $address", probe.helper("delete"))
+        self.assertNotIn("feedback-email-field", transcript("private"))
+        for change in ["retired email-field rejected", "choices back remove-email remove-environment",
+                       "choices back enter-email remove-environment"]:
+            self.assertIn(change, output)
+            with self.assertRaises(RuntimeError):
+                probe.validate(42, "delete", output.replace(change, "unverified", 1))
+
     def test_draft_delete_requires_tabbing_past_back_on_the_owned_dialog(self):
         code = probe.helper("delete")
         self.assertIn("Test-FeedbackReview '合成临时反馈' 'edit copy draft export'", code)

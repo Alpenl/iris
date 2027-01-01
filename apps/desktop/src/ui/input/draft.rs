@@ -245,6 +245,14 @@ impl Draft {
                     "Use one line of up to 240 bytes.",
                 ),
             ),
+            Purpose::FeedbackEmail { english } => (
+                iris_app::feedback::FeedbackDetails::MAX_EMAIL_BYTES,
+                tr(
+                    english,
+                    "请填写单行邮箱，最多 254 字节。",
+                    "Enter one email address, up to 254 bytes.",
+                ),
+            ),
             Purpose::Feedback { .. } | Purpose::Study => (
                 4 * FeedbackPreview::MAX_CHARS,
                 tr(
@@ -476,6 +484,7 @@ mod tests {
     fn single_line_fields_reject_overflow_without_losing_composition() {
         for (purpose, count) in [
             (Purpose::Feedback { english: true }, 4000),
+            (Purpose::FeedbackEmail { english: true }, 84),
             (Purpose::ViewerSearch { english: true }, 80),
             (Purpose::TranscriptSearch { english: true }, 80),
             (Purpose::FeedDraft { english: true }, 170),

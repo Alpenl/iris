@@ -333,7 +333,8 @@ GALLERY = r"""
     }
     $value = $script:focused.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current
     if ($script:focused.Current.ControlType -ne $types::Edit -or $value.IsReadOnly -or $value.Value -cne '' -or
-        (Find-IrisNode 'feedback-remove' $page) -or (Find-IrisNode 'feedback-detach-errors' $page)) {
+        (Find-IrisNode 'feedback-selected-details' $page) -or (Find-IrisNode 'feedback-remove' $page) -or
+        (Find-IrisNode 'feedback-detach-errors' $page)) {
         throw 'unexpected report contents'
     }
     Write-IrisNode $script:focused 'empty=True focus=True'

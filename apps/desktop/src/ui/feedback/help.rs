@@ -1,5 +1,5 @@
 //! Offline instructions and the addresses shown beside their copy actions.
-use super::{Appearance, Command, Page, Storage};
+use super::{Appearance, Command, FeedbackDetails, Page, Storage};
 
 pub(super) const SOURCE: &str = "https://github.com/Alpenl/iris";
 pub(super) const RELEASES: &str = "https://github.com/Alpenl/iris/releases";
@@ -9,6 +9,40 @@ pub(super) const ISSUES: &str = "https://github.com/Alpenl/iris/issues";
 
 pub(super) fn local(a: Appearance) -> &'static str {
     a.label("无需登录。仅在本机处理，不发送、不自动补交。在编辑框按回车预览。","No sign-in needed. Feedback stays local. Nothing is sent or retried. Press Enter in the editor to preview.")
+}
+
+pub(super) fn selected_details(d: &FeedbackDetails, a: Appearance) -> Option<&'static str> {
+    Some(match (d.email().is_some(), d.environment) {
+        (false, false) => return None,
+        (true, false) => a.label(
+            "已添加联系邮箱。可在“补充信息”中移除。",
+            "Contact email added. Remove it in Optional details.",
+        ),
+        (false, true) => a.label(
+            "已添加版本与平台。可在“补充信息”中移除。",
+            "Version and platform added. Remove them in Optional details.",
+        ),
+        (true, true) => a.label(
+            "已添加联系邮箱、版本与平台。可在“补充信息”中分别移除。",
+            "Email, version and platform added. Remove each in Optional details.",
+        ),
+    })
+}
+
+pub(super) fn details(d: &FeedbackDetails, a: Appearance) -> String {
+    let absent = a.label("未添加", "Not added");
+    let email = d.email().unwrap_or(absent);
+    let state = if d.environment {
+        a.label("已添加", "Added")
+    } else {
+        absent
+    };
+    let value = FeedbackDetails::environment_text();
+    if a.english() {
+        format!("Contact email\n{email}\n\nVersion and platform · {state}\n{value}")
+    } else {
+        format!("联系邮箱\n{email}\n\n版本与平台 · {state}\n{value}")
+    }
 }
 
 impl Command {
@@ -33,6 +67,12 @@ impl Command {
         use Command::*;
         labels! {
             Help => ("feedback-help", "关于与报告渠道", "Help and reporting");
+            Details => ("feedback-details", "补充信息", "Optional details");
+            EnterEmail => ("feedback-enter-email", "添加联系邮箱", "Add contact email");
+            AttachEmail => ("feedback-attach-email", "确认添加邮箱", "Attach email");
+            RemoveEmail => ("feedback-remove-email", "移除联系邮箱", "Remove contact email");
+            Environment(true) => ("feedback-environment", "添加版本与平台", "Add version and platform");
+            Environment(false) => ("feedback-remove-environment", "移除版本与平台", "Remove version and platform");
             Source => ("feedback-source", "复制源码网址", "Copy source link");
             Release => ("feedback-releases", "复制发行说明网址", "Copy release notes link");
             Security => ("feedback-security", "复制私密安全报告网址", "Copy private security report link");
@@ -114,6 +154,7 @@ pub(super) fn document(storage: Storage, a: Appearance, local_counts: bool) -> S
              If a file fails to open, choose Offline feedback beside the error. The report starts blank. No file or error summary is attached automatically.\n\
              Tab and Shift+Tab move focus. F6 switches regions. Esc goes back.\n\
              Enter one line of up to 4,000 characters. Omit paths, accounts and credentials.\n\
+             Open Optional details. Choose Add contact email and then Attach email, or Add version and platform. Use Remove contact email or Remove version and platform to undo. Copies and exports include your selections. Drafts exclude them.\n\
              Use Choose screenshot for one static PNG up to 2 MiB. Select Actual size and use the arrow keys to pan. Choose Attach screenshot to include it or press Esc to discard it. In the editor, use View screenshot or Remove screenshot.\n\
              Select Preview feedback, then Choose folder and export. Text alone goes to iris-feedback.txt. With a screenshot, both go to iris-feedback.zip. Existing files are never overwritten. Choose another folder if needed.\n\
              {drafts}\n\
@@ -132,6 +173,7 @@ pub(super) fn document(storage: Storage, a: Appearance, local_counts: bool) -> S
          文件打开失败时，也可在错误提示旁选“离线反馈”。编辑页初始为空，不自动附加文件或错误摘要。\n\
          Tab 和 Shift+Tab 移动焦点，F6 切换区域，Esc 返回。\n\
          输入单行文字，最多 4,000 字。请勿填写路径、账号或凭据。\n\
+         打开“补充信息”，选“添加联系邮箱”并“确认添加邮箱”，或选“添加版本与平台”。选“移除联系邮箱”或“移除版本与平台”可撤回。复制和导出包含已选信息，草稿不包含。\n\
          用“选择截图”选一张不超过 2 MiB 的静态 PNG。选“原始尺寸”后可用方向键平移。选“添加这张截图”确认，或按 Esc 放弃。返回编辑页可用“查看截图”复核，也可移除截图。\n\
          选“预览反馈”，再选“选择文件夹并导出”。纯文字保存为 iris-feedback.txt，附截图时保存为 iris-feedback.zip。同名文件不会被覆盖，可另选文件夹重试。\n\
          {drafts}\n\
@@ -157,6 +199,12 @@ mod tests {
         for a in [zh, en] {
             let text = document(Storage::Written, a, true);
             for (command, page, pending) in [
+                (Details, Page::Edit, false),
+                (EnterEmail, Page::Details, false),
+                (AttachEmail, Page::Email, false),
+                (RemoveEmail, Page::Details, false),
+                (Environment(true), Page::Details, false),
+                (Environment(false), Page::Details, false),
                 (Pick, Page::Edit, false),
                 (Inspect, Page::Edit, false),
                 (Remove, Page::Edit, false),

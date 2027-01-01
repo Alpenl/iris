@@ -89,7 +89,17 @@ fn a_normal_fixture_and_exact_memory_selector_are_both_required() {
 fn staged_picture_and_summary_are_identical_to_export_and_a_lost_receipt_never_replays() {
     let mut d = Diagnostics::new(Scope::Normal);
     d.record_error(Fault::Surface);
-    let mut report = FeedbackPreview::new("画面空白").unwrap();
+    let mut details = iris_app::feedback::FeedbackDetails::default();
+    assert!(details.attach_email("reply@example.invalid"));
+    details.environment = true;
+    let mut report = FeedbackPreview::with_details("画面空白", &details, false).unwrap();
+    assert_eq!(report.author(), "画面空白");
+    assert!(report.text().contains("reply@example.invalid"));
+    assert!(
+        report
+            .text()
+            .contains(&iris_app::feedback::FeedbackDetails::environment_text())
+    );
     assert!(report.include_errors(&d));
     let review = Review::new(report, Some(screenshot()));
     let Review::Feedback(report) = &review else {

@@ -206,8 +206,8 @@ impl Feedback {
                 }
                 _ => {
                     self.status = a.label(
-                        "已保存填写的文字。截图与错误摘要不会随草稿保存。",
-                        "Your text was saved. Drafts exclude screenshots and error summaries.",
+                        "已保存正文。补充信息、截图和错误摘要不会随草稿保存。",
+                        "Message saved. Drafts exclude optional details, screenshots and error summaries.",
                     )
                 }
             },

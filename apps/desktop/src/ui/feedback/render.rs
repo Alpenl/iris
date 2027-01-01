@@ -26,7 +26,7 @@ fn place(cmd: Command, d: &Feedback) -> Place {
     match cmd {
         Back if !d.pending_picture => Place::Header,
         Inspect | Remove | DetachErrors => Place::Attachment,
-        Recording(_) | Privacy | Help | Retry | Pick | InspectErrors => Place::Aside,
+        Recording(_) | Privacy | Help | Retry | Pick | InspectErrors | Details => Place::Aside,
         ShowDraft if d.page == Page::Edit => Place::Aside,
         #[cfg(feature = "devtools")]
         Rehearse(action) if action.toggled().is_some() => Place::Aside,
@@ -37,7 +37,7 @@ fn place(cmd: Command, d: &Feedback) -> Place {
 fn variant(cmd: Command) -> ButtonVariant {
     use Command::*;
     match cmd {
-        Review | Export | Keep | IncludeErrors | Restore => ButtonVariant::Primary,
+        Review | Export | Keep | IncludeErrors | Restore | AttachEmail => ButtonVariant::Primary,
         Delete => ButtonVariant::Danger,
         Inspect | Remove | DetachErrors => ButtonVariant::Ghost,
         #[cfg(feature = "devtools")]
@@ -226,7 +226,7 @@ fn render_review_document(
     a: Appearance,
     t: ThemeTokens,
 ) -> Div {
-    let author = div().w_full().child(report.author().to_owned());
+    let author = div().w_full().child(report.before_counts().to_owned());
     let Some(counts) = report
         .errors()
         .and_then(|ticket| owner.reviewed_counts(ticket))
@@ -366,11 +366,34 @@ impl Desktop {
                         &[Command::DetachErrors],
                     ));
                 }
+                if let Some(selected) = help::selected_details(&d.details, a) {
+                    parts.push(quiet("feedback-selected-details", selected));
+                }
                 (
                     a.label("帮助与离线反馈", "Help and offline feedback"),
                     parts,
                 )
             }
+            Page::Details => (
+                a.label("补充信息", "Optional details"),
+                vec![
+                    text_document(
+                        d,
+                        a.label("联系邮箱与运行环境", "Contact email and environment"),
+                        help::details(&d.details, a),
+                        true,
+                        t,
+                    ),
+                    quiet("feedback-details-note", a.label(
+                        "两项都可以不选。已添加的信息会出现在预览、复制和导出的文字中，不写入草稿。关闭反馈或恢复草稿会清除两项。",
+                        "Both are optional. Selected details appear in the preview, copies and exports. Drafts exclude them. Closing feedback or restoring a draft clears both.",
+                    )),
+                ],
+            ),
+            Page::Email => (
+                a.label("添加联系邮箱", "Add contact email"),
+                d.email_field.iter().map(|field| field.clone().into_any_element()).collect(),
+            ),
             Page::Help => {
                 let help = help::document(
                     d.storage(),
@@ -406,8 +429,8 @@ impl Desktop {
                         quiet(
                             "feedback-draft-note",
                             a.label(
-                                "恢复会替换文字并移除已选截图和错误摘要。删除只移除已保存的草稿。",
-                                "Restoring replaces the text and removes attachments. Deleting only removes the saved draft.",
+                                "恢复会替换文字并移除补充信息、截图和错误摘要。删除只移除已保存的草稿。",
+                                "Restoring replaces the text and removes optional details, screenshots and error summaries. Deleting only removes the saved draft.",
                             ),
                         ),
                     ],
@@ -703,8 +726,8 @@ impl Desktop {
                                 v.child(quiet(
                                     "feedback-save-note",
                                     a.label(
-                                        "草稿只保存填写的文字。截图和错误摘要仅随导出保存。",
-                                        "Drafts keep only your text. Screenshots and error summaries are saved only on export.",
+                                        "草稿只保存正文。补充信息、截图和错误摘要不会写入草稿。",
+                                        "Drafts keep only your message. They exclude optional details, screenshots and error summaries.",
                                     ),
                                 ))
                             },

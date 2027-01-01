@@ -118,6 +118,7 @@ class GalleryUIATests(unittest.TestCase):
             "Find-IrisNode 'feedback-field' $page",
             "$field.Current.HasKeyboardFocus",
             "$value.Value -cne ''",
+            "Find-IrisNode 'feedback-selected-details' $page",
             "Find-IrisNode 'feedback-remove' $page",
             "Find-IrisNode 'feedback-detach-errors' $page",
             "Send-IrisKey 27",

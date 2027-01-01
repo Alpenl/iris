@@ -11,6 +11,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 if __package__:
     from . import probe_profile_uia as profile
@@ -40,6 +41,8 @@ public static bool OwnedTransition(int pid) {
 COMMON = r"""
     function Invoke-Feedback($id, $label, $tab = $false) {
         if ($id -cnotin 'open-palette', 'palette-guide', 'palette-feedback', 'feedback-cancel', 'feedback-draft',
+            'feedback-details', 'feedback-enter-email', 'feedback-attach-email', 'feedback-remove-email',
+            'feedback-environment', 'feedback-remove-environment',
             'feedback-help', 'feedback-save', 'feedback-replace', 'feedback-preview', 'feedback-edit',
             'feedback-delete', 'feedback-restore', 'feedback-errors', 'feedback-privacy',
             'feedback-pause-errors', 'feedback-resume-errors', 'palette-new_window') { throw 'unsafe action' }
@@ -97,8 +100,9 @@ COMMON = r"""
     function Get-FeedbackPage($title, $choices, $name, $body) {
         $page = Get-ProfileDialog $title
         if ($page.Current.AutomationId -cne 'feedback-dialog') { throw 'unexpected page' }
-        $editing = $title -ceq '帮助与离线反馈'
-        $id = if ($editing) { 'feedback-field' } else { 'feedback-body' }
+        $emailPage = $title -ceq '添加联系邮箱'
+        $editing = $emailPage -or $title -ceq '帮助与离线反馈'
+        $id = if ($emailPage) { 'feedback-email-field' } elseif ($editing) { 'feedback-field' } else { 'feedback-body' }
         $role = if ($editing) { $types::Edit } else { $types::Document }
         # The initial profile read temporarily exposes only a stop button.
         $item = Wait-Iris 'feedback-page' {
@@ -139,7 +143,7 @@ COMMON = r"""
         }
         if (($ids -join ' ') -cne $choices) { throw 'wrong feedback authority' }
         [Console]::WriteLine(('{0} choices {1}' -f $player.Id, ($ids -join ' ')))
-        if ($editing) {
+        if ($title -ceq '帮助与离线反馈') {
             Test-FeedbackNote $page 'feedback-local' '无需登录。仅在本机处理，不发送、不自动补交。在编辑框按回车预览。'
             $hint = if ($privateMode) { '仅保留在本窗口。关闭后清除本次文字与截图。需要保留请先导出。' }
                     else { '预览后可手动保存文字草稿。关闭会丢弃未保存的内容。' }
@@ -150,10 +154,10 @@ COMMON = r"""
                 Test-FeedbackNote $page 'feedback-revision' '已存在文字草稿。请先查看，返回预览后可选择替换。'
             } elseif (Find-IrisNode 'feedback-revision' $page) { throw 'retained old draft warning' }
             if ($choices -cin 'edit copy save export', 'edit copy replace export') {
-                Test-FeedbackNote $page 'feedback-save-note' '草稿只保存填写的文字。截图和错误摘要仅随导出保存。'
+                Test-FeedbackNote $page 'feedback-save-note' '草稿只保存正文。补充信息、截图和错误摘要不会写入草稿。'
             } elseif (Find-IrisNode 'feedback-save-note' $page) { throw 'unexpected save guidance' }
         } elseif ($title -ceq '本机文字草稿') {
-            Test-FeedbackNote $page 'feedback-draft-note' '恢复会替换文字并移除已选截图和错误摘要。删除只移除已保存的草稿。'
+            Test-FeedbackNote $page 'feedback-draft-note' '恢复会替换文字并移除补充信息、截图和错误摘要。删除只移除已保存的草稿。'
         } elseif ($title -ceq '本机诊断') {
             $record = if ($privateMode) { '本窗口不记录错误计数，也不会附加会话记录。' }
                       elseif ($choices -ceq 'back resume-errors privacy') { '本窗口的错误计数已暂停，关闭窗口后清除。' }
@@ -170,7 +174,7 @@ COMMON = r"""
     }
 
     function Get-FeedbackEdit($body, $stored) {
-        $buttons = if ($stored) { 'cancel help draft pick errors preview' } else { 'cancel help pick errors preview' }
+        $buttons = if ($stored) { 'cancel help draft pick errors details preview' } else { 'cancel help pick errors details preview' }
         return Get-FeedbackPage '帮助与离线反馈' $buttons '反馈内容' $body
     }
 
@@ -286,7 +290,7 @@ CHANGE = r"""
     Test-FeedbackReview '合成反馈乙' 'edit copy save export'
     Test-IrisRetired 'save' { $oldSave.Invoke() }
     Invoke-Feedback 'feedback-save' '保存文字草稿'
-    Get-FeedbackStatus '已保存填写的文字。截图与错误摘要不会随草稿保存。'
+    Get-FeedbackStatus '已保存正文。补充信息、截图和错误摘要不会随草稿保存。'
     $null = Get-FeedbackPage '反馈预览' 'edit copy replace export' '导出文字' '合成反馈乙'
     $oldReplace = (Find-IrisNode 'feedback-replace').GetCurrentPattern($invoke)
     Send-IrisKey 27
@@ -339,7 +343,7 @@ CHANGE = r"""
     Test-FeedbackReview '合成反馈丙' 'edit copy replace export'
     Test-IrisRetired 'first-replace' { $oldReplace.Invoke() }
     Invoke-Feedback 'feedback-replace' '替换已存文字草稿'
-    Get-FeedbackStatus '已保存填写的文字。截图与错误摘要不会随草稿保存。'
+    Get-FeedbackStatus '已保存正文。补充信息、截图和错误摘要不会随草稿保存。'
     $null = Get-FeedbackPage '反馈预览' 'edit copy replace export' '导出文字' '合成反馈丙'
     Send-IrisKey 27
     $null = Get-FeedbackEdit '合成反馈丙' $true
@@ -453,8 +457,43 @@ DELETE = r"""
     $null = Get-FeedbackEdit '合成临时反馈' $false
     Send-IrisKey 27
     Test-FeedbackReturn
-    $null = Open-Feedback $false
+    $field = Open-Feedback $false
     Test-IrisRetired 'delete' { $oldDelete.Invoke() }
+    Test-IrisText $field '合成联系测试'
+    $address = 'feedback@example.invalid'
+    function Test-Details($mail, $state, $buttons) {
+        $body = "联系邮箱`n$mail`n`n版本与平台 · $state`n$platform"
+        $null = Get-FeedbackPage '补充信息' ("back " + $buttons) '联系邮箱与运行环境' $body
+    }
+    Invoke-Feedback 'feedback-details' '补充信息'
+    Test-Details '未添加' '未添加' 'enter-email environment'
+    Invoke-Feedback 'feedback-environment' '添加版本与平台'
+    Test-Details '未添加' '已添加' 'enter-email remove-environment'
+    Invoke-Feedback 'feedback-enter-email' '添加联系邮箱'
+    $field = Get-FeedbackPage '添加联系邮箱' 'back attach-email' '联系邮箱' ''
+    Assert-IrisOwner $field
+    $oldMail = $field.GetCurrentPattern($valuePattern)
+    $oldMail.SetValue($address)
+    $null = Wait-Iris 'email-ready' { $oldMail.Current.Value -ceq $address }
+    Invoke-Feedback 'feedback-attach-email' '确认添加邮箱'
+    Test-Details $address '已添加' 'remove-email remove-environment'
+    Test-IrisRetired 'email-field' { $oldMail.SetValue('stale@example.invalid') }
+    Send-IrisKey 27
+    $null = Get-FeedbackEdit '合成联系测试' $false
+    Test-FeedbackReview "合成联系测试`n`n联系邮箱`n$address`n`n版本与平台`n$platform" 'edit copy save export'
+    Send-IrisKey 27
+    $null = Get-FeedbackEdit '合成联系测试' $false
+    Invoke-Feedback 'feedback-details' '补充信息'
+    Test-Details $address '已添加' 'remove-email remove-environment'
+    Invoke-Feedback 'feedback-remove-email' '移除联系邮箱'
+    Test-Details '未添加' '已添加' 'enter-email remove-environment'
+    Invoke-Feedback 'feedback-remove-environment' '移除版本与平台'
+    Test-Details '未添加' '未添加' 'enter-email environment'
+    Send-IrisKey 27
+    $null = Get-FeedbackEdit '合成联系测试' $false
+    Test-FeedbackReview '合成联系测试' 'edit copy save export'
+    Send-IrisKey 27
+    $null = Get-FeedbackEdit '合成联系测试' $false
     Send-IrisKey 27
     Test-FeedbackReturn
 """
@@ -476,6 +515,10 @@ def helper(stage):
     if stage == "change":
         source = source.replace(marker, EDGES + marker)
     mode = "$privateMode = " + ("$true" if stage == "private" else "$false")
+    if stage == "delete":
+        with (Path(__file__).resolve().parents[1] / "Cargo.toml").open("rb") as stream:
+            version = tomllib.load(stream)["workspace"]["package"]["version"]
+        mode += "\n    $platform = 'Iris " + version.replace("'", "''") + " · windows'"
     finish = "\n    $pause = Get-IrisFocus 'transport' '播放' $true\n"
     return source.replace(profile.PROFILE, functions + mode + COMMON + cases[stage] + finish)
 
@@ -507,7 +550,7 @@ def expected(stage):
         return rows
 
     def edit(stored=False):
-        choices = "cancel help " + ("draft " if stored else "") + "pick errors preview"
+        choices = "cancel help " + ("draft " if stored else "") + "pick errors details preview"
         return page("帮助与离线反馈", "反馈内容", choices, "field ControlType.Edit")
 
     def review(actions):
@@ -526,7 +569,7 @@ def expected(stage):
     if stage == "change":
         cancel = button("feedback-cancel", "关闭")
         preview = button("feedback-preview", "预览反馈")
-        saved = "status 已保存填写的文字。截图与错误摘要不会随草稿保存。"
+        saved = "status 已保存正文。补充信息、截图和错误摘要不会随草稿保存。"
         rows += [
             *open_page, *edit(), cancel, *edit(), button("feedback-help", "关于与报告渠道"),
             *page("关于与报告渠道", "项目与安全报告地址", "back source releases plugin-source security"),
@@ -559,6 +602,14 @@ def expected(stage):
             "ordinary text hidden",
         ]
     elif stage == "delete":
+        def details(actions):
+            return page("补充信息", "联系邮箱与运行环境", "back " + actions)
+
+        without = details("enter-email environment")
+        system = details("enter-email remove-environment")
+        both = details("remove-email remove-environment")
+        extras = button("feedback-details", "补充信息")
+        preview = button("feedback-preview", "预览反馈")
         rows += [
             *open_saved, "text 合成临时反馈", button("feedback-errors", "本机诊断"),
             *page("本机诊断", "本机错误计数", "back pause-errors privacy"),
@@ -578,7 +629,15 @@ def expected(stage):
             *review("draft "), *edit(True), *draft,
             button("feedback-back", "返回"), button("feedback-delete", "删除已存草稿"),
             "status 已删除本机文字草稿。", *edit(), help_button, *open_page, *edit(),
-            "retired delete rejected", help_button,
+            "retired delete rejected", "text 合成联系测试", extras, *without,
+            button("feedback-environment", "添加版本与平台"), *system,
+            button("feedback-enter-email", "添加联系邮箱"),
+            *page("添加联系邮箱", "联系邮箱", "back attach-email", "email-field ControlType.Edit"),
+            button("feedback-attach-email", "确认添加邮箱"), *both, "retired email-field rejected",
+            *edit(), preview, *review("save "), *edit(), extras, *both,
+            button("feedback-remove-email", "移除联系邮箱"), *system,
+            button("feedback-remove-environment", "移除版本与平台"), *without,
+            *edit(), preview, *review("save "), *edit(), help_button,
         ]
     else:
         raise RuntimeError("unknown feedback scenario")

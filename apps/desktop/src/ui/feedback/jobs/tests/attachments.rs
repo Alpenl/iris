@@ -38,10 +38,17 @@ fn cancelled_restore_and_picker_retry_keep_the_review_even_after_a_valid_image_s
     let mut owner = diagnostics(Mode::Normal);
     owner.record_error(Fault::Surface);
     let author = "  播放暂停后画面变化 🎬  ";
-    let mut report = FeedbackPreview::new(author).unwrap();
+    let mut details = iris_app::feedback::FeedbackDetails::default();
+    assert!(details.attach_email("test@example.invalid"));
+    details.environment = true;
+    let mut report = FeedbackPreview::with_details(author, &details, false).unwrap();
     assert!(report.include_errors(&owner));
     let review = Arc::new(export::Review::new(report, Some(selected.png.clone())));
-    let expected = "  播放暂停后画面变化 🎬  \n\n本机错误摘要\nvideo surface 1\n";
+    let expected = &format!(
+        "{author}\n\n联系邮箱\ntest@example.invalid\n\n版本与平台\nIris {} · {}\n\n本机错误摘要\nvideo surface 1\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS
+    );
     assert_eq!(review.text(), expected);
 
     let root = tempfile::tempdir().unwrap();
@@ -62,7 +69,8 @@ fn cancelled_restore_and_picker_retry_keep_the_review_even_after_a_valid_image_s
     let mut drafts = Drafts::default();
     let known = run(&client, drafts.request(Retry, None).unwrap());
     assert_eq!(drafts.accept(known, Retry, false), Ok(Storage::Written));
-    let actions = |page, storage, busy| flow::choices(page, storage, true, true, false, busy);
+    let actions =
+        |page, storage, busy| flow::choices(page, storage, true, true, false, busy, &details);
     assert_eq!(
         actions(Page::Review, drafts.storage(), false),
         [Back, Copy, ShowDraft, Export]

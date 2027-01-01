@@ -1,14 +1,16 @@
 //! The authored draft excludes all optional material. The desktop supplies
 //! only the reviewed, re-encoded pixels, never the selected file or its path.
 mod delivery;
+mod details;
 use crate::diagnostics::{Diagnostics, LocalPreview};
 pub use delivery::{Delivery, DeliveryState, Receipt, ReceiptKey, Reception};
+pub use details::FeedbackDetails;
 use std::sync::Arc;
 
 pub struct FeedbackPreview {
     text: String,
     author_bytes: usize,
-    local: Option<LocalPreview>,
+    local: Option<(usize, LocalPreview)>,
     screenshot: Option<Arc<[u8]>>,
 }
 
@@ -62,13 +64,32 @@ impl FeedbackPreview {
         &self.text
     }
 
+    /// Freeze the explicit options into the same text the user reviews and
+    /// exports. The author's draft still ends before the first optional line.
+    pub fn with_details(
+        draft: &str,
+        details: &FeedbackDetails,
+        english: bool,
+    ) -> Result<Self, FeedbackError> {
+        let mut report = Self::new(draft)?;
+        details.append_to(&mut report.text, english);
+        Ok(report)
+    }
+
     /// The only portion eligible for a local draft.
     pub fn author(&self) -> &str {
         &self.text[..self.author_bytes]
     }
 
+    /// The error counts are rendered separately as a table.
+    pub fn before_counts(&self) -> &str {
+        self.local
+            .as_ref()
+            .map_or(&self.text, |(at, _)| &self.text[..*at])
+    }
+
     pub fn errors(&self) -> Option<&LocalPreview> {
-        self.local.as_ref()
+        self.local.as_ref().map(|(_, ticket)| ticket)
     }
 
     pub fn with_screenshot(mut self, png: Option<Arc<[u8]>>) -> Self {
@@ -90,25 +111,27 @@ impl FeedbackPreview {
         if self.local.is_some() {
             return false;
         }
-        self.local = diagnostics.preview_local(|counts| {
-            self.text.push_str(if english {
-                "\n\nLocal error summary\n"
-            } else {
-                "\n\n本机错误摘要\n"
-            });
-            self.text.push_str(counts);
-        });
+        let at = self.text.len();
+        self.local = diagnostics
+            .preview_local(|counts| {
+                self.text.push_str(if english {
+                    "\n\nLocal error summary\n"
+                } else {
+                    "\n\n本机错误摘要\n"
+                });
+                self.text.push_str(counts);
+            })
+            .map(|ticket| (at, ticket));
         self.local.is_some()
     }
 
     pub fn current(&self, diagnostics: &Diagnostics) -> bool {
-        self.local
-            .as_ref()
+        self.errors()
             .is_none_or(|ticket| diagnostics.current_local(ticket))
     }
 
     pub fn live(&self) -> bool {
-        self.local.as_ref().is_none_or(LocalPreview::live)
+        self.errors().is_none_or(LocalPreview::live)
     }
 }
 

@@ -705,7 +705,7 @@ LOCAL = r"""
         $value.IsReadOnly -or $value.Value -cne '' -or (Find-IrisNode 'palette-search')) { throw 'wrong feedback' }
     $script:focused = $field
     Write-IrisNode $field ('focus=' + $field.Current.HasKeyboardFocus)
-    Test-LocalButtons $page 'feedback-cancel feedback-help feedback-pick feedback-errors feedback-preview'
+    Test-LocalButtons $page 'feedback-cancel feedback-help feedback-pick feedback-errors feedback-details feedback-preview'
     [Console]::WriteLine(('{0} local empty feedback' -f $player.Id))
     Send-IrisKey 27
     $launcher = Get-ProfileReturn

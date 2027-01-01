@@ -3,6 +3,8 @@
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub(crate) enum Page {
     Edit,
+    Details,
+    Email,
     Review,
     Diagnostics,
     Draft,
@@ -24,6 +26,11 @@ pub(crate) enum Storage {
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub(crate) enum Command {
     Help,
+    Details,
+    EnterEmail,
+    AttachEmail,
+    RemoveEmail,
+    Environment(bool),
     Source,
     Release,
     Security,
@@ -65,6 +72,7 @@ pub(crate) fn choices(
     summary: bool,
     errors: bool,
     busy: bool,
+    details: &iris_app::feedback::FeedbackDetails,
 ) -> Vec<Command> {
     use Command::*;
     if busy {
@@ -91,8 +99,17 @@ pub(crate) fn choices(
             if !summary {
                 controls.push(InspectErrors);
             }
-            controls.push(Review);
+            controls.extend([Details, Review]);
         }
+        Page::Details => controls.extend([
+            if details.email().is_some() {
+                RemoveEmail
+            } else {
+                EnterEmail
+            },
+            Environment(!details.environment),
+        ]),
+        Page::Email => controls.push(AttachEmail),
         Page::Draft if storage == Storage::Reviewed => controls.extend([Delete, Restore]),
         Page::Draft => {}
         Page::Review => {
@@ -153,7 +170,38 @@ mod tests {
     use Command::*;
 
     #[test]
+    fn attaching_and_removing_optional_fields_are_separate_decisions() {
+        let mut d = iris_app::feedback::FeedbackDetails::default();
+        let commands = |page, details: &iris_app::feedback::FeedbackDetails| {
+            choices(page, Storage::Off, false, false, false, false, details)
+        };
+        assert_eq!(
+            commands(Page::Details, &d),
+            [Back, EnterEmail, Environment(true)]
+        );
+        assert_eq!(commands(Page::Email, &d), [Back, AttachEmail]);
+        assert!(d.attach_email("reply@example.invalid"));
+        assert_eq!(
+            commands(Page::Details, &d),
+            [Back, RemoveEmail, Environment(true)]
+        );
+        d.environment = true;
+        assert_eq!(
+            commands(Page::Details, &d),
+            [Back, RemoveEmail, Environment(false)]
+        );
+        d.remove_email();
+        assert_eq!(
+            commands(Page::Details, &d),
+            [Back, EnterEmail, Environment(false)]
+        );
+        assert_eq!(commands(Page::Review, &d), [Back, Copy, Export]);
+        assert_eq!(commands(Page::Errors(None), &d), [Back]);
+    }
+
+    #[test]
     fn screenshot_and_export_focus_follow_the_new_controls_not_the_old_index() {
+        let empty = &Default::default();
         for storage in [
             Storage::Off,
             Storage::Retry,
@@ -161,7 +209,7 @@ mod tests {
             Storage::Reviewed,
         ] {
             let controls = |page, attached, busy| {
-                choices(page, storage, attached, false, false, busy)
+                choices(page, storage, attached, false, false, busy, empty)
                     .into_iter()
                     .enumerate()
                     .map(|(index, command)| (command, index + 1))
@@ -203,10 +251,11 @@ mod tests {
 
     #[test]
     fn private_feedback_has_no_draft_actions_and_no_implicit_attachment() {
-        let ch = |page, att| choices(page, Storage::Off, att, false, false, false);
+        let empty = &Default::default();
+        let ch = |page, att| choices(page, Storage::Off, att, false, false, false, empty);
         assert_eq!(
             ch(Page::Edit, false),
-            [Back, Help, Pick, InspectErrors, Review]
+            [Back, Help, Pick, InspectErrors, Details, Review]
         );
         assert_eq!(ch(Page::Review, true), [Back, Copy, Export]);
         assert_eq!(ch(Page::Draft, false), [Back]);
@@ -215,6 +264,7 @@ mod tests {
 
     #[test]
     fn diagnostics_review_never_offers_feedback_or_draft_operations() {
+        let empty = &Default::default();
         for storage in [
             Storage::Off,
             Storage::Empty,
@@ -222,11 +272,11 @@ mod tests {
             Storage::Reviewed,
         ] {
             assert_eq!(
-                choices(Page::Diagnostics, storage, true, true, true, false),
+                choices(Page::Diagnostics, storage, true, true, true, false, empty),
                 [Back, RefreshDiagnostics, Copy, Export]
             );
             assert_eq!(
-                choices(Page::Diagnostics, storage, false, false, false, true),
+                choices(Page::Diagnostics, storage, false, false, false, true, empty),
                 [Cancel]
             );
         }
@@ -234,12 +284,22 @@ mod tests {
 
     #[test]
     fn stored_text_and_attachment_have_explicit_independent_lifetimes() {
-        let ch = |page, st, att, sum| choices(page, st, att, sum, false, false);
+        let empty = &Default::default();
+        let ch = |page, st, att, sum| choices(page, st, att, sum, false, false, empty);
         assert!(ch(Page::Edit, Storage::Retry, false, false).contains(&Retry));
         assert!(ch(Page::Review, Storage::Empty, false, false).contains(&Save));
         assert_eq!(
             ch(Page::Edit, Storage::Written, true, true),
-            [Back, Inspect, Remove, DetachErrors, Help, ShowDraft, Review]
+            [
+                Back,
+                Inspect,
+                Remove,
+                DetachErrors,
+                Help,
+                ShowDraft,
+                Details,
+                Review
+            ]
         );
         assert_eq!(
             ch(Page::Draft, Storage::Reviewed, true, false),
@@ -251,6 +311,8 @@ mod tests {
         );
         for page in [
             Page::Edit,
+            Page::Details,
+            Page::Email,
             Page::Review,
             Page::Draft,
             Page::Errors(Some(true)),
@@ -259,7 +321,7 @@ mod tests {
             Page::Help,
         ] {
             assert_eq!(
-                choices(page, Storage::Written, true, true, true, true),
+                choices(page, Storage::Written, true, true, true, true, empty),
                 [Cancel]
             );
         }
@@ -267,8 +329,9 @@ mod tests {
 
     #[test]
     fn discovering_a_peers_draft_cannot_grant_overwrite_or_restore() {
+        let empty = &Default::default();
         for page in [Page::Edit, Page::Review] {
-            let actions = choices(page, Storage::Written, false, false, false, false);
+            let actions = choices(page, Storage::Written, false, false, false, false, empty);
             assert!(actions.contains(&ShowDraft));
             assert!(
                 !actions
@@ -277,18 +340,35 @@ mod tests {
             );
         }
         assert_eq!(
-            choices(Page::Review, Storage::Written, true, true, false, false),
+            choices(
+                Page::Review,
+                Storage::Written,
+                true,
+                true,
+                false,
+                false,
+                empty
+            ),
             [Back, Copy, ShowDraft, Export]
         );
         assert_eq!(
-            choices(Page::Draft, Storage::Written, false, false, false, false),
+            choices(
+                Page::Draft,
+                Storage::Written,
+                false,
+                false,
+                false,
+                false,
+                empty
+            ),
             [Back]
         );
     }
 
     #[test]
     fn stale_draft_actions_disappear_but_review_and_local_copy_remain_independent() {
-        let ch = |page, st, att, sum, err| choices(page, st, att, sum, err, false);
+        let empty = &Default::default();
+        let ch = |page, st, att, sum, err| choices(page, st, att, sum, err, false, empty);
         assert_eq!(ch(Page::Draft, Storage::Retry, false, false, true), [Back]);
         assert_eq!(
             ch(Page::Review, Storage::Retry, true, true, false),
@@ -313,6 +393,7 @@ mod tests {
 
     #[test]
     fn diagnostics_actions_follow_the_window_even_without_a_draft_or_any_faults() {
+        let empty = &Default::default();
         for storage in [
             Storage::Off,
             Storage::Retry,
@@ -322,11 +403,11 @@ mod tests {
             for recording in [false, true] {
                 let page = Page::Errors(Some(recording));
                 assert_eq!(
-                    choices(page, storage, false, false, false, false),
+                    choices(page, storage, false, false, false, false, empty),
                     [Back, Recording(!recording), Privacy]
                 );
                 assert_eq!(
-                    choices(page, storage, false, false, true, false),
+                    choices(page, storage, false, false, true, false, empty),
                     [
                         Back,
                         Recording(!recording),
@@ -338,15 +419,19 @@ mod tests {
                 );
             }
             for page in [Page::Errors(None), Page::Privacy] {
-                assert_eq!(choices(page, storage, true, true, true, false), [Back]);
+                assert_eq!(
+                    choices(page, storage, true, true, true, false, empty),
+                    [Back]
+                );
             }
         }
     }
 
     #[test]
     fn help_and_draft_actions_cycle_back_to_the_document_in_both_directions() {
+        let empty = &Default::default();
         assert_eq!(
-            choices(Page::Help, Storage::Off, false, false, false, false),
+            choices(Page::Help, Storage::Off, false, false, false, false, empty),
             [Back, Source, Release, Plugins, Security]
         );
         for (page, storage) in [
@@ -358,7 +443,7 @@ mod tests {
             (Page::Draft, Storage::Reviewed),
             (Page::Draft, Storage::Retry),
         ] {
-            let count = 1 + choices(page, storage, false, false, false, false).len();
+            let count = 1 + choices(page, storage, false, false, false, false, empty).len();
             for shift in [false, true] {
                 let mut current = 0;
                 for step in 1..count {
