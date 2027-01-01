@@ -67,6 +67,7 @@ mod workbench_ctrl;
 pub(in crate::ui) mod workbench_view;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -128,6 +129,18 @@ pub(in crate::ui) struct CatalogUiState {
     pub(in crate::ui) thumbs: ThumbCache,
     pub(in crate::ui) gallery: photo_gallery::Gallery,
     pub(in crate::ui) dir_scroll: UniformListScrollHandle,
+    /// Recent plugin-directory scroll positions, keyed by provider/source/folder.
+    /// Returning from a nested page (for example, a post's comments) restores its parent.
+    pub(in crate::ui) plugin_folder_scroll:
+        HashMap<(String, String, Option<String>), (Point<Pixels>, Option<usize>)>,
+    /// Scroll restoration waits until the target plugin page has finished loading.
+    pub(in crate::ui) pending_plugin_scroll_restore: Option<(
+        String,
+        String,
+        Option<String>,
+        Point<Pixels>,
+        Option<usize>,
+    )>,
     pub(in crate::ui) dir_focus_index: Option<usize>,
     pub(in crate::ui) playlist_segment_menu: Option<iris_app::sidebar_pages::PlaylistRowKey>,
     pub(in crate::ui) playlist_jump: Option<iris_app::sidebar_pages::PlaylistRowKey>,
