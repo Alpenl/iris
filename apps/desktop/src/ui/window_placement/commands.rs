@@ -113,7 +113,9 @@ impl Desktop {
                 return Ok(Step::Done);
             }
             if matches!(goal, Goal::Scale(..) | Goal::Recover(..)) {
-                self.placement.growth.follow(current, planned);
+                self.placement
+                    .growth
+                    .follow(current, planned, self.tools.column());
             }
             self.placement.requested = Some(planned);
             native::Move::Windowed(bounds(planned))
@@ -239,7 +241,10 @@ impl Desktop {
         let Some(now) = output(window, cx) else {
             return;
         };
-        let w = w + self.tools.beside(window);
+        let [w, h] = self
+            .tools
+            .column()
+            .map_or([w, h], |column| column.fit([w, h], now.work.w));
         let current = rect(window.bounds());
         let planned = Rect::new(
             current.x + (current.w - w) * 0.5,
@@ -249,7 +254,9 @@ impl Desktop {
         )
         .constrain(now.work, self.placement.min);
         if planned.valid() && !planned.near(current, 1.0) {
-            self.placement.growth.follow(current, planned);
+            self.placement
+                .growth
+                .follow(current, planned, self.tools.column());
             self.place(Goal::Bounds(planned), window, cx);
         }
     }
@@ -296,7 +303,7 @@ impl Desktop {
                 Goal::Scale(Scale::Current, id)
             } else {
                 let mut frame = rect(window.bounds());
-                frame.h += self.surroundings(window).1 - self.tools.below(window);
+                frame.h += self.surroundings(window).bars;
                 Goal::Bounds(frame)
             };
             self.place(goal, window, cx);

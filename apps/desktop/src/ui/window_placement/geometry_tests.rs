@@ -197,10 +197,26 @@ fn a_window_grows_away_from_the_screen_edge_and_a_width_chosen_since_is_kept() {
     // Iris fitting the window to another file is not such a choice.
     let wide = growth.add(start, 1200., work);
     let fitted = Rect::new(240., 100., 1300., 500.);
-    growth.follow(wide, fitted);
+    growth.follow(wide, fitted, Some(&Width::new()));
     assert_eq!(growth.take(fitted).unwrap().w, 900.);
     // A screen without that much room gives what it has.
     let full = growth.add(start, 1700., work);
     assert_eq!(full, Rect::new(0., 100., 1440., 500.));
     assert_eq!(growth.take(full), Some(start));
+}
+
+#[test]
+fn fitting_an_expanded_column_on_a_smaller_screen_preserves_the_picture() {
+    let wide = Rect::new(0., 0., 2200., 1000.);
+    let mut growth = Growth::default();
+    let expanded = growth.add(Rect::new(200., 80., 900., 620.), 1860., wide);
+    let fitted = Rect::new(0., 32., 824., 580.);
+    let mut column = Width::new();
+    column.set(960., column.seat([expanded.w, expanded.h]));
+    growth.follow(expanded, fitted, Some(&column));
+    // At 824 points the column has yielded all but 344 to the picture.
+    let back = growth.without(fitted);
+    assert!(back.valid());
+    assert_eq!(back.w, 480.);
+    assert_eq!(growth.take(fitted), Some(back));
 }

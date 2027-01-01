@@ -445,8 +445,8 @@ impl Desktop {
         }
     }
 
-    /// Width and height that the window needs besides the picture.
-    fn surroundings(&self, window: &Window) -> (f32, f32) {
+    /// The bars stay at a fixed height. The column depends on the new frame.
+    fn surroundings(&self, window: &Window) -> geometry::Surroundings<'_> {
         // A timeline that comes and goes takes no room of its own.
         let timeline = !self.player.state().still_image && self.timeline_stays();
         let chrome = if self.chrome_over_picture(window) {
@@ -456,7 +456,10 @@ impl Desktop {
                 + self.input_bar_height()
                 + self.dock_height(timeline)
         };
-        (self.tools.beside(window), self.tools.below(window) + chrome)
+        geometry::Surroundings {
+            column: self.tools.column(),
+            bars: chrome,
+        }
     }
 
     fn scaled(&self, scale: Scale, current: Rect, output: Output, window: &Window) -> Option<Rect> {

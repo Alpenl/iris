@@ -1,6 +1,8 @@
 //! GPUI supplies logical coordinates relative to the selected display on
 //! AppKit and desktop coordinates on Windows. Never compare two screens'
 //! coordinates if the original monitor has a stable identity.
+use crate::ui::side::{Form, PICTURE_MIN, Width};
+
 pub type Size = (f32, f32);
 pub type DisplayKey = [u8; 16];
 
@@ -113,13 +115,20 @@ impl Growth {
     }
 
     /// Iris resized the window and left the column its room.
-    pub fn follow(&mut self, from: Rect, to: Rect) {
-        if let Some(part) = self.part(from) {
-            self.0 = Some(Part {
+    pub fn follow(&mut self, from: Rect, to: Rect, column: Option<&Width>) {
+        self.0 = self.part(from).and_then(|part| {
+            if (to.w - from.w).abs() <= 1. {
+                return Some(part);
+            }
+            // A different display can squeeze the column or put it below
+            // the picture. The old offset and width no longer describe it.
+            let seat = column?.seat([to.w, to.h]);
+            (seat.form == Form::Beside).then_some(Part {
                 width: to.w,
-                ..part
-            });
-        }
+                added: seat.size,
+                moved: 0.,
+            })
+        });
     }
 
     /// The frame to come back to when the column is closed.
@@ -232,6 +241,21 @@ pub enum Scale {
     Current,
 }
 
+pub struct Surroundings<'a> {
+    pub column: Option<&'a Width>,
+    pub bars: f32,
+}
+
+impl Surroundings<'_> {
+    fn picture(&self, width: f32, height: f32) -> Size {
+        let frame = [width, height];
+        let [w, h] = self
+            .column
+            .map_or(frame, |column| column.seat(frame).remaining(frame));
+        (w, h - self.bars)
+    }
+}
+
 /// All dimensions except the original display pixels are logical. The scale
 /// conversion happens only once, before adding the title, sidebar and dock.
 pub fn target(
@@ -241,37 +265,57 @@ pub fn target(
     work: Rect,
     current: Rect,
     min: Size,
-    chrome: Size,
+    chrome: Surroundings<'_>,
 ) -> Option<Rect> {
     let (w, h) = source;
-    let (x, y) = chrome;
     if !work.valid()
         || !current.valid()
         || !Rect::new(0., 0., w, h).valid()
         || !(dpi.is_finite() && dpi > 0. && dpi.recip().is_normal())
-        || !(0. ..work.w).contains(&x)
-        || !(0. ..work.h).contains(&y)
+        || !(0. ..work.h).contains(&chrome.bars)
     {
         return None;
     }
-    let maximum = ((work.w - x) / w).min((work.h - y) / h);
-    let minimum = ((min.0 - x) / w).max((min.1 - y) / h).max(0.);
+    // A manual resize with "fit window to video" must not jump across
+    // the narrow-window breakpoint to make room for a wider sidebar.
+    let available = if scale == Scale::Current {
+        work.w.min(current.w.max(min.0))
+    } else {
+        work.w
+    };
+    let room = chrome.picture(available, work.h);
+    let maximum = (room.0 / w).min(room.1 / h);
+    if maximum <= 0. {
+        return None;
+    }
+    let smallest = match chrome.column {
+        Some(width) if width.seat([available, work.h]).form == Form::Beside => {
+            (PICTURE_MIN, min.1 - chrome.bars)
+        }
+        _ => chrome.picture(min.0, min.1),
+    };
+    let minimum = (smallest.0 / w).max(smallest.1 / h).max(0.);
     let desired = match scale {
         Scale::Fit => maximum,
         Scale::Half => 0.5 / dpi,
         Scale::Actual => 1. / dpi,
         Scale::OneAndHalf => 1.5 / dpi,
         Scale::Double => 2. / dpi,
-        Scale::Current => ((current.w - x) / w).min((current.h - y) / h),
+        Scale::Current => {
+            let picture = chrome.picture(current.w, current.h);
+            (picture.0 / w).min(picture.1 / h)
+        }
     };
     // If no aspect-preserving solution satisfies both the minimum and the
     // available screen space, let the renderer letterbox the shorter axis.
     let factor = desired.max(minimum).min(maximum);
-    let size = (
-        (w * factor + x).max(min.0).min(work.w),
-        (h * factor + y).max(min.1).min(work.h),
-    );
-    let rect = current.centered(size).constrain(work, min);
+    let content = [w * factor, h * factor + chrome.bars];
+    let [width, height] = chrome
+        .column
+        .map_or(content, |column| column.fit(content, available));
+    let rect = current
+        .centered((width.max(min.0).min(work.w), height.max(min.1).min(work.h)))
+        .constrain(work, min);
     rect.valid().then_some(rect)
 }
 

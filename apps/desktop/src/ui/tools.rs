@@ -105,20 +105,17 @@ impl Tools {
             .map_or(0., |seat| seat.size)
     }
 
-    /// Height the column takes below the picture.
-    pub(super) fn below(&self, window: &Window) -> f32 {
-        let seat = self.seat(window);
-        seat.filter(|seat| seat.form == Form::Below)
-            .map_or(0., |seat| seat.size)
-    }
-
     /// Width and height left to the picture with its controls.
     pub(super) fn room(&self, window: &Window) -> [f32; 2] {
         let view = window.viewport_size();
-        [
-            f32::from(view.width) - self.beside(window),
-            f32::from(view.height) - self.below(window),
-        ]
+        let size = [view.width.into(), view.height.into()];
+        self.seat(window).map_or(size, |seat| seat.remaining(size))
+    }
+
+    /// A resize must plan for the destination, not the temporary seat on
+    /// screen while the window manager processes a previous request.
+    pub(super) fn column(&self) -> Option<&Width> {
+        self.front().map(|_| &self.width)
     }
 
     /// Width of the window in which the column stands beside a picture as wide

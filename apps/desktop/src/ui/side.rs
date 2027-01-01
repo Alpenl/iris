@@ -7,6 +7,9 @@ pub const PICTURE_MIN: f32 = 480.;
 pub const MINIMUM: f32 = 320.;
 const MAXIMUM: f32 = 960.;
 const DEFAULT: f32 = 400.;
+const PICTURE_RATIO: f32 = 0.64;
+const MIN_SHARE: f32 = 0.4;
+const MAX_SHARE: f32 = 0.6;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Form {
@@ -20,6 +23,15 @@ pub struct Seat {
     pub form: Form,
     pub size: f32,
     pub maximum: f32,
+}
+
+impl Seat {
+    pub fn remaining(self, [width, height]: [f32; 2]) -> [f32; 2] {
+        match self.form {
+            Form::Beside => [width - self.size, height],
+            Form::Below => [width, height - self.size],
+        }
+    }
 }
 
 struct Resize {
@@ -63,7 +75,7 @@ impl Width {
             };
         }
         // A wide picture and its controls keep their height above the column.
-        let picture = (width * 0.64).clamp(height * 0.4, height * 0.6);
+        let picture = (width * PICTURE_RATIO).clamp(height * MIN_SHARE, height * MAX_SHARE);
         Seat {
             form: Form::Below,
             size: height - picture,
@@ -75,6 +87,22 @@ impl Width {
     /// this width.
     pub fn window_for(&self, picture: f32) -> f32 {
         picture.max(PICTURE_MIN) + self.wanted()
+    }
+
+    /// Inverse of `seat` when fitting a movie. A column below the picture
+    /// needs enough width for its usual ratio or enough height for the
+    /// minimum share in a tall window.
+    pub fn fit(&self, [width, height]: [f32; 2], available_width: f32) -> [f32; 2] {
+        if available_width >= PICTURE_MIN + MINIMUM {
+            [self.window_for(width).min(available_width), height]
+        } else if height <= available_width * PICTURE_RATIO {
+            [
+                width.max(height / PICTURE_RATIO).min(available_width),
+                height / MAX_SHARE,
+            ]
+        } else {
+            [width.min(available_width), height / MIN_SHARE]
+        }
     }
 
     pub fn resizing(&self) -> bool {
