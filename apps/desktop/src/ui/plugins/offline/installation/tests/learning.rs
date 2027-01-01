@@ -47,15 +47,36 @@ fn learning_requires_the_reviewed_source_and_each_exact_command_and_panel() {
         for mutator in [
             (|m: &mut Manifest| m.commands.clear()) as fn(&mut Manifest),
             |m| m.commands[0].id = "unrelated".into(),
+            |m| m.commands[0].context_menu = true,
+            |m| m.commands[0].shortcut_hint = Some("Ctrl+X".into()),
+            |m| m.commands.push(m.commands[0].clone()),
             |m| m.dock_panels.clear(),
+            |m| m.dock_panels.push(m.dock_panels[0].clone()),
+            |m| m.dock_panels[0].title = "Different command".into(),
+            |m| m.dock_panels[0].default_edge = serde_json::from_str(r#""left""#).unwrap(),
+            |m| {
+                m.dock_panels[0].speech = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "endpoint": "https://speech.invalid/test", "model": "remote"
+                    }))
+                    .unwrap(),
+                );
+            },
             |m| m.subscribe_events.clear(),
+            |m| m.subscribe_events.push("workspace_changed".into()),
             |m| m.permissions.push(Capability::Notifications),
             |m| m.permissions.retain(|cap| *cap != Capability::UiDockPanel),
+            |m| m.permissions.push(Capability::TranscribeAudio),
+            |m| m.permissions.swap(0, 1),
             |m| m.network.net_public = true,
+            |m| m.local_files.push("~/.test/file".into()),
             |m| m.settings_command_id = Some(m.commands[0].id.clone()),
             |m| m.entry = None,
             |m| m.id = "example.study".into(),
             |m| m.version = "0.0.2".into(),
+            |m| m.protocol = 1,
+            |m| m.abi = 1,
+            |m| m.api_version = None,
         ] {
             let mut changed = exact.clone();
             mutator(&mut changed);
@@ -63,6 +84,17 @@ fn learning_requires_the_reviewed_source_and_each_exact_command_and_panel() {
         }
         claim.plugin_id = "example.study".into();
         assert!(!desktop_supported(&claim, &exact));
+        let mut other = exact.clone();
+        other.id = claim.plugin_id.clone();
+        other.name = "Campus media tools".into();
+        other.author = "Study group".into();
+        other.description = "An independent learning panel".into();
+        other.commands[0].title = "Study session".into();
+        other.dock_panels[0].title = other.commands[0].title.clone();
+        let other = parse_manifest(&serde_json::to_vec(&other).unwrap()).unwrap();
+        assert!(desktop_supported(&claim, &other));
+        claim.repository = "offline/unrelated".into();
+        assert!(!desktop_supported(&claim, &other));
     }
 }
 

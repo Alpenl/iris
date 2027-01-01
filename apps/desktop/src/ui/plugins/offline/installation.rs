@@ -154,48 +154,61 @@ const LEARNING_SOURCE: &str = "offline/learning-fixture";
 
 fn desktop_supported(approval: &LocalApproval, manifest: &Manifest) -> bool {
     use Capability::*;
-    use iris_plugin_host::{manifest::parse_manifest, runner::declares_panel};
-    let (bytes, permissions, commands): (&[u8], &[Capability], &[&str]) = match manifest.id.as_str()
-    {
-        "studio.notebook" => (
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../tests/fixtures/learning/notebook/plugin.json"
-            )),
-            &[UiDockPanel, ReadState, ReadSubtitleCue, InsertVideoFrame],
-            &["study"],
-        ),
-        "studio.highlights" => (
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../tests/fixtures/learning/highlights/plugin.json"
-            )),
-            &[UiDockPanel, ReadState, ControlPlayback, ReadMediaAudio],
-            &["next_highlight", "play_highlights", "note_highlight"],
-        ),
-        _ => return approval.repository != LEARNING_SOURCE && supported(manifest),
-    };
-    if approval.repository != LEARNING_SOURCE
-        || approval.plugin_id != manifest.id
-        || approval.version != manifest.version
-        || manifest.version != "0.0.1"
-        || manifest.api_version.as_deref() != Some("0.0.9")
-        || manifest.entry.as_deref() != Some("plugin.wasm")
-        || !manifest.dependencies.is_empty()
-        || manifest.permissions != permissions
-        || !manifest
-            .commands
-            .iter()
-            .map(|c| c.id.as_str())
-            .eq(commands.iter().copied())
-        || !commands.iter().all(|name| declares_panel(manifest, name))
-    {
+    use iris_plugin_host::{highlights::COMMANDS, runner::declares_panel};
+
+    if approval.plugin_id != manifest.id || approval.version != manifest.version {
         return false;
     }
-    let Ok(expected) = parse_manifest(bytes) else {
-        return false;
+    if approval.repository != LEARNING_SOURCE {
+        return supported(manifest);
+    }
+    // The signed development source can exercise precisely these two
+    // contracts. Author and display strings belong to the approved package.
+    let (commands, events): (&[&str], &[&str]) = match manifest.permissions.as_slice() {
+        [UiDockPanel, ReadState, ReadSubtitleCue, InsertVideoFrame] => {
+            (&["study"], &["dock_panel", "text_area"])
+        }
+        [UiDockPanel, ReadState, ControlPlayback, ReadMediaAudio] => (&COMMANDS, &["dock_panel"]),
+        _ => return false,
     };
-    serde_json::to_value(manifest).ok() == serde_json::to_value(expected).ok()
+    manifest.version == "0.0.1"
+        && manifest.api_version.as_deref() == Some("0.0.9")
+        && manifest.protocol == 2
+        && manifest.abi == 2
+        && manifest.network == Default::default()
+        && manifest.local_files.is_empty()
+        && manifest.viewer.is_none()
+        && manifest.viewport_gestures.is_empty()
+        && manifest.sources.is_empty()
+        && manifest.source_provider.is_none()
+        && manifest.theme.is_none()
+        && manifest.url_patterns.is_empty()
+        && manifest.sensitive_keys.is_empty()
+        && manifest.settings_command_id.is_none()
+        && manifest.preset.is_none()
+        && manifest.workbench.is_none()
+        && manifest.locales.is_none()
+        && manifest.subtitle_transfer.is_none()
+        && manifest.component_slots.is_empty()
+        && manifest.auto_rules.is_empty()
+        && manifest.dependencies.is_empty()
+        && manifest.delivery_contracts.is_empty()
+        && manifest.subscribe_events == events
+        && manifest.commands.len() == commands.len()
+        && manifest.dock_panels.len() == commands.len()
+        && commands.iter().enumerate().all(|(i, &id)| {
+            let command = &manifest.commands[i];
+            let panel = &manifest.dock_panels[i];
+            command.id == id
+                && command.subtitle.is_none()
+                && command.shortcut_hint.is_none()
+                && !command.context_menu
+                && panel.id == id
+                && panel.title == command.title
+                && panel.default_edge == Default::default()
+                && panel.speech.is_none()
+                && declares_panel(manifest, id)
+        })
 }
 
 pub(in crate::ui::plugins) enum ReviewKind {
