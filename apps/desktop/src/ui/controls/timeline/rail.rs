@@ -12,11 +12,12 @@ use gpui::{
     prelude::*, px, relative, size,
 };
 use iris_app::{
-    AbLoop, State,
-    resume::{ColorLabel, Markers, Watched},
+    AbLoop, LoadId, State,
+    resume::{ColorLabel, Markers, TimeMarker, Watched},
 };
 use iris_media::TimelineInfo;
-use std::{rc::Rc, sync::Arc, time::Duration};
+use iris_plugin_host::highlights::Scene;
+use std::{ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 const AB_TICK_W: f32 = 3.;
 const MARKER_TICK_W: f32 = 2.;
@@ -25,6 +26,13 @@ const NOTE_TICK_H: f32 = 8.;
 const CHAPTER_TICK_W: f32 = 1.;
 const RAIL_CENTER_Y: f32 = TIMELINE_HIT_H * 0.5;
 const CURVE_SAMPLES: usize = 256;
+
+pub(super) struct CachedCurve {
+    load: LoadId,
+    scene: Scene,
+    bits: [u32; CURVE_SAMPLES],
+    curve: Option<Curve>,
+}
 
 #[derive(Clone)]
 pub(super) struct Rail {
@@ -37,8 +45,8 @@ pub(super) struct Rail {
     chapters_valid: bool,
     watched: Option<Watched>,
     pub notes: Option<Rc<Markers>>,
-    /// Moments that the open note points at.
-    moments: Vec<Duration>,
+    /// Moments that the open note points at (shared zero-copy across frame clones).
+    moments: Rc<[Duration]>,
 }
 
 impl Desktop {
@@ -58,8 +66,33 @@ impl Desktop {
         }
         self.plugin_center.read(cx).inspect(|index, sessions| {
             let samples = highlights.samples_if_current(index, sessions, *scene)?;
-            Curve::checked(samples)
+            let bits = samples.map(f32::to_bits);
+            let mut cache = self.timeline.curve_cache.borrow_mut();
+            if let Some(entry) = cache.as_ref()
+                && entry.load == *load
+                && entry.scene == *scene
+                && entry.bits == bits
+            {
+                return entry.curve.clone();
+            }
+            let curve = Curve::checked(samples);
+            *cache = Some(CachedCurve {
+                load: *load,
+                scene: *scene,
+                bits,
+                curve: curve.clone(),
+            });
+            curve
         })?
+    }
+
+    fn cached_moments(&self) -> Rc<[Duration]> {
+        let live = self.notes.moments();
+        let mut cache = self.timeline.moments_cache.borrow_mut();
+        if &**cache != live {
+            *cache = Rc::from(live);
+        }
+        Rc::clone(&cache)
     }
 
     pub(super) fn rail(&self, state: State, cx: &Context<Self>) -> Rail {
@@ -83,36 +116,22 @@ impl Desktop {
             chapters_valid,
             watched,
             notes: self.timeline_notes(),
-            moments: self.notes.moments().to_vec(),
+            moments: self.cached_moments(),
         }
     }
 }
 
-/// Theme-adaptive marker color that stays crisp on both dark and light tracks
-/// as well as over the orange progress fill.
 pub(super) fn marker_color(label: Option<ColorLabel>, t: ThemeTokens) -> Rgba {
-    let hex = if t.is_light {
-        match label {
-            Some(ColorLabel::Red) => 0xd93842,
-            Some(ColorLabel::Orange) => 0xd45b00,
-            Some(ColorLabel::Blue) => 0x1d72cc,
-            Some(ColorLabel::Green) => 0x1d8f56,
-            Some(ColorLabel::Purple) => 0x7a4fd4,
-            Some(ColorLabel::Gray) => 0x646d7a,
-            Some(ColorLabel::Yellow) | None => 0xc48a00,
-        }
-    } else {
-        match label {
-            Some(ColorLabel::Red) => 0xf17278,
-            Some(ColorLabel::Orange) => 0xff9349,
-            Some(ColorLabel::Blue) => 0x65b9ff,
-            Some(ColorLabel::Green) => 0x5dd998,
-            Some(ColorLabel::Purple) => 0xb493ff,
-            Some(ColorLabel::Gray) => 0xb4bdca,
-            Some(ColorLabel::Yellow) | None => 0xf3c95a,
-        }
+    let [dark, light] = match label {
+        Some(ColorLabel::Red) => [0xf17278, 0xd93842],
+        Some(ColorLabel::Orange) => [0xff9349, 0xd45b00],
+        Some(ColorLabel::Blue) => [0x65b9ff, 0x1d72cc],
+        Some(ColorLabel::Green) => [0x5dd998, 0x1d8f56],
+        Some(ColorLabel::Purple) => [0xb493ff, 0x7a4fd4],
+        Some(ColorLabel::Gray) => [0xb4bdca, 0x646d7a],
+        Some(ColorLabel::Yellow) | None => [0xf3c95a, 0xc48a00],
     };
-    rgb_opaque(hex)
+    rgb_opaque(if t.is_light { light } else { dark })
 }
 
 fn ab_tick_left(ratio: f32, width: f32) -> f32 {
@@ -130,6 +149,155 @@ fn ab_endpoints(ab_loop: AbLoop) -> [Option<Duration>; 2] {
     }
 }
 
+fn emit_coalesced_buffered(
+    buffered: &[Range<Duration>],
+    scale: Scale,
+    width: f32,
+    mut emit: impl FnMut(f32, f32),
+) {
+    if buffered.is_empty() || scale.start >= scale.end {
+        return;
+    }
+    let sorted = buffered
+        .windows(2)
+        .take(4)
+        .all(|p| p[0].start <= p[1].start && p[0].end <= p[1].end);
+    let start_idx = if sorted {
+        buffered.partition_point(|r| r.end <= scale.start)
+    } else {
+        0
+    };
+    let mut pending: Option<(f32, f32)> = None;
+    let mut prev_start = Duration::ZERO;
+    let mut ordered = sorted;
+    for range in &buffered[start_idx..] {
+        if ordered && range.start < prev_start {
+            ordered = false;
+        }
+        prev_start = range.start;
+        if ordered && range.start >= scale.end {
+            break;
+        }
+        let Some(span) = scale.span(range) else {
+            continue;
+        };
+        let left = (span.start * width).clamp(0., width);
+        let right = (left + ((span.end - span.start) * width).max(1.)).min(width);
+        if right <= left {
+            continue;
+        }
+        match &mut pending {
+            Some((cur_left, cur_right)) if right >= *cur_left - 0.5 && left <= *cur_right + 0.5 => {
+                *cur_left = cur_left.min(left);
+                *cur_right = cur_right.max(right);
+            }
+            Some((cur_left, cur_right)) => {
+                emit(*cur_left, (*cur_right - *cur_left).max(1.));
+                pending = Some((left, right));
+            }
+            None => pending = Some((left, right)),
+        }
+    }
+    if let Some((left, right)) = pending {
+        emit(left, (right - left).max(1.).min(width - left));
+    }
+}
+
+#[inline]
+fn sorted_window<T>(
+    items: &[T],
+    min: Duration,
+    max: Duration,
+    at: impl Fn(&T) -> Duration,
+) -> &[T] {
+    if items.is_empty() || min > max {
+        return &[];
+    }
+    let lo = items.partition_point(|x| at(x) < min);
+    let hi = items.partition_point(|x| at(x) <= max);
+    &items[lo..hi]
+}
+
+fn emit_visible_chapters(
+    chapters: &[Duration],
+    duration: Duration,
+    scale: Scale,
+    full_scale: bool,
+    current: Option<usize>,
+    width: f32,
+    mut emit: impl FnMut(f32, bool),
+) {
+    if chapters.is_empty() || scale.start >= scale.end {
+        return;
+    }
+    let pad = Duration::from_millis(500);
+    let (min_t, max_t) = if full_scale {
+        (
+            scale.start.max(pad),
+            scale.end.min(duration.saturating_sub(pad)),
+        )
+    } else {
+        (scale.start, scale.end)
+    };
+    if min_t > max_t {
+        return;
+    }
+    let lo = chapters.partition_point(|&t| t < min_t);
+    let hi = chapters.partition_point(|&t| t <= max_t);
+    let mut last = -4.0_f32;
+    for (offset, &time) in chapters[lo..hi].iter().enumerate() {
+        if full_scale && (time <= pad || time >= duration.saturating_sub(pad)) {
+            continue;
+        }
+        let is_current = current == Some(lo + offset + 1);
+        if let Some(x) = scale.position(time).map(|pos| pos * width)
+            && (x - last >= 3. || is_current)
+        {
+            emit(x, is_current);
+            last = x;
+        }
+    }
+}
+
+fn emit_visible_markers(
+    markers: &[TimeMarker],
+    scale: Scale,
+    width: f32,
+    mut emit: impl FnMut(f32, Option<ColorLabel>),
+) {
+    if scale.start >= scale.end {
+        return;
+    }
+    let mut last = -4.0_f32;
+    for m in sorted_window(markers, scale.start, scale.end, |m| {
+        Duration::from_millis(m.position_ms)
+    }) {
+        if let Some(x) = scale
+            .position(Duration::from_millis(m.position_ms))
+            .map(|p| p * width)
+            && x - last >= 2.
+        {
+            emit(x, m.color);
+            last = x;
+        }
+    }
+}
+
+fn emit_visible_moments(moments: &[Duration], scale: Scale, width: f32, mut emit: impl FnMut(f32)) {
+    if scale.start >= scale.end {
+        return;
+    }
+    let (max_left, mut last) = ((width - NOTE_TICK_W).max(0.), -4.0_f32);
+    for &at in sorted_window(moments, scale.start, scale.end, |&t| t) {
+        if let Some(ratio) = scale.position(at) {
+            let left = (ratio * width - NOTE_TICK_W * 0.5).clamp(0., max_left);
+            if left - last >= 1. {
+                emit(left);
+                last = left;
+            }
+        }
+    }
+}
 impl Rail {
     fn build_curve_paths(
         curve: &Curve,
@@ -170,30 +338,31 @@ impl Rail {
 
     fn paint_curve(&self, curve: &Curve, bounds: Bounds<Pixels>, window: &mut Window) {
         let t = self.tokens;
+        let paint_pair =
+            |win: &mut Window, fill_p: Option<gpui::Path>, crest_p: Option<gpui::Path>, fc, cc| {
+                if let Some(path) = fill_p {
+                    win.paint_path(path, fc);
+                }
+                if let Some(path) = crest_p {
+                    win.paint_path(path, cc);
+                }
+            };
         let (rest_fill, rest_crest) = Self::build_curve_paths(curve, bounds, 0..=CURVE_SAMPLES - 1);
         if rest_fill.is_none() && rest_crest.is_none() {
+            let origin = point(bounds.origin.x, bounds.origin.y + px(CURVE_BASELINE_Y - 2.));
             window.paint_quad(fill(
-                Bounds::new(
-                    point(bounds.origin.x, bounds.origin.y + px(CURVE_BASELINE_Y - 2.)),
-                    size(bounds.size.width, px(2.)),
-                ),
+                Bounds::new(origin, size(bounds.size.width, px(2.))),
                 t.timeline_track,
             ));
             return;
         }
-        let base_fill_color = with_alpha(t.text, if t.is_light { 0.14 } else { 0.16 });
-        let base_crest_color = with_alpha(t.text, if t.is_light { 0.56 } else { 0.64 });
-        if let Some(path) = rest_fill {
-            window.paint_path(path, base_fill_color);
-        }
-        if let Some(path) = rest_crest {
-            window.paint_path(path, base_crest_color);
-        }
+        let base_fc = with_alpha(t.text, if t.is_light { 0.14 } else { 0.16 });
+        let base_cc = with_alpha(t.text, if t.is_light { 0.56 } else { 0.64 });
+        paint_pair(window, rest_fill, rest_crest, base_fc, base_cc);
 
         if let Some(watched) = self.watched {
-            let played_fill_color =
-                with_alpha(t.timeline_fill, if t.is_light { 0.24 } else { 0.30 });
-            let played_crest_color = with_alpha(t.timeline_fill, 0.96);
+            let played_fc = with_alpha(t.timeline_fill, if t.is_light { 0.24 } else { 0.30 });
+            let played_cc = with_alpha(t.timeline_fill, 0.96);
             let last_idx = CURVE_SAMPLES - 1;
             for range in watched.ranges() {
                 let first = (range.start as f32 / Watched::BINS as f32).clamp(0., 1.);
@@ -207,18 +376,10 @@ impl Rail {
                         point(bounds.left() + bounds.size.width * end, bounds.bottom()),
                     ),
                 });
-                // Pad by one knot on each side so the stroke join matches identically across the mask edge.
                 let lo = ((first * last_idx as f32).floor() as usize).saturating_sub(1);
                 let hi = ((end * last_idx as f32).ceil() as usize + 1).min(last_idx);
-                let (played_fill, played_crest) = Self::build_curve_paths(curve, bounds, lo..=hi);
-                window.with_content_mask(mask, |window| {
-                    if let Some(path) = played_fill {
-                        window.paint_path(path, played_fill_color);
-                    }
-                    if let Some(path) = played_crest {
-                        window.paint_path(path, played_crest_color);
-                    }
-                });
+                let (pf, pc) = Self::build_curve_paths(curve, bounds, lo..=hi);
+                window.with_content_mask(mask, |win| paint_pair(win, pf, pc, played_fc, played_cc));
             }
         }
     }
@@ -248,19 +409,15 @@ impl Rail {
         }
         let Some(info) = &self.info else { return };
         let color = self.tokens.timeline_buffer;
-        for span in info.buffered.iter().filter_map(|range| scale.span(range)) {
-            let left = (span.start * width).clamp(0., width);
-            let w = ((span.end - span.start) * width).max(1.).min(width - left);
-            if w > 0. {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        bounds.origin + point(px(left), px(0.)),
-                        size(px(w), bounds.size.height),
-                    ),
-                    color,
-                ));
-            }
-        }
+        emit_coalesced_buffered(&info.buffered, scale, width, |left, w| {
+            window.paint_quad(fill(
+                Bounds::new(
+                    bounds.origin + point(px(left), px(0.)),
+                    size(px(w), bounds.size.height),
+                ),
+                color,
+            ));
+        });
     }
 
     /// Foreground track overlays (highlight curve, A-B loop range & endpoints,
@@ -322,19 +479,14 @@ impl Rail {
         if let Some(info) = &self.info
             && self.chapters_valid
         {
-            let edge_pad = Duration::from_millis(500);
-            let mut last = -4.;
-            for (index, &time) in info.chapters.iter().enumerate() {
-                if full_scale
-                    && (time <= edge_pad || time >= self.duration.saturating_sub(edge_pad))
-                {
-                    continue;
-                }
-                let Some(x) = scale.position(time).map(|pos| pos * width) else {
-                    continue;
-                };
-                let current = self.current == Some(index + 1);
-                if x - last >= 3. || current {
+            emit_visible_chapters(
+                &info.chapters,
+                self.duration,
+                scale,
+                full_scale,
+                self.current,
+                width,
+                |x, current| {
                     let tick_w = if current { 1.5 } else { CHAPTER_TICK_W };
                     let (y, h, ink) = if curved.is_some() {
                         (
@@ -346,9 +498,8 @@ impl Rail {
                         (track_top - 1., track_h + 2., t.bg)
                     };
                     stroke(x, y, tick_w, h, ink);
-                    last = x;
-                }
-            }
+                },
+            );
         }
 
         // 3. Recorded watched segments live on a distinct hairline lane below the bar,
@@ -376,23 +527,15 @@ impl Rail {
             } else {
                 (track_top - 2., track_h + 4.)
             };
-            let mut last = -4.;
-            for marker in notes.playable() {
-                let at = Duration::from_millis(marker.position_ms);
-                let Some(x) = scale.position(at).map(|pos| pos * width) else {
-                    continue;
-                };
-                if x - last >= 2. {
-                    stroke(
-                        x - MARKER_TICK_W * 0.5,
-                        y,
-                        MARKER_TICK_W,
-                        h,
-                        marker_color(marker.color, t),
-                    );
-                    last = x;
-                }
-            }
+            emit_visible_markers(notes.playable(), scale, width, |x, color| {
+                stroke(
+                    x - MARKER_TICK_W * 0.5,
+                    y,
+                    MARKER_TICK_W,
+                    h,
+                    marker_color(color, t),
+                );
+            });
         }
 
         // 5. Moments of the open note: short and neutral, unlike the
@@ -402,13 +545,9 @@ impl Rail {
         } else {
             track_top + track_h * 0.5 - NOTE_TICK_H * 0.5
         };
-        for at in &self.moments {
-            if let Some(ratio) = scale.position(*at) {
-                let left =
-                    (ratio * width - NOTE_TICK_W * 0.5).clamp(0., (width - NOTE_TICK_W).max(0.));
-                stroke(left, moment_y, NOTE_TICK_W, NOTE_TICK_H, t.text);
-            }
-        }
+        emit_visible_moments(&self.moments, scale, width, |left| {
+            stroke(left, moment_y, NOTE_TICK_W, NOTE_TICK_H, t.text);
+        });
 
         // 6. A-B loop endpoint ticks (3px clamped inside track bounds).
         let ab_y = if curved.is_some() {
@@ -452,5 +591,90 @@ mod tests {
             marker_color(Some(ColorLabel::Blue), dark),
             marker_color(Some(ColorLabel::Blue), light)
         );
+    }
+
+    #[test]
+    fn timeline_projection_and_curve_cache_benchmark_100k_points() {
+        use super::super::curve::downsample_series;
+        use std::{hint::black_box, time::Instant};
+        const N: usize = 100_000;
+        const FRAMES: usize = 250;
+        const W: f32 = 800.0;
+        let total = Duration::from_secs(10_000);
+        let zoomed = Scale {
+            start: Duration::from_secs(4_985),
+            end: Duration::from_secs(5_015),
+        };
+        let raw_curve: Vec<f32> = (0..N)
+            .map(|i| (((i * 17) % 1000) as f32 / 1000.0).clamp(0.01, 1.0))
+            .collect();
+        let moments: Vec<Duration> = (0..N)
+            .map(|i| Duration::from_millis(i as u64 * 100))
+            .collect();
+        let buffered: Vec<Range<Duration>> = moments
+            .iter()
+            .map(|&s| s..(s + Duration::from_millis(95)))
+            .collect();
+        let samples_256 = downsample_series(&raw_curve).unwrap();
+
+        let t0 = Instant::now();
+        let (mut b_quads, mut b_sum) = (0usize, 0.0_f32);
+        for f in 0..FRAMES {
+            let ratio = (f as f32) / (FRAMES as f32);
+            b_sum += Curve::checked(black_box(&samples_256))
+                .unwrap()
+                .crest_y(ratio);
+            for &at in &black_box(&moments).to_vec() {
+                if let Some(r) = zoomed.position(at) {
+                    (b_sum, b_quads) = (b_sum + r, b_quads + 1);
+                }
+            }
+            let mut last = -4.0_f32;
+            for (idx, &t) in moments.iter().enumerate() {
+                if let Some(x) = zoomed.position(t).map(|p| p * W)
+                    && (x - last >= 3. || idx == 50_000)
+                {
+                    (b_sum, b_quads, last) = (b_sum + x, b_quads + 1, x);
+                }
+            }
+            for range in &buffered {
+                if let Some(span) = zoomed.span(range) {
+                    (b_sum, b_quads) = (b_sum + span.end - span.start, b_quads + 1);
+                }
+            }
+        }
+        let before_elapsed = t0.elapsed();
+
+        let t1 = Instant::now();
+        let ds = downsample_series(black_box(&raw_curve)).unwrap();
+        let (cached_bits, cached_curve) = (ds.map(f32::to_bits), Curve::checked(&ds));
+        let cached_moments: Rc<[Duration]> = Rc::from(moments.as_slice());
+        let (mut a_quads, mut a_sum) = (0usize, 0.0_f32);
+        for f in 0..FRAMES {
+            let curve = if black_box(&ds).map(f32::to_bits) == cached_bits {
+                cached_curve.clone().unwrap()
+            } else {
+                Curve::checked(&ds).unwrap()
+            };
+            a_sum += curve.crest_y((f as f32) / (FRAMES as f32));
+            let shared_moments = Rc::clone(&cached_moments);
+            emit_visible_moments(&shared_moments, zoomed, W, |l| {
+                (a_sum, a_quads) = (a_sum + l, a_quads + 1)
+            });
+            emit_visible_chapters(&moments, total, zoomed, false, Some(50_001), W, |x, _| {
+                (a_sum, a_quads) = (a_sum + x, a_quads + 1);
+            });
+            emit_coalesced_buffered(&buffered, zoomed, W, |l, w| {
+                (a_sum, a_quads) = (a_sum + l + w, a_quads + 1);
+            });
+        }
+        let after_elapsed = t1.elapsed();
+
+        assert!(b_sum.is_finite() && a_sum.is_finite() && a_quads > 0 && a_quads < b_quads);
+        let speedup = before_elapsed.as_secs_f64() / after_elapsed.as_secs_f64().max(1e-9);
+        println!(
+            "[BENCH timeline/curve 100k points x {FRAMES} frames] BEFORE={before_elapsed:?} AFTER={after_elapsed:?} SPEEDUP={speedup:.1}x (quads {b_quads} -> {a_quads})"
+        );
+        assert!(speedup > 10.0, "expected >10x speedup, got {speedup:.1}x");
     }
 }

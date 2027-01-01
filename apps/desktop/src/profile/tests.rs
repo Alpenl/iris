@@ -20,12 +20,21 @@ fn open(dir: &TempDir) -> ProfileWorker {
     .unwrap()
 }
 
+fn put_queue<'a>(key: &'a str, expected: Option<u64>, value: &'a [u8]) -> Change<'a> {
+    Change {
+        collection: Collection::Queue,
+        key,
+        expected,
+        value,
+    }
+}
+
 #[test]
 fn restricted_windows_never_create_profile_files() {
     let dir = TempDir::new().unwrap();
     for mode in [ProfileMode::Private, ProfileMode::Safe] {
-        let result = block_on(ProfileWorker::start(dir.path().to_owned(), mode));
-        assert!(matches!(result, Err(SubmitError::Disabled)));
+        let res = block_on(ProfileWorker::start(dir.path().to_owned(), mode));
+        assert!(matches!(res, Err(SubmitError::Disabled)));
     }
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
@@ -39,10 +48,8 @@ fn clients_share_one_managed_sqlite_writer_and_shutdown_releases_its_lock() {
         ProfileMode::Normal,
     ));
     assert!(matches!(again, Err(SubmitError::Busy)));
-    let first = worker.client();
-    let second = worker.client();
-    let session = first.session_id();
-    let profile = first.profile_id();
+    let (first, second) = (worker.client(), worker.client());
+    let (session, profile) = (first.session_id(), first.profile_id());
     let pending = first
         .submit(move |db| {
             assert_eq!(
@@ -50,16 +57,10 @@ fn clients_share_one_managed_sqlite_writer_and_shutdown_releases_its_lock() {
                 Some(ThreadRole::ProfileWriter.base_name())
             );
             assert_eq!(profile, db.profile_id());
-            let revision = db.commit(
-                session,
-                &[Change {
-                    collection: Collection::Queue,
-                    key: "now",
-                    expected: None,
-                    value: b"track",
-                }],
-            );
-            (thread::current().id(), revision)
+            (
+                thread::current().id(),
+                db.commit(session, &[put_queue("now", None, b"track")]),
+            )
         })
         .unwrap();
     let read = second
@@ -79,17 +80,7 @@ fn clients_share_one_managed_sqlite_writer_and_shutdown_releases_its_lock() {
     assert_eq!(current.profile_id(), profile);
     assert_ne!(current.session_id(), session);
     let late = current
-        .submit(move |db| {
-            db.commit(
-                session,
-                &[Change {
-                    collection: Collection::Queue,
-                    key: "now",
-                    expected: Some(1),
-                    value: b"late",
-                }],
-            )
-        })
+        .submit(move |db| db.commit(session, &[put_queue("now", Some(1), b"late")]))
         .unwrap();
     assert_eq!(block_on(late.recv()).unwrap(), Err(DbError::Stale));
     reopened.shutdown().unwrap();
@@ -279,17 +270,7 @@ fn reopening_checks_identity_and_never_falls_back_to_a_new_database() {
     let (reader, ()) = reopen(id, true).unwrap();
     let pending = reader
         .client()
-        .submit(|db| {
-            db.commit(
-                db.session_id(),
-                &[Change {
-                    collection: Collection::Queue,
-                    key: "active",
-                    expected: None,
-                    value: b"item",
-                }],
-            )
-        })
+        .submit(|db| db.commit(db.session_id(), &[put_queue("active", None, b"item")]))
         .unwrap();
     assert_eq!(block_on(pending.recv()).unwrap(), Err(DbError::ReadOnly));
     reader.shutdown().unwrap();

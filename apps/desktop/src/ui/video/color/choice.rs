@@ -76,32 +76,26 @@ impl Choice {
         Self::Reset,
     ];
 
-    pub(in crate::ui) fn id(self) -> &'static str {
+    fn spec(self) -> (&'static str, (&'static str, &'static str)) {
         match self {
-            Self::Slider(Axis::Brightness) => "video-brightness",
-            Self::Slider(Axis::Contrast) => "video-contrast",
-            Self::Slider(Axis::Saturation) => "video-saturation",
-            Self::Slider(Axis::Gamma) => "video-gamma",
-            Self::Undo => "video-color-undo",
-            Self::Redo => "video-color-redo",
-            Self::Reset => "video-color-reset",
+            Self::Slider(Axis::Brightness) => ("video-brightness", ("亮度", "Brightness")),
+            Self::Slider(Axis::Contrast) => ("video-contrast", ("对比度", "Contrast")),
+            Self::Slider(Axis::Saturation) => ("video-saturation", ("饱和度", "Saturation")),
+            Self::Slider(Axis::Gamma) => ("video-gamma", ("伽马", "Gamma")),
+            Self::Undo => ("video-color-undo", ("撤销调整", "Undo adjustment")),
+            Self::Redo => ("video-color-redo", ("重做调整", "Redo adjustment")),
+            Self::Reset => ("video-color-reset", ("恢复默认色彩", "Reset colors")),
         }
     }
 
+    pub(in crate::ui) fn id(self) -> &'static str {
+        self.spec().0
+    }
+    pub(in crate::ui) fn names(self) -> (&'static str, &'static str) {
+        self.spec().1
+    }
     pub(in crate::ui) fn name(self, a: Appearance) -> &'static str {
         let (zh, en) = self.names();
         a.label(zh, en)
-    }
-
-    pub(in crate::ui) fn names(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Slider(Axis::Brightness) => ("亮度", "Brightness"),
-            Self::Slider(Axis::Contrast) => ("对比度", "Contrast"),
-            Self::Slider(Axis::Saturation) => ("饱和度", "Saturation"),
-            Self::Slider(Axis::Gamma) => ("伽马", "Gamma"),
-            Self::Undo => ("撤销调整", "Undo adjustment"),
-            Self::Redo => ("重做调整", "Redo adjustment"),
-            Self::Reset => ("恢复默认色彩", "Reset colors"),
-        }
     }
 }

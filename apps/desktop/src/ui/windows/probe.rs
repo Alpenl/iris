@@ -15,6 +15,10 @@ type Handle = WindowHandle<Desktop>;
 type Result<T> = std::result::Result<T, &'static str>;
 const CLOSED: &str = "window closed too early";
 
+const fn reverse_steps_from_settings_to_gallery(notes_eligible: bool) -> usize {
+    1 + notes_eligible as usize
+}
+
 pub(super) fn start(root: &Entity<Desktop>, window: &mut Window, cx: &mut App, file: PathBuf) {
     let first = window.window_handle().downcast::<Desktop>().unwrap();
     let owner = root.downgrade();
@@ -216,12 +220,16 @@ async fn run(
     let (painted, next_frame) = oneshot::channel();
     cx.update(|cx| {
         // Reverse traversal starts with the pin where the title bar has one,
-        // then settings, the notes and the gallery.
+        // then settings, the notes (when eligible) and the gallery.
         press(second, "shift-tab", cx)?;
-        let (reached, pin) = second
+        let (reached, pin, notes_eligible) = second
             .update(cx, |view, window, _| {
                 let end = view.titlebar_end(window);
-                (end.is_focused(window), end != &view.settings_focus)
+                (
+                    end.is_focused(window),
+                    end != &view.settings_focus,
+                    view.notes_eligible(),
+                )
             })
             .map_err(|_| CLOSED)?;
         if !reached {
@@ -236,8 +244,9 @@ async fn run(
         {
             return Err("settings not reachable by keyboard");
         }
-        press(second, "shift-tab", cx)?;
-        press(second, "shift-tab", cx)?;
+        for _ in 0..reverse_steps_from_settings_to_gallery(notes_eligible) {
+            press(second, "shift-tab", cx)?;
+        }
         second
             .update(cx, |view, window, _| {
                 if !view.gallery.trigger.is_focused(window) {
@@ -270,4 +279,15 @@ async fn run(
         println!("iris-probe: quit both windows");
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reverse_steps_from_settings_to_gallery;
+
+    #[test]
+    fn probe_reverse_titlebar_steps_account_for_omitted_notes_button() {
+        assert_eq!(reverse_steps_from_settings_to_gallery(false), 1);
+        assert_eq!(reverse_steps_from_settings_to_gallery(true), 2);
+    }
 }

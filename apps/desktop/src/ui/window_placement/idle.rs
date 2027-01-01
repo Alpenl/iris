@@ -35,6 +35,11 @@ impl Idle {
         self.pressed = pressed;
     }
 
+    #[inline]
+    pub fn is_pressed(&self) -> bool {
+        self.pressed
+    }
+
     pub fn activity(&mut self, now: Instant, delay: Duration) {
         self.deadline = Some(now + delay);
         self.rested = false;

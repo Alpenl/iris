@@ -5,14 +5,15 @@ use super::{
     scrub::{Preview, Scale},
     time_label,
 };
+use crate::ui::controls::time_label_ms as precise;
 use crate::ui::kit::{
-    ellipsis_text,
+    ellipsis_text, hbetween, hstack,
     surface::{BadgeTone, badge},
     tokens::{ThemeTokens, with_alpha},
+    vstack,
 };
-use gpui::{Context, Div, ObjectFit, Role, div, img, prelude::*, px, relative};
+use gpui::{Context, Div, ObjectFit, Role, SharedString, div, img, prelude::*, px, relative};
 use iris_app::State;
-use std::time::Duration;
 
 const PREVIEW_MAX_W: f32 = 160.;
 const PREVIEW_MAX_H: f32 = 90.;
@@ -23,10 +24,6 @@ enum BubbleAlign {
     Start,
     Center,
     End,
-}
-
-fn precise(time: Duration) -> String {
-    format!("{}.{:03}", time_label(time), time.subsec_millis())
 }
 
 /// Computes aspect-fitted `(width, height)` for a hover video preview frame inside `(max_w, max_h)`.
@@ -75,69 +72,53 @@ impl Desktop {
         state: State,
         t: ThemeTokens,
     ) -> Div {
-        let track_h = 6.;
-        let track_r = t.timeline_end_radius();
+        let (track_h, track_r) = (6., t.timeline_end_radius());
         let committed = scale.position(state.timeline_position());
+        let tick = |pos: f32, top: f32, h: f32, ink| {
+            div()
+                .absolute()
+                .left(relative(pos))
+                .ml(px(-1.))
+                .top(px(top))
+                .w(px(2.))
+                .h(px(h))
+                .bg(ink)
+        };
+        let bg = div()
+            .absolute()
+            .inset_0()
+            .rounded(track_r)
+            .overflow_hidden()
+            .bg(t.timeline_track)
+            .child(rail.clone().buffered_canvas(scale));
         let line = div()
             .relative()
             .w_full()
             .h(px(track_h))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(track_r)
-                    .overflow_hidden()
-                    .bg(t.timeline_track)
-                    .child(rail.clone().buffered_canvas(scale)),
-            )
+            .child(bg)
             .child(rail.marks_canvas(scale, track_h))
             .when_some(committed, |d, pos| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(relative(pos))
-                        .ml(px(-1.))
-                        .top(px(-2.))
-                        .w(px(2.))
-                        .h(px(track_h + 4.))
-                        .bg(with_alpha(t.text, 0.7)),
-                )
+                d.child(tick(pos, -2., track_h + 4., with_alpha(t.text, 0.7)))
             })
-            .child(
-                div()
-                    .absolute()
-                    .left(relative(p.pointer()))
-                    .ml(px(-1.))
-                    .top(px(-4.))
-                    .w(px(2.))
-                    .h(px(track_h + 8.))
-                    .rounded(px(1.))
-                    .bg(t.timeline_fill),
-            );
-        let begin = precise(scale.start);
-        let end = precise(scale.end);
+            .child(tick(p.pointer(), -4., track_h + 8., t.timeline_fill).rounded(px(1.)));
+        let (begin, end) = (precise(scale.start), precise(scale.end));
         let stacked = (begin.len() + end.len()) as f32 * f32::from(t.text_xs) * 0.63 + 28.
             > self.timeline.tip.width;
-        div()
+        let ends = div()
             .w_full()
             .flex()
-            .flex_col()
-            .gap(px(5.))
+            .justify_between()
+            .when(stacked, |d| d.flex_col())
+            .font_family(t.font_mono)
+            .text_size(t.text_xs)
+            .text_color(t.text_dim)
+            .child(begin)
+            .child(end);
+        vstack(5.)
+            .w_full()
             .mt(px(4.))
             .child(div().w_full().py(px(4.)).child(line))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_between()
-                    .when(stacked, |d| d.flex_col())
-                    .font_family(t.font_mono)
-                    .text_size(t.text_xs)
-                    .text_color(t.text_dim)
-                    .child(begin)
-                    .child(end),
-            )
+            .child(ends)
     }
 
     pub(super) fn timeline_tip(
@@ -150,11 +131,13 @@ impl Desktop {
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
         let at = p.at();
-        let frame = self.timeline.frame.as_ref();
-        let picture = frame.and_then(|f| f.picture.as_ref());
+        let picture = self
+            .timeline
+            .frame
+            .as_ref()
+            .and_then(|f| f.picture.as_ref());
         let chapter = rail.chapter(at);
-        let width = self.timeline.tip.width;
-        let left = self.timeline.tip.left;
+        let (width, left) = (self.timeline.tip.width, self.timeline.tip.left);
         let wide = width >= 144.;
 
         let marker = rail.notes.as_ref().and_then(|notes| {
@@ -162,10 +145,11 @@ impl Desktop {
                 return None;
             }
             let mark = scale::nearest(notes.playable(), at, p.range.duration, p.width)?;
-            let label = if mark.label.trim().is_empty() {
-                a.label("标记", "Marker").to_owned()
+            let trimmed = mark.label.trim();
+            let label: SharedString = if trimmed.is_empty() {
+                a.label("标记", "Marker").into()
             } else {
-                mark.label.trim().to_owned()
+                trimmed.to_owned().into()
             };
             Some((label, marker_color(mark.color, t)))
         });
@@ -173,7 +157,7 @@ impl Desktop {
         let thumb_box = wide.then_some(picture).flatten().and_then(|pic| {
             let sz = pic.image.size(0);
             let avail_w = PREVIEW_MAX_W.min((width - 4.).max(0.));
-            let (card_w, card_h) = preview_card_size(
+            let (cw, ch) = preview_card_size(
                 i32::from(sz.width),
                 i32::from(sz.height),
                 avail_w,
@@ -181,8 +165,8 @@ impl Desktop {
             )?;
             Some(
                 div()
-                    .w(px(card_w))
-                    .h(px(card_h))
+                    .w(px(cw))
+                    .h(px(ch))
                     .rounded(t.r_md)
                     .overflow_hidden()
                     .bg(t.bg)
@@ -197,10 +181,19 @@ impl Desktop {
             )
         });
 
-        // Shift fine-scrub card: dedicated Direction C elevated surface showing
-        // the magnified local track, precise timestamp, and optional frame preview.
         if let Some(fine_scale) = p.fine {
-            let card = div()
+            let head = hbetween(f32::from(t.sp_2))
+                .w_full()
+                .child(badge(a.label("精调", "Fine"), BadgeTone::Accent, t))
+                .child(
+                    div()
+                        .font_family(t.font_mono)
+                        .text_size(t.text_sm)
+                        .text_color(t.text)
+                        .whitespace_nowrap()
+                        .child(precise(at)),
+                );
+            return vstack(f32::from(t.sp_1))
                 .id("seek-preview")
                 .role(Role::Group)
                 .a11y_synthetic_children(|tree| tree.parent_node().set_hidden())
@@ -209,10 +202,7 @@ impl Desktop {
                 .left(px(left))
                 .w(px(width))
                 .p(t.sp_2)
-                .flex()
-                .flex_col()
                 .items_center()
-                .gap(t.sp_1)
                 .rounded(t.r_md)
                 .bg(t.overlay)
                 .border_1()
@@ -220,55 +210,34 @@ impl Desktop {
                 .shadow(t.popover_shadow())
                 .text_size(t.text_sm)
                 .text_color(t.text)
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(t.sp_2)
-                        .child(badge(a.label("精调", "Fine"), BadgeTone::Accent, t))
-                        .child(
-                            div()
-                                .font_family(t.font_mono)
-                                .text_size(t.text_sm)
-                                .text_color(t.text)
-                                .whitespace_nowrap()
-                                .child(precise(at)),
-                        ),
-                )
-                .when_some(thumb_box, |d, thumb| d.child(thumb))
-                .when_some(chapter.filter(|_| wide), |d, (index, total)| {
+                .child(head)
+                .children(thumb_box)
+                .when_some(chapter.filter(|_| wide), |d, (i, tot)| {
+                    let ch = format!("{} {i} / {tot}", a.label("章节", "Chapter"));
                     d.child(
                         div()
                             .w_full()
                             .text_size(t.text_xs)
                             .text_color(t.text_dim)
                             .text_center()
-                            .child(format!("{} {index} / {total}", a.label("章节", "Chapter"))),
+                            .child(ch),
                     )
                 })
                 .child(self.fine_track(p, fine_scale, rail, state, t));
-            return card;
         }
 
-        // Standard hover / scrub floating timestamp pill (with optional stacked thumbnail).
         let align = bubble_alignment(p.pointer() * p.width, left, width);
-        let has_both = marker.is_some() && chapter.is_some();
-        let marker_max_w = if has_both {
+        let marker_max_w = if marker.is_some() && chapter.is_some() {
             (width * 0.42).max(48.)
         } else {
             (width - 64.).max(48.)
         };
 
-        let pill = div()
+        let pill = hstack(6.)
             .min_h(t.control_h_sm)
             .max_w(px(width))
             .px(px(8.))
             .overflow_hidden()
-            .flex()
-            .items_center()
-            .gap(px(6.))
             .rounded(t.r_md)
             .bg(t.overlay)
             .border_1()
@@ -288,32 +257,27 @@ impl Desktop {
             })
             .child(div().flex_none().whitespace_nowrap().child(time_label(at)))
             .when_some(marker.filter(|_| wide), |d, (lbl, ink)| {
+                let dot = div()
+                    .size(px(MARKER_DOT_SIZE))
+                    .flex_none()
+                    .rounded(t.r_pill)
+                    .bg(ink);
+                let txt = ellipsis_text(lbl)
+                    .font_family(t.font_ui)
+                    .text_size(t.text_xs)
+                    .text_color(ink);
                 d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(t.sp_1)
+                    hstack(f32::from(t.sp_1))
                         .min_w_0()
                         .max_w(px(marker_max_w))
                         .overflow_hidden()
-                        .child(
-                            div()
-                                .size(px(MARKER_DOT_SIZE))
-                                .flex_none()
-                                .rounded(t.r_pill)
-                                .bg(ink),
-                        )
-                        .child(
-                            ellipsis_text(lbl)
-                                .font_family(t.font_ui)
-                                .text_size(t.text_xs)
-                                .text_color(ink),
-                        ),
+                        .child(dot)
+                        .child(txt),
                 )
             })
-            .when_some(chapter.filter(|_| wide), |d, (index, total)| {
+            .when_some(chapter.filter(|_| wide), |d, (i, tot)| {
                 d.child(
-                    ellipsis_text(format!("{} {index}/{total}", a.label("章", "Ch")))
+                    ellipsis_text(format!("{} {i}/{tot}", a.label("章", "Ch")))
                         .font_family(t.font_ui)
                         .text_size(t.text_xs)
                         .text_color(t.text_dim),
@@ -334,17 +298,17 @@ impl Desktop {
             BubbleAlign::Center => wrap.justify_center(),
             BubbleAlign::End => wrap.justify_end(),
         };
-
-        if let Some(thumb) = thumb_box {
-            let col = div().max_w(px(width)).flex().flex_col().gap(t.sp_1);
-            let col = match align {
-                BubbleAlign::Start => col.items_start(),
-                BubbleAlign::Center => col.items_center(),
-                BubbleAlign::End => col.items_end(),
-            };
-            wrap.child(col.child(thumb).child(pill))
-        } else {
-            wrap.child(pill)
+        match thumb_box {
+            Some(thumb) => {
+                let col = vstack(f32::from(t.sp_1)).max_w(px(width));
+                let col = match align {
+                    BubbleAlign::Start => col.items_start(),
+                    BubbleAlign::Center => col.items_center(),
+                    BubbleAlign::End => col.items_end(),
+                };
+                wrap.child(col.child(thumb).child(pill))
+            }
+            None => wrap.child(pill),
         }
     }
 }

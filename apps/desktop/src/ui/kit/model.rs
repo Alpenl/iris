@@ -21,23 +21,14 @@ pub struct Colors {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ThemeExtras {
-    /// RGB (24-bit) elevated card/popover surface.
     pub surface_raised: u32,
-    /// RGB (24-bit) emphasized 1px border.
     pub line_strong: u32,
-    /// RGB (24-bit) semantic danger/error color.
     pub danger: u32,
-    /// RGBA (32-bit packed `0xRRGGBBAA`) translucent floating overlay/dock background.
     pub overlay: u32,
-    /// RGB (24-bit) timeline buffered segment color.
     pub track_buffer: u32,
-    /// RGB (24-bit) titlebar resting surface.
     pub titlebar_bg: u32,
-    /// RGB (24-bit) docked control bar surface.
     pub dock_bg: u32,
-    /// RGB (24-bit) sidebar panel surface.
     pub sidebar_bg: u32,
-    /// RGB (24-bit) inset card surface.
     pub card_bg: u32,
 }
 
@@ -73,29 +64,28 @@ impl BuiltinThemeInfo {
     }
 }
 
+impl Theme {
+    const fn info(&self) -> BuiltinThemeInfo {
+        BuiltinThemeInfo {
+            id: self.id,
+            zh: self.zh,
+            en: self.en,
+            desc_zh: self.desc_zh,
+            desc_en: self.desc_en,
+            window: self.colors.window,
+            accent: self.colors.accent,
+        }
+    }
+}
+
 /// Returns metadata for all six built-in themes in canonical display order.
 pub fn builtin_themes() -> [BuiltinThemeInfo; 6] {
-    std::array::from_fn(|i| {
-        let t = &THEMES[i];
-        BuiltinThemeInfo {
-            id: t.id,
-            zh: t.zh,
-            en: t.en,
-            desc_zh: t.desc_zh,
-            desc_en: t.desc_en,
-            window: t.colors.window,
-            accent: t.colors.accent,
-        }
-    })
+    std::array::from_fn(|i| THEMES[i].info())
 }
 
 /// Resolves a theme ID (case-insensitively) to its canonical built-in ID.
 pub fn builtin_theme_id(id: &str) -> Option<&'static str> {
-    let key = id.trim();
-    THEMES
-        .iter()
-        .map(|t| t.id)
-        .find(|candidate| candidate.eq_ignore_ascii_case(key))
+    builtin_theme_index(id).map(|i| THEMES[i].id)
 }
 
 fn builtin_theme_index(id: &str) -> Option<usize> {
@@ -154,15 +144,11 @@ impl UiSize {
 
     /// Localized tier name for pickers and badges.
     pub const fn display_name(self, english: bool) -> &'static str {
-        match (self, english) {
-            (Self::Small, false) => "小",
-            (Self::Standard, false) => "标准",
-            (Self::Large, false) => "大",
-            (Self::XLarge, false) => "特大",
-            (Self::Small, true) => "Small",
-            (Self::Standard, true) => "Standard",
-            (Self::Large, true) => "Large",
-            (Self::XLarge, true) => "Extra large",
+        match self {
+            Self::Small => ["小", "Small"][english as usize],
+            Self::Standard => ["标准", "Standard"][english as usize],
+            Self::Large => ["大", "Large"][english as usize],
+            Self::XLarge => ["特大", "Extra large"][english as usize],
         }
     }
 }
@@ -186,72 +172,59 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    const fn new(
+        [text_xs, small, text, text_lg]: [f32; 4],
+        [icon_sm, icon, icon_lg]: [f32; 3],
+        [control_sm, control_md, row, dock, title]: [f32; 5],
+        size: UiSize,
+    ) -> Self {
+        Self {
+            text,
+            small,
+            text_xs,
+            text_lg,
+            icon,
+            icon_sm,
+            icon_lg,
+            control_sm,
+            control_md,
+            row,
+            dock,
+            ui_scale: size.layout_scale(),
+            title,
+        }
+    }
+
     pub fn icon_hit(self) -> f32 {
         self.row.min(self.title).min(32.)
     }
 }
 
 const SIZES: [Metrics; 4] = [
-    Metrics {
-        text: 12.,
-        small: 11.,
-        text_xs: 10.,
-        text_lg: 13.,
-        icon: 16.,
-        icon_sm: 12.,
-        icon_lg: 20.,
-        control_sm: 24.,
-        control_md: 28.,
-        row: 28.,
-        dock: 30.,
-        ui_scale: UiSize::Small.layout_scale(),
-        title: 30.,
-    },
-    Metrics {
-        text: 13.,
-        small: 12.,
-        text_xs: 11.,
-        text_lg: 15.,
-        icon: 16.,
-        icon_sm: 14.,
-        icon_lg: 20.,
-        control_sm: 24.,
-        control_md: 28.,
-        row: 28.,
-        dock: 30.,
-        ui_scale: UiSize::Standard.layout_scale(),
-        title: 32.,
-    },
-    Metrics {
-        text: 15.,
-        small: 13.,
-        text_xs: 12.,
-        text_lg: 17.,
-        icon: 18.,
-        icon_sm: 16.,
-        icon_lg: 22.,
-        control_sm: 28.,
-        control_md: 32.,
-        row: 32.,
-        dock: 34.,
-        ui_scale: UiSize::Large.layout_scale(),
-        title: 36.,
-    },
-    Metrics {
-        text: 17.,
-        small: 15.,
-        text_xs: 13.,
-        text_lg: 20.,
-        icon: 20.,
-        icon_sm: 18.,
-        icon_lg: 24.,
-        control_sm: 32.,
-        control_md: 36.,
-        row: 36.,
-        dock: 38.,
-        ui_scale: UiSize::XLarge.layout_scale(),
-        title: 40.,
-    },
+    Metrics::new(
+        [10., 11., 12., 13.],
+        [12., 16., 20.],
+        [24., 28., 28., 30., 30.],
+        UiSize::Small,
+    ),
+    Metrics::new(
+        [11., 12., 13., 15.],
+        [14., 16., 20.],
+        [24., 28., 28., 30., 32.],
+        UiSize::Standard,
+    ),
+    Metrics::new(
+        [12., 13., 15., 17.],
+        [16., 18., 22.],
+        [28., 32., 32., 34., 36.],
+        UiSize::Large,
+    ),
+    Metrics::new(
+        [13., 15., 17., 20.],
+        [18., 20., 24.],
+        [32., 36., 36., 38., 40.],
+        UiSize::XLarge,
+    ),
 ];
 
 const MAX_FONT_NAME_CHARS: usize = 80;
@@ -336,13 +309,9 @@ impl Appearance {
     pub fn colors(self) -> Colors {
         self.colors
     }
-    /// Derive a surface for one paint pass. Never store a temporary override
-    /// as a preference or use it inside a host-controlled confirmation.
     pub fn with_palette(self, colors: Colors) -> Self {
         Self { colors, ..self }
     }
-    /// Returns a copy switched to a built-in theme by canonical ID (`"graphite"`,
-    /// `"oled"`, `"studio"`, `"glacier"`, `"daylight"`, `"paper"`).
     pub fn with_theme(self, id: &str) -> Option<Self> {
         let index = builtin_theme_index(id)?;
         Some(Self {
@@ -351,18 +320,15 @@ impl Appearance {
             ..self
         })
     }
-    /// Returns a copy switched to the given [`UiSize`] tier.
     pub fn with_size(self, size: UiSize) -> Self {
         Self {
             size: size.index(),
             ..self
         }
     }
-    /// Returns a copy switched between Chinese (`false`) and English (`true`).
     pub fn with_english(self, english: bool) -> Self {
         Self { english, ..self }
     }
-    /// Returns a copy switched between bundled Space Grotesk (`false`) and system UI font (`true`).
     pub fn with_system_ui(self, system_ui: bool) -> Self {
         Self {
             system_ui,
@@ -370,25 +336,14 @@ impl Appearance {
             ..self
         }
     }
-    /// Sets the UI font from a preference string (`None`/`""`/`"iris"`, `"system"`,
-    /// or a validated custom family name <= 80 chars without control chars or `irf-`).
     pub fn with_ui_font(self, family: Option<&str>) -> Self {
-        let Some(key) = family.map(str::trim).filter(|s| !s.is_empty()) else {
-            return self.with_system_ui(false);
-        };
-        if key.eq_ignore_ascii_case("iris") {
-            return self.with_system_ui(false);
-        }
-        if key.eq_ignore_ascii_case("system") {
-            return self.with_system_ui(true);
-        }
+        let (system_ui, ui_font_custom) = classify_font_pref(family);
         Self {
-            system_ui: false,
-            ui_font_custom: FontName::parse(key),
+            system_ui,
+            ui_font_custom,
             ..self
         }
     }
-    /// Returns a copy toggling the detected alternate monospace font when available.
     pub fn with_alternate_mono(self, use_alternate: bool) -> Self {
         Self {
             use_alternate: use_alternate && self.alternate_mono.is_some(),
@@ -396,32 +351,20 @@ impl Appearance {
             ..self
         }
     }
-    /// Sets the monospace font from a preference string (`None`/`""`/`"iris"`, `"system"`,
-    /// or a validated custom family name <= 80 chars without control chars or `irf-`).
     pub fn with_mono_font(self, family: Option<&str>) -> Self {
-        let Some(key) = family.map(str::trim).filter(|s| !s.is_empty()) else {
-            return self.with_alternate_mono(false);
-        };
-        if key.eq_ignore_ascii_case("iris") {
-            return self.with_alternate_mono(false);
-        }
-        if key.eq_ignore_ascii_case("system") {
-            return self.with_alternate_mono(true);
-        }
+        let (use_alt, mono_font_custom) = classify_font_pref(family);
         Self {
-            use_alternate: false,
-            mono_font_custom: FontName::parse(key),
+            use_alternate: use_alt && self.alternate_mono.is_some(),
+            mono_font_custom,
             ..self
         }
     }
-    /// Returns a copy toggling the energy-curve timeline style.
     pub fn with_timeline_curve(self, timeline_curve: bool) -> Self {
         Self {
             timeline_curve,
             ..self
         }
     }
-    /// Returns default appearance while preserving the detected alternate monospace font.
     pub fn reset(self) -> Self {
         Self::new(self.alternate_mono)
     }
@@ -432,16 +375,7 @@ impl Appearance {
         self.theme
     }
     pub fn theme_info(self) -> BuiltinThemeInfo {
-        let t = &THEMES[self.theme];
-        BuiltinThemeInfo {
-            id: t.id,
-            zh: t.zh,
-            en: t.en,
-            desc_zh: t.desc_zh,
-            desc_en: t.desc_en,
-            window: t.colors.window,
-            accent: t.colors.accent,
-        }
+        THEMES[self.theme].info()
     }
     pub fn ui_size(self) -> UiSize {
         UiSize::from_index(self.size)
@@ -506,6 +440,19 @@ impl Appearance {
     }
     pub fn label<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
         if self.english { en } else { zh }
+    }
+}
+
+fn classify_font_pref(family: Option<&str>) -> (bool, Option<FontName>) {
+    let Some(key) = family.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (false, None);
+    };
+    if key.eq_ignore_ascii_case("iris") {
+        (false, None)
+    } else if key.eq_ignore_ascii_case("system") {
+        (true, None)
+    } else {
+        (false, FontName::parse(key))
     }
 }
 

@@ -211,7 +211,7 @@ impl Location {
         match self {
             Self::Reserved { profile, .. } => profile
                 .take()
-                .map(|profile| *profile)
+                .map(|p| *p)
                 .ok_or_else(|| io::ErrorKind::InvalidInput.into()),
             #[cfg(any(test, feature = "devtools"))]
             Self::Temporary(parent) => Profile::open(parent, ProfileMode::Normal),
@@ -228,8 +228,8 @@ impl Location {
         match self {
             #[cfg(any(test, feature = "devtools"))]
             Self::Temporary(_) => Database::open(profile),
-            Self::Create { .. } => Database::open(profile),
-            Self::Reserved {
+            Self::Create { .. }
+            | Self::Reserved {
                 initialize: true, ..
             } => Database::open(profile),
             Self::Reserved {

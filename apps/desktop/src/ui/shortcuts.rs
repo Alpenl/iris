@@ -7,20 +7,15 @@ mod profile;
 pub(in crate::ui) use profile::{GestureRows, gesture_rows, recorded_gestures};
 
 use super::{Desktop, notes::Insert};
-use dispatch::Decision;
 pub(super) use dispatch::WindowKeys;
+use dispatch::{Decision, canonical_keystroke};
 use gpui::{Context, Div, KeyDownEvent, KeyUpEvent, Keystroke, Stateful, Window, prelude::*};
 pub(super) use hints::photo_help;
 use iris_app::{
     LoadId, Phase,
-    shortcuts::{Chord, Command, Content, Focus},
+    shortcuts::{Command, Content, Focus},
 };
 pub use profile::{FileError, export_for_json, export_json, preview_for_json, preview_json};
-
-fn physical(stroke: &Keystroke) -> Option<Chord> {
-    let m = stroke.modifiers;
-    Chord::from_parts(&stroke.key, m.platform, m.control, m.alt, m.shift).ok()
-}
 
 impl Desktop {
     /// AccessKit Windows exposes the description as UIA FullDescription.
@@ -30,16 +25,25 @@ impl Desktop {
         button: Stateful<Div>,
         command: Command,
     ) -> Stateful<Div> {
-        let hint = hints::button(
+        let sibling_available = match command {
+            Command::CycleAbLoop => {
+                self.command_available(Command::ClearAbLoop, self.command_owner())
+            }
+            Command::ClearAbLoop => {
+                self.command_available(Command::CycleAbLoop, self.command_owner())
+            }
+            _ => false,
+        };
+        let (shortcut, description) = self.shortcut_keys.cached_button_hint(
             &self.keymap,
             self.shortcut_content(),
             command,
             self.appearance,
-            |other| self.command_available(other, self.command_owner()),
+            sibling_available,
         );
         button
-            .when_some(hint.shortcut, |v, keys| v.aria_keyshortcuts(keys))
-            .when_some(hint.description, |v, text| v.aria_description(text))
+            .when_some(shortcut, |v, keys| v.aria_keyshortcuts(keys))
+            .when_some(description, |v, text| v.aria_description(text))
     }
 
     /// None means that dispatch is complete, including when the editor or a
@@ -60,12 +64,21 @@ impl Desktop {
         {
             return None;
         }
-        let key = physical(&event.keystroke)?;
+        let focus = if focus == Focus::Text && event.prefer_character_input {
+            Focus::Composing
+        } else {
+            focus
+        };
         let content = self.shortcut_content();
-        match self
-            .shortcut_keys
-            .decide(&self.keymap, owner, content, focus, &key, event.is_held)
-        {
+        let (decision, blocked_key) = self.shortcut_keys.decide_stroke(
+            &self.keymap,
+            owner,
+            content,
+            focus,
+            &event.keystroke,
+            event.is_held,
+        )?;
+        match decision {
             Decision::Original => {
                 return Some(KeyDownEvent {
                     keystroke: event.keystroke.clone(),
@@ -74,7 +87,9 @@ impl Desktop {
                 });
             }
             Decision::Control(spec) => {
-                let canonical = Keystroke::parse_with_os(spec, cx.platform_info().os).ok()?;
+                let canonical = canonical_keystroke(spec)
+                    .cloned()
+                    .or_else(|| Keystroke::parse_with_os(spec, cx.platform_info().os).ok())?;
                 return Some(KeyDownEvent {
                     keystroke: canonical,
                     is_held: event.is_held,
@@ -96,12 +111,16 @@ impl Desktop {
             // A reserved extension key never falls through to player
             // defaults. Resolve it against the currently authorized session.
             Decision::Blocked if !event.is_held && content == Content::Image => {
-                self.culling_shortcut(focus, &key, window, cx);
+                if let Some(key) = blocked_key.as_ref() {
+                    self.culling_shortcut(focus, key, window, cx);
+                }
             }
             Decision::Blocked
                 if !event.is_held && matches!(content, Content::Video | Content::Audio) =>
             {
-                self.study_shortcut(focus, &key, window, cx);
+                if let Some(key) = blocked_key.as_ref() {
+                    self.study_shortcut(focus, key, window, cx);
+                }
             }
             Decision::Blocked => {}
         }
@@ -140,14 +159,14 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(key) = physical(&event.keystroke) else {
-            return;
-        };
         let owner = self.command_owner();
-        let Some(spec) = self.shortcut_keys.release(owner, &key) else {
+        let Some(spec) = self.shortcut_keys.release_stroke(owner, &event.keystroke) else {
             return;
         };
-        let Ok(keystroke) = Keystroke::parse_with_os(spec, cx.platform_info().os) else {
+        let Some(keystroke) = canonical_keystroke(spec)
+            .cloned()
+            .or_else(|| Keystroke::parse_with_os(spec, cx.platform_info().os).ok())
+        else {
             return;
         };
         let mapped = KeyUpEvent { keystroke };
@@ -192,7 +211,7 @@ impl Desktop {
 fn reopening_the_same_item_cannot_inherit_a_remapped_key_release() {
     use iris_app::{
         Player,
-        shortcuts::{Command, Content, Edit, Keymap},
+        shortcuts::{Chord, Command, Content, Edit, Keymap},
     };
     let mut player = Player::default();
     let before = player.open("clip".into()).unwrap().id();

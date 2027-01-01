@@ -7,6 +7,20 @@ use iris_app::{Action, LoadId, Phase, State};
 use iris_data::config::Preferences;
 use std::time::Duration;
 
+const DEFAULT_SEEK_STEP_SECS: f64 = 5.0;
+const MAX_SEEK_STEP_SECS: f64 = 86_400.0;
+
+fn sanitize_seek_step(secs: f64) -> Duration {
+    if secs.is_finite() && secs > 0.0 {
+        Duration::try_from_secs_f64(secs.min(MAX_SEEK_STEP_SECS))
+            .ok()
+            .filter(|d| !d.is_zero())
+            .unwrap_or_else(|| Duration::from_secs_f64(DEFAULT_SEEK_STEP_SECS))
+    } else {
+        Duration::from_secs_f64(DEFAULT_SEEK_STEP_SECS)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Playback {
     pub(super) step: Duration,
@@ -16,7 +30,7 @@ pub(super) struct Playback {
 impl From<&Preferences> for Playback {
     fn from(prefs: &Preferences) -> Self {
         Self {
-            step: Duration::from_secs_f64(prefs.seek_step),
+            step: sanitize_seek_step(prefs.seek_step),
             simultaneous: prefs.simultaneous_playback,
         }
     }
@@ -187,5 +201,26 @@ mod tests {
                 Action::SeekBy(5)
             );
         }
+    }
+
+    #[test]
+    fn invalid_nan_negative_or_zero_seek_steps_fall_back_safely() {
+        for invalid in [0.0, -5.0, f64::NAN, f64::NEG_INFINITY, 1e-12] {
+            let rules = Playback::from(&Preferences {
+                seek_step: invalid,
+                ..Preferences::default()
+            });
+            assert_eq!(rules.step, Duration::from_secs(5));
+        }
+        let huge = Playback::from(&Preferences {
+            seek_step: f64::INFINITY,
+            ..Preferences::default()
+        });
+        assert_eq!(huge.step, Duration::from_secs(5));
+        let capped = Playback::from(&Preferences {
+            seek_step: 999_999.0,
+            ..Preferences::default()
+        });
+        assert_eq!(capped.step, Duration::from_secs(86_400));
     }
 }

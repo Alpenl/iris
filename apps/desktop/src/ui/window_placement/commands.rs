@@ -400,7 +400,6 @@ impl Desktop {
         self.frameless() || (window.is_fullscreen() && self.video.layout().is_some())
     }
 
-    /// Height that a title bar on the picture takes from what lies below it.
     pub(in crate::ui) fn floating_header(&self, window: &Window) -> f32 {
         if self.chrome_over_picture(window) && !self.hidden_bars(window).header {
             f32::from(self.appearance.tokens().titlebar_h) + self.input_bar_height()
@@ -409,25 +408,25 @@ impl Desktop {
         }
     }
 
-    /// Height that the controls take from the lower edge of the picture.
-    pub(in crate::ui) fn floating_dock(&self, window: &Window) -> f32 {
-        if (self.chrome_over_picture(window) || self.dock_floating)
-            && !self.hidden_bars(window).dock
-        {
-            let t = self.appearance.tokens();
-            let timeline = if self.timeline_visible(window) {
-                crate::ui::timeline_height(t)
-            } else {
-                0.
-            };
-            timeline + f32::from(t.dock_h) + self.dock_gap()
+    fn live_timeline_h(&self, window: &Window, t: crate::ui::kit::ThemeTokens) -> f32 {
+        if self.timeline_visible(window) {
+            crate::ui::timeline_height(t)
         } else {
             0.
         }
     }
 
-    /// Only the floating style leaves a gap below it. The photo controls
-    /// always lie flush with the lower edge.
+    pub(in crate::ui) fn floating_dock(&self, window: &Window) -> f32 {
+        if (self.chrome_over_picture(window) || self.dock_floating)
+            && !self.hidden_bars(window).dock
+        {
+            let t = self.appearance.tokens();
+            self.live_timeline_h(window, t) + f32::from(t.dock_h) + self.dock_gap()
+        } else {
+            0.
+        }
+    }
+
     fn dock_gap(&self) -> f32 {
         if self.dock_floating && !self.player.state().still_image {
             crate::ui::kit::FLOAT_GAP
@@ -443,14 +442,12 @@ impl Desktop {
         )
     }
 
-    /// Height that a panel on the picture leaves to the controls below it.
     pub(in crate::ui) fn panel_clearance(&self, panel: usize, window: &Window) -> f32 {
         if !self.dock_shown() || !self.gallery.over_dock(panel, window) {
             0.
         } else if self.dock_floats(window) {
             self.floating_dock(window)
         } else if self.gallery.insets(window) == [0.; 2] {
-            // The controls stand below the whole picture.
             0.
         } else {
             let t = self.appearance.tokens();
@@ -458,7 +455,6 @@ impl Desktop {
         }
     }
 
-    /// Height that the filmstrip leaves to the controls below it.
     pub(in crate::ui) fn dock_clearance(&self, window: &Window) -> f32 {
         if self.dock_shown() && self.gallery.above_dock(window) {
             self.floating_dock(window)
@@ -480,7 +476,6 @@ impl Desktop {
                 "Frameless: point at the top or bottom edge for controls, drag anywhere to move",
             )
         });
-        // Keep the picture where it is and give the bars their own room back.
         self.resize_for_frameless(on, window, cx);
         self.window_activity(window, cx);
         cx.notify();
@@ -496,19 +491,16 @@ impl Desktop {
         if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return false;
         }
-        let stroke = &event.keystroke;
-        let m = stroke.modifiers;
-        let name = stroke.key.as_str();
-        let hidden = self.hidden_bars(window);
+        let (m, name, hidden) = (
+            event.keystroke.modifiers,
+            event.keystroke.key.as_str(),
+            self.hidden_bars(window),
+        );
         self.window_activity(window, cx);
         if (hidden.header || hidden.dock) && name == "tab" && !m.alt && !m.control && !m.platform {
             let first = if m.shift {
                 self.titlebar_end(window)
-            } else if matches!(
-                self.player.phase(),
-                Phase::Playing | Phase::Paused | Phase::Ended
-            ) && !self.player.state().still_image
-            {
+            } else if self.dock_shown() && !self.player.state().still_image {
                 &self.toggle_focus
             } else {
                 self.entry_focus()
@@ -517,21 +509,20 @@ impl Desktop {
             return true;
         }
         if m.control || m.platform {
-            if name == "b" && m.shift && !m.alt && (m.control != m.platform) {
-                if !event.is_held {
-                    self.toggle_frameless(window, cx);
-                }
-                return true;
+            let hit = name == "b" && m.shift && !m.alt && (m.control != m.platform);
+            if hit && !event.is_held {
+                self.toggle_frameless(window, cx);
             }
-            return false;
+            return hit;
         }
         if m.alt && m.shift {
-            let Some((id, _)) = self.placement.source else {
+            let Some((id, _)) = self
+                .placement
+                .source
+                .filter(|&(id, _)| owner == Some(id) && self.player.is_current(id))
+            else {
                 return false;
             };
-            if owner != Some(id) || !self.player.is_current(id) {
-                return false;
-            }
             let scale = match name {
                 "0" => Scale::Fit,
                 "1" => Scale::Half,
@@ -564,12 +555,9 @@ impl Desktop {
         match name {
             "f" => self.toggle_display(window, cx),
             "enter" => self.cycle_size(window, cx),
-            "t" => {
-                self.message = Some(self.toggle_pin(window, cx).unwrap_or_else(|reason| reason));
-            }
+            "t" => self.message = Some(self.toggle_pin(window, cx).unwrap_or_else(|r| r)),
             "f11" | "f12" if native::CAN_PRESENT => {
-                let index = usize::from(name == "f12");
-                self.fullscreen_on_display(index, window, cx);
+                self.fullscreen_on_display(usize::from(name == "f12"), window, cx);
                 return true;
             }
             _ => self.message = Some(native::NO_DISPLAY),
@@ -586,10 +574,7 @@ impl Desktop {
     ) {
         if !native::CAN_PRESENT {
             self.message = Some(native::NO_DISPLAY);
-            cx.notify();
-            return;
-        }
-        if let Some(display) = displays(cx).get(index) {
+        } else if let Some(display) = displays(cx).get(index) {
             self.cancel_preview(cx);
             self.cancel_speed(cx);
             self.place(Goal::Audience(display.id()), window, cx);
@@ -617,31 +602,27 @@ impl Desktop {
             return Hidden::default();
         }
         let t = self.appearance.tokens();
-        let timeline = if self.timeline_visible(window) {
-            crate::ui::timeline_height(t)
-        } else {
-            0.
-        };
+        let timeline = self.live_timeline_h(window, t);
         let pointer = window.mouse_position();
         let [left, right] = self.gallery.dock_sides(window);
-        let width = f32::from(window.viewport_size().width);
-        let x = f32::from(pointer.x);
+        let (width, x) = (
+            f32::from(window.viewport_size().width),
+            f32::from(pointer.x),
+        );
+        let header = if x > width - self.gallery.header_side(window) {
+            -1.
+        } else {
+            f32::from(t.titlebar_h) + self.input_bar_height()
+        };
         let mut hidden = self.placement.chrome.hidden(
             f32::from(pointer.y),
             Zones {
                 window: f32::from(window.viewport_size().height),
-                // Notes on the picture reach up beside the title bar.
-                header: if x > width - self.gallery.header_side(window) {
-                    -1.
-                } else {
-                    f32::from(t.titlebar_h) + self.input_bar_height()
-                },
+                header,
                 dock: timeline + f32::from(t.dock_h) + self.dock_gap() + DOCK_REACH,
                 covered: x < left || x > width - right,
             },
         );
-        // A side panel stands below the title bar and must not jump under the
-        // pointer. What lies above the controls must not either.
         hidden.header &= !self.gallery.under_header(window);
         hidden.dock &= !self.gallery.above_dock(window);
         hidden
@@ -727,10 +708,19 @@ impl Desktop {
         self.placement
             .chrome
             .activity(Instant::now(), self.placement.policy.hide);
-        if self.hidden_bars(window) != self.placement.chrome.drawn {
+        let hidden = self.hidden_bars(window);
+        if hidden != self.placement.chrome.drawn {
             cx.notify();
         }
-        if !self.chrome_over_picture(window) {
+        if !self.chrome_over_picture(window)
+            || (hidden
+                == Hidden {
+                    header: true,
+                    dock: true,
+                }
+                && !self.holds_bars(window)
+                && !self.placement.chrome.is_pressed())
+        {
             self.placement.idle = None;
             return;
         }
@@ -748,7 +738,9 @@ impl Desktop {
                     let next = view.placement.chrome.tick(Instant::now(), delay, held);
                     if next.is_none() {
                         view.placement.idle = None;
-                        cx.notify();
+                        if view.hidden_bars(window) != view.placement.chrome.drawn {
+                            cx.notify();
+                        }
                     }
                     next
                 });

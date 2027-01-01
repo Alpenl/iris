@@ -284,9 +284,6 @@ impl SemanticControlSet {
     }
 }
 
-/// Render an interactive declarative or scripted semantic control through the
-/// single host `command_button` path (identical ARIA role, accessible name,
-/// focus handle, keyboard `Enter`/`Space` activation, and UIA/AX Click).
 pub(crate) fn render_semantic_button<T: 'static>(
     descriptor: &SemanticControlDescriptor,
     accessibility_id: impl Into<SharedString>,
@@ -297,92 +294,66 @@ pub(crate) fn render_semantic_button<T: 'static>(
     invoke: impl Fn(&mut T, &mut Window, &mut Context<T>) + Clone + 'static,
 ) -> Stateful<Div> {
     let t = ThemeTokens::from_appearance(Appearance::default().with_palette(colors));
-    let accessibility_id = accessibility_id.into();
-    let visible_label = visible_label.into();
-    let aria_label: SharedString = descriptor.label.clone().into();
-    let description = descriptor.description.clone();
+    let (id, aria): (SharedString, SharedString) =
+        (accessibility_id.into(), descriptor.label.clone().into());
     let toggle_value = (descriptor.kind == ControlKind::Toggle)
         .then(|| descriptor.value.as_deref() == Some("true"));
-    let active_toggle = toggle_value == Some(true);
-
-    let button = if descriptor.disabled || !descriptor.is_interactive() {
+    let active = toggle_value == Some(true);
+    let base = if descriptor.disabled || !descriptor.is_interactive() {
         div()
             .id(focus)
-            .accessibility_id(accessibility_id)
+            .accessibility_id(id)
             .role(descriptor.role())
-            .aria_label(aria_label)
+            .aria_label(aria)
             .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .min_h(t.control_h_sm)
-            .px(px(10.))
-            .py(px(3.))
-            .rounded(t.r_sm)
             .bg(t.bg)
-            .border_1()
             .border_color(t.line)
             .cursor_default()
             .opacity(0.6)
-            .text_size(t.text_sm)
             .text_color(t.text_dim)
     } else {
-        let rest_bg = if active_toggle { t.selected } else { t.surface };
-        let rest_border = if active_toggle {
-            t.accent
-        } else {
-            t.line_strong
-        };
-        let rest_fg = if active_toggle { t.text } else { t.text_muted };
-        command_button(accessibility_id, aria_label, focus, cx, invoke)
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .min_h(t.control_h_sm)
-            .px(px(10.))
-            .py(px(3.))
-            .rounded(t.r_sm)
+        command_button(id, aria, focus, cx, invoke)
             .cursor_pointer()
-            .bg(rest_bg)
-            .border_1()
-            .border_color(rest_border)
-            .text_size(t.text_sm)
-            .text_color(rest_fg)
+            .bg(if active { t.selected } else { t.surface })
+            .border_color(if active { t.accent } else { t.line_strong })
+            .text_color(if active { t.text } else { t.text_muted })
             .hover(move |s| s.bg(t.hover).border_color(t.accent).text_color(t.text))
             .active(move |s| s.bg(t.selected).text_color(t.text))
             .focus_visible(move |s| s.border_color(t.accent).text_color(t.text))
     };
-
-    button
-        .when_some(description, |v, desc| v.aria_description(desc))
+    base.flex_none()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .min_h(t.control_h_sm)
+        .px(px(10.))
+        .py(px(3.))
+        .rounded(t.r_sm)
+        .border_1()
+        .text_size(t.text_sm)
+        .when_some(descriptor.description.clone(), |v, d| v.aria_description(d))
         .when_some(toggle_value, |v, on| {
             let dot = if on { t.accent } else { t.text_faint };
             v.aria_toggled(on.into())
                 .child(div().flex_none().size(px(6.)).rounded(t.r_pill).bg(dot))
         })
-        .child(visible_label)
+        .child(visible_label.into())
 }
 
-/// Render a non-interactive read-only status/text descriptor through the
-/// unified semantic control path.
 pub(crate) fn render_semantic_text(
     descriptor: &SemanticControlDescriptor,
     accessibility_id: impl Into<SharedString>,
     colors: Colors,
 ) -> Stateful<Div> {
     let t = ThemeTokens::from_appearance(Appearance::default().with_palette(colors));
-    let accessibility_id = accessibility_id.into();
-    let text: SharedString = descriptor.label.clone().into();
+    let (id, text): (SharedString, SharedString) =
+        (accessibility_id.into(), descriptor.label.clone().into());
     div()
-        .id(accessibility_id.clone())
-        .accessibility_id(accessibility_id)
+        .id(id.clone())
+        .accessibility_id(id)
         .role(descriptor.role())
         .aria_label(text.clone())
-        .when_some(descriptor.description.clone(), |v, desc| {
-            v.aria_description(desc)
-        })
+        .when_some(descriptor.description.clone(), |v, d| v.aria_description(d))
         .px(px(8.))
         .py(px(4.))
         .rounded(t.r_sm)

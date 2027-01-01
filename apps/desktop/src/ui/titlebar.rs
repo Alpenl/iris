@@ -9,7 +9,7 @@ use crate::platform::{
 };
 use crate::startup;
 use gpui::{
-    AccessibleAction, AnyElement, App, Context, Div, Entity, FocusHandle, FontWeight, MouseButton,
+    AccessibleAction, AnyElement, App, Context, Div, FocusHandle, FontWeight, MouseButton,
     MouseMoveEvent, Rgba, Role, SharedString, Stateful, Window, WindowControlArea, div,
     linear_color_stop, linear_gradient, prelude::*, px, rgb,
 };
@@ -71,6 +71,14 @@ impl LightHover {
             window.request_animation_frame();
         }
         opacity
+    }
+
+    fn hide(&mut self, window: &Window) {
+        self.hovered = false;
+        self.transition = None;
+        if std::mem::take(&mut self.pin) {
+            native::hover_lights(window, false);
+        }
     }
 
     /// AppKit's short delay and quick fade, measured on macOS 27.
@@ -205,13 +213,12 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let (label, non_default) = self.active_preset_label(a);
-        let menu_open = window.use_keyed_state::<bool>("titlebar-preset-menu", cx, |_, _| false);
-        let open = *menu_open.read(cx);
+        let open = self.preset_menu_open;
         let focus = window
             .use_keyed_state::<FocusHandle>("preset-pill-focus", cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
-        let disabled = self.modal_open();
+        let disabled = self.modal_open() && !open;
         let icon_color = if open || non_default {
             t.accent
         } else {
@@ -223,7 +230,17 @@ impl Desktop {
             format!("工作区预设 · {label}")
         };
         let h = px((f32::from(t.control_h_sm) - 2.).max(20.));
-        div()
+        let toggle = |view: &mut Self, cx: &mut Context<Self>| {
+            if !view.modal_open() || view.preset_menu_open {
+                if !view.preset_menu_open {
+                    view.cancel_speed(cx);
+                    view.cancel_preview(cx);
+                }
+                view.preset_menu_open = !view.preset_menu_open;
+                cx.notify();
+            }
+        };
+        kit::hstack(4.)
             .id("win-preset-pill")
             .track_focus(&focus)
             .accessibility_id("win-preset-pill")
@@ -234,9 +251,6 @@ impl Desktop {
             .h(h)
             .max_w(px(if narrow { 56. } else { 128. }))
             .px(px(if narrow { 5. } else { 7. }))
-            .flex()
-            .items_center()
-            .gap(px(4.))
             .rounded(t.r_sm)
             .border_1()
             .border_color(gpui::rgba(0))
@@ -244,31 +258,13 @@ impl Desktop {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .tooltip(kit::tooltip_view(t, tip_label, None))
             .when(!disabled, |el| {
-                let toggle_click = menu_open.clone();
-                let toggle_ax = menu_open.clone();
                 let weak = cx.weak_entity();
                 el.cursor_pointer()
                     .hover(move |s| s.bg(t.hover))
                     .active(move |s| s.bg(t.selected))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if !view.modal_open() {
-                            toggle_click.update(cx, |state, cx| {
-                                *state = !*state;
-                                cx.notify();
-                            });
-                            cx.notify();
-                        }
-                    }))
+                    .on_click(cx.listener(move |view, _, _, cx| toggle(view, cx)))
                     .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
-                        let _ = weak.update(cx, |view, cx| {
-                            if !view.modal_open() {
-                                toggle_ax.update(cx, |state, cx| {
-                                    *state = !*state;
-                                    cx.notify();
-                                });
-                                cx.notify();
-                            }
-                        });
+                        let _ = weak.update(cx, toggle);
                     })
             })
             .when(disabled, |el| el.opacity(0.45))
@@ -292,117 +288,87 @@ impl Desktop {
     pub(in crate::ui) fn titlebar_preset_overlay(
         &self,
         t: ThemeTokens,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        let menu_open: Entity<bool> =
-            window.use_keyed_state("titlebar-preset-menu", cx, |_, _| false);
-        if !*menu_open.read(cx) {
+        if !self.preset_menu_open {
             return None;
         }
         let a = self.workspace_appearance(cx);
         let snapshot = self.presets_snapshot(a);
-        let close_bg = menu_open.clone();
         let right = px(if platform::DRAWS_CAPTION { 172. } else { 88. });
-        let weak = cx.weak_entity();
-        let weak_dismiss = weak.clone();
-        Some(
-            kit::menu_backdrop("titlebar-preset-backdrop", move |_, cx| {
-                close_bg.update(cx, |open, cx| {
-                    *open = false;
+        let (weak, weak_dismiss) = (cx.weak_entity(), cx.weak_entity());
+        let rows = snapshot.items.into_iter().map(|item| {
+            let (id, weak) = (item.id.clone(), weak.clone());
+            let pick = move |window: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |view, cx| {
+                    view.select_preset_id(&id, window, cx);
+                    view.preset_menu_open = false;
                     cx.notify();
                 });
-                let _ = weak_dismiss.update(cx, |_, cx| cx.notify());
+            };
+            let pick_ax = pick.clone();
+            let fg = if item.active { t.accent } else { t.text };
+            let text_col = kit::vstack(0.)
+                .flex_1()
+                .min_w_0()
+                .child(
+                    kit::ellipsis_text(item.label.clone())
+                        .text_size(t.text_sm)
+                        .text_color(fg),
+                )
+                .child(
+                    kit::ellipsis_text(item.desc)
+                        .text_size(t.text_xs)
+                        .text_color(t.text_dim),
+                );
+            kit::hbetween(8.)
+                .id(kit::stable_element_id("titlebar-preset", &item.id))
+                .role(Role::MenuItem)
+                .aria_label(item.label)
+                .w_full()
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(t.r_sm)
+                .cursor_pointer()
+                .bg(if item.active {
+                    t.selected
+                } else {
+                    gpui::rgba(0)
+                })
+                .hover(move |s| s.bg(t.hover))
+                .on_click(move |_, w, cx| pick(w, cx))
+                .on_a11y_action(AccessibleAction::Click, move |_, w, cx| pick_ax(w, cx))
+                .child(text_col)
+                .when(item.active, |el| {
+                    el.child(icons::accent(Glyph::Check, kit::IconSize::Sm, t))
+                })
+        });
+        let menu = kit::vstack(2.)
+            .id("titlebar-preset-menu")
+            .role(Role::Menu)
+            .aria_label(a.label("工作区预设", "Workspace presets"))
+            .absolute()
+            .top(t.titlebar_h + px(4.))
+            .right(right)
+            .w(px(220.))
+            .p(px(4.))
+            .rounded(t.r_md)
+            .bg(t.surface_raised)
+            .border_1()
+            .border_color(t.line_strong)
+            .shadow(t.popover_shadow())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .children(rows);
+        Some(
+            kit::menu_backdrop("titlebar-preset-backdrop", move |_, cx| {
+                let _ = weak_dismiss.update(cx, |v, cx| {
+                    v.preset_menu_open = false;
+                    cx.notify();
+                });
             })
-            .child(
-                div()
-                    .id("titlebar-preset-menu")
-                    .role(Role::Menu)
-                    .aria_label(a.label("工作区预设", "Workspace presets"))
-                    .absolute()
-                    .top(t.titlebar_h + px(4.))
-                    .right(right)
-                    .w(px(220.))
-                    .p(px(4.))
-                    .rounded(t.r_md)
-                    .bg(t.surface_raised)
-                    .border_1()
-                    .border_color(t.line_strong)
-                    .shadow(t.popover_shadow())
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .children(snapshot.items.into_iter().map(|item| {
-                        let id = item.id.clone();
-                        let close = menu_open.clone();
-                        let weak = weak.clone();
-                        let pick = move |window: &mut Window, cx: &mut App| {
-                            let _ = weak.update(cx, |view, cx| {
-                                view.select_preset_id(&id, window, cx);
-                                close.update(cx, |open, cx| {
-                                    *open = false;
-                                    cx.notify();
-                                });
-                                cx.notify();
-                            });
-                        };
-                        let pick_ax = pick.clone();
-                        div()
-                            .id(kit::stable_element_id("titlebar-preset", &item.id))
-                            .role(Role::MenuItem)
-                            .aria_label(item.label.clone())
-                            .w_full()
-                            .px(px(8.))
-                            .py(px(6.))
-                            .rounded(t.r_sm)
-                            .cursor_pointer()
-                            .bg(if item.active {
-                                t.selected
-                            } else {
-                                gpui::rgba(0)
-                            })
-                            .hover(move |s| s.bg(t.hover))
-                            .on_click(move |_, window, cx| pick(window, cx))
-                            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                                pick_ax(window, cx)
-                            })
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        kit::ellipsis_text(item.label)
-                                            .text_size(t.text_sm)
-                                            .text_color(if item.active {
-                                                t.accent
-                                            } else {
-                                                t.text
-                                            }),
-                                    )
-                                    .child(
-                                        kit::ellipsis_text(item.desc)
-                                            .text_size(t.text_xs)
-                                            .text_color(t.text_dim),
-                                    ),
-                            )
-                            .when(item.active, |el| {
-                                el.child(icons::render(
-                                    Glyph::Check,
-                                    kit::IconSize::Sm,
-                                    t.accent,
-                                    t,
-                                ))
-                            })
-                    })),
-            ),
+            .child(menu),
         )
     }
 
@@ -416,16 +382,15 @@ impl Desktop {
         if !native::CAN_PRESENT || cx.displays().len() < 2 {
             return Vec::new();
         }
-        let disabled = self.modal_open();
-        let h = px((f32::from(t.control_h_sm) - 2.).max(20.));
-        (0..2usize)
-            .map(|display_index| {
-                let num = display_index + 1;
-                let id = if display_index == 0 {
-                    "tb-fullscreen-display-1"
-                } else {
-                    "tb-fullscreen-display-2"
-                };
+        let (disabled, h) = (
+            self.modal_open(),
+            px((f32::from(t.control_h_sm) - 2.).max(20.)),
+        );
+        ["tb-fullscreen-display-1", "tb-fullscreen-display-2"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let num = i + 1;
                 let label = if a.english() {
                     format!("Fullscreen on display {num}")
                 } else {
@@ -435,9 +400,9 @@ impl Desktop {
                     .use_keyed_state::<FocusHandle>(id, cx, |_, cx| cx.focus_handle())
                     .read(cx)
                     .clone();
-                kit::command_button(id, label.clone(), &focus, cx, move |view, window, cx| {
-                    if !view.modal_open() {
-                        view.fullscreen_on_display(display_index, window, cx);
+                kit::command_button(id, label.clone(), &focus, cx, move |v, w, cx| {
+                    if !v.modal_open() {
+                        v.fullscreen_on_display(i, w, cx);
                     }
                 })
                 .h(h)
@@ -457,15 +422,16 @@ impl Desktop {
                 })
                 .when(disabled, |el| el.opacity(0.45))
                 .tooltip(kit::tooltip_view(t, label, None))
-                .child(icons::render(
-                    Glyph::Fullscreen,
-                    kit::IconSize::Sm,
-                    t.text_dim,
-                    t,
-                ))
+                .child(icons::muted(Glyph::Fullscreen, kit::IconSize::Sm, t))
                 .child(num.to_string())
             })
             .collect()
+    }
+
+    pub(super) fn sync_hidden_titlebar(&self, window: &mut Window, cx: &mut Context<Self>) {
+        native::show_lights(window, false);
+        let hover = window.use_keyed_state("light-hover", cx, |_, _| LightHover::default());
+        hover.update(cx, |hover, _| hover.hide(window));
     }
 
     pub(super) fn render_titlebar(
@@ -508,61 +474,53 @@ impl Desktop {
         } else {
             (files, notes, None)
         };
-        let drag_area = div()
+        let sep = || div().flex_none().text_color(t.text_faint).child("/");
+        let drag_area = kit::hstack(f32::from(t.sp_2))
             .id("titlebar-drag")
             .flex_1()
             .min_w_0()
             .h_full()
-            .flex()
-            .items_center()
-            .gap(t.sp_2)
             .px(px(4.))
             .text_size(t.text_sm)
             .overflow_hidden()
             .map(|v| drag_region(v, window))
             .when(show_brand, |v| {
-                v.child(
-                    div()
-                        .flex_none()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(t.text_sm)
-                        .text_color(t.text)
-                        .whitespace_nowrap()
-                        .child("IRIS"),
-                )
-                .when(!self.title.is_empty(), |v| {
-                    v.child(div().flex_none().text_color(t.text_faint).child("/"))
-                })
+                let brand = div()
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(t.text_sm)
+                    .text_color(t.text)
+                    .whitespace_nowrap()
+                    .child("IRIS");
+                v.child(brand)
+                    .when(!self.title.is_empty(), |v| v.child(sep()))
             })
             .when(!self.title.is_empty(), |v| {
-                v.child(
-                    div()
-                        .id("titlebar-name")
-                        .when_some(self.title_status(a), |v, label| {
-                            v.role(Role::Status)
-                                .accessibility_id("input-status")
-                                .aria_label(label)
-                        })
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .when_some(folder, |v, folder| {
-                            v.child(
-                                kit::ellipsis_text(folder)
-                                    .flex_shrink_1()
-                                    .max_w(px((width * 0.15).clamp(56., 136.)))
-                                    .text_color(t.text_dim),
-                            )
-                            .child(div().flex_none().text_color(t.text_faint).child("/"))
-                        })
-                        .child(
-                            kit::ellipsis_text(self.title.clone())
-                                .flex_1()
-                                .text_color(t.text),
-                        ),
-                )
+                let max_dir = px((width * 0.15).clamp(56., 136.));
+                let name = kit::hstack(6.)
+                    .id("titlebar-name")
+                    .when_some(self.title_status(a), |v, l| {
+                        v.role(Role::Status)
+                            .accessibility_id("input-status")
+                            .aria_label(l)
+                    })
+                    .flex_1()
+                    .min_w_0()
+                    .when_some(folder, |v, f| {
+                        v.child(
+                            kit::ellipsis_text(f)
+                                .flex_shrink_1()
+                                .max_w(max_dir)
+                                .text_color(t.text_dim),
+                        )
+                        .child(sep())
+                    })
+                    .child(
+                        kit::ellipsis_text(self.title.clone())
+                            .flex_1()
+                            .text_color(t.text),
+                    );
+                v.child(name)
             })
             .when_some(media_info, |v, info| {
                 v.child(
@@ -605,29 +563,22 @@ impl Desktop {
         native::align_lights(window, f32::from(t.titlebar_h));
         native::show_lights(window, !self.hidden_bars(window).header);
         let light = native::next_light(window);
-        let inset = match light {
-            Some(light) => light.center[0] + light.diameter / 2. + LIGHTS_GAP,
-            None => EDGE,
-        };
+        let inset = light.map_or(EDGE, |l| l.center[0] + l.diameter / 2. + LIGHTS_GAP);
         let fs_displays = self.fullscreen_display_buttons(a, t, window, cx);
         let preset_pill = self.preset_pill(a, t, narrow, window, cx);
         let hover = window.use_keyed_state("light-hover", cx, |_, _| LightHover::default());
         let shown = light.filter(|_| !self.hidden_bars(window).header && !window.is_fullscreen());
         let symbols = hover.update(cx, |hover, _| hover.update(shown, window));
-        div()
+        kit::hstack(4.)
             .id("titlebar")
             .relative()
             .flex_none()
             .h(t.titlebar_h)
             .w_full()
-            .flex()
-            .items_center()
-            .gap(px(4.))
             .pl(px(inset))
             .when(!platform::DRAWS_CAPTION, |v| v.pr(px(EDGE)))
             .bg(bar_bg)
             .overflow_hidden()
-            // Laid over the bar: a border would push every control off centre.
             .child(
                 div()
                     .absolute()
@@ -637,10 +588,7 @@ impl Desktop {
                     .h(px(1.))
                     .bg(t.line),
             )
-            // macOS reaches commands from the keyboard, so its corner holds
-            // only the window lights.
             .when(!platform::IS_MACOS, |v| v.child(self.menu_button(cx)))
-            // Each button stands on the side where its panel opens.
             .children(left)
             .child(drag_area)
             .children(status)
@@ -655,11 +603,9 @@ impl Desktop {
             })
             .when(platform::DRAWS_CAPTION, |v| {
                 v.child(
-                    div()
+                    kit::hstack(0.)
                         .flex_none()
                         .h_full()
-                        .flex()
-                        .items_center()
                         .child(div().w(px(1.)).h(px(12.)).mx(px(4.)).bg(t.line))
                         .child(self.pin_caption(a, t, window, cx))
                         .child(self.window_caption(t, window, cx)),
@@ -863,19 +809,21 @@ fn caption_buttons(
     } else {
         (Glyph::Maximize, a.label("最大化", "Maximize"))
     };
+    let min_cell = (Glyph::Minimize, a.label("最小化", "Minimize"));
+    let close_cell = (Glyph::Close, a.label("关闭", "Close"));
     let cells = [
         (
             Caption::Minimize,
             "window-minimize",
             WindowControlArea::Min,
-            (Glyph::Minimize, a.label("最小化", "Minimize")),
+            min_cell,
         ),
         (Caption::Size, "window-size", WindowControlArea::Max, size),
         (
             Caption::Close,
             "window-close",
             WindowControlArea::Close,
-            (Glyph::Close, a.label("关闭", "Close")),
+            close_cell,
         ),
     ];
     div()
@@ -909,9 +857,6 @@ fn caption_buttons(
         }))
 }
 
-/// A themed bar holding the window's name, what it is about, a few buttons and
-/// its native controls.
-/// Linux keeps the bar of its own decorations.
 pub(super) fn plain_titlebar(
     title: &'static str,
     detail: Option<SharedString>,
@@ -930,40 +875,32 @@ pub(super) fn plain_titlebar(
     } else {
         EDGE + 4.
     };
+    let drag = kit::hstack(f32::from(t.sp_3))
+        .id("plain-titlebar-drag")
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .pl(px(inset))
+        .pr(t.sp_3)
+        .text_size(t.text_sm)
+        .text_color(if window.is_window_active() {
+            t.text
+        } else {
+            t.text_dim
+        })
+        .map(|v| drag_region(v, window))
+        .child(div().flex_none().child(title))
+        .children(detail.map(|tx| kit::ellipsis_text(tx).flex_1().text_color(t.text_dim)));
     Some(
-        div()
+        kit::hstack(0.)
             .id("plain-titlebar")
             .flex_none()
             .h(t.titlebar_h)
             .w_full()
-            .flex()
-            .items_center()
             .bg(t.titlebar_bg)
             .border_b_1()
             .border_color(t.line)
-            .child(
-                div()
-                    .id("plain-titlebar-drag")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .gap(t.sp_3)
-                    .pl(px(inset))
-                    .pr(t.sp_3)
-                    .text_size(t.text_sm)
-                    .text_color(if window.is_window_active() {
-                        t.text
-                    } else {
-                        t.text_dim
-                    })
-                    .map(|v| drag_region(v, window))
-                    .child(div().flex_none().child(title))
-                    .children(
-                        detail.map(|text| kit::ellipsis_text(text).flex_1().text_color(t.text_dim)),
-                    ),
-            )
+            .child(drag)
             .children(buttons)
             .when(platform::DRAWS_CAPTION, |v| {
                 v.child(caption_buttons(a, t, window, close))
@@ -996,11 +933,11 @@ fn caption_cell(
         .flex()
         .items_center()
         .justify_center()
-        .hover(move |style| style.bg(hover))
-        .active(move |style| style.bg(pressed))
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(pressed))
         .child(
             icons::render_px(glyph, px(CAPTION_ICON), ink)
-                .group_hover(CAPTION_GROUP, move |style| style.text_color(hover_ink)),
+                .group_hover(CAPTION_GROUP, move |s| s.text_color(hover_ink)),
         )
 }
 

@@ -162,8 +162,7 @@ impl Desktop {
         {
             return;
         }
-        self.cancel_speed(cx);
-        self.cancel_preview(cx);
+        self.prepare_dock_overlay(cx);
         let tracks = self.player.state().audio;
         let choices = tracks.into_iter().flat_map(|track| {
             (1..=track.count).map(move |ordinal| Item::Track(AudioTrack { ordinal, ..track }))
@@ -190,7 +189,6 @@ impl Desktop {
         if let Some(start) = start {
             window.focus(&start, cx);
         }
-        self.message = None;
         self.audio_controls.panel = Some(Rc::new(Panel {
             id,
             tracks,
@@ -215,26 +213,22 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(panel) = &self.audio_controls.panel else {
+        let Some(panel) = self.audio_controls.panel.clone() else {
             return;
         };
-        if event.keystroke.key == "escape" {
-            self.audio_controls.dismiss(window, cx);
-        } else {
-            let rows: Vec<_> = panel
-                .rows
-                .iter()
-                .filter(|(item, _)| self.audio_item_visible(*item))
-                .map(|(_, focus)| focus)
-                .collect();
-            // GPUI activates the focused command button on key-up.
-            if !kit::menu_step(&rows, &event.keystroke, window, cx) {
-                return;
-            }
-            cx.notify();
-        }
-        window.prevent_default();
-        cx.stop_propagation();
+        let rows: Vec<_> = panel
+            .rows
+            .iter()
+            .filter(|(item, _)| self.audio_item_visible(*item))
+            .map(|(_, focus)| focus)
+            .collect();
+        self.dock_menu_step(
+            &rows,
+            event,
+            |view, window, cx| view.audio_controls.dismiss(window, cx),
+            window,
+            cx,
+        );
     }
 
     pub(in crate::ui) fn audio_overlay(
@@ -250,28 +244,27 @@ impl Desktop {
             panel
                 .rows
                 .iter()
-                .any(|(item, focus)| items.contains(item) && focus.is_focused(window))
+                .any(|(i, f)| items.contains(i) && f.is_focused(window))
         };
         let control = |item: Item, label: SharedString| {
             let (_, focus) = panel
                 .rows
                 .iter()
-                .find(|(row, _)| *row == item && self.audio_item_visible(item))?;
+                .find(|(r, _)| *r == item && self.audio_item_visible(item))?;
             let live = panel.clone();
             Some(command_button(
                 item.id(),
                 label,
                 focus,
                 cx,
-                move |view, window, cx| {
-                    if view.player.is_current(live.id)
-                        && view
-                            .audio_controls
+                move |v, w, cx| {
+                    if v.player.is_current(live.id)
+                        && v.audio_controls
                             .panel
                             .as_ref()
                             .is_some_and(|now| Rc::ptr_eq(now, &live))
                     {
-                        view.audio_item(item, window, cx);
+                        v.audio_item(item, w, cx);
                     }
                 },
             ))
@@ -281,18 +274,17 @@ impl Desktop {
 
         let word = a.label("音轨", "Track");
         let names = super::track_labels(&self.audio_controls.names, word, a);
-        for (item, _) in &panel.rows {
-            if let Item::Track(choice) = *item {
-                let label = names
+        for &(item, _) in &panel.rows {
+            if let Item::Track(choice) = item {
+                let label: SharedString = names
                     .get(choice.ordinal - 1)
                     .cloned()
-                    .unwrap_or_else(|| format!("{word} {}", choice.ordinal));
-                let label = SharedString::from(label);
-                let chosen = state.audio == Some(choice);
-                lines.extend(control(*item, label.clone()).map(|button| {
-                    let line = kit::menu_choice(button, label, chosen, t);
-                    (focused(&[*item]), line.into_any_element())
-                }));
+                    .unwrap_or_else(|| format!("{word} {}", choice.ordinal))
+                    .into();
+                if let Some(btn) = control(item, label.clone()) {
+                    let line = kit::menu_choice(btn, label, state.audio == Some(choice), t);
+                    lines.push((focused(&[item]), line.into_any_element()));
+                }
             }
         }
         if lines.is_empty() {
@@ -309,9 +301,8 @@ impl Desktop {
                 a.label("延后 50 ms", "50 ms later").into(),
             ))
         {
-            let reset = a.label("还原", "Reset");
-            let reset =
-                control(Item::Reset, reset.into()).map(|button| kit::menu_reset(button, reset, t));
+            let rw = a.label("还原", "Reset");
+            let reset = control(Item::Reset, rw.into()).map(|b| kit::menu_reset(b, rw, t));
             let line = kit::menu_stepper(
                 "audio-delay",
                 a.label("音画同步", "Audio sync"),
@@ -337,16 +328,17 @@ impl Desktop {
                 "Turn on volume boost (up to 200%)",
             )
         };
-        lines.extend(control(Item::Boost, boost.into()).map(|button| {
+        if let Some(btn) = control(Item::Boost, boost.into()) {
+            let remark = a.label("可调到 200%，声音可能失真", "Up to 200%, may distort");
             let line = kit::menu_switch(
-                button.aria_selected(state.volume_boost),
+                btn.aria_selected(state.volume_boost),
                 a.label("音量增益", "Volume boost"),
-                Some(a.label("可调到 200%，声音可能失真", "Up to 200%, may distort")),
+                Some(remark),
                 state.volume_boost,
                 t,
             );
-            (focused(&[Item::Boost]), line.into_any_element())
-        }));
+            lines.push((focused(&[Item::Boost]), line.into_any_element()));
+        }
 
         let lost = self.output_lost();
         let device = if lost {
@@ -355,20 +347,18 @@ impl Desktop {
             self.output_device(a)
         };
         let output = a.label("输出与音效", "Output and effects");
-        if let Some(button) = control(Item::Output, output.into()) {
+        if let Some(btn) = control(Item::Output, output.into()) {
             lines.push(rule());
-            let line = kit::menu_line(button, t)
+            let line = kit::menu_line(btn, t)
                 .when(lost, |v| {
                     v.text_color(t.danger).aria_description(lost_label(a))
                 })
                 .child(div().flex_none().child(output))
                 .child(div().flex_1())
-                .when_some(device, |v, device| {
-                    v.when(!lost, |v| v.aria_description(device.clone())).child(
-                        kit::ellipsis_text(device)
-                            .text_size(t.text_sm)
-                            .text_color(if lost { t.danger } else { t.text_dim }),
-                    )
+                .when_some(device, |v, d| {
+                    let ink = if lost { t.danger } else { t.text_dim };
+                    v.when(!lost, |v| v.aria_description(d.clone()))
+                        .child(kit::ellipsis_text(d).text_size(t.text_sm).text_color(ink))
                 })
                 .child(kit::menu_arrow(false, t));
             lines.push((focused(&[Item::Output]), line.into_any_element()));
@@ -381,7 +371,7 @@ impl Desktop {
             ],
             &panel.scroll,
             lines,
-            |view, window, cx| view.audio_controls.dismiss(window, cx),
+            |v, w, cx| v.audio_controls.dismiss(w, cx),
             window,
             cx,
         ))
@@ -391,9 +381,12 @@ impl Desktop {
 // Retain fine adjustment below unity across the first seven tenths of
 // the boosted slider. Accessibility always exchanges absolute percentages.
 pub(super) fn volume_fraction(level: u8, limit: u8) -> f32 {
+    if limit == 0 {
+        return 0.;
+    }
     let level = f32::from(level.min(limit));
     if limit <= 100 {
-        level / 100.
+        level / f32::from(limit)
     } else if level <= 100. {
         0.7 * level / 100.
     } else {
@@ -402,9 +395,12 @@ pub(super) fn volume_fraction(level: u8, limit: u8) -> f32 {
 }
 
 pub(super) fn volume_at(fraction: f32, limit: u8) -> u8 {
+    if !fraction.is_finite() || limit == 0 {
+        return 0;
+    }
     let f = fraction.clamp(0., 1.);
     let level = if limit <= 100 {
-        100. * f
+        f32::from(limit) * f
     } else if f <= 0.7 {
         100. * f / 0.7
     } else {
@@ -436,5 +432,16 @@ mod tests {
                 assert_eq!(volume_at(volume_fraction(level, limit), limit), level);
             }
         }
+    }
+
+    #[test]
+    fn volume_mapping_guards_nan_infinity_and_zero_limit() {
+        assert_eq!(volume_fraction(50, 0), 0.);
+        assert_eq!(volume_at(0.5, 0), 0);
+        assert_eq!(volume_at(f32::NAN, 100), 0);
+        assert_eq!(volume_at(f32::NEG_INFINITY, 200), 0);
+        assert_eq!(volume_at(f32::INFINITY, 200), 0);
+        assert_eq!(volume_at(-0.5, 100), 0);
+        assert_eq!(volume_at(1.5, 200), 200);
     }
 }

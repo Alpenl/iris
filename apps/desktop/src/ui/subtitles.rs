@@ -8,8 +8,8 @@ mod panel;
 use super::{Desktop, controls::command_button};
 use crate::startup::Selection;
 use gpui::{
-    Context, Div, ExternalPaths, FocusHandle, FontWeight, PathPromptOptions, Role, Task, Window,
-    canvas, div, prelude::*, px, relative, rgb, rgba,
+    Context, Div, ExternalPaths, FocusHandle, FontWeight, PathPromptOptions, Role, SharedString,
+    Task, Window, canvas, div, prelude::*, px, relative, rgb, rgba,
 };
 use iris_app::{Action, LoadId, Phase, SubtitleAction, SubtitleSlot};
 use iris_media::{SubtitleSnapshot, SubtitleTrack};
@@ -235,19 +235,17 @@ impl Desktop {
             return;
         }
         self.choosing = true;
+        let prompt = match (slot, self.show_lyrics()) {
+            (Primary, true) => "加载主歌词",
+            (Secondary, true) => "加载副歌词",
+            (Primary, false) => "加载主字幕",
+            (Secondary, false) => "加载副字幕",
+        };
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some(
-                match (slot, self.show_lyrics()) {
-                    (Primary, true) => "加载主歌词",
-                    (Secondary, true) => "加载副歌词",
-                    (Primary, false) => "加载主字幕",
-                    (Secondary, false) => "加载副字幕",
-                }
-                .into(),
-            ),
+            prompt: Some(prompt.into()),
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = picked.await;
@@ -277,10 +275,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let index = match slot {
-            Primary => 0,
-            Secondary => 1,
-        };
+        let index = usize::from(slot == Secondary);
         self.subtitles.revision[index] += 1;
         let revision = self.subtitles.revision[index];
         self.message = None;
@@ -293,11 +288,12 @@ impl Desktop {
                 if view.subtitle_owner() != Some(id) || view.subtitles.revision[index] != revision {
                     return;
                 }
-                if let Some(track) = result {
-                    view.attach_subtitle(id, slot, track, cx);
-                } else {
-                    view.message = Some("无法载入字幕，请选择有效的 UTF-8 文本字幕");
-                    cx.notify();
+                match result {
+                    Some(track) => view.attach_subtitle(id, slot, track, cx),
+                    None => {
+                        view.message = Some("无法载入字幕，请选择有效的 UTF-8 文本字幕");
+                        cx.notify();
+                    }
                 }
             });
         }));
@@ -320,13 +316,13 @@ impl Desktop {
 
     pub(super) fn subtitle_lines(&self, window: &Window) -> Div {
         let layer = div().absolute().inset_0().child(self.subtitle_surface());
-        if !self.subtitles.visible {
+        let snapshot = &self.subtitles.snapshot;
+        if !self.subtitles.visible || (snapshot.primary.is_none() && snapshot.secondary.is_none()) {
             return layer;
         }
         let layout = self.subtitles.layout;
         // Stay readable above the controls while they lie on the picture.
         let raised = self.floating_dock(window);
-        let snapshot = &self.subtitles.snapshot;
         let paired = snapshot.primary.is_some() && snapshot.secondary.is_some();
         let spacing = if paired { layout.spacing() } else { 0. };
         let limit = if paired { (1. - spacing) * 0.5 } else { 1. };
@@ -334,39 +330,40 @@ impl Desktop {
         let bg_alpha = (u32::from(style.background_opacity.min(100)) * 255 + 50) / 100;
         let bg_color = rgba(bg_alpha);
         let custom_font = (!style.font.is_empty()).then(|| style.font.clone());
-        let line = |id: &'static str, label: &'static str, text: &str, primary: bool| {
-            let shadow = if style.shadow_offset > 0. {
-                let offset = style.shadow_offset.min(10.) as f32;
-                vec![gpui::BoxShadow {
-                    color: rgba(0x000000cc).into(),
-                    offset: gpui::point(px(offset), px(offset)),
-                    blur_radius: px((style.border_size as f32).max(1.)),
-                    spread_radius: px(0.),
-                    inset: false,
-                }]
-            } else {
-                Vec::new()
+        let line =
+            |id: &'static str, label: &'static str, text: &std::sync::Arc<str>, primary: bool| {
+                let shadow = if style.shadow_offset > 0. {
+                    let offset = style.shadow_offset.min(10.) as f32;
+                    vec![gpui::BoxShadow {
+                        color: rgba(0x000000cc).into(),
+                        offset: gpui::point(px(offset), px(offset)),
+                        blur_radius: px((style.border_size as f32).max(1.)),
+                        spread_radius: px(0.),
+                        inset: false,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                div()
+                    .id(id)
+                    .accessibility_id(id)
+                    .role(Role::Status)
+                    .aria_label(format!("{label} {text}"))
+                    .max_w(relative(0.94))
+                    .max_h(relative(limit))
+                    .overflow_hidden()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(2.))
+                    .text_center()
+                    .when_some(custom_font.clone(), |d, family| d.font_family(family))
+                    .when(primary, |d| d.font_weight(FontWeight::MEDIUM))
+                    .text_size(px(layout.scale() * if primary { 22. } else { 18. }))
+                    .text_color(rgb(if primary { 0xffffff } else { 0xffe3b7 }))
+                    .bg(bg_color)
+                    .when(!shadow.is_empty(), |d| d.shadow(shadow))
+                    .child(SharedString::from(text.clone()))
             };
-            div()
-                .id(id)
-                .accessibility_id(id)
-                .role(Role::Status)
-                .aria_label(format!("{label} {text}"))
-                .max_w(relative(0.94))
-                .max_h(relative(limit))
-                .overflow_hidden()
-                .px(px(10.))
-                .py(px(4.))
-                .rounded(px(2.))
-                .text_center()
-                .when_some(custom_font.clone(), |d, family| d.font_family(family))
-                .when(primary, |d| d.font_weight(FontWeight::MEDIUM))
-                .text_size(px(layout.scale() * if primary { 22. } else { 18. }))
-                .text_color(rgb(if primary { 0xffffff } else { 0xffe3b7 }))
-                .bg(bg_color)
-                .when(!shadow.is_empty(), |d| d.shadow(shadow))
-                .child(text.to_owned())
-        };
         let sec_pos = if !layout.follow {
             self.subtitles.secondary_sub_pos.min(100)
         } else {
@@ -382,18 +379,15 @@ impl Desktop {
             .justify_end()
             .pt(top_pad)
             .pb(bottom_pad)
-            .when_some(snapshot.secondary.as_deref(), |d, text| {
+            .when_some(snapshot.secondary.as_ref(), |d, text| {
                 let cue = line("secondary-cue", "副字幕", text, false);
                 if sec_pos > 0 {
+                    let frac = (f32::from(sec_pos) / 100.).clamp(0., 0.8);
                     d.child(
-                        div()
+                        super::kit::vstack(0.)
                             .w_full()
-                            .flex()
-                            .flex_col()
                             .items_center()
-                            .when(sec_pos > 0, |col| {
-                                col.pt(relative((f32::from(sec_pos) / 100.).clamp(0., 0.8)))
-                            })
+                            .pt(relative(frac))
                             .child(cue),
                     )
                 } else {
@@ -404,7 +398,7 @@ impl Desktop {
             .when(spacing > 0., |d| {
                 d.child(div().flex_none().h(relative(spacing)))
             })
-            .when_some(snapshot.primary.as_deref(), |d, text| {
+            .when_some(snapshot.primary.as_ref(), |d, text| {
                 d.child(line("primary-cue", "主字幕", text, true))
             })
     }

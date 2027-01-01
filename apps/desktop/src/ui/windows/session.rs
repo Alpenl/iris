@@ -220,8 +220,6 @@ impl Session {
             .is_some_and(|p| p.action != ProfileAction::Window)
     }
 
-    /// Initialization and verification take the normal writer lease and
-    /// require a readable layout. Report success only after join.
     pub(super) fn finish_maintenance(self) -> Result<(), &'static str> {
         let action = self.scope.persistent.as_ref().map(|p| p.action);
         self.finish()?;
@@ -251,13 +249,10 @@ impl Session {
         Some((self.settings.base?, self.settings.preferences.clone()?))
     }
 
-    /// The persistent settings UI exists only for an
-    /// ordinary profile. The diagnostic fixture has its own command path.
     pub(super) fn editable_revision(&self) -> Option<iris_data::config::Revision> {
-        if self.scope.persistent.as_ref()?.action != ProfileAction::Window {
-            return None;
-        }
-        Some(self.preferences()?.0)
+        (self.scope.persistent.as_ref()?.action == ProfileAction::Window)
+            .then(|| self.preferences().map(|(r, _)| r))
+            .flatten()
     }
 
     pub(super) fn saved_preferences(&self) -> Preferences {
@@ -295,16 +290,13 @@ impl Session {
         std::mem::take(&mut self.settings.plugin_trust)
     }
 
-    /// Synchronous cleanup is only called off the active UI loop.
     pub(super) fn finish(self) -> Result<(), &'static str> {
         let stopped = self.forwarding.is_none_or(forward::Service::shutdown);
-        let released = self.worker.is_none_or(|worker| worker.shutdown().is_ok());
+        let released = self.worker.is_none_or(|w| w.shutdown().is_ok());
         self.scope.finish()?;
-        if stopped && released {
-            Ok(())
-        } else {
-            Err("profile shutdown failed")
-        }
+        (stopped && released)
+            .then_some(())
+            .ok_or("profile shutdown failed")
     }
 }
 

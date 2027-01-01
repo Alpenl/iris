@@ -9,9 +9,8 @@ use gpui::{
 
 use super::icons::{self, Glyph, IconSize};
 use super::tokens::{ThemeTokens, rgb_opaque};
-use super::{ellipsis_text, hstack};
+use super::{ellipsis_text, hbetween, hstack, vstack};
 
-/// Floating translucent overlay container (`t.overlay` + `1px` `t.line_strong` + elevation shadow).
 pub fn floating_surface(t: ThemeTokens) -> Div {
     div()
         .rounded(t.r_lg)
@@ -23,7 +22,6 @@ pub fn floating_surface(t: ThemeTokens) -> Div {
         .occlude()
 }
 
-/// Floating translucent playback dock capsule matching `floating-zh.webp`.
 pub fn floating_dock(t: ThemeTokens) -> Div {
     floating_surface(t)
         .flex()
@@ -34,7 +32,6 @@ pub fn floating_dock(t: ThemeTokens) -> Div {
         .gap(t.sp_2)
 }
 
-/// Click-through translucent monospace HUD surface (e.g. pinned playback stats HUD).
 pub fn stats_hud_surface(t: ThemeTokens) -> Div {
     div()
         .px(px(10.))
@@ -48,8 +45,6 @@ pub fn stats_hud_surface(t: ThemeTokens) -> Div {
         .text_color(rgba(0xf5f7_faff))
 }
 
-/// Panel header with a truncated medium title, an optional monospace hint and
-/// an optional trailing action.
 pub fn panel_header(
     title: impl Into<SharedString>,
     hint: Option<SharedString>,
@@ -62,40 +57,31 @@ pub fn panel_header(
         .font_weight(FontWeight::MEDIUM)
         .text_size(t.text_lg)
         .text_color(t.text);
-    div()
+    let left = hstack(f32::from(t.sp_2))
+        .flex_1()
+        .min_w(px(0.))
+        .child(title_el)
+        .when_some(hint, |d, h| {
+            d.child(
+                div()
+                    .flex_none()
+                    .font_family(t.font_mono)
+                    .text_size(t.text_sm)
+                    .text_color(t.text_faint)
+                    .whitespace_nowrap()
+                    .child(h),
+            )
+        });
+    hbetween(f32::from(t.sp_2))
         .w_full()
         .min_h(px((f32::from(t.control_h_md) + 10.).max(34.)))
         .flex_none()
         .px(t.sp_3)
         .py(t.sp_1)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(t.sp_2)
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .items_center()
-                .gap(t.sp_2)
-                .child(title_el)
-                .when_some(hint, |d, hint| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .font_family(t.font_mono)
-                            .text_size(t.text_sm)
-                            .text_color(t.text_faint)
-                            .whitespace_nowrap()
-                            .child(hint),
-                    )
-                }),
-        )
-        .when_some(trailing, |d, el| d.child(el))
+        .child(left)
+        .children(trailing)
 }
 
-/// Dim section heading label used above card groups and setting sections.
 pub fn section_label(text: impl Into<SharedString>, t: ThemeTokens) -> Div {
     div()
         .text_size(t.text_sm)
@@ -104,7 +90,6 @@ pub fn section_label(text: impl Into<SharedString>, t: ThemeTokens) -> Div {
         .child(text.into())
 }
 
-/// Short facts in one line, told apart by dots. Only a problem is red.
 pub fn facts(parts: Vec<(SharedString, bool)>, t: ThemeTokens) -> Div {
     let last = parts.len().saturating_sub(1);
     hstack(5.)
@@ -120,19 +105,16 @@ pub fn facts(parts: Vec<(SharedString, bool)>, t: ThemeTokens) -> Div {
         }))
 }
 
-/// Crisp 1px horizontal hairline divider.
 #[inline]
 pub fn divider_h(t: ThemeTokens) -> Div {
     div().w_full().flex_none().h(px(1.)).bg(t.line)
 }
 
-/// Crisp 1px vertical hairline divider (`16px` tall) between toolbar/dock control groups.
 #[inline]
 pub fn dock_sep(t: ThemeTokens) -> Div {
     div().flex_none().w(px(1.)).h(px(16.)).mx(px(4.)).bg(t.line)
 }
 
-/// Semantic tone for status badges and pills.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadgeTone {
     Neutral,
@@ -141,14 +123,7 @@ pub enum BadgeTone {
     Muted,
 }
 
-/// Compact monospace badge pill (`LIVE`, count, category, or status tag).
-pub fn badge(label: impl Into<SharedString>, tone: BadgeTone, t: ThemeTokens) -> Div {
-    let (bg, fg) = match tone {
-        BadgeTone::Neutral => (t.badge_bg, t.text_dim),
-        BadgeTone::Accent => (t.accent_tint, t.accent),
-        BadgeTone::Danger => (t.danger_tint, t.danger),
-        BadgeTone::Muted => (t.badge_bg, t.text_faint),
-    };
+fn mono_chip(label: SharedString, bg: gpui::Rgba, fg: gpui::Rgba, t: ThemeTokens) -> Div {
     div()
         .flex_none()
         .px(px(5.))
@@ -159,10 +134,19 @@ pub fn badge(label: impl Into<SharedString>, tone: BadgeTone, t: ThemeTokens) ->
         .text_size(t.text_xs)
         .text_color(fg)
         .whitespace_nowrap()
-        .child(label.into())
+        .child(label)
 }
 
-/// Compact monospace badge pill matching main's `kit::badge_pill(label, accent, t)`.
+pub fn badge(label: impl Into<SharedString>, tone: BadgeTone, t: ThemeTokens) -> Div {
+    let (bg, fg) = match tone {
+        BadgeTone::Neutral => (t.badge_bg, t.text_dim),
+        BadgeTone::Accent => (t.accent_tint, t.accent),
+        BadgeTone::Danger => (t.danger_tint, t.danger),
+        BadgeTone::Muted => (t.badge_bg, t.text_faint),
+    };
+    mono_chip(label.into(), bg, fg, t)
+}
+
 #[inline]
 pub fn badge_pill(label: impl Into<SharedString>, accent: bool, t: ThemeTokens) -> Div {
     badge(
@@ -176,22 +160,10 @@ pub fn badge_pill(label: impl Into<SharedString>, accent: bool, t: ThemeTokens) 
     )
 }
 
-/// Monospace bordered keyboard shortcut keycap chip (`⌘P`, `⇧⌘O`, `Esc`, `Space`).
 pub fn keycap(keys: impl Into<SharedString>, t: ThemeTokens) -> Div {
-    div()
-        .flex_none()
-        .px(px(5.))
-        .py(px(1.))
-        .rounded(t.r_xs)
-        .bg(t.selected)
-        .font_family(t.font_mono)
-        .text_size(t.text_xs)
-        .text_color(t.text_dim)
-        .whitespace_nowrap()
-        .child(keys.into())
+    mono_chip(keys.into(), t.selected, t.text_dim, t)
 }
 
-/// Compact `18×12` built-in theme preview swatch with a corner accent chip.
 pub fn theme_swatch(window_rgb: u32, accent_rgb: u32, selected: bool, t: ThemeTokens) -> Div {
     div()
         .flex_none()
@@ -208,7 +180,6 @@ pub fn theme_swatch(window_rgb: u32, accent_rgb: u32, selected: bool, t: ThemeTo
         .child(div().size(px(4.)).bg(rgb_opaque(accent_rgb)))
 }
 
-/// Crisp circular color-label swatch dot (theme-independent tag indicator).
 pub fn color_dot(hex_rgb: u32, diameter: f32, t: ThemeTokens) -> Div {
     div()
         .flex_none()
@@ -219,7 +190,6 @@ pub fn color_dot(hex_rgb: u32, diameter: f32, t: ThemeTokens) -> Div {
         .border_color(t.line_strong)
 }
 
-/// Semantic tone for inline status banners and floating toast notifications.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BannerTone {
     Info,
@@ -227,32 +197,27 @@ pub enum BannerTone {
     Danger,
 }
 
-/// One line of status inside a panel (`Role::Status`). Only a failure carries
-/// a marker, so that it stands out from progress and results.
 pub fn status_banner(
     id: impl Into<SharedString>,
     message: impl Into<SharedString>,
     tone: BannerTone,
     t: ThemeTokens,
 ) -> Stateful<Div> {
-    let id = id.into();
-    let message = message.into();
-    div()
+    let (id, message) = (id.into(), message.into());
+    let fg = match tone {
+        BannerTone::Info => t.text_dim,
+        BannerTone::Accent => t.text,
+        BannerTone::Danger => t.danger,
+    };
+    hstack(f32::from(t.sp_2))
         .id(id.clone())
         .accessibility_id(id)
         .role(Role::Status)
         .aria_label(message.clone())
         .w_full()
         .flex_none()
-        .flex()
-        .items_center()
-        .gap(t.sp_2)
         .text_size(t.text_sm)
-        .text_color(match tone {
-            BannerTone::Info => t.text_dim,
-            BannerTone::Accent => t.text,
-            BannerTone::Danger => t.danger,
-        })
+        .text_color(fg)
         .when(tone == BannerTone::Danger, |v| {
             v.child(
                 div()
@@ -265,14 +230,13 @@ pub fn status_banner(
         .child(div().flex_1().min_w(px(0.)).child(message))
 }
 
-/// Floating compact toast notification surface (`t.overlay` + tone border + shadow).
 pub fn toast_pill(message: impl Into<SharedString>, tone: BannerTone, t: ThemeTokens) -> Div {
     let (border, dot, fg) = match tone {
         BannerTone::Info => (t.line_strong, t.text_dim, t.text),
         BannerTone::Accent => (t.accent, t.accent, t.text),
         BannerTone::Danger => (t.danger, t.danger, t.danger),
     };
-    div()
+    hstack(f32::from(t.sp_2))
         .flex_none()
         .px(px(12.))
         .py(px(6.))
@@ -281,9 +245,6 @@ pub fn toast_pill(message: impl Into<SharedString>, tone: BannerTone, t: ThemeTo
         .border_1()
         .border_color(border)
         .shadow(t.popover_shadow())
-        .flex()
-        .items_center()
-        .gap(t.sp_2)
         .child(div().flex_none().size(px(6.)).rounded(t.r_pill).bg(dot))
         .child(
             div()
@@ -294,7 +255,6 @@ pub fn toast_pill(message: impl Into<SharedString>, tone: BannerTone, t: ThemeTo
         )
 }
 
-/// Centered Direction C empty-state / welcome hero card.
 pub fn empty_state_card(
     glyph: Option<Glyph>,
     title: impl Into<SharedString>,
@@ -302,8 +262,8 @@ pub fn empty_state_card(
     actions: Vec<AnyElement>,
     t: ThemeTokens,
 ) -> Div {
-    let tile_size = px((44. * t.ui_scale).round());
-    div()
+    let tile_sz = px((44. * t.ui_scale).round());
+    vstack(f32::from(t.sp_3))
         .w(px(420.))
         .max_w(gpui::relative(0.92))
         .p(px(20.))
@@ -312,23 +272,16 @@ pub fn empty_state_card(
         .border_1()
         .border_color(t.line_strong)
         .shadow(t.popover_shadow())
-        .flex()
-        .flex_col()
         .items_center()
-        .gap(t.sp_3)
         .when_some(glyph, |d, g| {
-            d.child(
-                div()
-                    .size(tile_size)
-                    .rounded(t.r_md)
-                    .bg(t.bg)
-                    .border_1()
-                    .border_color(t.line)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icons::render(g, IconSize::Lg, t.accent, t)),
-            )
+            let tile = hstack(0.)
+                .size(tile_sz)
+                .rounded(t.r_md)
+                .bg(t.bg)
+                .border_1()
+                .border_color(t.line)
+                .justify_center();
+            d.child(tile.child(icons::render(g, IconSize::Lg, t.accent, t)))
         })
         .child(
             div()
@@ -350,31 +303,19 @@ pub fn empty_state_card(
         })
         .when(!actions.is_empty(), |d| {
             d.child(
-                div()
+                hstack(f32::from(t.sp_2))
                     .pt(px(2.))
-                    .flex()
                     .flex_wrap()
-                    .items_center()
                     .justify_center()
-                    .gap(t.sp_2)
                     .children(actions),
             )
         })
 }
 
-/// Framed container for horizontal sub-view tab strips (`播放列表 | 浏览`).
 pub fn tab_strip(t: ThemeTokens) -> Div {
-    div()
-        .w_full()
-        .flex()
-        .items_center()
-        .gap(px(2.))
-        .p(px(2.))
-        .rounded(t.r_md)
-        .bg(t.bg)
+    hstack(2.).w_full().p(px(2.)).rounded(t.r_md).bg(t.bg)
 }
 
-/// Decorates an existing `Stateful<Div>` tab button with Direction C active/hover/focus styling.
 pub fn style_tab_item(el: Stateful<Div>, active: bool, t: ThemeTokens) -> Stateful<Div> {
     el.flex_1()
         .min_w(px(0.))
@@ -411,12 +352,9 @@ impl Render for TooltipSurface {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         div().pt(t.sp_2).px(t.sp_2).pb(px(28.)).child(
-            div()
+            hstack(8.)
                 .h(t.control_h_sm)
                 .px(t.sp_2)
-                .flex()
-                .items_center()
-                .gap(px(8.))
                 .rounded(t.r_sm)
                 .bg(t.surface_raised)
                 .border_1()
@@ -434,7 +372,6 @@ impl Render for TooltipSurface {
     }
 }
 
-/// Builds a GPUI tooltip closure styled in the caller's exact [`ThemeTokens`].
 pub fn tooltip_view(
     t: ThemeTokens,
     label: impl Into<SharedString>,

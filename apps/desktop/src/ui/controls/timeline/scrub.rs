@@ -18,8 +18,11 @@ impl Range {
     }
 
     pub(in crate::ui::controls) fn at(self, ratio: f32) -> Duration {
+        if ratio.is_nan() || ratio <= 0. {
+            return Duration::ZERO;
+        }
         // Preserve exact endpoints even if seconds round up to 2^64 in f64.
-        if ratio == 1. {
+        if ratio >= 1. {
             return self.duration;
         }
         Duration::try_from_secs_f64(self.duration.as_secs_f64() * f64::from(ratio))
@@ -91,7 +94,17 @@ impl Scale {
     }
 
     fn at(self, pointer: f32) -> Duration {
-        self.start + (self.end - self.start).mul_f64(f64::from(pointer))
+        if !pointer.is_finite() || pointer <= 0. || self.end <= self.start {
+            return self.start;
+        }
+        if pointer >= 1. {
+            return self.end;
+        }
+        let span = self.end - self.start;
+        let delta = Duration::try_from_secs_f64(span.as_secs_f64() * f64::from(pointer))
+            .unwrap_or(span)
+            .min(span);
+        self.start.saturating_add(delta).min(self.end)
     }
 }
 
@@ -142,7 +155,9 @@ impl Scrub {
             return false;
         }
         let next = ratio
-            .filter(|r| r.is_finite() && width.is_finite() && width > 0.)
+            .filter(|r| {
+                !range.duration.is_zero() && r.is_finite() && width.is_finite() && width > 0.
+            })
             .map(|ratio| {
                 let pointer = ratio.clamp(0., 1.);
                 let fine = match event {
@@ -379,5 +394,35 @@ mod tests {
             .at(1.),
             Duration::MAX
         );
+    }
+
+    #[test]
+    fn negative_nan_and_zero_duration_ratios_never_panic_or_jump_to_eof() {
+        let range = open(&mut Player::default());
+        for low in [-1.0_f32, -0.001, f32::NAN, f32::NEG_INFINITY] {
+            assert_eq!(range.at(low), Duration::ZERO);
+        }
+        for high in [1.001_f32, f32::INFINITY] {
+            assert_eq!(range.at(high), range.duration);
+        }
+        let s = Scale {
+            start: Duration::from_secs(5),
+            end: Duration::from_secs(15),
+        };
+        assert_eq!(
+            (s.at(-0.5), s.at(f32::NAN), s.at(1.5)),
+            (s.start, s.start, s.end)
+        );
+        let max_s = Scale {
+            start: Duration::MAX - Duration::from_secs(10),
+            end: Duration::MAX,
+        };
+        assert_eq!(max_s.at(1.2), Duration::MAX);
+        let zero = Range {
+            duration: Duration::ZERO,
+            ..range
+        };
+        let mut scrub = Scrub::default();
+        assert!(!scrub.point(Pointer::Press, zero, Some(0.5), 200.) && scrub.preview.is_none());
     }
 }

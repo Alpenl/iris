@@ -21,40 +21,51 @@ impl DecodeChoice {
         Self::Deinterlace(DeinterlaceMode::No),
     ];
 
+    fn meta(self) -> (&'static str, &'static str, &'static str, &'static str) {
+        match self {
+            Self::Hardware(Hwdec::AutoSafe) => (
+                "hwdec-auto",
+                "硬件解码 · 自动",
+                "Hardware decoding · Auto",
+                "hardware decoding auto hwdec 硬解",
+            ),
+            Self::Hardware(Hwdec::Off) => (
+                "hwdec-off",
+                "软件解码",
+                "Software decoding",
+                "software decoding hwdec off 软解",
+            ),
+            Self::Deinterlace(DeinterlaceMode::Auto) => (
+                "deinterlace-auto",
+                "去隔行 · 自动",
+                "Deinterlace · Auto",
+                "deinterlace auto 反交错",
+            ),
+            Self::Deinterlace(DeinterlaceMode::Yes) => (
+                "deinterlace-on",
+                "去隔行 · 开启",
+                "Deinterlace · On",
+                "deinterlace on yes 反交错",
+            ),
+            Self::Deinterlace(DeinterlaceMode::No) => (
+                "deinterlace-off",
+                "去隔行 · 关闭",
+                "Deinterlace · Off",
+                "deinterlace off no 反交错",
+            ),
+        }
+    }
+
     pub(in crate::ui) fn id(self) -> &'static str {
-        match self {
-            Self::Hardware(Hwdec::AutoSafe) => "hwdec-auto",
-            Self::Hardware(Hwdec::Off) => "hwdec-off",
-            Self::Deinterlace(DeinterlaceMode::Auto) => "deinterlace-auto",
-            Self::Deinterlace(DeinterlaceMode::Yes) => "deinterlace-on",
-            Self::Deinterlace(DeinterlaceMode::No) => "deinterlace-off",
-        }
+        self.meta().0
     }
-
     pub(in crate::ui) fn name(self, a: Appearance) -> &'static str {
-        match self {
-            Self::Hardware(Hwdec::AutoSafe) => {
-                a.label("硬件解码 · 自动", "Hardware decoding · Auto")
-            }
-            Self::Hardware(Hwdec::Off) => a.label("软件解码", "Software decoding"),
-            Self::Deinterlace(DeinterlaceMode::Auto) => {
-                a.label("去隔行 · 自动", "Deinterlace · Auto")
-            }
-            Self::Deinterlace(DeinterlaceMode::Yes) => a.label("去隔行 · 开启", "Deinterlace · On"),
-            Self::Deinterlace(DeinterlaceMode::No) => a.label("去隔行 · 关闭", "Deinterlace · Off"),
-        }
+        let (_, zh, en, _) = self.meta();
+        a.label(zh, en)
     }
-
     pub(in crate::ui) fn keywords(self) -> &'static str {
-        match self {
-            Self::Hardware(Hwdec::AutoSafe) => "hardware decoding auto hwdec 硬解",
-            Self::Hardware(Hwdec::Off) => "software decoding hwdec off 软解",
-            Self::Deinterlace(DeinterlaceMode::Auto) => "deinterlace auto 反交错",
-            Self::Deinterlace(DeinterlaceMode::Yes) => "deinterlace on yes 反交错",
-            Self::Deinterlace(DeinterlaceMode::No) => "deinterlace off no 反交错",
-        }
+        self.meta().3
     }
-
     pub(in crate::ui) fn action(self) -> Action {
         match self {
             Self::Hardware(value) => Action::Hwdec(value),

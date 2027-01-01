@@ -10,7 +10,7 @@ use crate::{
         },
     },
 };
-use gpui::{Context, Div, ExternalPaths, FocusHandle, Role, Task, Window, div, prelude::*, px};
+use gpui::{Context, Div, ExternalPaths, FocusHandle, Role, Task, Window, prelude::*, px};
 use iris_app::{
     Action, LocalBatch, OpenIntent, OpenRequest, Phase, QueueAction,
     playlist::{PlaylistGrant, PlaylistRequest, SourceBrowser, SourceRow},
@@ -105,8 +105,13 @@ fn photo_order(
 }
 
 impl Inputs {
-    pub(in crate::ui) fn new(cx: &Context<Desktop>) -> Self {
+    fn tab_handles(cx: &Context<Desktop>) -> (FocusHandle, FocusHandle, FocusHandle) {
         let tab = |index| cx.focus_handle().tab_index(index).tab_stop(true);
+        (tab(8), tab(9), tab(10))
+    }
+
+    pub(in crate::ui) fn new(cx: &Context<Desktop>) -> Self {
+        let (previous, next, play) = Self::tab_handles(cx);
         Self {
             navigation: Navigation::default(),
             revision: 0,
@@ -114,9 +119,9 @@ impl Inputs {
             checking: None,
             library_scan: None,
             resolving: None,
-            previous: tab(8),
-            next: tab(9),
-            play: tab(10),
+            previous,
+            next,
+            play,
         }
     }
 
@@ -135,9 +140,7 @@ impl Inputs {
     // new listing is being prepared. Retire those handles on publication.
     fn remount(&mut self, cx: &Context<Desktop>) {
         self.revision += 1;
-        self.previous = cx.focus_handle().tab_index(8).tab_stop(true);
-        self.next = cx.focus_handle().tab_index(9).tab_stop(true);
-        self.play = cx.focus_handle().tab_index(10).tab_stop(true);
+        (self.previous, self.next, self.play) = Self::tab_handles(cx);
     }
 
     pub(in crate::ui) fn stop(&mut self) {
@@ -223,7 +226,7 @@ impl Inputs {
 }
 
 impl Desktop {
-    pub(super) fn drop_files(
+    pub(in crate::ui) fn drop_files(
         &mut self,
         files: &ExternalPaths,
         window: &mut Window,
@@ -246,6 +249,8 @@ impl Desktop {
         if self.player.phase() == Phase::Closed {
             return;
         }
+        self.stage_menu = None;
+        self.preset_menu_open = false;
         self.stop_slideshow(window, cx);
         let request = self.inputs.request();
         let work = cx
@@ -271,6 +276,8 @@ impl Desktop {
         if self.player.phase() == Phase::Closed {
             return;
         }
+        self.stage_menu = None;
+        self.preset_menu_open = false;
         self.stop_slideshow(window, cx);
         self.gallery.replace_local(&batch, window, cx);
         self.gallery.refresh_slideshow_buttons(window, cx);
@@ -331,6 +338,8 @@ impl Desktop {
         };
         let session = profile.session_id();
         let profile = ProfileId(profile.profile_id());
+        self.stage_menu = None;
+        self.preset_menu_open = false;
         self.stop_slideshow(window, cx);
         let rows = &mut self.inputs.navigation;
         if !rows.accept_library(imported.batch, imported.keys, profile, session) {
@@ -709,17 +718,20 @@ impl Desktop {
         let intent = item.intent();
         let retry = intent == OpenIntent::Play && rows.can_select(&self.player);
         Some(if self.software_offer(rows.row).is_some() {
-            let text = a.label("可恢复画面，恢复后暂停", "Restore video and stay paused");
-            (text.to_owned(), BadgeTone::Accent)
+            (
+                a.label("可恢复画面，恢复后暂停", "Restore video and stay paused")
+                    .into(),
+                BadgeTone::Accent,
+            )
         } else if intent == OpenIntent::Unknown && viewers {
-            let text = a.label("未知格式", "Unknown format");
-            (text.to_owned(), BadgeTone::Muted)
+            (
+                a.label("未知格式", "Unknown format").into(),
+                BadgeTone::Muted,
+            )
         } else if retry {
-            let text = a.label("打开失败", "Open failed");
-            (text.to_owned(), BadgeTone::Accent)
+            (a.label("打开失败", "Open failed").into(), BadgeTone::Accent)
         } else if intent == OpenIntent::Play && self.player.phase() == Phase::Opening {
-            let text = a.label("正在打开", "Opening");
-            (text.to_owned(), BadgeTone::Muted)
+            (a.label("正在打开", "Opening").into(), BadgeTone::Muted)
         } else if intent == OpenIntent::Unreadable {
             (destination(intent, a), BadgeTone::Danger)
         } else {
@@ -727,14 +739,12 @@ impl Desktop {
         })
     }
 
-    /// Position, state and name of the current item among several. The bar
-    /// announces it while mounted and the title does otherwise.
     fn input_label(&self, status: &str) -> String {
         let rows = &self.inputs.navigation;
         let items = rows.batch.items();
         let title = items
             .get(rows.row)
-            .and_then(|item| item.path())
+            .and_then(|i| i.path())
             .map(startup::file_title)
             .unwrap_or_default();
         format!("{}/{}  {}  {}", rows.row + 1, items.len(), status, title)
@@ -744,70 +754,60 @@ impl Desktop {
         if self.needs_input_bar() || self.inputs.navigation.batch.items().len() < 2 {
             return None;
         }
-        let (status, _) = self.input_state(a, false)?;
-        Some(self.input_label(&status))
+        Some(self.input_label(&self.input_state(a, false)?.0))
     }
 
-    pub(super) fn input_bar(&self, cx: &Context<Self>) -> Option<Div> {
+    pub(in crate::ui) fn input_bar(&self, cx: &Context<Self>) -> Option<Div> {
+        if !self.needs_input_bar() {
+            return None;
+        }
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
         let rows = &self.inputs.navigation;
-        let row = rows.row;
-        let revision = self.inputs.revision;
-        let items = rows.batch.items();
+        let (row, revision, items) = (rows.row, self.inputs.revision, rows.batch.items());
         let item = items.get(row)?;
         let document = item.intent() == OpenIntent::Document;
         let pptx = document
             && item
                 .path()
-                .and_then(|path| path.extension())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("pptx"));
+                .and_then(|p| p.extension())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pptx"));
         let viewers = (item.intent() == OpenIntent::Unknown || (document && !pptx))
             && self.can_review_viewers(cx);
         let can_select = viewers || document || rows.can_select(&self.player);
         let retry = item.intent() == OpenIntent::Play && can_select;
-        if !self.needs_input_bar() {
-            return None;
-        }
         let title = item.path().map(startup::file_title).unwrap_or_default();
         let recovery = self.software_offer(row);
         let (status, status_tone) = self.input_state(a, viewers)?;
         let label = self.input_label(&status);
-        let bar = div()
+        let status_row = kit::hstack(6.)
+            .id("input-status")
+            .role(Role::Status)
+            .accessibility_id("input-status")
+            .aria_label(label)
+            .min_w_0()
+            .flex_1()
+            .overflow_hidden()
+            .child(kit::badge(
+                format!("{}/{}", row + 1, items.len()),
+                BadgeTone::Neutral,
+                t,
+            ))
+            .child(kit::badge(status, status_tone, t))
+            .child(
+                kit::ellipsis_text(title)
+                    .flex_1()
+                    .text_size(t.text_sm)
+                    .text_color(t.text),
+            );
+        let bar = kit::hstack(f32::from(t.sp_2))
             .h(px(BAR_HEIGHT))
             .flex_none()
-            .flex()
-            .items_center()
             .px(px(10.))
-            .gap(t.sp_2)
             .bg(t.surface)
             .border_b_1()
             .border_color(t.line)
-            .child(
-                div()
-                    .id("input-status")
-                    .role(Role::Status)
-                    .accessibility_id("input-status")
-                    .aria_label(label)
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .overflow_hidden()
-                    .child(kit::badge(
-                        format!("{}/{}", row + 1, items.len()),
-                        BadgeTone::Neutral,
-                        t,
-                    ))
-                    .child(kit::badge(status, status_tone, t))
-                    .child(
-                        kit::ellipsis_text(title)
-                            .flex_1()
-                            .text_size(t.text_sm)
-                            .text_color(t.text),
-                    ),
-            );
+            .child(status_row);
         if let Some(controls) = self.slideshow_controls(cx) {
             return Some(bar.child(controls));
         }
@@ -827,96 +827,86 @@ impl Desktop {
                     ButtonVariant::Ghost,
                     Glyph::Next,
                 ),
-                InputAction::Play => (
-                    "input-play",
-                    if viewers {
-                        a.label("核对查看器", "Review viewers")
+                InputAction::Play => {
+                    let (text, glyph) = if viewers {
+                        (a.label("核对查看器", "Review viewers"), Glyph::Preview)
                     } else if document {
-                        a.label("查看文档", "View document")
+                        (a.label("查看文档", "View document"), Glyph::Preview)
                     } else if retry {
-                        a.label("重试", "Retry")
+                        (a.label("重试", "Retry"), Glyph::Refresh)
                     } else {
-                        a.label("播放", "Play")
-                    },
-                    &self.inputs.play,
-                    if retry || viewers || document {
+                        (a.label("播放", "Play"), Glyph::Play)
+                    };
+                    let v = if retry || viewers || document {
                         ButtonVariant::Primary
                     } else {
                         ButtonVariant::Secondary
-                    },
-                    if retry {
-                        Glyph::Refresh
-                    } else if viewers || document {
-                        Glyph::Preview
-                    } else {
-                        Glyph::Play
-                    },
-                ),
+                    };
+                    ("input-play", text, &self.inputs.play, v, glyph)
+                }
             };
-            let icon_color = if variant == ButtonVariant::Primary {
+            let fg = if variant == ButtonVariant::Primary {
                 t.on_accent
             } else {
                 t.text_dim
             };
-            kit::style_button(
-                command_button(id, text, focus, cx, move |view, window, cx| {
-                    if !view.inputs.current(revision) || view.inputs.navigation.row != row {
-                        return;
-                    }
+            let btn = command_button(id, text, focus, cx, move |view, window, cx| {
+                if view.inputs.current(revision) && view.inputs.navigation.row == row {
                     match action {
                         InputAction::Previous => view.step_input(false, window, cx),
                         InputAction::Next => view.step_input(true, window, cx),
                         InputAction::Play => view.play_input(window, cx),
                     }
-                }),
-                ButtonStyle::new(variant, ButtonSize::Xs),
-                t,
-            )
-            .child(kit::icons::render(glyph, IconSize::Sm, icon_color, t))
-            .child(text)
+                }
+            });
+            kit::style_button(btn, ButtonStyle::new(variant, ButtonSize::Xs), t)
+                .child(kit::icons::render(glyph, IconSize::Sm, fg, t))
+                .child(text)
         };
         Some(
-            bar.when(items.len() > 1, |bar| {
-                bar.child(button(InputAction::Previous))
+            bar.when(items.len() > 1, |b| {
+                b.child(button(InputAction::Previous))
                     .child(button(InputAction::Next))
             })
-            .when_some(recovery, |bar, (id, focus, label)| {
-                let recovery = kit::style_button(
-                    command_button(
-                        "input-restore-video",
-                        label.clone(),
-                        focus,
-                        cx,
-                        move |view, window, cx| {
-                            if view.inputs.current(revision) && view.inputs.navigation.row == row {
-                                view.recover_video(id, row, window, cx);
-                            }
-                        },
-                    ),
-                    ButtonStyle::new(ButtonVariant::Primary, ButtonSize::Xs),
-                    t,
+            .when_some(recovery, |b, (id, focus, label)| {
+                let btn = command_button(
+                    "input-restore-video",
+                    label.clone(),
+                    focus,
+                    cx,
+                    move |v, w, cx| {
+                        if v.inputs.current(revision) && v.inputs.navigation.row == row {
+                            v.recover_video(id, row, w, cx);
+                        }
+                    },
+                );
+                b.child(
+                    kit::style_button(
+                        btn,
+                        ButtonStyle::new(ButtonVariant::Primary, ButtonSize::Xs),
+                        t,
+                    )
+                    .child(kit::icons::render(
+                        Glyph::Restore,
+                        IconSize::Sm,
+                        t.on_accent,
+                        t,
+                    ))
+                    .child(label),
                 )
-                .child(kit::icons::render(
-                    Glyph::Restore,
-                    IconSize::Sm,
-                    t.on_accent,
-                    t,
-                ))
-                .child(label);
-                bar.child(recovery)
             })
-            .when(can_select, |bar| bar.child(button(InputAction::Play))),
+            .when(can_select, |b| b.child(button(InputAction::Play))),
         )
     }
 }
 
 fn destination(intent: OpenIntent, a: Appearance) -> String {
-    match intent {
-        OpenIntent::Play => a.label("已选媒体", "Selected media"),
-        OpenIntent::Media => a.label("待选媒体", "Media"),
-        OpenIntent::Image => a.label("待选图片", "Image"),
+    let (zh, en) = match intent {
+        OpenIntent::Play => ("已选媒体", "Selected media"),
+        OpenIntent::Media => ("待选媒体", "Media"),
+        OpenIntent::Image => ("待选图片", "Image"),
         OpenIntent::Subtitle { media: None } => {
-            a.label("字幕 · 未匹配唯一媒体", "Subtitle · No unique match")
+            ("字幕 · 未匹配唯一媒体", "Subtitle · No unique match")
         }
         OpenIntent::Subtitle { media: Some(row) } => {
             return format!(
@@ -926,21 +916,21 @@ fn destination(intent: OpenIntent, a: Appearance) -> String {
                 a.label(" 项", "")
             );
         }
-        OpenIntent::Document => a.label("文档", "Document"),
-        OpenIntent::Package => a.label("插件包 · 未安装", "Plugin package · Not installed"),
+        OpenIntent::Document => ("文档", "Document"),
+        OpenIntent::Package => ("插件包 · 未安装", "Plugin package · Not installed"),
         OpenIntent::Directory { truncated: true } => {
-            a.label("文件夹 · 仅列出部分文件", "Folder · Partial listing")
+            ("文件夹 · 仅列出部分文件", "Folder · Partial listing")
         }
         OpenIntent::Directory { truncated: false } => {
-            a.label("文件夹 · 仅当前层", "Folder · Current level only")
+            ("文件夹 · 仅当前层", "Folder · Current level only")
         }
-        OpenIntent::Unknown => a.label("暂无可用查看器", "No viewer available"),
-        OpenIntent::Unreadable => a.label(
+        OpenIntent::Unknown => ("暂无可用查看器", "No viewer available"),
+        OpenIntent::Unreadable => (
             "无法读取，请选择本地文件",
             "Unreadable · Choose a local file",
         ),
-    }
-    .to_owned()
+    };
+    a.label(zh, en).to_owned()
 }
 
 #[cfg(test)]
@@ -1077,7 +1067,6 @@ mod tests {
     #[test]
     fn local_documents_route_pdfs_through_viewers_and_preserve_pptx_refusal() {
         use std::path::Path;
-
         for (safe, viewers) in [(false, true), (false, false), (true, false)] {
             assert_eq!(
                 local_document_route(Path::new("deck.PpTx"), safe, viewers),
@@ -1092,29 +1081,28 @@ mod tests {
             local_document_route(Path::new("notes.md"), false, true),
             LocalDocumentRoute::Viewers
         );
-        assert!(matches!(
-            local_document_route(Path::new("book.pdf"), true, false),
-            LocalDocumentRoute::Refused(msg) if msg.contains("安全模式")
-        ));
-        assert!(matches!(
-            local_document_route(Path::new("book.pdf"), false, false),
-            LocalDocumentRoute::Refused(msg) if msg.contains("已核验查看器")
-        ));
+        assert!(
+            matches!(local_document_route(Path::new("book.pdf"), true, false), LocalDocumentRoute::Refused(m) if m.contains("安全模式"))
+        );
+        assert!(
+            matches!(local_document_route(Path::new("book.pdf"), false, false), LocalDocumentRoute::Refused(m) if m.contains("已核验查看器"))
+        );
     }
 
     #[test]
     fn direct_single_file_open_routes_extensionless_unknown_files_through_viewers() {
-        use iris_app::LocalInput;
+        use iris_app::LocalInput::{Directory, File, Listed};
         use std::path::{Path, PathBuf};
+        let single = |name: &str| LocalBatch::route([File(PathBuf::from(name))]);
 
-        let pdf = LocalBatch::route([LocalInput::File(PathBuf::from("sample.pdf"))]);
+        let pdf = single("sample.pdf");
         assert_eq!(pdf.items()[0].intent(), OpenIntent::Document);
         assert_eq!(
             single_viewer_review_path(&pdf),
             Some(Path::new("sample.pdf"))
         );
 
-        let opaque = LocalBatch::route([LocalInput::File(PathBuf::from("opaque-pdf"))]);
+        let opaque = single("opaque-pdf");
         assert_eq!(opaque.items()[0].intent(), OpenIntent::Unknown);
         assert_eq!(
             single_viewer_review_path(&opaque),
@@ -1124,16 +1112,14 @@ mod tests {
             local_document_route(Path::new("opaque-pdf"), false, true),
             LocalDocumentRoute::Viewers
         );
-        assert!(matches!(
-            local_document_route(Path::new("opaque-pdf"), true, false),
-            LocalDocumentRoute::Refused(msg) if msg.contains("安全模式")
-        ));
-        assert!(matches!(
-            local_document_route(Path::new("opaque-pdf"), false, false),
-            LocalDocumentRoute::Refused(msg) if msg.contains("没有适用于此项的已核验查看器")
-        ));
+        assert!(
+            matches!(local_document_route(Path::new("opaque-pdf"), true, false), LocalDocumentRoute::Refused(m) if m.contains("安全模式"))
+        );
+        assert!(
+            matches!(local_document_route(Path::new("opaque-pdf"), false, false), LocalDocumentRoute::Refused(m) if m.contains("没有适用于此项的已核验查看器"))
+        );
 
-        let pptx = LocalBatch::route([LocalInput::File(PathBuf::from("slides.pptx"))]);
+        let pptx = single("slides.pptx");
         assert_eq!(
             single_viewer_review_path(&pptx),
             Some(Path::new("slides.pptx"))
@@ -1143,31 +1129,18 @@ mod tests {
             LocalDocumentRoute::PptxDisabled
         );
 
-        let folder_listing = LocalBatch::route([
-            LocalInput::Directory {
-                path: PathBuf::from("dir"),
-                truncated: false,
-            },
-            LocalInput::Listed(PathBuf::from("dir/opaque-pdf")),
-        ]);
-        assert_eq!(single_viewer_review_path(&folder_listing), None);
-
-        let empty_folder = LocalBatch::route([LocalInput::Directory {
+        let dir_item = || Directory {
             path: PathBuf::from("dir"),
             truncated: false,
-        }]);
-        assert_eq!(single_viewer_review_path(&empty_folder), None);
-
-        let multi = LocalBatch::route([
-            LocalInput::File(PathBuf::from("opaque-pdf")),
-            LocalInput::File(PathBuf::from("sample.pdf")),
-        ]);
-        assert_eq!(single_viewer_review_path(&multi), None);
-
-        let media = LocalBatch::route([LocalInput::File(PathBuf::from("clip.mp4"))]);
-        assert_eq!(single_viewer_review_path(&media), None);
-
-        let package = LocalBatch::route([LocalInput::File(PathBuf::from("viewer.irisplugin"))]);
-        assert_eq!(single_viewer_review_path(&package), None);
+        };
+        for batch in [
+            LocalBatch::route([dir_item(), Listed(PathBuf::from("dir/opaque-pdf"))]),
+            LocalBatch::route([dir_item()]),
+            LocalBatch::route([File("opaque-pdf".into()), File("sample.pdf".into())]),
+            single("clip.mp4"),
+            single("viewer.irisplugin"),
+        ] {
+            assert_eq!(single_viewer_review_path(&batch), None);
+        }
     }
 }

@@ -106,26 +106,26 @@ impl History {
             return None;
         }
         self.rows.retain(|_, row| row.strong_count() > 0);
-        let row = if let Some(row) = self.rows.get(&target.media).and_then(Weak::upgrade) {
-            row
-        } else {
-            let row = Rc::new(Row {
-                client: self.client.clone(),
-                active: self.active.clone(),
-                resume: RefCell::new(Resume::pending(player, target)?),
-                serial: Mutex::new(()),
-            });
-            self.rows.insert(target.media, Rc::downgrade(&row));
-            row
+        let row = match self.rows.get(&target.media).and_then(Weak::upgrade) {
+            Some(row) => row,
+            None => {
+                let row = Rc::new(Row {
+                    client: self.client.clone(),
+                    active: self.active.clone(),
+                    resume: RefCell::new(Resume::pending(player, target)?),
+                    serial: Mutex::new(()),
+                });
+                self.rows.insert(target.media, Rc::downgrade(&row));
+                row
+            }
         };
-        let opening = if let Some(choice) = selection {
-            Some(
+        let opening = match selection {
+            Some(c) => Some(
                 row.resume
                     .borrow()
-                    .open_selected(player, target, request, choice, lookup)?,
-            )
-        } else {
-            None
+                    .open_selected(player, target, request, c, lookup)?,
+            ),
+            None => None,
         };
         Some(Box::pin(async move {
             row.load(target).await?;

@@ -19,7 +19,12 @@ use gpui::{
 };
 use iris_plugin_host::highlights::{Highlights, Scene};
 use scrub::{Pointer, Range, Scale, Scrub};
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
 const RAIL_CENTER_Y: f32 = TIMELINE_HIT_H * 0.5;
 const LIVE_MIN_W: f32 = 64.;
@@ -45,6 +50,8 @@ pub(in crate::ui) struct Timeline {
     tip: scrub::Placement,
     notes: notes::Notes,
     info: Option<Arc<iris_media::TimelineInfo>>,
+    curve_cache: RefCell<Option<rail::CachedCurve>>,
+    moments_cache: RefCell<Rc<[Duration]>>,
     _listeners: [Subscription; 3],
 }
 
@@ -71,6 +78,8 @@ impl Timeline {
             tip: Default::default(),
             notes: Default::default(),
             info: None,
+            curve_cache: RefCell::new(None),
+            moments_cache: RefCell::new(Rc::from([])),
             _listeners: [blur, activation, resize],
         }
     }
@@ -81,6 +90,8 @@ impl Timeline {
         self.frame = None;
         self.notes = Default::default();
         self.info = None;
+        *self.curve_cache.borrow_mut() = None;
+        *self.moments_cache.borrow_mut() = Rc::from([]);
     }
 
     pub(super) fn pressing(&self) -> bool {
@@ -107,8 +118,25 @@ impl Desktop {
 
     pub(super) fn live_timeline_track(&self, cx: &Context<Self>) -> Div {
         let t = self.workspace_appearance(cx).tokens();
-        let r = t.timeline_end_radius();
-        let live_tint = with_alpha(t.accent, 0.45);
+        let (r, live_tint) = (t.timeline_end_radius(), with_alpha(t.accent, 0.45));
+        let bar = div()
+            .relative()
+            .w_full()
+            .h(t.timeline_idle)
+            .rounded(r)
+            .overflow_hidden()
+            .bg(t.timeline_track)
+            .child(div().absolute().inset_0().rounded(r).bg(live_tint))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .w(px(SPACE_SM))
+                    .rounded(r)
+                    .bg(t.accent),
+            );
         div()
             .relative()
             .flex_1()
@@ -116,26 +144,7 @@ impl Desktop {
             .h(t.timeline_hit)
             .flex()
             .items_center()
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(t.timeline_idle)
-                    .rounded(r)
-                    .overflow_hidden()
-                    .bg(t.timeline_track)
-                    .child(div().absolute().inset_0().rounded(r).bg(live_tint))
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .right_0()
-                            .w(px(SPACE_SM))
-                            .rounded(r)
-                            .bg(t.accent),
-                    ),
-            )
+            .child(bar)
     }
 
     pub(super) fn timeline_track(
@@ -152,7 +161,7 @@ impl Desktop {
             .filter(|p| Some(p.range) == self.timeline_range());
         let active = preview.is_some();
         let rail = self.rail(state, cx);
-        let crest_y = rail.curve.as_ref().map(|curve| curve.crest_y(progress));
+        let crest_y = rail.curve.as_ref().map(|c| c.crest_y(progress));
         let track_h = if active {
             TIMELINE_ACTIVE_H
         } else {
@@ -170,89 +179,77 @@ impl Desktop {
             }]
         };
         let playhead = if let Some(y) = crest_y {
-            let radius = if active { 4.5 } else { 3.5 };
+            let r = if active { 4.5 } else { 3.5 };
             div()
-                .absolute()
-                .left(relative(progress))
-                .ml(px(-radius))
-                .top(relative(0.5))
-                .mt(px(y - RAIL_CENTER_Y - radius))
-                .size(px(radius * 2.))
+                .ml(px(-r))
+                .mt(px(y - RAIL_CENTER_Y - r))
+                .size(px(r * 2.))
                 .rounded_full()
                 .border_2()
                 .border_color(t.timeline_fill)
                 .bg(gpui::white())
-                .when(active, |d| d.shadow(glow(6.)))
         } else {
-            let (thumb_w, thumb_h, thumb_r) = t.timeline_thumb_geometry(active);
+            let (tw, th, tr) = t.timeline_thumb_geometry(active);
             div()
-                .absolute()
-                .left(relative(progress))
-                .ml(px(-thumb_w * 0.5))
-                .top(relative(0.5))
-                .mt(px(-thumb_h * 0.5))
-                .w(px(thumb_w))
-                .h(px(thumb_h))
-                .rounded(thumb_r)
+                .ml(px(-tw * 0.5))
+                .mt(px(-th * 0.5))
+                .w(px(tw))
+                .h(px(th))
+                .rounded(tr)
                 .bg(t.timeline_fill)
-                .when(active, |d| d.shadow(glow(6.)))
-        };
+        }
+        .absolute()
+        .left(relative(progress))
+        .top(relative(0.5))
+        .when(active, |d| d.shadow(glow(6.)));
 
         div()
             .relative()
             .w_full()
             .h(px(track_h))
             .when(crest_y.is_none(), |track| {
+                let bg = div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(track_r)
+                    .overflow_hidden()
+                    .bg(t.timeline_track)
+                    .child(rail.clone().buffered_canvas(scale));
+                let fill = div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .h_full()
+                    .w(relative(progress))
+                    .rounded(track_r)
+                    .bg(t.timeline_fill)
+                    .when(progress > 0. && (active || !t.is_light), |d| {
+                        d.shadow(glow(if active { 8. } else { 4. }))
+                    });
                 track
                     .group_hover("position", move |s| s.h(t.timeline_active))
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded(track_r)
-                            .overflow_hidden()
-                            .bg(t.timeline_track)
-                            .child(rail.clone().buffered_canvas(scale)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .h_full()
-                            .w(relative(progress))
-                            .rounded(track_r)
-                            .bg(t.timeline_fill)
-                            .when(progress > 0. && (active || !t.is_light), |d| {
-                                d.shadow(glow(if active { 8. } else { 4. }))
-                            }),
-                    )
+                    .child(bg)
+                    .child(fill)
             })
             .child(rail.clone().marks_canvas(scale, track_h))
             .when_some(preview, |track, p| {
-                let (cursor_h, cursor_mt) = if crest_y.is_some() {
-                    (14., -7.)
-                } else {
-                    let h = track_h + 4.;
-                    (h, -h * 0.5)
-                };
+                let h = if crest_y.is_some() { 14. } else { track_h + 4. };
                 track.child(
                     div()
                         .absolute()
                         .left(relative(p.ratio))
                         .ml(px(-1.))
                         .top(relative(0.5))
-                        .mt(px(cursor_mt))
+                        .mt(px(-h * 0.5))
                         .w(px(2.))
-                        .h(px(cursor_h))
+                        .h(px(h))
                         .bg(t.text_muted),
                 )
             })
             .child(playhead)
-            .when_some(
-                preview.filter(|_| self.timeline.tip.width > 0.),
-                |track, p| track.child(self.timeline_tip(p, rail, state, cx)),
-            )
+            .when_some(preview.filter(|_| self.timeline.tip.width > 0.), |tr, p| {
+                tr.child(self.timeline_tip(p, rail, state, cx))
+            })
     }
 }
 

@@ -37,35 +37,32 @@ fn queue(
 
 #[test]
 fn software_audio_unconfirmed_and_expired_tracks_offer_no_actions() {
-    let (_, mut colors, target, state) = open();
-    for changed in [
+    let (_, mut colors, target, s) = open();
+    let bad = [
         State {
             video_adjustments: None,
-            ..state
+            ..s
         },
         State {
             can_step_frames: false,
-            ..state
+            ..s
         },
         State {
             still_image: true,
-            ..state
+            ..s
         },
-        State {
-            ended: true,
-            ..state
-        },
+        State { ended: true, ..s },
         State {
             video_adjustments: Some(VideoAdjustments::default()),
-            ..state
+            ..s
         },
-    ] {
+    ];
+    for changed in bad {
         colors.observe(target.owner, changed, &[]);
         assert!(colors.target(Some(target.owner), changed).is_none());
         for choice in Choice::ALL {
             let control = colors.control(None, choice, Appearance::default());
-            assert!(!control.enabled());
-            assert!(control.reason().is_some());
+            assert!(!control.enabled() && control.reason().is_some());
         }
         assert!(
             colors
@@ -165,16 +162,24 @@ fn replacement_track_and_reopened_file_refuse_retained_events_and_late_receipts(
 
 #[test]
 fn numeric_inputs_and_labels_cover_the_same_four_signed_axes() {
-    assert_eq!(Axis::numeric(f64::NAN), None);
-    assert_eq!(Axis::numeric(f64::INFINITY), None);
-    assert_eq!(Axis::numeric(101.), None);
-    assert_eq!(Axis::numeric(-100.), Some(-100));
-    assert_eq!(Axis::numeric(-4.6), Some(-5));
-    assert_eq!(Axis::numeric(100.), Some(100));
-    assert_eq!(Axis::position(0.), Some(-100));
-    assert_eq!(Axis::position(0.5), Some(0));
-    assert_eq!(Axis::position(1.), Some(100));
-    assert_eq!(Axis::position(f32::NAN), None);
+    for (v, exp) in [
+        (f64::NAN, None),
+        (f64::INFINITY, None),
+        (101., None),
+        (-100., Some(-100)),
+        (-4.6, Some(-5)),
+        (100., Some(100)),
+    ] {
+        assert_eq!(Axis::numeric(v), exp);
+    }
+    for (p, exp) in [
+        (0., Some(-100)),
+        (0.5, Some(0)),
+        (1., Some(100)),
+        (f32::NAN, None),
+    ] {
+        assert_eq!(Axis::position(p), exp);
+    }
     assert_eq!(Axis::key("right", 99, true), Some(100));
     assert_eq!(Axis::key("left", -100, false), Some(-100));
     assert_eq!(Axis::key("left", 65, false), Some(64));
@@ -190,66 +195,47 @@ fn numeric_inputs_and_labels_cover_the_same_four_signed_axes() {
 #[test]
 fn history_is_bounded_and_a_new_edit_after_undo_replaces_only_the_redo_branch() {
     let (mut player, mut colors, mut target, mut state) = open();
-    let apply = |player: &mut Player,
-                 colors: &mut Colors,
-                 target: &mut Target,
-                 state: &mut State,
-                 choice,
-                 value| {
-        let command = queue(player, colors, *target, choice, value);
-        let Action::VideoAdjust(values) = command.action() else {
-            panic!("expected a video adjustment")
+    let owner = target.owner;
+    let mut apply = |colors: &mut Colors, state: &mut State, ch, val| {
+        let cmd = queue(&player, colors, target, ch, val);
+        let Action::VideoAdjust(values) = cmd.action() else {
+            panic!("expected video adjust")
         };
         state.video_adjustments = Some(values);
-        assert!(player.observe(target.owner, *state));
-        colors.observe(target.owner, *state, &[Receipt::Applied(command)]);
+        assert!(player.observe(owner, *state));
+        colors.observe(owner, *state, &[Receipt::Applied(cmd)]);
         target.values = values;
+        target
     };
     for value in 1..=40 {
         apply(
-            &mut player,
             &mut colors,
-            &mut target,
             &mut state,
             Choice::Slider(Axis::Gamma),
             Some(value),
         );
     }
     for expected in (8..40).rev() {
-        apply(
-            &mut player,
-            &mut colors,
-            &mut target,
-            &mut state,
-            Choice::Undo,
-            None,
-        );
-        assert_eq!(target.values.gamma, expected);
+        let t = apply(&mut colors, &mut state, Choice::Undo, None);
+        assert_eq!(t.values.gamma, expected);
     }
-    assert!(colors.request(target, Choice::Undo, None).is_none());
+    let t = colors.target(Some(owner), state).unwrap();
+    assert!(colors.request(t, Choice::Undo, None).is_none());
     assert!(
         colors
-            .control(Some(target), Choice::Redo, Appearance::default())
+            .control(Some(t), Choice::Redo, Appearance::default())
             .enabled()
     );
     apply(
-        &mut player,
         &mut colors,
-        &mut target,
         &mut state,
         Choice::Slider(Axis::Gamma),
         Some(-4),
     );
-    assert!(colors.request(target, Choice::Redo, None).is_none());
-    apply(
-        &mut player,
-        &mut colors,
-        &mut target,
-        &mut state,
-        Choice::Undo,
-        None,
-    );
-    assert_eq!(target.values.gamma, 8);
+    let t = colors.target(Some(t.owner), state).unwrap();
+    assert!(colors.request(t, Choice::Redo, None).is_none());
+    let t = apply(&mut colors, &mut state, Choice::Undo, None);
+    assert_eq!(t.values.gamma, 8);
 }
 
 #[test]

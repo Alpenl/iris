@@ -70,6 +70,96 @@ pub(super) enum Purpose {
     },
 }
 
+impl Purpose {
+    fn meta(self) -> [&'static str; 5] {
+        let pick = |en, id, zl, el, zh, eh, hid, run| {
+            [
+                id,
+                if en { el } else { zl },
+                if en { eh } else { zh },
+                hid,
+                run,
+            ]
+        };
+        match self {
+            Self::Time => [
+                "seek-field",
+                "跳转时间",
+                "示例  01:30、90、45%、+30、-15",
+                "time-hint",
+                "jump-text",
+            ],
+            Self::Study => [
+                "study-field",
+                "学习笔记",
+                "填写一段文字，最多 4,000 字。只有确认后才会写入所选笔记。",
+                "study-hint",
+                "study-text",
+            ],
+            Self::Search { english } => pick(
+                english,
+                "palette-search",
+                "搜索命令和设置",
+                "Search commands and settings",
+                "中英文搜索 · ↑↓ 选择 · Enter 执行 · F6 切换区域 · Esc 返回",
+                "Search in English or Chinese · ↑↓ Select · Enter Run · F6 Switch regions · Esc Back",
+                "palette-hint",
+                "palette-query",
+            ),
+            Self::Source { english } => pick(
+                english,
+                "source-address",
+                "WebDAV 目录或媒体直链",
+                "WebDAV folder or direct media URL",
+                "公网使用 HTTPS，内网填写 IP 地址和端口。检查地址时不会连接。请勿在地址里填写账号、密码或查询参数。",
+                "Use HTTPS for public hosts, or an IP address and port on your local network. Checking does not connect. Never put an account, password or query in the address.",
+                "source-address-hint",
+                "source-address-text",
+            ),
+            Self::Feedback { english } => pick(
+                english,
+                "feedback-field",
+                "反馈内容",
+                "Feedback",
+                "单行，最多 4,000 字。请勿填写路径、账号或凭据。",
+                "One line, up to 4,000 characters. Omit paths, accounts and credentials.",
+                "feedback-hint",
+                "feedback-text",
+            ),
+            Self::PlaylistName { english } => pick(
+                english,
+                "playlist-name",
+                "播放列表名称",
+                "Playlist name",
+                "单行名称，最多 256 字节。回车创建。",
+                "One line, up to 256 bytes. Enter creates the playlist.",
+                "playlist-name-hint",
+                "playlist-name-text",
+            ),
+            Self::ViewerSearch { english } => pick(
+                english,
+                "viewer-find-field",
+                "查找本页正文",
+                "Find in this page's text",
+                "精确查找，最多 240 字节 · 回车下一处 · Shift+回车上一处 · Esc 关闭",
+                "Exact text, up to 240 bytes · Enter next · Shift+Enter previous · Esc close",
+                "viewer-find-hint",
+                "viewer-find-text",
+            ),
+            Self::FeedDraft { english } => pick(
+                english,
+                "feed-draft-field",
+                "当前转帖的临时草稿",
+                "Private draft for this row",
+                "单行最多 512 字节。回车或 Esc 在此窗口保留草稿。",
+                "One line, up to 512 bytes. Enter or Esc keeps it in this window.",
+                "feed-draft-hint",
+                "feed-draft-text",
+            ),
+        }
+    }
+}
+
 pub(crate) struct SingleLine {
     pub focus: FocusHandle,
     pub draft: Draft,
@@ -105,7 +195,7 @@ impl SingleLine {
         // and enter must never reach transport while a composition is active.
         let key = &event.keystroke;
         let mods = key.modifiers;
-        if self.draft.mark.is_some() || mods.alt {
+        if self.draft.mark.is_some() || mods.alt || event.prefer_character_input {
             return;
         }
         let command = mods.control || mods.platform;
@@ -285,108 +375,7 @@ impl Render for SingleLine {
         let (text, anchor, caret) = (self.draft.text.clone(), self.draft.anchor, self.draft.caret);
         let run_id = Rc::new(Cell::new(None));
         let published = run_id.clone();
-        let (id, label, hint, hint_id, run_name) = match self.draft.purpose {
-            Purpose::Time => (
-                "seek-field",
-                "跳转时间",
-                "示例  01:30、90、45%、+30、-15",
-                "time-hint",
-                "jump-text",
-            ),
-            Purpose::Search { english } => (
-                "palette-search",
-                if english {
-                    "Search commands and settings"
-                } else {
-                    "搜索命令和设置"
-                },
-                if english {
-                    "Search in English or Chinese · ↑↓ Select · Enter Run · F6 Switch regions · Esc Back"
-                } else {
-                    "中英文搜索 · ↑↓ 选择 · Enter 执行 · F6 切换区域 · Esc 返回"
-                },
-                "palette-hint",
-                "palette-query",
-            ),
-            Purpose::Source { english } => (
-                "source-address",
-                if english {
-                    "WebDAV folder or direct media URL"
-                } else {
-                    "WebDAV 目录或媒体直链"
-                },
-                if english {
-                    "Use HTTPS for public hosts, or an IP address and port on your local network. Checking does not connect. Never put an account, password or query in the address."
-                } else {
-                    "公网使用 HTTPS，内网填写 IP 地址和端口。检查地址时不会连接。请勿在地址里填写账号、密码或查询参数。"
-                },
-                "source-address-hint",
-                "source-address-text",
-            ),
-            Purpose::Feedback { english } => (
-                "feedback-field",
-                if english { "Feedback" } else { "反馈内容" },
-                if english {
-                    "One line, up to 4,000 characters. Omit paths, accounts and credentials."
-                } else {
-                    "单行，最多 4,000 字。请勿填写路径、账号或凭据。"
-                },
-                "feedback-hint",
-                "feedback-text",
-            ),
-            Purpose::Study => (
-                "study-field",
-                "学习笔记",
-                "填写一段文字，最多 4,000 字。只有确认后才会写入所选笔记。",
-                "study-hint",
-                "study-text",
-            ),
-            Purpose::PlaylistName { english } => (
-                "playlist-name",
-                if english {
-                    "Playlist name"
-                } else {
-                    "播放列表名称"
-                },
-                if english {
-                    "One line, up to 256 bytes. Enter creates the playlist."
-                } else {
-                    "单行名称，最多 256 字节。回车创建。"
-                },
-                "playlist-name-hint",
-                "playlist-name-text",
-            ),
-            Purpose::ViewerSearch { english } => (
-                "viewer-find-field",
-                if english {
-                    "Find in this page's text"
-                } else {
-                    "查找本页正文"
-                },
-                if english {
-                    "Exact text, up to 240 bytes · Enter next · Shift+Enter previous · Esc close"
-                } else {
-                    "精确查找，最多 240 字节 · 回车下一处 · Shift+回车上一处 · Esc 关闭"
-                },
-                "viewer-find-hint",
-                "viewer-find-text",
-            ),
-            Purpose::FeedDraft { english } => (
-                "feed-draft-field",
-                if english {
-                    "Private draft for this row"
-                } else {
-                    "当前转帖的临时草稿"
-                },
-                if english {
-                    "One line, up to 512 bytes. Enter or Esc keeps it in this window."
-                } else {
-                    "单行最多 512 字节。回车或 Esc 在此窗口保留草稿。"
-                },
-                "feed-draft-hint",
-                "feed-draft-text",
-            ),
-        };
+        let [id, label, hint, hint_id, run_name] = self.draft.purpose.meta();
         let message = self.draft.error.unwrap_or(hint);
         // The palette frames its own search field and names what it searches.
         let search = matches!(self.draft.purpose, Purpose::Search { .. });

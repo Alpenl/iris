@@ -194,23 +194,33 @@ mod tests {
     use iris_app::shortcuts::{Content::Video, Gesture::*, GestureAction::*};
     use iris_data::ProfileMode;
     use std::fs;
+
+    fn test_route(
+        device: Option<[u8; 32]>,
+        passthrough: Passthrough,
+        center: f64,
+        surround: f64,
+    ) -> AudioRoute {
+        AudioRoute {
+            device,
+            policy: OutputPolicy {
+                channels: Channels::Surround51,
+                passthrough,
+                downmix: Downmix {
+                    normalize: true,
+                    center: MixLevel::new(center),
+                    surround: MixLevel::new(surround),
+                    lfe: true,
+                },
+            },
+        }
+    }
+
     #[test]
     fn confirmed_gestures_and_route_survive_restart_without_changing_an_open_sibling() {
         let dir = tempfile::tempdir().unwrap();
         let open = || Profile::open(dir.path(), ProfileMode::Normal).unwrap();
-        let route = AudioRoute {
-            device: Some([9; 32]),
-            policy: OutputPolicy {
-                channels: Channels::Surround51,
-                passthrough: Passthrough::Ac3Dts,
-                downmix: Downmix {
-                    normalize: true,
-                    center: MixLevel::new(2.5),
-                    surround: MixLevel::new(-1.5),
-                    lfe: true,
-                },
-            },
-        };
+        let route = test_route(Some([9; 32]), Passthrough::Ac3Dts, 2.5, -1.5);
         {
             let profile = open();
             let (controls, finish) = Controls::open(&profile).unwrap();
@@ -235,8 +245,7 @@ mod tests {
         let path = profile.root().unwrap().join("playback-controls.json");
         fs::write(&path, b"{").unwrap();
         controls.output(AudioRoute::default());
-        assert!(finish(None).is_err());
-        assert!(Controls::open(&profile).is_err());
+        assert!(finish(None).is_err() && Controls::open(&profile).is_err());
         let damaged = Controls::damaged(&profile).unwrap().unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"{");
         assert_eq!(fs::read(damaged.preserve(&profile).unwrap()).unwrap(), b"{");
@@ -246,42 +255,33 @@ mod tests {
     fn automatic_output_never_persists_or_restores_bitstream_passthrough() {
         let dir = tempfile::tempdir().unwrap();
         let open = || Profile::open(dir.path(), ProfileMode::Normal).unwrap();
-        let auto_passthrough = AudioRoute {
-            device: None,
-            policy: OutputPolicy {
-                channels: Channels::Surround51,
-                passthrough: Passthrough::All,
-                downmix: Downmix {
-                    normalize: true,
-                    center: MixLevel::new(1.5),
-                    surround: MixLevel::new(-1.0),
-                    lfe: true,
-                },
-            },
-        };
+        let auto_passthrough = test_route(None, Passthrough::All, 1.5, -1.0);
         {
             let profile = open();
             let (controls, finish) = Controls::open(&profile).unwrap();
             controls.output(auto_passthrough);
-            let (_, restored) = controls.restore().unwrap();
-            assert_eq!(restored.device, None);
-            assert_eq!(restored.policy.channels, Channels::Surround51);
-            assert_eq!(restored.policy.passthrough, Passthrough::Off);
+            let (_, r) = controls.restore().unwrap();
+            assert_eq!(
+                (r.device, r.policy.channels, r.policy.passthrough),
+                (None, Channels::Surround51, Passthrough::Off)
+            );
             finish(None).unwrap();
         }
-        // Even if an on-disk file manually specifies passthrough on automatic
-        // output, reopening strips passthrough while preserving other fields.
         let profile = open();
         let path = profile.root().unwrap().join("playback-controls.json");
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.contains("\"passthrough\":\"off\""));
-        let tampered = raw.replace("\"passthrough\":\"off\"", "\"passthrough\":\"all\"");
-        fs::write(&path, tampered).unwrap();
+        fs::write(
+            &path,
+            raw.replace("\"passthrough\":\"off\"", "\"passthrough\":\"all\""),
+        )
+        .unwrap();
         let (controls, finish) = Controls::open(&profile).unwrap();
-        let (_, restored) = controls.restore().unwrap();
-        assert_eq!(restored.device, None);
-        assert_eq!(restored.policy.channels, Channels::Surround51);
-        assert_eq!(restored.policy.passthrough, Passthrough::Off);
+        let (_, r) = controls.restore().unwrap();
+        assert_eq!(
+            (r.device, r.policy.channels, r.policy.passthrough),
+            (None, Channels::Surround51, Passthrough::Off)
+        );
         finish(None).unwrap();
     }
 }

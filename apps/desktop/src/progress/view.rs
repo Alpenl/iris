@@ -269,38 +269,34 @@ impl Desktop {
         if self.observe_folder(receipts, activity, now) {
             activity = Activity::Interrupted;
         }
-        let Some(target) = self.current_progress() else {
+        let (Some(target), Some(track)) = (self.current_progress(), self.tracking.as_mut()) else {
             return;
         };
         let Some(media) = self.media.as_ref().filter(|p| p.id() == target.load) else {
             return;
         };
-        let Some(track) = &mut self.tracking else {
-            return;
-        };
-        for receipt in receipts {
+        for r in receipts {
             track.receipt(
                 &self.player,
                 target,
-                receipt.command(),
-                matches!(receipt, Receipt::Applied(_)),
+                r.command(),
+                matches!(r, Receipt::Applied(_)),
             );
         }
-        let save = track.observe(&mut self.player, target, activity, now, |cmd| {
-            media.send(cmd).is_ok()
+        let save = track.observe(&mut self.player, target, activity, now, |c| {
+            media.send(c).is_ok()
         });
         self.save_progress(save, self.player.state().ended, cx);
     }
 
     pub(super) fn checkpoint_progress(&mut self, cx: &mut Context<Self>) {
-        let Some(target) = self.current_progress() else {
-            return;
-        };
-        let save = self
-            .tracking
-            .as_ref()
-            .and_then(|track| track.checkpoint(&self.player, target, true));
-        self.save_progress(save, true, cx);
+        if let Some(target) = self.current_progress() {
+            let save = self
+                .tracking
+                .as_ref()
+                .and_then(|t| t.checkpoint(&self.player, target, true));
+            self.save_progress(save, true, cx);
+        }
     }
 
     pub(super) fn finish_progress(&mut self, cx: &mut Context<Self>) {
@@ -308,7 +304,7 @@ impl Desktop {
             let save = self
                 .tracking
                 .take()
-                .and_then(|track| track.finish(&self.player, target));
+                .and_then(|t| t.finish(&self.player, target));
             self.save_progress(save, true, cx);
         }
         self.reset_progress();
@@ -327,12 +323,10 @@ impl Desktop {
         let recent = self
             .recent
             .take()
-            .filter(|(_, path)| path.is_absolute())
-            .and_then(|(media, path)| Some((media, path.to_str()?.to_owned())))
+            .filter(|(_, p)| p.is_absolute())
+            .and_then(|(m, p)| Some((m, p.to_str()?.to_owned())))
             .zip(self.profile.clone());
         let target = self.target;
-        // Keep the receipt alive through native destruction and app quit.
-        // The task only waits for the profile worker on the foreground loop.
         let task = cx.spawn(async move |view, cx| {
             let prior = match previous {
                 Some(task) => task.await,
@@ -344,16 +338,16 @@ impl Desktop {
             {
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
-                    .map_or(0, |time| time.as_millis() as u64);
+                    .map_or(0, |t| t.as_millis() as u64);
                 let key = format!(
                     "{}/{}/{}",
                     media.profile.0, media.content.0, media.revision.0
                 );
-                let write = client
+                if let Ok(w) = client
                     .submit_wait(move |db| db.touch_recent(db.session_id(), &key, &path, now))
-                    .await;
-                if let Ok(write) = write {
-                    let _ = write.recv().await;
+                    .await
+                {
+                    let _ = w.recv().await;
                 }
             }
             if outcome == Ok(true) {
@@ -363,8 +357,7 @@ impl Desktop {
                         cx.notify();
                     }
                 });
-            }
-            if outcome.is_err() {
+            } else if outcome.is_err() {
                 let closed = view
                     .update(cx, |view, cx| {
                         if view.target == target {
@@ -374,8 +367,6 @@ impl Desktop {
                         view.player.phase() == Phase::Closed
                     })
                     .unwrap_or(true);
-                // A busy periodic write can still be followed by a successful
-                // final checkpoint, which waits for admission to the writer.
                 if closed && final_save {
                     return Err(iris_media::Error::Worker);
                 }

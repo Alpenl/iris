@@ -329,8 +329,6 @@ impl Desktop {
         else {
             return;
         };
-        // Leave the existing queue intact. Do not claim progress or invoke
-        // a second automatic resume before the user presses Play.
         let request = match binding {
             Binding::Local => self.player.recover_local(self.inputs.gallery_batch(), row),
             Binding::Library {
@@ -339,21 +337,21 @@ impl Desktop {
                 source_row,
                 ..
             } => {
-                if !self.library_available()
-                    || !self.profile.as_ref().is_some_and(|client| {
-                        client.session_id() == session && client.profile_id() == profile.0
+                let valid = self.library_available()
+                    && self
+                        .profile
+                        .as_ref()
+                        .is_some_and(|c| c.session_id() == session && c.profile_id() == profile.0);
+                let Some((path, browser)) = valid
+                    .then(|| {
+                        let p = self
+                            .inputs
+                            .source_path(session, profile, source_row)?
+                            .to_owned();
+                        Some((p, self.inputs.recovery_source(session, profile)?))
                     })
-                {
-                    return;
-                }
-                let Some(path) = self
-                    .inputs
-                    .source_path(session, profile, source_row)
-                    .map(std::path::Path::to_owned)
+                    .flatten()
                 else {
-                    return;
-                };
-                let Some(browser) = self.inputs.recovery_source(session, profile) else {
                     return;
                 };
                 self.player.recover_source(browser, source_row, path)

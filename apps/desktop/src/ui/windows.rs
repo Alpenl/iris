@@ -59,6 +59,7 @@ struct Windows {
     playback: Playback,
     edits: Option<preferences::Writes>,
     latest_playing: Option<iris_app::LoadId>,
+    last_active_normal: Option<WindowId>,
     quitting: bool,
     cleanup_failed: bool,
     startup: Option<startup::safe::Attempt>,
@@ -561,11 +562,61 @@ pub fn launch(
     )
 }
 
+pub(super) fn select_preferred_window_id(
+    active: Option<WindowId>,
+    last_active: Option<WindowId>,
+    candidates: &[(WindowId, bool)],
+) -> Option<WindowId> {
+    if let Some(active) = active
+        && candidates.iter().any(|&(id, _)| id == active)
+    {
+        return Some(active);
+    }
+    if let Some(last) = last_active
+        && candidates.iter().any(|&(id, ready)| id == last && ready)
+    {
+        return Some(last);
+    }
+    if let Some(&(id, _)) = candidates.iter().find(|&&(_, ready)| ready) {
+        return Some(id);
+    }
+    if let Some(last) = last_active
+        && candidates.iter().any(|&(id, _)| id == last)
+    {
+        return Some(last);
+    }
+    candidates.first().map(|&(id, _)| id)
+}
+
 impl Windows {
     // Window mode belongs to the destination. A private peer opened by a
     // normal process cannot inherit any of that process's profile services.
     fn normal(&self, mode: startup::Mode) -> Option<&Self> {
         (mode == startup::Mode::Normal && !self.quitting).then_some(self)
+    }
+
+    pub(super) fn preferred_desktop(
+        cx: &App,
+        eligible: impl Fn(&Desktop) -> bool,
+    ) -> Option<WindowHandle<Desktop>> {
+        let handles: Vec<_> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|handle| handle.downcast::<Desktop>())
+            .collect();
+        let mut candidates = Vec::with_capacity(handles.len());
+        for &handle in &handles {
+            if let Ok(view) = handle.read(cx)
+                && eligible(view)
+            {
+                let ready = !view.choosing && !view.modal_open();
+                candidates.push((handle.window_id(), ready));
+            }
+        }
+        let active = cx.active_window().map(|h| h.window_id());
+        let last_active = cx.try_global::<Self>().and_then(|w| w.last_active_normal);
+        let chosen = select_preferred_window_id(active, last_active, &candidates)?;
+        handles.into_iter().find(|h| h.window_id() == chosen)
     }
 
     fn open_forwarded(cx: &mut App, open: startup::forward::Open) {
@@ -585,27 +636,17 @@ impl Windows {
             return;
         }
         if single_window {
-            let target = cx
-                .active_window()
-                .into_iter()
-                .chain(cx.windows())
-                .filter_map(|handle| handle.downcast::<Desktop>())
-                .find(|handle| {
-                    handle.read(cx).is_ok_and(|view| {
-                        view.mode == startup::Mode::Normal
-                            && view.reference.is_none()
-                            && view.player.phase() != Phase::Closed
-                    })
-                });
+            let target = Self::preferred_desktop(cx, |view| {
+                view.mode == startup::Mode::Normal
+                    && view.reference.is_none()
+                    && view.player.phase() != Phase::Closed
+            });
             if let Some(target) = target {
                 let _ = target.update(cx, |view, window, cx| {
                     if open.deliver(view.profile.clone(), |batch| {
                         view.accept_inputs(batch, window, cx)
                     }) {
-                        #[cfg(windows)]
-                        platform::request_foreground(window);
-                        #[cfg(not(windows))]
-                        window.activate_window();
+                        settings_bridge::raise_window(window);
                     }
                 });
                 return;
@@ -632,18 +673,11 @@ impl Windows {
         }
         // Only an untargeted OS open may select a window here. As soon as
         // preparation begins the window and its input revision own the work.
-        let target = cx
-            .active_window()
-            .into_iter()
-            .chain(cx.windows())
-            .filter_map(|handle| handle.downcast::<Desktop>())
-            .find(|handle| {
-                handle.read(cx).is_ok_and(|view| {
-                    view.mode.accepts_associations()
-                        && view.reference.is_none()
-                        && view.player.phase() != Phase::Closed
-                })
-            });
+        let target = Self::preferred_desktop(cx, |view| {
+            view.mode.accepts_associations()
+                && view.reference.is_none()
+                && view.player.phase() != Phase::Closed
+        });
         if let Some(target) = target {
             let _ = target.update(cx, |view, window, cx| {
                 view.prepare_inputs(startup::Selection::Urls(urls), window, cx);
@@ -664,28 +698,14 @@ impl Windows {
         }
         windows.opening += 1;
         let task = cx.open_window(options, move |window, cx| {
-            let (profile, history, plugin_center, preferences) = {
-                let windows = cx.global_mut::<Self>();
-                if let Some(normal) = windows.normal(mode) {
-                    if normal.preferences.resume_playback
-                        && normal.history.is_none()
-                        && let Some(client) = normal.profile.clone()
-                    {
-                        windows.history = Some(Rc::new(RefCell::new(History::new(client))));
-                    }
-                    let normal = windows.normal(mode).unwrap();
-                    let profile = normal.profile.clone();
-                    let history = normal
-                        .preferences
-                        .resume_playback
-                        .then(|| normal.history.clone())
-                        .flatten();
-                    let plugin_center = normal.plugin_center.clone();
-                    let preferences = normal.preferences.clone();
-                    (profile, history, plugin_center, preferences)
-                } else {
-                    (None, None, None, Preferences::default())
-                }
+            let history = Self::ensure_history(mode, cx);
+            let (profile, plugin_center, preferences) = match cx.global::<Self>().normal(mode) {
+                Some(n) => (
+                    n.profile.clone(),
+                    n.plugin_center.clone(),
+                    n.preferences.clone(),
+                ),
+                None => (None, None, Preferences::default()),
             };
             let plugin_center =
                 plugin_center.unwrap_or_else(|| cx.new(|_| PluginCenter::new(mode)));
@@ -700,10 +720,12 @@ impl Windows {
                     cx,
                 )
             });
+            let win_id = window.window_handle().window_id();
             let windows = cx.global_mut::<Self>();
-            windows
-                .owners
-                .insert(window.window_handle().window_id(), root.clone());
+            windows.owners.insert(win_id, root.clone());
+            if mode == startup::Mode::Normal {
+                windows.last_active_normal = Some(win_id);
+            }
             if !windows.quitting {
                 initialize(&root, window, cx);
                 Self::refresh_settings_metadata(mode, cx);
@@ -810,17 +832,16 @@ impl Windows {
             if windows.quitting || windows.settings_opening {
                 return;
             }
-            if let Some(host) = windows.settings.as_ref() {
-                let matches = host.mode == mode
-                    && (mode == startup::Mode::Normal
-                        || host.owner.entity_id() == owner.entity_id());
-                if matches {
+            match windows.settings.as_ref() {
+                Some(host)
+                    if host.mode == mode
+                        && (mode == startup::Mode::Normal
+                            || host.owner.entity_id() == owner.entity_id()) =>
+                {
                     Some(Ok(host.handle))
-                } else {
-                    windows.settings.take().map(Err)
                 }
-            } else {
-                None
+                Some(_) => Some(Err(windows.settings.take())),
+                None => None,
             }
         };
         match existing {
@@ -830,8 +851,8 @@ impl Windows {
                 let _ = handle.update(cx, |_, window, _| settings_bridge::raise_window(window));
                 return;
             }
-            Some(Err(stale)) => Self::close_settings_handle(stale.handle, cx),
-            None => {}
+            Some(Err(Some(stale))) => Self::close_settings_handle(stale.handle, cx),
+            Some(Err(None)) | None => {}
         }
 
         Self::refresh_settings_metadata(mode, cx);
@@ -840,14 +861,12 @@ impl Windows {
         options.window_bounds = Some(WindowBounds::centered(None, size(px(880.), px(660.)), cx));
         options.window_min_size = Some(size(px(680.), px(480.)));
         if let Some(titlebar) = options.titlebar.as_mut() {
-            titlebar.title = Some(
-                if initial.resolved_english {
-                    "Settings"
-                } else {
-                    "设置"
-                }
-                .into(),
-            );
+            let title = if initial.resolved_english {
+                "Settings"
+            } else {
+                "设置"
+            };
+            titlebar.title = Some(title.into());
         }
 
         let cmd_owner = owner.clone();
@@ -909,6 +928,9 @@ impl Windows {
     fn closed(cx: &mut App, id: WindowId) {
         {
             let windows = cx.global_mut::<Self>();
+            if windows.last_active_normal == Some(id) {
+                windows.last_active_normal = None;
+            }
             if windows
                 .settings
                 .as_ref()
@@ -970,10 +992,24 @@ impl Desktop {
         self.retiring.clone()
     }
 
+    pub(super) fn record_normal_activation(&self, window: &Window, cx: &mut App) {
+        if self.mode == startup::Mode::Normal
+            && self.reference.is_none()
+            && self.player.phase() != Phase::Closed
+            && cx.has_global::<Windows>()
+        {
+            cx.global_mut::<Windows>().last_active_normal =
+                Some(window.window_handle().window_id());
+        }
+    }
+
     pub(in crate::ui) fn open_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.player.phase() == Phase::Closed {
             return;
         }
+        self.cancel_speed(cx);
+        self.cancel_preview(cx);
+        self.preset_menu_open = false;
         let mode = self.mode;
         let owner = cx.weak_entity();
         cx.defer(move |cx| Windows::open_settings_window(mode, owner, cx));
@@ -1136,17 +1172,15 @@ fn env_flag(name: &str) -> bool {
 }
 
 #[cfg(feature = "devtools")]
-fn schedule_dev_snapshot(
-    root: &Entity<Desktop>,
-    window: &mut Window,
-    has_media: bool,
-    cx: &mut App,
-) {
-    let Some(path) = std::env::var_os("IRIS_DEV_SNAPSHOT").filter(|v| !v.is_empty()) else {
-        return;
+fn apply_snapshot_env_overrides(prefs: &mut Preferences) -> bool {
+    let mut changed = false;
+    let mut set_str = |dst: &mut String, val: Option<String>| {
+        if let Some(v) = val {
+            *dst = v;
+            changed = true;
+        }
     };
-    let path = PathBuf::from(path);
-    let theme_id = env_lower("IRIS_DEV_SNAPSHOT_THEME").and_then(|v| match v.as_str() {
+    let theme = env_lower("IRIS_DEV_SNAPSHOT_THEME").and_then(|v| match v.as_str() {
         "0" | "graphite" => Some("graphite"),
         "1" | "oled" => Some("oled"),
         "2" | "studio" | "warm-film" => Some("studio"),
@@ -1155,101 +1189,113 @@ fn schedule_dev_snapshot(
         "5" | "paper" | "warm-paper" => Some("paper"),
         _ => None,
     });
-    let english = env_lower("IRIS_DEV_SNAPSHOT_LANG").as_deref() == Some("en");
-    let dock_style =
-        env_lower("IRIS_DEV_SNAPSHOT_DOCK").filter(|v| matches!(v.as_str(), "docked" | "floating"));
-    let timeline_vis = env_lower("IRIS_DEV_SNAPSHOT_TIMELINE")
-        .filter(|v| matches!(v.as_str(), "always" | "hover" | "hidden"));
-    let sidebar_side =
-        env_lower("IRIS_DEV_SNAPSHOT_SIDEBAR").filter(|v| matches!(v.as_str(), "left" | "right"));
+    set_str(&mut prefs.theme, theme.map(str::to_owned));
+    set_str(
+        &mut prefs.language,
+        (env_lower("IRIS_DEV_SNAPSHOT_LANG").as_deref() == Some("en")).then(|| "en".into()),
+    );
+    for (var, dst, allowed) in [
+        (
+            "IRIS_DEV_SNAPSHOT_DOCK",
+            &mut prefs.dock_style,
+            &["docked", "floating"][..],
+        ),
+        (
+            "IRIS_DEV_SNAPSHOT_TIMELINE",
+            &mut prefs.timeline_visibility,
+            &["always", "hover", "hidden"],
+        ),
+        (
+            "IRIS_DEV_SNAPSHOT_SIDEBAR",
+            &mut prefs.sidebar_side,
+            &["left", "right"],
+        ),
+        (
+            "IRIS_DEV_SNAPSHOT_OSD",
+            &mut prefs.osd_position,
+            &["top_center", "top_left", "top_right", "bottom_center"],
+        ),
+        (
+            "IRIS_DEV_SNAPSHOT_CLOCK",
+            &mut prefs.fullscreen_clock,
+            &["hm", "hms"],
+        ),
+    ] {
+        set_str(
+            dst,
+            env_lower(var).filter(|v| allowed.contains(&v.as_str())),
+        );
+    }
+    if env_flag("IRIS_DEV_SNAPSHOT_FINE_TOOLS") {
+        prefs.fine_tools = true;
+        changed = true;
+    }
+    changed
+}
+
+#[cfg(feature = "devtools")]
+fn schedule_dev_snapshot(
+    root: &Entity<Desktop>,
+    window: &mut Window,
+    has_media: bool,
+    cx: &mut App,
+) {
+    use super::settings::{Category, SnapshotConfig, Subpage};
+    let Some(path) = std::env::var_os("IRIS_DEV_SNAPSHOT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    else {
+        return;
+    };
+    let Some(handle) = window.window_handle().downcast::<Desktop>() else {
+        return;
+    };
     let settings_tab = env_lower("IRIS_DEV_SNAPSHOT_SETTINGS_TAB")
         .and_then(|v| match v.as_str() {
-            "general" => Some(super::settings::Category::General),
-            "appearance" => Some(super::settings::Category::Appearance),
-            "playback" => Some(super::settings::Category::Playback),
-            "tracks" => Some(super::settings::Category::Tracks),
-            "shortcuts" => Some(super::settings::Category::Shortcuts),
-            "plugins" => Some(super::settings::Category::Plugins),
-            "about" => Some(super::settings::Category::About),
+            "general" => Some(Category::General),
+            "appearance" => Some(Category::Appearance),
+            "playback" => Some(Category::Playback),
+            "tracks" => Some(Category::Tracks),
+            "shortcuts" => Some(Category::Shortcuts),
+            "plugins" => Some(Category::Plugins),
+            "about" => Some(Category::About),
             _ => None,
         })
         .unwrap_or_default();
     let settings_subpage =
         env_lower("IRIS_DEV_SNAPSHOT_SETTINGS_SUBPAGE").and_then(|v| match v.as_str() {
-            "account" => Some(super::settings::Subpage::Account),
-            "files" => Some(super::settings::Subpage::Files),
-            "backup" => Some(super::settings::Subpage::Backup),
-            "history" => Some(super::settings::Subpage::History),
-            "presets" => Some(super::settings::Subpage::Presets),
-            "perms" | "plugin_perms" => Some(super::settings::Subpage::PluginPerms),
-            "add" | "plugin_add" => Some(super::settings::Subpage::PluginAdd),
+            "account" => Some(Subpage::Account),
+            "files" => Some(Subpage::Files),
+            "backup" => Some(Subpage::Backup),
+            "history" => Some(Subpage::History),
+            "presets" => Some(Subpage::Presets),
+            "perms" | "plugin_perms" => Some(Subpage::PluginPerms),
+            "add" | "plugin_add" => Some(Subpage::PluginAdd),
             _ => None,
         });
-    let fine_tools = env_flag("IRIS_DEV_SNAPSHOT_FINE_TOOLS");
-    let osd_pos = env_lower("IRIS_DEV_SNAPSHOT_OSD").filter(|v| {
-        matches!(
-            v.as_str(),
-            "top_center" | "top_left" | "top_right" | "bottom_center"
-        )
-    });
-    let clock_mode =
-        env_lower("IRIS_DEV_SNAPSHOT_CLOCK").filter(|v| matches!(v.as_str(), "hm" | "hms"));
-    let photo_grid = env_flag("IRIS_DEV_SNAPSHOT_PHOTO_GRID");
-    let photo_zoom = env_flag("IRIS_DEV_SNAPSHOT_PHOTO_ZOOM");
-    let rotate_cw = env_flag("IRIS_DEV_SNAPSHOT_ROTATE_CW");
+    let (photo_grid, photo_zoom, rotate_cw) = (
+        env_flag("IRIS_DEV_SNAPSHOT_PHOTO_GRID"),
+        env_flag("IRIS_DEV_SNAPSHOT_PHOTO_ZOOM"),
+        env_flag("IRIS_DEV_SNAPSHOT_ROTATE_CW"),
+    );
     let context_menu_kind = env_lower("IRIS_DEV_SNAPSHOT_CONTEXT_MENU")
         .filter(|v| matches!(v.as_str(), "stage" | "gallery"));
-    let settings_advanced = env_flag("IRIS_DEV_SNAPSHOT_SETTINGS_ADVANCED");
+    let (settings_advanced, settings_jump, keep_open) = (
+        env_flag("IRIS_DEV_SNAPSHOT_SETTINGS_ADVANCED"),
+        env_flag("IRIS_DEV_SNAPSHOT_SETTINGS_JUMP"),
+        env_flag("IRIS_DEV_SNAPSHOT_KEEP_OPEN"),
+    );
     let settings_query = std::env::var("IRIS_DEV_SNAPSHOT_SETTINGS_QUERY")
         .ok()
         .filter(|v| !v.is_empty());
-    let settings_jump = env_flag("IRIS_DEV_SNAPSHOT_SETTINGS_JUMP");
     let panel = env_lower("IRIS_DEV_SNAPSHOT_PANEL");
     let delay_ms: u64 = std::env::var("IRIS_DEV_SNAPSHOT_DELAY_MS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(if has_media { 900 } else { 400 });
-    // `x,y` moves there (a negative y counts from the bottom), `down` and `up`
-    // press and release, `exit` leaves the window and `rest` waits.
     let pointer = std::env::var("IRIS_DEV_SNAPSHOT_POINTER").unwrap_or_default();
-    let keep_open = env_flag("IRIS_DEV_SNAPSHOT_KEEP_OPEN");
-    let Some(handle) = window.window_handle().downcast::<Desktop>() else {
-        return;
-    };
-    if theme_id.is_some()
-        || english
-        || dock_style.is_some()
-        || timeline_vis.is_some()
-        || sidebar_side.is_some()
-        || fine_tools
-        || osd_pos.is_some()
-        || clock_mode.is_some()
-    {
-        let mut prefs = cx.global::<Windows>().preferences.clone();
-        if let Some(theme) = theme_id {
-            prefs.theme = theme.to_owned();
-        }
-        if english {
-            prefs.language = "en".to_owned();
-        }
-        if let Some(dock) = dock_style {
-            prefs.dock_style = dock;
-        }
-        if let Some(vis) = timeline_vis {
-            prefs.timeline_visibility = vis;
-        }
-        if let Some(side) = sidebar_side {
-            prefs.sidebar_side = side;
-        }
-        if fine_tools {
-            prefs.fine_tools = true;
-        }
-        if let Some(pos) = osd_pos {
-            prefs.osd_position = pos;
-        }
-        if let Some(clock) = clock_mode {
-            prefs.fullscreen_clock = clock;
-        }
+    let mut prefs = cx.global::<Windows>().preferences.clone();
+    if apply_snapshot_env_overrides(&mut prefs) {
         cx.global_mut::<Windows>().preferences = prefs.clone();
         root.update(cx, |view, cx| {
             view.apply_preferences(&prefs, None, cx);
@@ -1257,155 +1303,96 @@ fn schedule_dev_snapshot(
         });
     }
     cx.spawn(async move |cx| {
-        cx.background_executor()
-            .timer(std::time::Duration::from_millis(delay_ms))
-            .await;
+        let wait_ms = |ms: u64| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(ms))
+        };
+        wait_ms(delay_ms).await;
         let mut held = None;
         for step in pointer.split_whitespace() {
-            let pause = if step == "rest" { 5000 } else { 60 };
-            cx.update(|cx| {
-                // The listeners update the view, so it must not be borrowed here.
-                let any = gpui::AnyWindowHandle::from(handle);
-                let _ = any.update(cx, |_, window, cx| {
-                    send_pointer(step, &mut held, window, cx);
-                });
-            });
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(pause))
-                .await;
+            let any = gpui::AnyWindowHandle::from(handle);
+            cx.update(|cx| _ = any.update(cx, |_, w, cx| send_pointer(step, &mut held, w, cx)));
+            wait_ms(if step == "rest" { 5000 } else { 60 }).await;
         }
         let mut settings_capture = None;
         if let Some(panel_kind) = panel.as_deref() {
             if panel_kind == "settings" {
-                cx.update(|cx| {
-                    let _ = handle.update(cx, |view, window, cx| view.open_settings(window, cx));
-                });
+                cx.update(|cx| _ = handle.update(cx, Desktop::open_settings));
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
-                let found = loop {
-                    let existing = cx.update(|cx| {
-                        cx.global::<Windows>()
-                            .settings
-                            .as_ref()
-                            .map(|host| host.handle)
-                    });
-                    if let Some(handle) = existing {
-                        break Some(handle);
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        break None;
-                    }
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(25))
-                        .await;
-                };
-                if let Some(settings_handle) = found {
-                    cx.update(|cx| {
-                        let _ = settings_handle.update(cx, |settings, window, cx| {
-                            settings.configure_snapshot(
-                                super::settings::SnapshotConfig {
-                                    category: settings_tab,
-                                    subpage: settings_subpage.clone(),
-                                    advanced: settings_advanced,
-                                    query: settings_query.clone(),
-                                    jump_first: settings_jump,
-                                },
-                                window,
-                                cx,
-                            );
+                while std::time::Instant::now() < deadline {
+                    if let Some(sh) =
+                        cx.update(|cx| cx.global::<Windows>().settings.as_ref().map(|s| s.handle))
+                    {
+                        let cfg = SnapshotConfig {
+                            category: settings_tab,
+                            subpage: settings_subpage.clone(),
+                            advanced: settings_advanced,
+                            query: settings_query.clone(),
+                            jump_first: settings_jump,
+                        };
+                        cx.update(|cx| {
+                            _ = sh.update(cx, |s, w, cx| s.configure_snapshot(cfg, w, cx))
                         });
-                    });
-                    settings_capture = Some(settings_handle);
+                        settings_capture = Some(sh);
+                        break;
+                    }
+                    wait_ms(25).await;
                 }
             } else {
                 cx.update(|cx| {
-                    let _ = handle.update(cx, |view, window, cx| match panel_kind {
-                        "palette" => view.begin_palette(window, cx),
-                        "help" => view.begin_help(window, cx),
-                        "gallery" => view.toggle_directory(window, cx),
-                        "more" => {
-                            let owner = view.media.as_ref().map(|media| media.id());
-                            view.show_more(owner, window, cx);
-                        }
-                        "feedback" => view.begin_feedback(window, cx),
-                        "plugins" => view.begin_plugins(window, cx),
-                        "sources" => view.begin_sources(window, cx),
-                        "feed" => view.begin_feed(window, cx),
-                        "notes" => view.open_notes(window, cx),
-                        "details" => view.begin_details(window, cx),
-                        "study" => {
-                            let _ = view.begin_study(window, cx);
-                        }
+                    _ = handle.update(cx, |v, w, cx| match panel_kind {
+                        "palette" => v.begin_palette(w, cx),
+                        "help" => v.begin_help(w, cx),
+                        "gallery" => v.toggle_directory(w, cx),
+                        "more" => v.show_more(v.media.as_ref().map(|m| m.id()), w, cx),
+                        "feedback" => v.begin_feedback(w, cx),
+                        "plugins" => v.begin_plugins(w, cx),
+                        "sources" => v.begin_sources(w, cx),
+                        "feed" => v.begin_feed(w, cx),
+                        "notes" => v.open_notes(w, cx),
+                        "details" => v.begin_details(w, cx),
+                        "study" => _ = v.begin_study(w, cx),
                         _ => {}
                     });
                 });
             }
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(220))
-                .await;
+            wait_ms(220).await;
         }
         if photo_grid {
-            cx.update(|cx| {
-                let _ = handle.update(cx, |view, _, cx| view.set_photo_grid_open(true, cx));
-            });
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(200))
-                .await;
+            cx.update(|cx| _ = handle.update(cx, |v, _, cx| v.set_photo_grid_open(true, cx)));
+            wait_ms(200).await;
         }
         if photo_zoom {
-            cx.update(|cx| {
-                let _ = handle.update(cx, |view, _, cx| view.open_photo_zoom_menu(true, cx));
-            });
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(120))
-                .await;
+            cx.update(|cx| _ = handle.update(cx, |v, _, cx| v.open_photo_zoom_menu(true, cx)));
+            wait_ms(120).await;
         }
         if rotate_cw {
-            cx.update(|cx| {
-                let _ = handle.update(cx, |view, _, cx| {
-                    view.perform(
-                        iris_app::Action::Video(iris_app::VideoAction::RotateClockwise),
-                        cx,
-                    );
-                });
-            });
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(220))
-                .await;
+            let act = iris_app::Action::Video(iris_app::VideoAction::RotateClockwise);
+            cx.update(|cx| _ = handle.update(cx, |v, _, cx| v.perform(act, cx)));
+            wait_ms(220).await;
         }
         if let Some(menu_kind) = context_menu_kind.as_deref() {
+            let pt = gpui::point(px(260.), px(160.));
             cx.update(|cx| {
-                let _ = handle.update(cx, |view, window, cx| match menu_kind {
-                    "stage" => view.open_stage_menu(gpui::point(px(260.), px(160.)), window, cx),
+                _ = handle.update(cx, |v, w, cx| match menu_kind {
+                    "stage" => v.open_stage_menu(pt, w, cx),
                     "gallery" => {
-                        if let Some((slot, _)) = view.gallery_row_info(0) {
-                            view.open_gallery_file_menu(
-                                0,
-                                slot,
-                                gpui::point(px(260.), px(160.)),
-                                window,
-                                cx,
-                            );
+                        if let Some((slot, _)) = v.gallery_row_info(0) {
+                            v.open_gallery_file_menu(0, slot, pt, w, cx);
                         }
                     }
                     _ => {}
                 });
             });
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(140))
-                .await;
+            wait_ms(140).await;
         }
-        let started = cx.update(|cx| {
-            if let Some(settings_handle) = settings_capture {
-                settings_handle.update(cx, |_, window, _| {
-                    window.refresh();
-                    platform::capture_window_png(window, &path)
-                })
-            } else {
-                handle.update(cx, |_, window, _| {
-                    window.refresh();
-                    platform::capture_window_png(window, &path)
-                })
-            }
+        let capture = |w: &mut Window| {
+            w.refresh();
+            platform::capture_window_png(w, &path)
+        };
+        let started = cx.update(|cx| match settings_capture {
+            Some(sh) => sh.update(cx, |_, w, _| capture(w)),
+            None => handle.update(cx, |_, w, _| capture(w)),
         });
         let result = match started {
             Ok(Ok(rx)) => {
@@ -1416,14 +1403,12 @@ fn schedule_dev_snapshot(
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                             break Err("snapshot channel closed");
                         }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {
-                            if std::time::Instant::now() >= deadline {
-                                break Err("snapshot timed out");
-                            }
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_millis(25))
-                                .await;
+                        Err(std::sync::mpsc::TryRecvError::Empty)
+                            if std::time::Instant::now() >= deadline =>
+                        {
+                            break Err("snapshot timed out");
                         }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => wait_ms(25).await,
                     }
                 }
             }
@@ -1435,15 +1420,43 @@ fn schedule_dev_snapshot(
             Err(err) => eprintln!("iris-snapshot: err {err}"),
         }
         if !keep_open {
-            let _ = cx.update(|cx| {
-                if let Some(settings) = cx.global_mut::<Windows>().settings.take() {
-                    Windows::close_settings_handle(settings.handle, cx);
+            _ = cx.update(|cx| {
+                if let Some(s) = cx.global_mut::<Windows>().settings.take() {
+                    Windows::close_settings_handle(s.handle, cx);
                 }
                 handle.update(cx, Desktop::request_close)
             });
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::select_preferred_window_id;
+    use gpui::WindowId;
+
+    #[test]
+    fn preferred_window_routing_remembers_last_active_normal_when_auxiliary_window_has_focus() {
+        let (bg, act, aux) = (WindowId::from(1), WindowId::from(2), WindowId::from(99));
+        let both = [(bg, true), (act, true)];
+        assert_eq!(
+            select_preferred_window_id(Some(aux), Some(act), &both),
+            Some(act)
+        );
+        assert_eq!(
+            select_preferred_window_id(Some(bg), Some(act), &both),
+            Some(bg)
+        );
+        assert_eq!(
+            select_preferred_window_id(Some(aux), Some(act), &[(bg, true), (act, false)]),
+            Some(bg)
+        );
+        assert_eq!(
+            select_preferred_window_id(Some(aux), Some(act), &[(bg, false), (act, false)]),
+            Some(act)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1473,6 +1486,21 @@ mod tests {
         (result, count)
     }
 
+    fn progress_cell(
+        phase: QuitPhase,
+        prior: Result<(), &'static str>,
+        windows: Result<(), &'static str>,
+        _announced: bool,
+    ) -> Cell<QuitProgress> {
+        Cell::new(QuitProgress {
+            phase,
+            prior,
+            windows,
+            #[cfg(feature = "devtools")]
+            announced: _announced,
+        })
+    }
+
     #[test]
     fn slot_finish_runs_once_and_replays_exact_result() {
         let empty = Mutex::new(Slot::<u8>::Empty);
@@ -1500,16 +1528,9 @@ mod tests {
 
         let failed = Mutex::new(Slot::Empty);
         Slot::install(&failed, 9u8).unwrap();
-        assert_eq!(
-            Slot::finish(&failed, "poisoned", |_| Err(
-                "temporary profile cleanup failed"
-            )),
-            Err("temporary profile cleanup failed")
-        );
-        assert_eq!(
-            Slot::finish(&failed, "poisoned", |_| Ok(())),
-            Err("temporary profile cleanup failed")
-        );
+        let err = Err("temporary profile cleanup failed");
+        assert_eq!(Slot::finish(&failed, "poisoned", |_| err), err);
+        assert_eq!(Slot::finish(&failed, "poisoned", |_| Ok(())), err);
     }
 
     #[test]
@@ -1517,39 +1538,24 @@ mod tests {
         // GPUI dropped on_app_quit while waiting for profile/plugin teardown,
         // even though foreground window shutdown had already succeeded.
         let outcome = Cell::new(Err("profile shutdown interrupted"));
-        let progress = Cell::new(QuitProgress {
-            phase: QuitPhase::Background,
-            prior: Ok(()),
-            windows: Ok(()),
-            #[cfg(feature = "devtools")]
-            announced: false,
-        });
-        let plugin = Mutex::new(Slot::Active(()));
-        let session = Mutex::new(Slot::Active(()));
+        let progress = progress_cell(QuitPhase::Background, Ok(()), Ok(()), false);
+        let (plugin, session) = (Mutex::new(Slot::Active(())), Mutex::new(Slot::Active(())));
         let (result, announced) = run_complete(
             &outcome,
             &progress,
             || Slot::finish(&plugin, "plugin shutdown failed", |_| Ok(())),
             || Slot::finish(&session, "profile shutdown failed", |_| Ok(())),
         );
-        assert_eq!(result, Ok(()));
-        assert_eq!(outcome.get(), Ok(()));
-        assert_eq!(progress.get().phase, QuitPhase::Finished);
-        #[cfg(feature = "devtools")]
-        assert_eq!(announced, 1);
-        #[cfg(not(feature = "devtools"))]
-        assert_eq!(announced, 0);
+        assert_eq!(
+            (result, outcome.get(), progress.get().phase),
+            (Ok(()), Ok(()), QuitPhase::Finished)
+        );
+        assert_eq!(announced, usize::from(cfg!(feature = "devtools")));
 
         // If the background session finish actually failed after the timeout,
         // its concrete error is observed via the shared slot instead of Ok(()).
         let outcome = Cell::new(Err("profile shutdown interrupted"));
-        let progress = Cell::new(QuitProgress {
-            phase: QuitPhase::Background,
-            prior: Ok(()),
-            windows: Ok(()),
-            #[cfg(feature = "devtools")]
-            announced: false,
-        });
+        let progress = progress_cell(QuitPhase::Background, Ok(()), Ok(()), false);
         let session = Mutex::new(Slot::Active(()));
         let _ = Slot::finish(&session, "profile shutdown failed", |_| {
             Err("temporary profile cleanup failed")
@@ -1561,18 +1567,11 @@ mod tests {
             || Slot::finish(&session, "profile shutdown failed", |_| Ok(())),
         );
         assert_eq!(result, Err("temporary profile cleanup failed"));
-        assert_eq!(outcome.get(), Err("temporary profile cleanup failed"));
-        assert_eq!(announced, 0);
+        assert_eq!((outcome.get(), announced), (result, 0));
 
         // A plugin failure still drains the session and preserves the plugin error.
         let outcome = Cell::new(Err("plugin shutdown interrupted"));
-        let progress = Cell::new(QuitProgress {
-            phase: QuitPhase::Background,
-            prior: Ok(()),
-            windows: Ok(()),
-            #[cfg(feature = "devtools")]
-            announced: false,
-        });
+        let progress = progress_cell(QuitPhase::Background, Ok(()), Ok(()), false);
         let mut session_drained = false;
         let (result, announced) = run_complete(
             &outcome,
@@ -1583,21 +1582,14 @@ mod tests {
                 Ok(())
             },
         );
-        assert!(session_drained);
-        assert_eq!(result, Err("plugin shutdown failed"));
-        assert_eq!(announced, 0);
+        assert!(session_drained && result == Err("plugin shutdown failed") && announced == 0);
     }
 
     #[test]
     fn window_interruption_and_prior_launch_errors_stay_fatal_while_draining() {
-        let outcome = Cell::new(Err("window shutdown interrupted"));
-        let progress = Cell::new(QuitProgress {
-            phase: QuitPhase::Windows,
-            prior: Ok(()),
-            windows: Err("window shutdown interrupted"),
-            #[cfg(feature = "devtools")]
-            announced: false,
-        });
+        let win_err = Err("window shutdown interrupted");
+        let outcome = Cell::new(win_err);
+        let progress = progress_cell(QuitPhase::Windows, Ok(()), win_err, false);
         let mut drained = (false, false);
         let (result, announced) = run_complete(
             &outcome,
@@ -1611,35 +1603,24 @@ mod tests {
                 Ok(())
             },
         );
-        assert_eq!(drained, (true, true));
-        assert_eq!(result, Err("window shutdown interrupted"));
-        assert_eq!(announced, 0);
+        assert_eq!((drained, result, announced), ((true, true), win_err, 0));
 
         // Prior launch failure is preserved even when post-loop background cleanup succeeds.
         let outcome = Cell::new(Err("profile shutdown interrupted"));
-        let progress = Cell::new(QuitProgress {
-            phase: QuitPhase::Background,
-            prior: Err("could not create a window"),
-            windows: Ok(()),
-            #[cfg(feature = "devtools")]
-            announced: false,
-        });
+        let progress = progress_cell(
+            QuitPhase::Background,
+            Err("could not create a window"),
+            Ok(()),
+            false,
+        );
         let (result, announced) = run_complete(&outcome, &progress, || Ok(()), || Ok(()));
-        assert_eq!(result, Err("could not create a window"));
-        assert_eq!(announced, 0);
+        assert_eq!((result, announced), (Err("could not create a window"), 0));
 
         // If on_app_quit already finished and announced, post-loop never double-announces.
         let outcome = Cell::new(Ok(()));
-        let progress = Cell::new(QuitProgress {
-            phase: QuitPhase::Finished,
-            prior: Ok(()),
-            windows: Ok(()),
-            #[cfg(feature = "devtools")]
-            announced: true,
-        });
+        let progress = progress_cell(QuitPhase::Finished, Ok(()), Ok(()), true);
         let (result, announced) = run_complete(&outcome, &progress, || Ok(()), || Ok(()));
-        assert_eq!(result, Ok(()));
-        assert_eq!(announced, 0);
+        assert_eq!((result, announced), (Ok(()), 0));
 
         // If on_app_quit never ran, session is still drained and prior failure is kept.
         let outcome = Cell::new(Err("session installation failed"));
@@ -1654,8 +1635,7 @@ mod tests {
                 Ok(())
             },
         );
-        assert!(session_drained);
-        assert_eq!(result, Err("session installation failed"));
+        assert!(session_drained && result == Err("session installation failed"));
     }
 
     #[test]

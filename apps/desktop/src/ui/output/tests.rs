@@ -56,6 +56,12 @@ fn items(model: &Model, page: Page) -> Vec<Item> {
         .collect()
 }
 
+fn send(player: &Player, model: &mut Model, item: Item) -> iris_app::Command {
+    let cmd = player.command(model.action(item).unwrap()).unwrap();
+    model.submitted(cmd);
+    cmd
+}
+
 #[test]
 fn no_verified_output_never_enables_pcm_controls_or_trusts_automatic() {
     for status in [
@@ -93,18 +99,15 @@ fn no_verified_output_never_enables_pcm_controls_or_trusts_automatic() {
 
 #[test]
 fn lost_devices_require_current_menu_identity_and_reselect_resets_to_pcm() {
-    let first = snapshot(5);
+    let (first, a) = (snapshot(5), Appearance::default());
     let (_, id, mut model) = started(&first);
     let old = first.devices[1].choice;
     assert_ne!(
-        device_name(&first.devices[1], Appearance::default()),
-        device_name(&first.devices[2], Appearance::default())
+        device_name(&first.devices[1], a),
+        device_name(&first.devices[2], a)
     );
-    assert!(!device_name(&first.devices[3], Appearance::default()).is_empty());
-    assert_eq!(
-        device_name(&first.devices[0], Appearance::default()),
-        "自动选择"
-    );
+    assert!(!device_name(&first.devices[3], a).is_empty());
+    assert_eq!(device_name(&first.devices[0], a), "自动选择");
     let mut lost = snapshot(6);
     lost.selected = None;
     lost.actual = None;
@@ -112,39 +115,44 @@ fn lost_devices_require_current_menu_identity_and_reselect_resets_to_pcm() {
     lost.policy.channels = Channels::Surround71;
     lost.policy.passthrough = Passthrough::All;
     assert!(model.observe(id, &lost, &[]));
-    assert!(model.action(Item::Device(old)).is_none());
-    assert!(model.action(Item::Channel(Channels::Mono)).is_none());
+    assert!(
+        model.action(Item::Device(old)).is_none()
+            && model.action(Item::Channel(Channels::Mono)).is_none()
+    );
     assert!(items(&model, Page::Effects).contains(&Item::Page(Page::Devices)));
     for dev in &*lost.devices {
         assert_eq!(
             model.action(Item::Device(dev.choice)),
             Some(Action::AudioOutput(OutputRequest {
                 device: dev.choice,
-                policy: OutputPolicy::default(),
+                policy: OutputPolicy::default()
             }))
         );
     }
     let again = snapshot(7);
     assert!(model.observe(id, &again, &[]));
-    assert!(model.action(Item::Device(old)).is_none());
     assert!(
-        model
-            .action(Item::Device(again.devices[1].choice))
-            .is_some()
+        model.action(Item::Device(old)).is_none()
+            && model
+                .action(Item::Device(again.devices[1].choice))
+                .is_some()
     );
 }
 
 #[test]
 fn pending_request_survives_stale_or_foreign_receipts_and_never_predicts_success() {
-    let snap = snapshot(1);
+    let (snap, a) = (snapshot(1), Appearance::default());
     let (player, id, mut model) = started(&snap);
     let action = model.action(Item::Preset(Equalizer::Voice)).unwrap();
-    let first = player.command(action).unwrap();
-    let current = player.command(action).unwrap();
+    let (first, current) = (
+        player.command(action).unwrap(),
+        player.command(action).unwrap(),
+    );
     model.submitted(first);
     assert!(model.action(Item::Channel(Channels::Mono)).is_none());
-    assert!(model.observe(id, &snap, &[Receipt::Rejected(first)]));
-    assert!(model.status(Appearance::default()).contains("未"));
+    assert!(
+        model.observe(id, &snap, &[Receipt::Rejected(first)]) && model.status(a).contains("未")
+    );
     model.submitted(current);
     let (other, other_id, _) = started(&snap);
     let foreign = other.command(action).unwrap();
@@ -163,30 +171,25 @@ fn pending_request_survives_stale_or_foreign_receipts_and_never_predicts_success
         &actual,
         &[Receipt::Rejected(first), Receipt::Applied(current)]
     ));
-    assert!(model.status(Appearance::default()).contains("已确认"));
+    assert!(model.status(a).contains("已确认") && model.action(Item::ResetEffects).is_some());
     assert_eq!(model.snapshot.effects, actual.effects);
-    assert!(model.action(Item::ResetEffects).is_some());
     assert!(!model.observe(id, &actual, &[Receipt::Rejected(first)]));
 }
 
 #[test]
 fn merged_disconnect_outranks_success_and_failed_enqueue_does_not_lock_the_dialog() {
-    let snap = snapshot(3);
+    let (snap, a) = (snapshot(3), Appearance::default());
     let (player, id, mut model) = started(&snap);
     model.submission_failed();
-    assert!(model.status(Appearance::default()).contains("未"));
-    let cmd = player
-        .command(model.action(Item::Channel(Channels::Mono)).unwrap())
-        .unwrap();
-    model.submitted(cmd);
+    assert!(model.status(a).contains("未"));
+    let cmd = send(&player, &mut model, Item::Channel(Channels::Mono));
     let disconnected = OutputSnapshot {
         status: OutputStatus::Reselect,
         devices: snapshot(4).devices,
         ..Default::default()
     };
     model.observe(id, &disconnected, &[Receipt::Applied(cmd)]);
-    assert!(model.status(Appearance::default()).contains("重新选择"));
-    assert!(!model.status(Appearance::default()).contains("已确认"));
+    assert!(model.status(a).contains("重新选择") && !model.status(a).contains("已确认"));
     assert!(
         model
             .action(Item::Device(disconnected.devices[0].choice))
@@ -328,9 +331,7 @@ fn only_verified_effects_unlock_passthrough_and_restoration_is_visible() {
     let mut snap = snapshot(9);
     snap.effects.equalizer = Equalizer::Voice;
     let (player, id, mut model) = started(&snap);
-    let clear = model.action(Item::ResetEffects).unwrap();
-    let current = player.command(clear).unwrap();
-    model.submitted(current);
+    let current = send(&player, &mut model, Item::ResetEffects);
     let mut busy = snap.clone();
     busy.actual = None;
     busy.status = OutputStatus::Applying;
@@ -345,8 +346,7 @@ fn only_verified_effects_unlock_passthrough_and_restoration_is_visible() {
         model.selected(Page::Effects, Item::Preset(Equalizer::Voice)),
         Some(true)
     );
-    let retry = player.command(clear).unwrap();
-    model.submitted(retry);
+    let retry = send(&player, &mut model, Item::ResetEffects);
     snap.effects = AudioEffects::default();
     model.observe(id, &snap, &[]);
     assert!(model.action(Item::Pass(Passthrough::All)).is_none());
@@ -415,11 +415,10 @@ fn incompatible_format_reports_real_pcm_and_requires_explicit_recovery() {
 fn routes_are_saved_only_from_the_matching_successful_worker_receipt() {
     let mut snap = snapshot(8);
     let (player, id, mut model) = started(&snap);
-    let action = model.action(Item::Device(snap.devices[1].choice)).unwrap();
-    let request = player.command(action).unwrap();
-    model.submitted(request);
-    assert!(model.routing());
-    assert!(model.confirmed_route().is_none());
+    let dev = Item::Device(snap.devices[1].choice);
+    let action = model.action(dev).unwrap();
+    let request = send(&player, &mut model, dev);
+    assert!(model.routing() && model.confirmed_route().is_none());
     snap.selected = Some(snap.devices[1].choice);
     model.observe(id, &snap, &[Receipt::Rejected(request)]);
     assert!(model.confirmed_route().is_none());
@@ -437,9 +436,7 @@ fn automatic_output_passthrough_is_stripped_for_next_load_while_named_device_pre
     let mut snap = snapshot(10);
     snap.policy.channels = Channels::Surround51;
     let (player, id, mut model) = started(&snap);
-    let enable = model.action(Item::Pass(Passthrough::All)).unwrap();
-    let cmd = player.command(enable).unwrap();
-    model.submitted(cmd);
+    let cmd = send(&player, &mut model, Item::Pass(Passthrough::All));
     snap.policy.passthrough = Passthrough::All;
     model.observe(id, &snap, &[Receipt::Applied(cmd)]);
     let auto_route = model.confirmed_route().unwrap();
@@ -448,13 +445,12 @@ fn automatic_output_passthrough_is_stripped_for_next_load_while_named_device_pre
     assert_eq!(auto_route.policy.passthrough, Passthrough::Off);
 
     // Switching from automatic+passthrough to a named device strips passthrough.
-    let pick_named = model.action(Item::Device(snap.devices[1].choice)).unwrap();
-    let Action::AudioOutput(req) = pick_named else {
+    let named_item = Item::Device(snap.devices[1].choice);
+    let Action::AudioOutput(req) = model.action(named_item).unwrap() else {
         panic!();
     };
     assert_eq!(req.policy.passthrough, Passthrough::Off);
-    let cmd = player.command(pick_named).unwrap();
-    model.submitted(cmd);
+    let cmd = send(&player, &mut model, named_item);
     snap.selected = Some(snap.devices[1].choice);
     snap.policy.passthrough = Passthrough::Off;
     model.observe(id, &snap, &[Receipt::Applied(cmd)]);
@@ -463,9 +459,7 @@ fn automatic_output_passthrough_is_stripped_for_next_load_while_named_device_pre
     assert_eq!(named_pcm.policy.passthrough, Passthrough::Off);
 
     // Explicitly opting into passthrough on the named device preserves it.
-    let named_pass = model.action(Item::Pass(Passthrough::Ac3Dts)).unwrap();
-    let cmd = player.command(named_pass).unwrap();
-    model.submitted(cmd);
+    let cmd = send(&player, &mut model, Item::Pass(Passthrough::Ac3Dts));
     snap.policy.passthrough = Passthrough::Ac3Dts;
     model.observe(id, &snap, &[Receipt::Applied(cmd)]);
     let named_route = model.confirmed_route().unwrap();
@@ -473,8 +467,8 @@ fn automatic_output_passthrough_is_stripped_for_next_load_while_named_device_pre
     assert_eq!(named_route.policy.passthrough, Passthrough::Ac3Dts);
 
     // Switching back to automatic from that named device clears passthrough.
-    let back_to_auto = model.action(Item::Device(snap.devices[0].choice)).unwrap();
-    let Action::AudioOutput(req) = back_to_auto else {
+    let Action::AudioOutput(req) = model.action(Item::Device(snap.devices[0].choice)).unwrap()
+    else {
         panic!();
     };
     assert_eq!(req.policy.passthrough, Passthrough::Off);

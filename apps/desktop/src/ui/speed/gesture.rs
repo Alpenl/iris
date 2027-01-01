@@ -99,6 +99,12 @@ impl Hold {
             other => other,
         };
     }
+
+    pub(super) fn clear_suppressed(&mut self) {
+        if matches!(self, Self::Suppressed(_)) {
+            *self = Self::Idle;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -223,6 +229,9 @@ mod tests {
             hold.cancel();
             assert_eq!(hold.press(Key::Right, false, false, t), Effect::Pass);
             assert_eq!(hold.press(Key::Right, true, false, t), Effect::Pass);
+            hold.cancel();
+            hold.clear_suppressed();
+            assert_eq!(hold, Hold::Idle);
         }
     }
 

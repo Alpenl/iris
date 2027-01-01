@@ -1,10 +1,4 @@
-//! Direction C centered modal dialog shell (`t.scrim`, `t.line_strong` + elevation shadow,
-//! crisp header with optional close button, scrollable body, separated footer) and anchored
-//! popup/context-menu primitives.
-//!
-//! Strictly decoupled from any concrete window view so both `apps/desktop` and
-//! `examples/ui_gallery` share the exact same modal framing and AccessKit `Role::Dialog` +
-//! `set_modal()` semantics.
+//! Direction C centered modal dialog shell and anchored popup/context-menu primitives.
 #![allow(dead_code)]
 
 use gpui::{
@@ -17,24 +11,25 @@ use super::button::{ButtonSize, ButtonStyle, ButtonVariant, style_button, style_
 use super::form::{stepper_frame, stepper_value, toggle_indicator};
 use super::icons::{self, Glyph, IconSize};
 use super::tokens::ThemeTokens;
-use super::{ellipsis_text, hstack, vstack};
+use super::{ellipsis_text, hbetween, hstack, vstack};
 
-/// Full-window scrim backdrop anchoring a centered modal dialog.
-/// Stops right-click and scroll propagation so background surfaces stay stationary.
+fn stop_clicks(el: Stateful<Div>) -> Stateful<Div> {
+    el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+}
+
 pub fn modal_backdrop(
     id: impl Into<ElementId>,
     scrim_top: Pixels,
     t: ThemeTokens,
 ) -> Stateful<Div> {
-    div()
+    vstack(0.)
         .id(id)
         .absolute()
         .top(scrim_top)
         .left_0()
         .right_0()
         .bottom_0()
-        .flex()
-        .flex_col()
         .items_center()
         .justify_center()
         .bg(t.scrim)
@@ -45,9 +40,6 @@ pub fn modal_backdrop(
 }
 
 /// Centered Direction C modal dialog surface with `Role::Dialog` + `set_modal()`.
-///
-/// Callers pass a per-mount `id` (for instance `("jump", entity_id)`) so reopening
-/// never retargets retained system actions from an earlier dialog instance.
 pub fn modal_card(
     id: impl Into<ElementId>,
     aria_label: impl Into<SharedString>,
@@ -56,34 +48,30 @@ pub fn modal_card(
     accent_border: bool,
     t: ThemeTokens,
 ) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Dialog)
-        .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
-        .aria_label(aria_label)
-        .w(px(width))
-        .max_w(relative(1.))
-        .flex_shrink_1()
-        .min_h(px(0.))
-        .max_h(px(max_height))
-        .flex()
-        .flex_col()
-        .rounded(t.r_lg)
-        .bg(t.surface)
-        .border_1()
-        .border_color(if accent_border {
-            t.accent
-        } else {
-            t.line_strong
-        })
-        .shadow(t.elevation_shadow())
-        .overflow_hidden()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+    stop_clicks(
+        vstack(0.)
+            .id(id)
+            .role(Role::Dialog)
+            .a11y_synthetic_children(|tree| tree.parent_node().set_modal())
+            .aria_label(aria_label)
+            .w(px(width))
+            .max_w(relative(1.))
+            .flex_shrink_1()
+            .min_h(px(0.))
+            .max_h(px(max_height))
+            .rounded(t.r_lg)
+            .bg(t.surface)
+            .border_1()
+            .border_color(if accent_border {
+                t.accent
+            } else {
+                t.line_strong
+            })
+            .shadow(t.elevation_shadow())
+            .overflow_hidden(),
+    )
 }
 
-/// Modal header: an optional button back to the page before, a title with an
-/// optional subtitle, and the actions on the whole dialog with closing last.
 pub fn modal_header(
     back: Option<AnyElement>,
     title: impl Into<SharedString>,
@@ -92,48 +80,42 @@ pub fn modal_header(
     t: ThemeTokens,
 ) -> Div {
     let subtitle = subtitle.filter(|s| !s.is_empty());
-    div()
+    let titles = vstack(2.)
+        .flex_1()
+        .min_w(px(0.))
+        .child(
+            ellipsis_text(title)
+                .w_full()
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(t.text_lg)
+                .text_color(t.text),
+        )
+        .when_some(subtitle, |d, sub| {
+            d.child(
+                ellipsis_text(sub)
+                    .w_full()
+                    .text_size(t.text_xs)
+                    .text_color(t.text_dim),
+            )
+        });
+    hbetween(f32::from(t.sp_2))
         .w_full()
         .min_h(px((f32::from(t.control_h_md) + 20.).round()))
         .flex_none()
         .pl(px(if back.is_some() { 8. } else { 16. }))
         .pr(px(if actions.is_some() { 8. } else { 16. }))
         .py(t.sp_2)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(t.sp_2)
         .children(back)
-        .child(
-            vstack(2.)
-                .flex_1()
-                .min_w(px(0.))
-                .child(
-                    ellipsis_text(title)
-                        .w_full()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(t.text_lg)
-                        .text_color(t.text),
-                )
-                .when_some(subtitle, |d, sub| {
-                    d.child(
-                        ellipsis_text(sub)
-                            .w_full()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_dim),
-                    )
-                }),
-        )
+        .child(titles)
         .children(actions)
 }
 
-/// Scrollable modal body container (`flex_1` + `min_h(0)` + `overflow_y_scroll`).
 pub fn modal_body(
     id: impl Into<ElementId>,
     scroll: Option<&ScrollHandle>,
     t: ThemeTokens,
 ) -> Stateful<Div> {
-    div()
+    vstack(f32::from(t.sp_3))
         .id(id)
         .w_full()
         .flex_1()
@@ -143,29 +125,19 @@ pub fn modal_body(
         .px(px(16.))
         .pt(t.sp_1)
         .pb(px(16.))
-        .flex()
-        .flex_col()
-        .gap(t.sp_3)
 }
 
-/// Modal actions, right-aligned with the primary one last.
 pub fn modal_footer(t: ThemeTokens) -> Div {
-    div()
+    hstack(f32::from(t.sp_2))
         .w_full()
         .flex_none()
         .px(px(16.))
         .pt(t.sp_2)
         .pb(px(16.))
-        .flex()
         .flex_wrap()
-        .items_center()
         .justify_end()
-        .gap(t.sp_2)
 }
 
-/// Full-window transparent click/scroll backdrop for anchored popovers and context menus.
-/// It covers what is behind, so a button under the pointer neither lights up
-/// nor shows its tooltip over the menu it just opened.
 pub fn menu_backdrop(
     id: impl Into<ElementId>,
     on_dismiss: impl Fn(&mut Window, &mut App) + Clone + 'static,
@@ -189,10 +161,8 @@ pub fn menu_backdrop(
         .on_pinch(|_, _, cx| cx.stop_propagation())
 }
 
-/// One line of a popover menu, and whether the keyboard focus is in it.
 pub type MenuLine = (bool, AnyElement);
 
-/// Where an open menu is scrolled to.
 #[derive(Default)]
 pub struct MenuScroll {
     handle: ScrollHandle,
@@ -200,8 +170,6 @@ pub struct MenuScroll {
 }
 
 impl MenuScroll {
-    /// A short window scrolls its menu. Bring the line that has just taken the
-    /// focus into view, and otherwise leave the position to the pointer.
     fn reveal(&self, line: Option<usize>) {
         if self.shown.replace(line) != line
             && let Some(line) = line
@@ -211,7 +179,6 @@ impl MenuScroll {
     }
 }
 
-/// Anchored scrollable menu/popover panel with crisp `1px` `t.line_strong` border and shadow.
 pub fn menu_panel(
     id: impl Into<ElementId>,
     width: f32,
@@ -221,25 +188,23 @@ pub fn menu_panel(
     t: ThemeTokens,
 ) -> Stateful<Div> {
     scroll.reveal(lines.iter().position(|(focused, _)| *focused));
-    div()
-        .id(id)
-        .occlude()
-        .absolute()
-        .w(px(width))
-        .max_h(px(max_height))
-        .overflow_y_scroll()
-        .track_scroll(&scroll.handle)
-        .p(t.sp_1)
-        .flex()
-        .flex_col()
-        .rounded(t.r_sm + t.sp_1)
-        .bg(t.surface_raised)
-        .border_1()
-        .border_color(t.line_strong)
-        .shadow(t.popover_shadow())
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .children(lines.into_iter().map(|(_, line)| line))
+    stop_clicks(
+        vstack(0.)
+            .id(id)
+            .occlude()
+            .absolute()
+            .w(px(width))
+            .max_h(px(max_height))
+            .overflow_y_scroll()
+            .track_scroll(&scroll.handle)
+            .p(t.sp_1)
+            .rounded(t.r_sm + t.sp_1)
+            .bg(t.surface_raised)
+            .border_1()
+            .border_color(t.line_strong)
+            .shadow(t.popover_shadow()),
+    )
+    .children(lines.into_iter().map(|(_, line)| line))
 }
 
 fn menu_frame<E: Styled>(el: E, t: ThemeTokens) -> E {
@@ -293,22 +258,16 @@ pub fn menu_switch(
     on: bool,
     t: ThemeTokens,
 ) -> Stateful<Div> {
+    let body = vstack(1.)
+        .flex_1()
+        .min_w(px(0.))
+        .child(ellipsis_text(title))
+        .when_some(remark, |el, r| {
+            el.child(div().text_size(t.text_xs).text_color(t.text_faint).child(r))
+        });
     menu_line(el, t)
         .when(remark.is_some(), |el| el.py(px(5.)))
-        .child(
-            vstack(1.)
-                .flex_1()
-                .min_w(px(0.))
-                .child(ellipsis_text(title))
-                .when_some(remark, |el, remark| {
-                    el.child(
-                        div()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_faint)
-                            .child(remark),
-                    )
-                }),
-        )
+        .child(body)
         .child(toggle_indicator(on, false, t))
 }
 
@@ -374,6 +333,11 @@ pub fn menu_stepper(
     t: ThemeTokens,
 ) -> Div {
     let nudge = |el, glyph| style_icon_button(el, glyph, true, false, false, t);
+    let readout = div()
+        .id(id)
+        .role(Role::Status)
+        .aria_label(format!("{title} {value}"))
+        .child(stepper_value(value, t));
     menu_group(t)
         .py(px(3.))
         .child(ellipsis_text(title).flex_1())
@@ -381,13 +345,7 @@ pub fn menu_stepper(
         .child(
             stepper_frame(t)
                 .child(nudge(less, Glyph::Minus))
-                .child(
-                    div()
-                        .id(id)
-                        .role(Role::Status)
-                        .aria_label(format!("{title} {value}"))
-                        .child(stepper_value(value, t)),
-                )
+                .child(readout)
                 .child(nudge(more, Glyph::Plus)),
         )
 }
