@@ -545,7 +545,7 @@ LOCAL = r"""
             'private' { '本机诊断不记录。' }
         }
         $guest = if ($privateMode) { '隐私窗口不使用普通窗口的账号，也不会同步活动。你可以打开本地文件。' }
-                 else { '访客可打开本地文件。Google、GitHub 登录、私库授权和云同步尚未启用。插件中心可查权限。WebDAV 仅支持确认后的匿名只读访问。' }
+                 else { '访客可打开本地文件。Google、GitHub 登录、私库授权和云同步尚未启用。插件中心可查权限。启用 WebDAV 来源插件后，可选匿名或账号认证，确认后只读，不开启云同步。' }
         $condition = [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, $types::Text)
         $found = 0
         Assert-IrisOwner $page

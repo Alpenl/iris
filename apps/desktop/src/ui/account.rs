@@ -112,8 +112,8 @@ pub(in crate::ui) fn notice(mode: Mode, english: bool, diagnostics: &Diagnostics
     let pick = |(zh, en): (&'static str, &'static str)| if english { en } else { zh };
     let guest = pick(match mode {
         Mode::Normal => (
-            "访客可打开本地文件。Google、GitHub 登录、私库授权和云同步尚未启用。插件中心可查权限。WebDAV 仅支持确认后的匿名只读访问。",
-            "Guests can open local files. Google and GitHub sign-in, private repository access and sync are unavailable. Check Plugin center for permissions. WebDAV is anonymous and read-only after confirmation.",
+            "访客可打开本地文件。Google、GitHub 登录、私库授权和云同步尚未启用。插件中心可查权限。启用 WebDAV 来源插件后，可选匿名或账号认证，确认后只读，不开启云同步。",
+            "Guests can open local files. Google and GitHub sign-in, private repository access and sync are unavailable. Check Plugin center for permissions. The WebDAV source plugin supports anonymous or authenticated read-only access after confirmation. This does not enable sync.",
         ),
         Mode::Safe => (
             "安全模式下账号和同步已停用。你仍可打开本地文件。",
@@ -318,7 +318,8 @@ mod tests {
             "本地文件",
             "Google、GitHub 登录、私库授权和云同步尚未启用",
             "插件中心",
-            "确认后的匿名只读",
+            "启用 WebDAV 来源插件后",
+            "可选匿名或账号认证，确认后只读，不开启云同步",
         ] {
             assert!(zh.contains(text));
         }
@@ -327,7 +328,9 @@ mod tests {
             "local files",
             "Google and GitHub sign-in, private repository access and sync are unavailable",
             "Plugin center",
-            "read-only after confirmation",
+            "WebDAV source plugin",
+            "anonymous or authenticated read-only access after confirmation",
+            "does not enable sync",
         ] {
             assert!(en.contains(text));
         }
