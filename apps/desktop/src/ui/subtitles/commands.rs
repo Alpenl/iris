@@ -11,12 +11,6 @@ impl Desktop {
             return false;
         }
         let snapshot = &self.subtitles.snapshot;
-        let can_seek = |time| {
-            self.player
-                .state()
-                .duration
-                .is_some_and(|total| time < total)
-        };
         let has_tracks = !snapshot.tracks.is_empty() || !snapshot.embedded.is_empty();
         match cmd {
             ToggleSubs => {
@@ -25,8 +19,9 @@ impl Desktop {
                     || self.subtitles.rested.is_some()
             }
             CycleSub => has_tracks,
-            SubSeekPrev => snapshot.previous.is_some_and(can_seek),
-            SubSeekNext => snapshot.next.is_some_and(can_seek),
+            SubSeekPrev | SubSeekNext => snapshot
+                .seek_line(cmd == SubSeekNext, self.player.state().duration)
+                .is_some(),
             SubDelayBack => has_tracks && snapshot.delay_ms > -60_000,
             SubDelayForward => has_tracks && snapshot.delay_ms < 60_000,
             SubDelayReset => snapshot.delay_ms != 0,
@@ -79,15 +74,12 @@ impl Desktop {
                 next.unwrap_or_else(|| self.no_primary_subtitle())
             }
             SubSeekPrev | SubSeekNext => {
-                let time = if cmd == SubSeekPrev {
-                    snapshot.previous
-                } else {
-                    snapshot.next
+                let Some(action) =
+                    snapshot.seek_line(cmd == SubSeekNext, self.player.state().duration)
+                else {
+                    return;
                 };
-                if let Some(time) = time {
-                    self.perform(Action::Seek(time), cx);
-                }
-                return;
+                action
             }
             SubDelayBack => SubtitleAction::DelayByMs(-100),
             SubDelayForward => SubtitleAction::DelayByMs(100),

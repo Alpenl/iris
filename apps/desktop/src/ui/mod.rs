@@ -1170,6 +1170,12 @@ impl Desktop {
             }
             self.message = Some(match action {
                 Action::CycleAudio | Action::SelectAudio(_) => "未能确认音轨切换，请重新选择",
+                Action::Subtitle(iris_app::SubtitleAction::SeekLine { .. }) => {
+                    self.appearance.label(
+                        "当前字幕无法继续向这个方向跳转",
+                        "No reachable line in this direction for the current subtitles.",
+                    )
+                }
                 Action::Subtitle(_) => "未能更改字幕，请重试",
                 Action::Hwdec(_) => self.appearance.label(
                     "解码设置未确认，请检查实际解码方式",
@@ -1274,6 +1280,7 @@ impl Desktop {
             action,
             Action::Seek(_)
                 | Action::SeekBy(_)
+                | Action::Subtitle(iris_app::SubtitleAction::SeekLine { .. })
                 | Action::FrameBack
                 | Action::FrameForward
                 | Action::PrevChapter

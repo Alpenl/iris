@@ -316,6 +316,51 @@ fn ambiguous_ass_event_headers_cannot_silently_fall_back_to_fixed_columns() {
 }
 
 #[test]
+fn an_embedded_primary_never_exposes_secondary_timestamps_as_primary_seek_targets() {
+    let (session, mut deck) = active_deck(false);
+    deck.embedded_tracks(&[sub_track(2, "eng")]);
+    deck.embedded_selected(Some(2));
+    assert!(attach(&mut deck, &session, Secondary, VTT, "vtt"));
+    assert_eq!(deck.snapshot(Duration::ZERO).next, None);
+    assert_eq!(
+        deck.snapshot(Duration::from_secs(1)).secondary.as_deref(),
+        Some("Second")
+    );
+    assert_eq!(deck.snapshot(Duration::from_secs(3)).previous, None);
+    deck.embedded_selected(None);
+    assert_eq!(
+        deck.snapshot(Duration::ZERO).next,
+        Some(Duration::from_secs(1))
+    );
+}
+
+#[test]
+fn delayed_external_line_requests_recheck_the_selection_and_resolve_the_latest_neighbor() {
+    let (session, mut deck) = active_deck(false);
+    assert!(attach(
+        &mut deck,
+        &session,
+        Primary,
+        "[00:01]a\n[00:02]b\n[00:03]c",
+        "lrc"
+    ));
+    let duration = Some(Duration::from_secs(4));
+    assert_eq!(deck.snapshot(Duration::ZERO).seek_line(true, None), None);
+    let request = deck
+        .snapshot(Duration::ZERO)
+        .seek_line(true, duration)
+        .unwrap();
+    let next = |deck: &Subtitles, at| deck.resolve_line(request, Duration::from_secs(at), duration);
+    assert_eq!(next(&deck, 0), Some(Action::Seek(Duration::from_secs(1))));
+    assert_eq!(next(&deck, 1), Some(Action::Seek(Duration::from_secs(2))));
+    assert_eq!(next(&deck, 3), None);
+    for selected in [None, Some(1)] {
+        assert!(deck.apply(command(&session, SubtitleAction::Select(Primary, selected))));
+    }
+    assert_eq!(next(&deck, 0), None);
+}
+
+#[test]
 fn an_embedded_track_and_a_primary_file_replace_each_other() {
     let (session, mut deck) = active_deck(false);
     let action = |id| command(&session, SubtitleAction::Embedded(id));
@@ -326,11 +371,14 @@ fn an_embedded_track_and_a_primary_file_replace_each_other() {
     assert!(attach(&mut deck, &session, Primary, SRT, "srt"));
     assert!(attach(&mut deck, &session, Secondary, VTT, "vtt"));
 
-    assert!(!deck.apply(action(Some(2))) && deck.apply(action(Some(1))));
-    let show = SubtitleAction::Embedded(Some(1));
-    assert_eq!(deck.player_write(show), write("sid", "1"));
+    assert!(!deck.apply(action(Some(2))));
+    let show = deck.prepare(action(Some(1))).unwrap();
+    assert_eq!(deck.player_write(&show), write("sid", "1"));
+    assert!(!deck.confirmed(&show));
+    assert_eq!(deck.snapshot(Duration::ZERO).selected, [Some(1), Some(2)]);
     deck.embedded_selected(Some(1));
-    assert_eq!(deck.player_write(show), None);
+    assert_eq!(deck.player_write(&show), None);
+    assert!(deck.confirmed(&show) && deck.commit(show));
     let snapshot = deck.snapshot(Duration::from_secs(1));
     assert_eq!(snapshot.embedded_selected, Some(1));
     assert!(deck.take_embedded_change());
@@ -347,11 +395,17 @@ fn an_embedded_track_and_a_primary_file_replace_each_other() {
     assert_eq!(snapshot.selected, [None, Some(2)]);
 
     let external = SubtitleAction::Select(Primary, Some(1));
-    assert!(deck.apply(command(&session, external)));
-    assert_eq!(deck.player_write(external), write("sid", "no"));
-    let delay = SubtitleAction::DelayByMs(-250);
-    assert!(deck.apply(command(&session, delay)));
-    assert_eq!(deck.player_write(delay), write("sub-delay", "-0.250"));
+    let external = deck.prepare(command(&session, external)).unwrap();
+    assert_eq!(deck.player_write(&external), write("sid", "no"));
+    assert!(!deck.confirmed(&external));
+    deck.embedded_selected(None);
+    assert!(deck.confirmed(&external) && deck.commit(external));
+    let delay = deck
+        .prepare(command(&session, SubtitleAction::DelayByMs(-250)))
+        .unwrap();
+    assert_eq!(deck.player_write(&delay), write("sub-delay", "-0.250"));
+    assert_eq!(deck.snapshot(Duration::ZERO).delay_ms, 0);
+    assert!(deck.commit(delay));
 
     assert!(deck.apply(command(&session, SubtitleAction::Remove(1))));
     assert!(deck.apply(command(&session, SubtitleAction::Remove(2))));

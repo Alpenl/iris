@@ -349,7 +349,14 @@ fn is_timeline_jump(action: Action) -> bool {
     use Action::*;
     matches!(
         action,
-        Seek(_) | SeekBy(_) | FrameBack | FrameForward | NextChapter | PrevChapter | Replay
+        Seek(_)
+            | SeekBy(_)
+            | Subtitle(iris_app::SubtitleAction::SeekLine { .. })
+            | FrameBack
+            | FrameForward
+            | NextChapter
+            | PrevChapter
+            | Replay
     )
 }
 

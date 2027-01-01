@@ -106,6 +106,7 @@ impl Item {
                     !snapshot.embedded.is_empty()
                 }
                 Self::Reset => snapshot.delay_ms != 0,
+                Self::Previous | Self::Next => snapshot.embedded_selected.is_some(),
                 _ => false,
             };
         }
@@ -277,21 +278,19 @@ impl Desktop {
                 return cx.notify();
             }
             Item::Previous | Item::Next => {
-                let snapshot = &self.subtitles.snapshot;
-                let target = match item {
-                    Item::Previous => snapshot.previous,
-                    _ => snapshot.next,
-                };
-                let duration = self.player.state().duration;
-                if let Some(time) = target
-                    && duration.is_some_and(|duration| time < duration)
-                {
-                    self.perform(Action::Seek(time), cx);
-                } else {
-                    self.message = Some("当前方向没有可跳转的字幕");
+                let Some(action) = self
+                    .subtitles
+                    .snapshot
+                    .seek_line(item == Item::Next, self.player.state().duration)
+                else {
+                    self.message = Some(self.appearance.label(
+                        "当前方向没有可跳转的字幕",
+                        "No subtitle line in this direction.",
+                    ));
                     cx.notify();
-                }
-                return;
+                    return;
+                };
+                action
             }
             // A selection made while a file is being read wins over the
             // outstanding drop, even if it lands in the other slot.
@@ -658,6 +657,14 @@ mod tests {
                 Item::Later,
             ]
         );
+    }
+
+    #[test]
+    fn active_embedded_track_offers_line_navigation_without_a_sidecar() {
+        let mut snapshot = embedded();
+        snapshot.embedded_selected = Some(1);
+        let items = visible(&snapshot, None, Layout::default());
+        assert!(items.contains(&Item::Next) && items.contains(&Item::Previous));
     }
 
     #[test]

@@ -227,6 +227,7 @@ impl Desktop {
             Action::Toggle => Some(Control::Pause),
             Action::Seek(_)
             | Action::SeekBy(_)
+            | Action::Subtitle(iris_app::SubtitleAction::SeekLine { .. })
             | Action::FrameForward
             | Action::FrameBack
             | Action::PrevChapter

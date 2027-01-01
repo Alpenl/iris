@@ -389,7 +389,12 @@ impl Desktop {
             matches!(
                 r,
                 iris_app::Receipt::Applied(cmd)
-                    if matches!(cmd.action(), iris_app::Action::Seek(_) | iris_app::Action::SeekBy(_))
+                    if matches!(
+                        cmd.action(),
+                        iris_app::Action::Seek(_)
+                            | iris_app::Action::SeekBy(_)
+                            | iris_app::Action::Subtitle(iris_app::SubtitleAction::SeekLine { .. })
+                    )
             )
         });
         let interacting = self.modal_open() || self.choosing;

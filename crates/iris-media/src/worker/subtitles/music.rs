@@ -99,6 +99,7 @@ impl Subtitles {
         if !audio {
             if let Some(id) = self.tags.embedded {
                 self.remove(id);
+                self.selection_changed();
             }
             if changed {
                 self.invalidate_cache();
@@ -116,6 +117,7 @@ impl Subtitles {
                 self.tags.embedded = Some(id);
                 if id == 1 {
                     self.selected[0] = Some(id);
+                    self.selection_changed();
                 }
                 changed = true;
             }

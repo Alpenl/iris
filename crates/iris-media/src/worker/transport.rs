@@ -8,7 +8,7 @@ use super::{
 mod ab_loop;
 mod chapter;
 mod switch;
-use iris_core::{Action, Command, Receipt};
+use iris_core::{Action, Command, Receipt, SubtitleAction};
 use iris_mpv::{Event, Format, Mpv, Value};
 use std::{
     sync::mpsc::Receiver,
@@ -34,6 +34,7 @@ pub(super) struct Receipts {
     paused_chapter: Option<chapter::Paused>,
     loop_change: Option<ab_loop::Change>,
     levels: Option<Change>,
+    subtitle: Option<(super::subtitles::Edit, Instant)>,
     decoding: Option<decoder::Change>,
     adjustment: Option<adjustment::Change>,
 }
@@ -50,6 +51,10 @@ struct Motion {
 enum Waiting {
     NextFrame(Duration),
     Seek,
+    CheckingLine(u64),
+    CheckingClock(u64),
+    Confirmed,
+    Rejected,
     Restart,
     Settled,
 }
@@ -60,6 +65,7 @@ impl Motion {
             Action::Replay
             | Action::Seek(_)
             | Action::SeekBy(_)
+            | Action::Subtitle(SubtitleAction::SeekLine { .. })
             | Action::FrameBack
             | Action::NextChapter
             | Action::PrevChapter => Waiting::Seek,
@@ -73,8 +79,44 @@ impl Motion {
         })
     }
 
+    fn read_clock(&mut self, event: &Event, current: &mut Observed, now: Instant) {
+        let Event::GetPropertyReply {
+            id,
+            name,
+            value,
+            error,
+        } = event
+        else {
+            return;
+        };
+        if !matches!(self.waiting, Waiting::CheckingClock(read) if read == *id) {
+            return;
+        }
+        if now < self.deadline
+            && name == "time-pos"
+            && *error == 0
+            && let Value::Double(clock) = value
+            && let Ok(position) = Duration::try_from_secs_f64(*clock)
+        {
+            current.state.position = position;
+            self.waiting = Waiting::Confirmed;
+        } else {
+            self.waiting = Waiting::Rejected;
+        }
+    }
+
     fn observe(&mut self, event: &Event) {
         match event {
+            Event::GetPropertyReply {
+                id,
+                name,
+                value: Value::Flag(false),
+                error: 0,
+            } if name == "seeking"
+                && matches!(self.waiting, Waiting::CheckingLine(read) if read == *id) =>
+            {
+                self.waiting = Waiting::Rejected;
+            }
             Event::Seek if !matches!(self.waiting, Waiting::NextFrame(_)) => {
                 self.waiting = Waiting::Restart;
             }
@@ -112,7 +154,7 @@ impl Motion {
             Waiting::NextFrame(start) => {
                 current.state.paused && (current.state.position > start || current.state.ended)
             }
-            Waiting::Settled => {
+            Waiting::Settled | Waiting::Confirmed => {
                 !matches!(self.action, Action::FrameBack | Action::FrameForward)
                     || current.state.paused
             }
@@ -215,11 +257,12 @@ impl Receipts {
         current: &mut Observed,
         event: &Event,
     ) -> Result<Option<Action>, Error> {
+        let now = Instant::now();
         if let Some(motion) = &mut self.motion {
             motion.observe(event);
+            motion.read_clock(event, current, now);
         }
         self.chapter_event(event);
-        let now = Instant::now();
         self.output.observe(event, now);
         self.audio_event(event, current, now);
         if let Some(change) = &mut self.adjustment {
@@ -303,6 +346,42 @@ impl Receipts {
                 return Ok(Some(failed));
             }
         }
+        let serial = self.next_id();
+        if self.pending.is_none()
+            && let Some(motion) = &mut self.motion
+        {
+            let read = match motion.waiting {
+                // At a subtitle boundary mpv accepts sub-seek without performing a seek.
+                Waiting::Seek
+                    if matches!(
+                        motion.action,
+                        Action::Subtitle(SubtitleAction::SeekLine { .. })
+                    ) =>
+                {
+                    Some(("seeking", Format::Flag, Waiting::CheckingLine(serial)))
+                }
+                // On a paused VFR seek mpv can report PlaybackRestart before it
+                // replaces the requested time with the actual decoded frame PTS.
+                // Resolve the next input only against that frame.
+                Waiting::Settled
+                    if current.state.paused
+                        && current.state.can_step_frames
+                        && !current.seeking
+                        && !current.state.ended =>
+                {
+                    Some(("time-pos", Format::Double, Waiting::CheckingClock(serial)))
+                }
+                _ => None,
+            };
+            if let Some((name, format, waiting)) = read {
+                motion.waiting = if client.get_property_async(serial, name, format).is_ok() {
+                    self.last = serial;
+                    waiting
+                } else {
+                    Waiting::Rejected
+                };
+            }
+        }
         if let Some(failed) = self.poll_motion(current, Instant::now()) {
             // A native forward step can temporarily unpause the player.
             // A subsequent seek would discard its automatic pause.
@@ -318,6 +397,19 @@ impl Receipts {
                 self.poll_levels(current, Instant::now(), |id, w| w.send(client, id))
         {
             return Ok(Some(failed));
+        }
+        if let Some((edit, deadline)) = self.subtitle.take() {
+            if Instant::now() >= deadline {
+                self.pending = None;
+                return Ok(self.active.map(Command::action));
+            }
+            if self.pending.is_some() || !current.subtitles.confirmed(&edit) {
+                self.subtitle = Some((edit, deadline));
+                return Ok(None);
+            }
+            if !current.subtitles.commit(edit) {
+                return Ok(self.active.map(Command::action));
+            }
         }
         if self.ready() {
             self.settle(None);
@@ -356,6 +448,7 @@ impl Receipts {
             && self.motion.is_none()
             && self.loop_change.is_none()
             && self.levels.is_none()
+            && self.subtitle.is_none()
             && self.decoding.is_none()
             && !self.adjusting()
     }
@@ -440,7 +533,7 @@ impl Receipts {
         let motion = self.motion.as_ref()?;
         // Recheck the deadline even if both the reply and the restart
         // arrived in this poll. A late receipt cannot confirm a new mark.
-        if now >= motion.deadline {
+        if now >= motion.deadline || matches!(motion.waiting, Waiting::Rejected) {
             self.pending = None;
             return self.motion.take().map(|motion| motion.action);
         }
@@ -542,6 +635,7 @@ impl Receipts {
         if error < 0 {
             self.motion = None;
             self.levels = None;
+            self.subtitle = None;
             let restoring = self.restoring();
             self.switching = None;
             return if restoring {
@@ -585,7 +679,19 @@ impl Receipts {
         let action = command.action();
         self.chapter_command(action, observed);
         let id = self.next_id();
-        let queued = match seek_at_dispatch(action, observed) {
+        let resolved = if let Action::Subtitle(request @ SubtitleAction::SeekLine { .. }) = action {
+            let Some(target) = observed.subtitles.resolve_line(
+                request,
+                observed.state.position,
+                observed.state.duration,
+            ) else {
+                return Some(action);
+            };
+            target
+        } else {
+            action
+        };
+        let queued = match seek_at_dispatch(resolved, observed) {
             Action::Toggle => client.command_with_reply(id, &["cycle", "pause"]),
             Action::Replay => client.command_with_reply(id, &["seek", "0", "absolute+exact"]),
             Action::Seek(at) => client.command_with_reply(
@@ -641,12 +747,21 @@ impl Receipts {
                     || !self.output.begin_effects(device, effects, Instant::now()))
                 .then_some(action);
             }
-            Action::Subtitle(change) => {
-                if !observed.subtitles.apply(command) {
+            Action::Subtitle(SubtitleAction::SeekLine { forward, .. }) => {
+                client.command_with_reply(id, &["sub-seek", if forward { "1" } else { "-1" }])
+            }
+            Action::Subtitle(_) => {
+                let Some(edit) = observed.subtitles.prepare(command) else {
                     return Some(action);
+                };
+                let Some(write) = observed.subtitles.player_write(&edit) else {
+                    return (!observed.subtitles.commit(edit)).then_some(action);
+                };
+                let queued = client.command_with_reply(id, &write.each_ref().map(String::as_str));
+                if queued.is_ok() {
+                    self.subtitle = Some((edit, Instant::now() + Duration::from_secs(3)));
                 }
-                let write = observed.subtitles.player_write(change)?;
-                client.command_with_reply(id, &write.each_ref().map(String::as_str))
+                queued
             }
             Action::VideoAdjust(target) => {
                 let now = Instant::now();
@@ -715,7 +830,7 @@ impl Receipts {
         }
         self.last = id;
         self.pending = Some(action);
-        self.motion = Motion::begin(action, observed.state.position, Instant::now());
+        self.motion = Motion::begin(resolved, observed.state.position, Instant::now());
         None
     }
 }
@@ -743,6 +858,96 @@ mod tests {
         let id = s.begin().unwrap();
         assert!(s.observe(id, state));
         s
+    }
+
+    #[test]
+    fn rejected_native_caption_writes_preserve_the_confirmed_pair_and_delay() {
+        use super::super::subtitles::{SubtitleInput, SubtitleTrack, Subtitles};
+        use iris_core::SubtitleSlot::Primary;
+        let session = session_for(iris_core::State::default());
+        let command = |change| session.command(Action::Subtitle(change)).unwrap();
+        let attach = command(SubtitleAction::Attach(Primary));
+        let input = SubtitleInput::default();
+        let track = SubtitleTrack::parse("lrc", "[00:00]opening").unwrap();
+        input.enqueue(attach, track, || Ok(())).unwrap();
+        let mut current = Observed {
+            subtitles: Subtitles::new(attach.id(), input),
+            ..Observed::default()
+        };
+        current.subtitles.embedded_tracks(&[iris_mpv::Track {
+            kind: iris_mpv::TrackKind::Subtitle,
+            id: 3,
+            language: "es".into(),
+            title: String::new(),
+        }]);
+        assert!(current.subtitles.apply(attach));
+        let before = current.subtitles.snapshot(Duration::ZERO);
+        assert_eq!(before.primary.as_deref(), Some("opening"));
+        let client = super::super::open(0.into()).unwrap();
+        let mut receipts = Receipts::default();
+        for change in [
+            SubtitleAction::Embedded(Some(3)),
+            SubtitleAction::DelayByMs(200),
+        ] {
+            let cmd = command(change);
+            receipts.active = Some(cmd);
+            assert_eq!(receipts.submit(&client, cmd, &mut current), None);
+            let serial = receipts.last;
+            assert_eq!(receipts.reply(serial.wrapping_sub(1), 0), Reply::Stale);
+            assert!(!receipts.ready());
+            assert_eq!(current.subtitles.snapshot(Duration::ZERO), before);
+            assert_eq!(receipts.reply(serial, -1), Reply::Rejected(cmd.action()));
+            receipts.settle(Some(cmd.action()));
+            assert_eq!(receipts.finished.pop(), Some(Receipt::Rejected(cmd)));
+            assert!(receipts.ready());
+            assert_eq!(current.subtitles.snapshot(Duration::ZERO), before);
+        }
+    }
+
+    #[test]
+    fn a_paused_frame_read_cannot_accept_a_stale_invalid_or_expired_time() {
+        let now = Instant::now();
+        let mut current = Observed::default();
+        current.state.paused = true;
+        let mut motion = Motion::begin(Action::SeekBy(2), Duration::ZERO, now).unwrap();
+        let time = |id, t| answer(id, "time-pos", Value::Double(t));
+        motion.waiting = Waiting::CheckingClock(5);
+        motion.read_clock(&time(4, 1.0), &mut current, now);
+        assert!(!motion.settled(&current));
+        motion.observe(&Event::Seek);
+        motion.read_clock(&time(5, 2.0), &mut current, now);
+        assert!(!motion.settled(&current));
+        motion.waiting = Waiting::CheckingClock(6);
+        motion.read_clock(&time(6, f64::NAN), &mut current, now);
+        assert!(matches!(motion.waiting, Waiting::Rejected));
+        motion.waiting = Waiting::CheckingClock(7);
+        motion.read_clock(&time(7, 2.1), &mut current, motion.deadline);
+        assert!(matches!(motion.waiting, Waiting::Rejected));
+        assert_eq!(current.state.position, Duration::ZERO);
+        motion.waiting = Waiting::CheckingClock(8);
+        motion.read_clock(&time(8, 3.0), &mut current, now);
+        assert!(motion.settled(&current));
+        assert_eq!(current.state.position, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_subtitle_boundary_requires_its_own_read_and_cannot_overrule_a_real_seek() {
+        let now = Instant::now();
+        let action = Action::Subtitle(SubtitleAction::SeekLine {
+            revision: 1,
+            forward: true,
+        });
+        let mut motion = Motion::begin(action, Duration::ZERO, now).unwrap();
+        motion.waiting = Waiting::CheckingLine(5);
+        motion.observe(&answer(4, "seeking", Value::Flag(false)));
+        assert!(matches!(motion.waiting, Waiting::CheckingLine(5)));
+        motion.observe(&answer(5, "seeking", Value::Flag(false)));
+        assert!(matches!(motion.waiting, Waiting::Rejected));
+        motion.observe(&Event::Seek);
+        motion.observe(&answer(5, "seeking", Value::Flag(false)));
+        assert!(!motion.settled(&Observed::default()));
+        motion.observe(&Event::PlaybackRestart);
+        assert!(motion.settled(&Observed::default()));
     }
 
     #[test]

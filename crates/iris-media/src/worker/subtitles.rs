@@ -27,11 +27,29 @@ pub struct SubtitleSnapshot {
     pub embedded_text: Option<Arc<str>>,
     pub selected: [Option<u32>; 2],
     pub delay_ms: i32,
+    /// Local to this load. A return to the same selection gets a new revision.
+    pub line_revision: u64,
     pub previous: Option<Duration>,
     pub next: Option<Duration>,
     pub primary: Option<Arc<str>>,
     pub secondary: Option<Arc<str>>,
     pub song: Option<music::Song>,
+}
+
+impl SubtitleSnapshot {
+    /// The native decoder owns the cue list for an embedded primary.
+    /// An external secondary may still be visible alongside it.
+    pub fn seek_line(&self, forward: bool, duration: Option<Duration>) -> Option<SubtitleAction> {
+        let duration = duration?;
+        let adjacent = if forward { self.next } else { self.previous };
+        (self.line_revision != u64::MAX
+            && !duration.is_zero()
+            && (self.embedded_selected.is_some() || adjacent.is_some_and(|at| at < duration)))
+        .then_some(SubtitleAction::SeekLine {
+            revision: self.line_revision,
+            forward,
+        })
+    }
 }
 
 // Update derives Debug. Caption text is private even when it is visible.
@@ -105,6 +123,27 @@ struct CachedSnapshot {
     snapshot: SubtitleSnapshot,
 }
 
+/// Hold a single validated edit until the native command and selected sid
+/// agree. A refusal drops the edit, leaving both displayed tracks intact.
+pub(super) enum Edit {
+    Select([Option<u32>; 2]),
+    Attach(SubtitleSlot, SubtitleTrack),
+    Embedded(Option<u32>),
+    Remove(u32),
+    Delay(i32),
+}
+
+impl Edit {
+    /// None leaves the native player alone. Some(None) turns its track off.
+    fn sid(&self) -> Option<Option<u32>> {
+        match self {
+            Self::Embedded(id) => Some(*id),
+            Self::Select([Some(_), _]) | Self::Attach(SubtitleSlot::Primary, _) => Some(None),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Subtitles {
     owner: Option<LoadId>,
@@ -116,6 +155,7 @@ pub(super) struct Subtitles {
     saying: Option<Arc<str>>,
     embedded_changed: bool,
     selected: [Option<u32>; 2],
+    line_revision: u64,
     delay_ms: i32,
     tags: music::Tags,
     cache: RefCell<Option<CachedSnapshot>>,
@@ -135,66 +175,123 @@ impl Subtitles {
         *self.cache.borrow_mut() = None;
     }
 
-    pub(super) fn apply(&mut self, command: Command) -> bool {
+    fn selection_changed(&mut self) {
+        self.line_revision = self.line_revision.saturating_add(1);
+        self.invalidate_cache();
+    }
+
+    pub(super) fn resolve_line(
+        &self,
+        action: SubtitleAction,
+        position: Duration,
+        duration: Option<Duration>,
+    ) -> Option<Action> {
+        let SubtitleAction::SeekLine { forward, .. } = action else {
+            return None;
+        };
+        let shown = self.snapshot(position);
+        if shown.seek_line(forward, duration) != Some(action) {
+            return None;
+        }
+        if shown.embedded_selected.is_some() {
+            Some(Action::Subtitle(action))
+        } else {
+            (if forward { shown.next } else { shown.previous }).map(Action::Seek)
+        }
+    }
+
+    pub(super) fn prepare(&self, command: Command) -> Option<Edit> {
         if self.owner != Some(command.id()) {
-            return false;
+            return None;
         }
         let Action::Subtitle(action) = command.action() else {
-            return false;
+            return None;
         };
-        match action {
+        Some(match action {
+            SubtitleAction::SeekLine { .. } => return None,
             SubtitleAction::Attach(slot) => {
-                let Some(id) = self.input.take(command).and_then(|t| self.insert(t)) else {
-                    return false;
-                };
-                self.select(slot, Some(id));
+                let track = self.input.take(command)?;
+                self.admit(&track)?;
+                Edit::Attach(slot, track)
             }
             SubtitleAction::Select(slot, id) => {
                 if id.is_some_and(|id| !self.tracks.iter().any(|(key, _)| *key == id)) {
-                    return false;
+                    return None;
                 }
-                self.select(slot, id);
+                Edit::Select(self.selection(slot, id))
             }
-            SubtitleAction::Swap => self.selected.swap(0, 1),
-            SubtitleAction::Remove(id) if !self.remove(id) => return false,
-            SubtitleAction::Remove(_) => {}
+            SubtitleAction::Swap => Edit::Select([self.selected[1], self.selected[0]]),
+            SubtitleAction::Remove(id) => Edit::Remove(id),
             SubtitleAction::DelayByMs(ms) => {
                 if self.tracks.is_empty() && self.embedded.is_empty() {
-                    return false;
+                    return None;
                 }
-                self.delay_ms = self
-                    .delay_ms
-                    .saturating_add(ms)
-                    .clamp(-MAX_DELAY_MS, MAX_DELAY_MS);
+                Edit::Delay(
+                    self.delay_ms
+                        .saturating_add(ms)
+                        .clamp(-MAX_DELAY_MS, MAX_DELAY_MS),
+                )
             }
-            SubtitleAction::ResetDelay => self.delay_ms = 0,
+            SubtitleAction::ResetDelay => Edit::Delay(0),
             SubtitleAction::Embedded(id) => {
                 if id.is_some_and(|id| !self.embedded.iter().any(|t| t.id == id)) {
-                    return false;
+                    return None;
                 }
-                if id.is_some() {
-                    self.selected[0] = None;
-                }
+                Edit::Embedded(id)
             }
+        })
+    }
+
+    pub(super) fn player_write(&self, edit: &Edit) -> Option<[String; 3]> {
+        let (name, value) = match edit {
+            Edit::Delay(ms) if *ms != self.delay_ms => {
+                ("sub-delay", format!("{:.3}", f64::from(*ms) / 1000.))
+            }
+            _ => {
+                let id = edit.sid()?;
+                if id == self.showing {
+                    return None;
+                }
+                (
+                    "sid",
+                    id.map_or_else(|| "no".to_owned(), |id| id.to_string()),
+                )
+            }
+        };
+        Some(["set".to_owned(), name.to_owned(), value])
+    }
+
+    pub(super) fn confirmed(&self, edit: &Edit) -> bool {
+        edit.sid().is_none_or(|id| id == self.showing)
+    }
+
+    pub(super) fn commit(&mut self, edit: Edit) -> bool {
+        let before = self.selected;
+        match edit {
+            Edit::Attach(slot, track) => {
+                let Some(id) = self.insert(track) else {
+                    return false;
+                };
+                self.selected = self.selection(slot, Some(id));
+            }
+            Edit::Select(selected) => self.selected = selected,
+            Edit::Embedded(Some(_)) => self.selected[0] = None,
+            Edit::Embedded(None) => {}
+            Edit::Remove(id) if !self.remove(id) => return false,
+            Edit::Remove(_) => {}
+            Edit::Delay(ms) => self.delay_ms = ms,
         }
-        self.invalidate_cache();
+        if before == self.selected {
+            self.invalidate_cache();
+        } else {
+            self.selection_changed();
+        }
         true
     }
 
-    pub(super) fn player_write(&self, action: SubtitleAction) -> Option<[String; 3]> {
-        let (name, value) = match action {
-            SubtitleAction::DelayByMs(_) | SubtitleAction::ResetDelay => (
-                "sub-delay",
-                format!("{:.3}", f64::from(self.delay_ms) / 1000.),
-            ),
-            SubtitleAction::Embedded(id) if id != self.showing => (
-                "sid",
-                id.map_or_else(|| "no".to_owned(), |id| id.to_string()),
-            ),
-            _ if self.selected[0].is_some() && self.showing.is_some() => ("sid", "no".to_owned()),
-            _ => return None,
-        };
-        Some(["set".to_owned(), name.to_owned(), value])
+    #[cfg(test)]
+    pub(super) fn apply(&mut self, command: Command) -> bool {
+        self.prepare(command).is_some_and(|edit| self.commit(edit))
     }
 
     pub(super) fn embedded_tracks(&mut self, tracks: &[iris_mpv::Track]) {
@@ -202,7 +299,7 @@ impl Subtitles {
         if self.embedded != tracks {
             self.embedded = tracks;
             self.embedded_changed = true;
-            self.invalidate_cache();
+            self.selection_changed();
         }
         if self.tracks.is_empty() && self.embedded.is_empty() && self.delay_ms != 0 {
             self.delay_ms = 0;
@@ -213,8 +310,9 @@ impl Subtitles {
     pub(super) fn embedded_selected(&mut self, id: Option<u32>) {
         if self.showing != id {
             self.showing = id;
+            self.saying = None;
             self.embedded_changed = true;
-            self.invalidate_cache();
+            self.selection_changed();
         }
     }
 
@@ -235,7 +333,7 @@ impl Subtitles {
         std::mem::take(&mut self.embedded_changed)
     }
 
-    fn insert(&mut self, track: SubtitleTrack) -> Option<u32> {
+    fn admit(&self, track: &SubtitleTrack) -> Option<u32> {
         let id = self.last_id.checked_add(1)?;
         let (bytes, cues) = self.tracks.iter().fold((0usize, 0usize), |(b, c), (_, t)| {
             (b.saturating_add(t.bytes), c.saturating_add(t.cue_count()))
@@ -247,6 +345,11 @@ impl Subtitles {
         {
             return None;
         }
+        Some(id)
+    }
+
+    fn insert(&mut self, track: SubtitleTrack) -> Option<u32> {
+        let id = self.admit(&track)?;
         self.last_id = id;
         self.tracks.push((id, track));
         self.invalidate_cache();
@@ -273,13 +376,15 @@ impl Subtitles {
         true
     }
 
-    fn select(&mut self, slot: SubtitleSlot, id: Option<u32>) {
+    fn selection(&self, slot: SubtitleSlot, id: Option<u32>) -> [Option<u32>; 2] {
         let i = usize::from(matches!(slot, Secondary));
-        if id.is_some() && id == self.selected[1 - i] {
-            self.selected.swap(0, 1);
+        let mut selected = self.selected;
+        if id.is_some() && id == selected[1 - i] {
+            selected.swap(0, 1);
         } else {
-            self.selected[i] = id;
+            selected[i] = id;
         }
+        selected
     }
 
     fn display_time(&self, start: i64) -> Duration {
@@ -313,6 +418,7 @@ impl Subtitles {
                 embedded: Arc::clone(&self.embedded),
                 embedded_selected,
                 embedded_text: embedded_selected.and(self.saying.clone()),
+                line_revision: embedded_selected.map_or(0, |_| self.line_revision),
                 selected: self.selected,
                 delay_ms: self.delay_ms,
                 song: self.song([None, None], &[], None, None, None),
@@ -392,6 +498,7 @@ impl Subtitles {
             embedded_text: embedded_selected.and(self.saying.clone()),
             selected: self.selected,
             delay_ms: self.delay_ms,
+            line_revision: self.line_revision,
             previous: before
                 .checked_sub(1)
                 .map(|i| display_time(&starts[i]))
@@ -399,8 +506,12 @@ impl Subtitles {
                     clipped
                         .filter(|&t| !position.is_zero() && Some(t) != current)
                         .map(|_| Duration::ZERO)
-                }),
-            next: starts.get(after).map(display_time),
+                })
+                .filter(|_| embedded_selected.is_none()),
+            next: starts
+                .get(after)
+                .map(display_time)
+                .filter(|_| embedded_selected.is_none()),
             primary: primary_text,
             secondary: secondary_text,
             song: self.song([primary, secondary], starts, clipped, clock, point),

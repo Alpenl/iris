@@ -248,6 +248,11 @@ pub enum SubtitleAction {
     ResetDelay,
     /// A subtitle track inside the file. Replaces the primary external one.
     Embedded(Option<u32>),
+    /// Resolve the adjacent line when the preceding motion has settled.
+    SeekLine {
+        revision: u64,
+        forward: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -393,6 +398,9 @@ impl Session {
         let action = match action {
             Action::Toggle if s.ended => Action::Replay,
             Action::Seek(pos) => Action::Seek(pos.min(s.duration?)),
+            Action::Subtitle(SubtitleAction::SeekLine { .. }) if s.duration.is_none() => {
+                return None;
+            }
             Action::SeekBy(0) => return None,
             Action::SeekBy(secs) => {
                 // Keep the delta relative until execution.
@@ -778,6 +786,31 @@ mod tests {
         state.duration = None;
         state.ended = true;
         assert_eq!(state.timeline_position(), state.position);
+    }
+
+    #[test]
+    fn subtitle_navigation_requires_a_playback_clock_without_moving_it_on_submission() {
+        let mut session = Session::default();
+        let id = session.begin().unwrap();
+        let action = Action::Subtitle(SubtitleAction::SeekLine {
+            revision: 9,
+            forward: true,
+        });
+        let mut state = State {
+            paused: true,
+            position: Duration::from_secs(2),
+            ..State::default()
+        };
+        assert!(session.observe(id, state));
+        assert!(session.command(action).is_none());
+        state.duration = Some(Duration::from_secs(10));
+        assert!(session.observe(id, state));
+        assert_eq!(session.command(action).unwrap().action(), action);
+        assert_eq!(session.state().position, Duration::from_secs(2));
+        assert!(session.state().paused);
+        state.duration = None;
+        assert!(session.observe(id, state));
+        assert!(session.command(action).is_none());
     }
 
     #[test]

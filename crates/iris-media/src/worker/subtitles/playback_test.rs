@@ -209,6 +209,144 @@ fn paused_bilingual_click_seeks_to_the_observed_pair_not_the_earlier_translation
 }
 
 #[test]
+fn embedded_line_seeks_follow_the_paused_primary_across_a_gap_and_reject_stale_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("embedded.mkv");
+    std::fs::write(&clip, crate::timeline::CLIP).unwrap();
+    let (mut session, id, playback, wake) = start_clip(clip);
+    let wait = |expected: &[Receipt], ready: fn(&crate::Update) -> bool| {
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut seen = Vec::new();
+        let mut last = None;
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            if wake.recv_timeout(left).is_err() {
+                break;
+            }
+            let Some(delivery) = playback.take() else {
+                continue;
+            };
+            let update = delivery.unwrap();
+            assert_eq!(update.id, id);
+            last = Some((
+                update.state.position,
+                update.state.paused,
+                update.subtitles.embedded_selected,
+            ));
+            seen.extend_from_slice(&update.receipts);
+            assert!(
+                expected.starts_with(&seen),
+                "expected={expected:?}, seen={seen:?}, last={last:?}"
+            );
+            if seen == expected && ready(&update) {
+                return update;
+            }
+        }
+        panic!("expected={expected:?}, seen={seen:?}, last={last:?}");
+    };
+    let initial = wait(&[], |u| {
+        u.subtitles.embedded.len() == 1 && u.state.duration.is_some()
+    });
+    assert!(session.observe(id, initial.state));
+    let send = |action| {
+        let cmd = session.command(action).unwrap();
+        playback.send(cmd).unwrap();
+        cmd
+    };
+    if !initial.state.paused {
+        wait(&[Receipt::Applied(send(Action::Toggle))], |u| {
+            u.state.paused
+        });
+    }
+    let select = |id| Action::Subtitle(SubtitleAction::Embedded(id));
+    let on = select(Some(initial.subtitles.embedded[0].id));
+    let start = [
+        send(on),
+        send(Action::Seek(Duration::from_millis(450))),
+        send(Action::Subtitle(SubtitleAction::DelayByMs(100))),
+    ];
+    wait(&start.map(Receipt::Applied), |u| {
+        u.state.paused && u.subtitles.embedded_text.as_deref() == Some("TAG-0")
+    });
+    // This file has a deliberately different cue schedule from the MKV.
+    let attach = session
+        .command(Action::Subtitle(SubtitleAction::Attach(Secondary)))
+        .unwrap();
+    let other = SubtitleTrack::parse(
+        "lrc",
+        "[00:00]one\n[00:00.80]two\n[00:02]three\n[00:02.50]four\n[00:03.50]five",
+    )
+    .unwrap();
+    playback.send_subtitle(attach, other).unwrap();
+    let shown = wait(&[Receipt::Applied(attach)], |u| {
+        u.subtitles.secondary.is_some()
+    });
+    let line = |forward| {
+        Action::Subtitle(
+            shown
+                .subtitles
+                .seek_line(forward, shown.state.duration)
+                .unwrap(),
+        )
+    };
+    let next = line(true);
+    let previous = line(false);
+    // The first two presses must advance two *different* lines, past the 2–3 s gap.
+    let pair = [send(next), send(next)];
+    let advanced = wait(&pair.map(Receipt::Applied), |u| {
+        u.subtitles.embedded_text.as_deref() == Some("TAG-3")
+    });
+    assert!(advanced.state.paused);
+    assert_eq!(advanced.state.position, Duration::from_millis(3400));
+    assert_eq!(advanced.subtitles.secondary.as_deref(), Some("four"));
+    let back = wait(&[Receipt::Applied(send(previous))], |u| {
+        u.subtitles.embedded_text.as_deref() == Some("TAG-1")
+    });
+    assert!(back.state.paused);
+    assert_eq!(back.state.position, Duration::from_millis(1400));
+    let first = wait(&[Receipt::Applied(send(previous))], |u| {
+        u.subtitles.embedded_text.as_deref() == Some("TAG-0")
+    });
+    assert!(first.state.paused);
+    assert_eq!(first.state.position, Duration::from_millis(400));
+    let edge = [
+        Receipt::Rejected(send(previous)),
+        Receipt::Applied(send(next)),
+    ];
+    let after = wait(&edge, |u| {
+        u.subtitles.embedded_text.as_deref() == Some("TAG-1")
+    });
+    let stale = [
+        Receipt::Applied(send(select(None))),
+        Receipt::Applied(send(on)),
+        Receipt::Rejected(send(next)),
+    ];
+    let restored = wait(&stale, |u| u.subtitles.embedded_selected.is_some());
+    assert!(restored.state.paused && restored.state.position == after.state.position);
+    let reset = [
+        send(select(None)),
+        send(Action::Seek(Duration::from_millis(150))),
+    ];
+    let secondary = wait(&reset.map(Receipt::Applied), |u| {
+        u.subtitles.embedded_selected.is_none() && u.subtitles.secondary.as_deref() == Some("one")
+    });
+    let external = Action::Subtitle(
+        secondary
+            .subtitles
+            .seek_line(true, secondary.state.duration)
+            .unwrap(),
+    );
+    // 2.1 s lands on the 3.0 s frame. The next request must skip 2.6 s,
+    // which is in the same missing interval, and continue to 3.6 s.
+    let advanced = wait(
+        &[send(external), send(external), send(external)].map(Receipt::Applied),
+        |u| u.subtitles.secondary.as_deref() == Some("five"),
+    );
+    assert!(advanced.state.paused);
+    assert_eq!(advanced.state.position, Duration::from_millis(3600));
+    playback.shutdown().unwrap();
+}
+
+#[test]
 fn a_rejected_track_change_keeps_the_local_movie_and_previous_cue() {
     let dir = tempfile::tempdir().unwrap();
     let clip = dir.path().join("captions.mkv");
