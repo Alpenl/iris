@@ -74,13 +74,18 @@ fn decode_bytes<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
     bounded_json::decode_exact(bytes, JSON_LIMIT).map_err(|_| DbError::Corrupt)
 }
 
-fn publish_doc(db: &Database<'_>, card: Card, markdown: &str) -> Result<(Document, Vec<u8>)> {
+fn publish_doc(
+    db: &Database<'_>,
+    card: Card,
+    markdown: &str,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<(Document, Vec<u8>)> {
     let doc = Document {
         card,
         digest: sha(markdown.as_bytes()),
     };
     let index = encode(&doc)?;
-    publish_immutable(db, &doc.file_name(), markdown.as_bytes(), None)?;
+    publish_immutable(db, &doc.file_name(), markdown.as_bytes(), None, check)?;
     Ok((doc, index))
 }
 
@@ -899,7 +904,7 @@ impl Draft {
         preflight: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         check_session(db, self.session)?;
-        let (doc, index) = publish_doc(db, self.card.clone(), &self.markdown)?;
+        let (doc, index) = publish_doc(db, self.card.clone(), &self.markdown, &|| Ok(()))?;
         let root = db.profile().works_dir()?;
         let mut files = Vec::new();
         for digest in frames {
@@ -930,6 +935,14 @@ impl Draft {
     /// Saving a second recovery of the same draft never steals the first
     /// editor's newer checkpoint. Keep the caller's text on every error.
     pub fn checkpoint(&mut self, db: &mut Database<'_>) -> Result<()> {
+        self.checkpoint_checked(db, || Ok(()))
+    }
+
+    pub fn checkpoint_checked(
+        &mut self,
+        db: &mut Database<'_>,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         check_session(db, self.session)?;
         (self.markdown.len() <= NOTE_BYTES)
             .then_some(())
@@ -937,13 +950,30 @@ impl Draft {
         let (mut id, mut expected) = (self.checkpoint, self.checkpoint_revision);
         let key = id.key();
         let cur = db.get(Collection::NoteDrafts, &key)?;
-        let bad = cur
-            .as_ref()
-            .is_some_and(|r| Checkpoint::checked_bytes(db.profile_id(), &key, &r.value).is_err());
-        if cur.as_ref().map(|r| r.revision) != expected || bad {
+        let same = match cur {
+            Some(row) if Some(row.revision) == expected => {
+                match Checkpoint::checked_bytes(db.profile_id(), &key, &row.value) {
+                    Ok(Checkpoint::Open {
+                        card, base, text, ..
+                    }) if card == self.card && base == self.base => {
+                        // Saving an already durable draft need not advance its
+                        // revision before the final authorization check.
+                        if text == self.markdown {
+                            return check();
+                        }
+                        true
+                    }
+                    Ok(Checkpoint::Saved(note)) => note == self.card.id,
+                    _ => false,
+                }
+            }
+            Some(_) => false,
+            None => expected.is_none(),
+        };
+        if !same {
             (id, expected) = (NoteId::fresh()?, None);
         }
-        self.write_checkpoint(db, id, expected, || Ok(()))
+        self.write_checkpoint(db, id, expected, check)
     }
 
     fn write_checkpoint(
@@ -972,32 +1002,53 @@ impl Draft {
     /// Explicit recovery even if the original has disappeared, changed
     /// outside the app, or uses a newer index format. No old row is replaced.
     pub fn save_as_copy(&mut self, db: &mut Database<'_>) -> Result<Note> {
-        check_session(db, self.session)?;
-        let id = NoteId::fresh()?;
-        self.card.conflict_of = Some(self.card.id);
-        self.card.id = id;
-        self.base = None;
-        self.save(db)
+        self.save_inner(db, true, &|| Ok(()))
     }
 
     pub fn save(&mut self, db: &mut Database<'_>) -> Result<Note> {
+        self.save_checked(db, || Ok(()))
+    }
+
+    pub fn save_checked(
+        &mut self,
+        db: &mut Database<'_>,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<Note> {
+        self.save_inner(db, false, &check)
+    }
+
+    fn save_inner(
+        &mut self,
+        db: &mut Database<'_>,
+        copy: bool,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Note> {
+        check_session(db, self.session)?;
+        check()?;
         // Persist the unsaved text first. Crashing after publishing a file
-        // but before committing its index leaves both recoverable.
-        self.checkpoint(db)?;
+        // but before committing its index leaves both recoverable. A new,
+        // empty document has no text to recover if its grant expires.
+        if !self.markdown.is_empty() || self.base.is_some() || self.checkpoint_revision.is_some() {
+            self.checkpoint_checked(db, check)?;
+        }
         let mut card = self.card.clone();
         let key = card.id.key();
-        let current = db.get(Collection::Notes, &key)?;
+        let current = if copy {
+            None
+        } else {
+            db.get(Collection::Notes, &key)?
+        };
         let previous = current
             .as_ref()
             .map(|row| verify_note_card(db, &key, &card, row))
             .transpose()?;
         let mut expected = self.base;
-        if current.as_ref().map(|row| row.revision) != self.base {
+        if copy || current.as_ref().map(|row| row.revision) != self.base {
             card.conflict_of = Some(card.id);
             card.id = NoteId::fresh()?;
             expected = None;
         }
-        let (doc, index) = publish_doc(db, card, &self.markdown)?;
+        let (doc, index) = publish_doc(db, card, &self.markdown, check)?;
         let receipt = encode(&Checkpoint::Saved(doc.card.id))?;
         if let Some(old) = &previous {
             old.contents(db)?;
@@ -1013,7 +1064,7 @@ impl Draft {
                 &receipt,
             ),
         ];
-        let revision = db.commit(self.session, &ops)?;
+        let revision = db.commit_checked(self.session, &ops, check)?;
         self.card = doc.card.clone();
         (self.base, self.checkpoint_revision) = (Some(revision), Some(revision));
         Ok(Note {
@@ -1040,6 +1091,7 @@ impl Draft {
             &self.card.frame_name(digest),
             bytes,
             Some(self.card.assets),
+            &|| Ok(()),
         )
     }
 
@@ -1321,7 +1373,9 @@ fn publish_immutable(
     name: &str,
     bytes: &[u8],
     frames: Option<NoteId>,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
+    check()?;
     let _guard = db.profile().publish_guard()?;
     db.writable_stamp()?;
     let root = db.profile().works_dir()?;
@@ -1365,7 +1419,8 @@ fn publish_immutable(
         if db.profile().works_dir()? != root {
             return Err(DbError::Stale);
         }
-        db.revision().map(drop)
+        db.revision()?;
+        check()
     })
 }
 
@@ -1565,6 +1620,7 @@ impl Card {
         mut body: String,
         target: AppendTarget,
         item: Addition,
+        check: &dyn Fn() -> Result<()>,
     ) -> Result<String> {
         let attachment = match &item {
             Addition::Frame { jpeg, .. } if jpeg.len() > IMAGE_LIMIT => return Err(DbError::Limit),
@@ -1591,7 +1647,13 @@ impl Card {
                 .then_some(())
                 .ok_or(DbError::Invalid)?;
             verify_jpeg(&digest, &jpeg)?;
-            publish_immutable(db, &self.frame_name(&digest), &jpeg, Some(self.assets))?;
+            publish_immutable(
+                db,
+                &self.frame_name(&digest),
+                &jpeg,
+                Some(self.assets),
+                check,
+            )?;
         }
         Ok(body)
     }
@@ -1635,7 +1697,7 @@ impl Draft {
         if self.insertion_target(db, caret)? != target {
             return Err(DbError::Conflict);
         }
-        let (rev, body) = db.apply_addition(target, item)?;
+        let (rev, body) = db.apply_addition(target, item, &|| Ok(()))?;
         (self.markdown, self.checkpoint_revision) = (body, Some(rev));
         Ok(rev)
     }
@@ -1645,16 +1707,28 @@ impl Database<'_> {
     /// Final synchronous effect of a reviewed append. A conflict cannot
     /// silently choose another document or fork a copy. Returning only a
     /// revision prevents the sending plugin from seeing any existing text.
-    pub fn append_note(&mut self, target: AppendTarget, item: Addition) -> Result<u64> {
+    pub fn append_note(
+        &mut self,
+        target: AppendTarget,
+        item: Addition,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<u64> {
         target
             .caret
             .is_none()
             .then_some(())
             .ok_or(DbError::Invalid)?;
-        self.apply_addition(target, item).map(|(rev, _)| rev)
+        self.apply_addition(target, item, &check)
+            .map(|(rev, _)| rev)
     }
 
-    fn apply_addition(&mut self, target: AppendTarget, item: Addition) -> Result<(u64, String)> {
+    fn apply_addition(
+        &mut self,
+        target: AppendTarget,
+        item: Addition,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(u64, String)> {
+        check()?;
         check_session(self, target.session)?;
         if target.profile.0 != self.profile_id() {
             return Err(DbError::Stale);
@@ -1679,7 +1753,7 @@ impl Database<'_> {
             if let Some(row) = prior {
                 verify_note_card(self, &note_key, &card, &row)?;
             }
-            let text = card.appended(self, text, target, item)?;
+            let text = card.appended(self, text, target, item, check)?;
             let encoded = encode(&Checkpoint::Open {
                 id: checkpoint,
                 card,
@@ -1703,15 +1777,16 @@ impl Database<'_> {
             let body = note
                 .doc
                 .card
-                .appended(self, note.markdown.clone(), target, item)?;
-            let (doc, value) = publish_doc(self, note.doc.card.clone(), &body)?;
+                .appended(self, note.markdown.clone(), target, item, check)?;
+            let (doc, value) = publish_doc(self, note.doc.card.clone(), &body, check)?;
             note.verify(self)?;
             doc.contents(self)?;
             (Collection::Notes, id.key(), value, body)
         };
-        let rev = self.commit(
+        let rev = self.commit_checked(
             target.session,
             &[change(collection, &key, Some(target.revision), &value)],
+            check,
         )?;
         Ok((rev, body))
     }

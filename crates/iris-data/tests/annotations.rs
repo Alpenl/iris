@@ -449,6 +449,111 @@ fn document_limits_and_profile_boundaries_preserve_the_last_recoverable_text() {
     );
 }
 
+#[test]
+fn a_failed_copy_retains_the_document_identity_and_retry_parent() {
+    let (_tmp, profile) = temp_profile();
+    let mut db = Database::open(&profile).unwrap();
+    let original = save_note(&mut db, NoteTarget::General, "原稿");
+    let mut draft = original.edit().unwrap();
+    draft.markdown.push_str("待保留");
+    draft.checkpoint(&mut db).unwrap();
+    let revision = draft.revision();
+    draft.markdown = "a".repeat(iris_core::annotations::NOTE_BYTES + 1);
+    assert_eq!(draft.save_as_copy(&mut db).err(), Some(DbError::Limit));
+    assert_eq!(draft.id(), original.id());
+    assert_eq!(draft.conflict_of(), None);
+    assert_eq!(draft.revision(), revision);
+    assert_eq!(db.drafts().unwrap().open[0].markdown, "原稿待保留");
+    draft.markdown = "重试的内容".into();
+    let copy = draft.save_as_copy(&mut db).unwrap();
+    assert_eq!(copy.conflict_of(), Some(original.id()));
+    assert_eq!(db.note(original.id()).unwrap().markdown(), "原稿");
+    assert!(db.drafts().unwrap().open.is_empty());
+}
+
+#[test]
+fn withdrawn_grants_preserve_the_selected_draft_and_leave_no_partial_attachments() {
+    use iris_core::{annotations::Addition, history::TimeLink};
+    use std::cell::Cell;
+    let (_tmp, profile) = temp_profile();
+    let mut db = Database::open(&profile).unwrap();
+    let mut draft = new_draft(&db, NoteTarget::Media(media(&db)), "已保存的草稿");
+    draft.checkpoint(&mut db).unwrap();
+    let selected = draft.append_target(&db).unwrap();
+    let before = db.revision().unwrap();
+    let mut other = db.drafts().unwrap().open.pop().unwrap();
+    other.markdown.push_str("不应提交");
+    assert_eq!(
+        other.checkpoint_checked(&mut db, || Err(DbError::Stale)),
+        Err(DbError::Stale)
+    );
+    let at = TimeLink {
+        position_ms: 1250,
+        media: Some(sha(b"synthetic")),
+    };
+    // The initial check succeeds. Revocation at the SQLite pre-commit
+    // boundary must roll back the new text and the revision counter.
+    let started = Cell::new(false);
+    let inserted = db.append_note(selected, Addition::Highlight(at.clone()), || {
+        (!started.replace(true)).then_some(()).ok_or(DbError::Stale)
+    });
+    assert_eq!(inserted, Err(DbError::Stale));
+    assert_eq!(db.revision().unwrap(), before);
+    assert!(draft.append_target(&db) == Ok(selected));
+
+    let root = profile.works_dir().unwrap();
+    // Withdraw after staging, before publishing the first immutable file.
+    let before_publish = || {
+        fs::read_dir(&root)
+            .unwrap()
+            .next()
+            .is_none()
+            .then_some(())
+            .ok_or(DbError::Stale)
+    };
+    let frame = Addition::Frame {
+        at,
+        jpeg: sample_jpeg().0,
+    };
+    assert_eq!(
+        db.append_note(selected, frame, before_publish),
+        Err(DbError::Stale)
+    );
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    assert_eq!(
+        draft.save_checked(&mut db, before_publish).err(),
+        Some(DbError::Stale)
+    );
+    assert_eq!(db.revision().unwrap(), before);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    assert_eq!(db.drafts().unwrap().open[0].markdown, "已保存的草稿");
+    assert!(draft.append_target(&db) == Ok(selected));
+    assert!(db.search_notes("").unwrap().matches.is_empty());
+    draft.save(&mut db).unwrap();
+    assert_eq!(db.note(draft.id()).unwrap().markdown(), "已保存的草稿");
+}
+
+#[test]
+fn revoked_minutes_cannot_publish_a_detached_copy_or_change_a_saved_note() {
+    use iris_core::annotations::Addition;
+    let (_tmp, profile) = temp_profile();
+    let mut db = Database::open(&profile).unwrap();
+    let original = save_note(&mut db, NoteTarget::General, "本地原文");
+    let target = original.append_target().unwrap();
+    let root = profile.works_dir().unwrap();
+    let before = db.revision().unwrap();
+    let result = db.append_note(target, Addition::Minutes("撤销的纪要".into()), || {
+        (fs::read_dir(&root).unwrap().count() == 1)
+            .then_some(())
+            .ok_or(DbError::Stale)
+    });
+    assert_eq!(result, Err(DbError::Stale));
+    assert_eq!(db.note(original.id()).unwrap().markdown(), "本地原文");
+    assert_eq!(db.revision().unwrap(), before);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    assert!(db.recoverable_originals().unwrap().is_empty());
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinks_cannot_redirect_works_or_an_explicit_export() {
@@ -525,8 +630,11 @@ fn deliveries_only_commit_the_exact_chosen_revision_and_never_expose_markdown() 
     let other = save_note(&mut db, NoteTarget::General, "");
     let target = selected.append_target().unwrap();
     let minutes = || Addition::Minutes("[do not seek](#t=9)\n第二行".into());
-    let revision = db.append_note(target, minutes()).unwrap();
-    assert_eq!(db.append_note(target, minutes()), Err(DbError::Conflict));
+    let revision = db.append_note(target, minutes(), || Ok(())).unwrap();
+    assert_eq!(
+        db.append_note(target, minutes(), || Ok(())),
+        Err(DbError::Conflict)
+    );
     assert_eq!(db.note(other.id()).unwrap().markdown(), "");
     let updated = db.note(selected.id()).unwrap();
     assert_eq!(revision, updated.revision());
@@ -540,7 +648,7 @@ fn deliveries_only_commit_the_exact_chosen_revision_and_never_expose_markdown() 
     editing.checkpoint(&mut db).unwrap();
     let upd_target = updated.append_target().unwrap();
     assert_eq!(
-        db.append_note(upd_target, minutes()),
+        db.append_note(upd_target, minutes(), || Ok(())),
         Err(DbError::Conflict)
     );
     assert_eq!(
@@ -571,8 +679,11 @@ fn media_additions_checkpoint_only_the_selected_draft_and_reject_late_replies() 
         at: at.clone(),
         text: "[*] ![bad](file:///x)".into(),
     };
-    db.append_note(target, item()).unwrap();
-    assert_eq!(db.append_note(target, item()), Err(DbError::Conflict));
+    db.append_note(target, item(), || Ok(())).unwrap();
+    assert_eq!(
+        db.append_note(target, item(), || Ok(())),
+        Err(DbError::Conflict)
+    );
     assert!(a.append_target(&db).is_err());
     assert_eq!(db.note(saved.id()).unwrap().markdown(), "manual");
     let open = db.drafts().unwrap().open;
@@ -582,7 +693,10 @@ fn media_additions_checkpoint_only_the_selected_draft_and_reject_late_replies() 
     let stale = b.append_target(&db).unwrap();
     draft.markdown = "newer".into();
     draft.save(&mut db).unwrap();
-    assert_eq!(db.append_note(stale, item()), Err(DbError::Conflict));
+    assert_eq!(
+        db.append_note(stale, item(), || Ok(())),
+        Err(DbError::Conflict)
+    );
     assert_eq!(db.note(saved.id()).unwrap().markdown(), "newer");
 }
 

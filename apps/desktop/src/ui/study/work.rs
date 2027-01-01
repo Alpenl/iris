@@ -292,13 +292,11 @@ fn commit(
         Work::Read => None,
         Work::New if mode == Mode::Minutes => {
             let mut draft = Draft::new(db, NoteTarget::General)?;
-            guard.check()?;
-            draft.save(db)?.append_target()
+            draft.save_checked(db, || guard.check())?.append_target()
         }
         Work::New => {
             let mut draft = Draft::new(db, NoteTarget::Media(target.media))?;
-            guard.check()?;
-            draft.checkpoint(db)?;
+            draft.checkpoint_checked(db, || guard.check())?;
             Some(draft.append_target(db)?)
         }
         Work::Record(row, text) if mode == Mode::Editor => {
@@ -314,20 +312,17 @@ fn commit(
                 draft.markdown.push_str("\n\n");
             }
             draft.markdown.push_str(&text);
-            guard.check()?;
-            draft.checkpoint(db)?;
+            draft.checkpoint_checked(db, || guard.check())?;
             Some(draft.append_target(db)?)
         }
         Work::Save(row) if row.draft.is_some() && mode != Mode::Minutes => {
             valid(row)?;
             let mut draft = editor(db, row)?;
-            guard.check()?;
-            draft.save(db)?.append_target()
+            draft.save_checked(db, || guard.check())?.append_target()
         }
         Work::Insert(row, item) => {
             valid(row)?;
-            guard.check()?;
-            let revision = db.append_note(row, item)?;
+            let revision = db.append_note(row, item, || guard.check())?;
             Some(AppendTarget { revision, ..row })
         }
         _ => return Err(DbError::Invalid),
@@ -351,6 +346,14 @@ pub(super) fn run(
         }
         let current = digest(db, target)?;
         if previous.is_some_and(|v| v != current) {
+            return Err(DbError::Stale);
+        }
+        if let Work::Insert(
+            _,
+            Addition::Highlight(at) | Addition::Excerpt { at, .. } | Addition::Frame { at, .. },
+        ) = &work
+            && !at.matches(&current)
+        {
             return Err(DbError::Stale);
         }
         let selected = match commit(db, guard, target, mode, work) {

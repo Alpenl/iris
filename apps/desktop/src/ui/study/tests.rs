@@ -187,6 +187,36 @@ fn expired_review_lost_activation_and_reissued_grants_cannot_revive_queued_work(
     });
 }
 
+#[test]
+fn a_late_excerpt_for_a_different_cut_cannot_change_the_selected_draft() {
+    with_library(|db, target| {
+        let (index, mut session, entry, editor) = approved(target, true);
+        let digest = work::digest(db, target).unwrap();
+        let selected = row(work::run(db, &editor, target, entry.mode, None, Work::New));
+        let old = db.revision().unwrap();
+        let guard = guard_for(&entry, &index, &mut session, Capability::ReadSubtitleCue);
+        let foreign = if digest.starts_with('0') { "b" } else { "0" }.repeat(64);
+        let item = Addition::Excerpt {
+            at: iris_app::resume::TimeLink {
+                position_ms: 325,
+                media: Some(foreign),
+            },
+            text: "另一剪辑的字幕".into(),
+        };
+        let reply = work::run(
+            db,
+            &guard,
+            target,
+            entry.mode,
+            Some(&digest),
+            Work::Insert(selected, item),
+        );
+        assert_eq!(reply.outcome, Outcome::Rejected);
+        assert_eq!(db.revision().unwrap(), old);
+        assert_eq!(db.drafts().unwrap().open[0].markdown, "");
+    });
+}
+
 macro_rules! with_auth {
     ($entry:expr, $index:expr, $session:expr, $cap:expr, |$host:ident, $grant:ident| $body:block) => {
         $entry
