@@ -212,6 +212,24 @@ class NextPreviewTests(fixtures._Fixture):
         for skip in ("if:", "continue-on-error", "|| true"):
             self.assertNotIn(skip, step)
 
+    def test_each_platform_reviews_the_same_independently_rebuilt_plugin_bytes(self):
+        workflow = (preview.ROOT / ".github/workflows/next-preview.yml").read_text(encoding="utf-8")
+        producer, native = workflow.split("\n  package:\n")
+        for folder in ("guests", "rebuilt"):
+            self.assertIn(f'official_packages.py assemble "$RUNNER_TEMP/{folder}"', producer)
+        self.assertIn('verify-candidates "$RUNNER_TEMP/rebuilt" --index-sha256 "$pin"', producer)
+        compare = producer.index('diff -qr "$RUNNER_TEMP/guests" "$RUNNER_TEMP/rebuilt"')
+        self.assertLess(compare, producer.index("actions/upload-artifact@"))
+        self.assertNotIn("official_packages.py assemble", native)
+        self.assertIn("needs.guests.outputs.artifact", native)
+        self.assertIn("needs.guests.outputs.pin", native)
+        self.assertIn('verify-candidates "$RUNNER_TEMP/guests" --index-sha256 "$PIN"', native)
+        self.assertIn('rehearse "$RUNNER_TEMP/guests" "$PIN"', native)
+        for step in native.split("\n      - "):
+            if "needs.guests.outputs" in step:
+                self.assertNotIn("runner.os", step)
+                self.assertNotIn("continue-on-error", step)
+
 
 if __name__ == "__main__":
     unittest.main()
