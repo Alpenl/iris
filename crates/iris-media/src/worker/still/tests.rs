@@ -24,6 +24,34 @@ fn present_unseen(still: Still, id: LoadId, path: &Path, shared: &Shared) -> Res
 }
 
 #[test]
+fn snapshots_stop_between_reads_and_reject_any_change_in_charged_length() {
+    struct CancelOnRead(CancelToken);
+    impl Read for CancelOnRead {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            assert!(!self.0.is_cancelled(), "a cancelled job read another chunk");
+            assert!(buffer.len() <= 256 * 1024);
+            buffer.fill(17);
+            self.0.cancel();
+            Ok(buffer.len())
+        }
+    }
+    let stop = CancelToken::new();
+    assert_eq!(
+        snapshot(&mut CancelOnRead(stop.clone()), 2 * 1024 * 1024, &stop),
+        Err(Error::Closed)
+    );
+    let stop = CancelToken::new();
+    for len in [2, 4] {
+        assert_eq!(snapshot(&mut &b"abc"[..], len, &stop), Err(Error::Open));
+    }
+    assert_eq!(snapshot(&mut &b"abc"[..], 3, &stop).unwrap(), b"abc");
+    assert_eq!(
+        snapshot(&mut &b""[..], MAX_INPUT as u64 + 1, &stop),
+        Err(Error::ImageLimit)
+    );
+}
+
+#[test]
 fn all_eight_exif_transforms_match_a_nonsquare_grid() {
     for (tag, expected) in [
         (1, [1, 2, 3, 4, 5, 6]),

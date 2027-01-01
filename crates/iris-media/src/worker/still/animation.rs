@@ -1,10 +1,9 @@
 //! A single immutable file snapshot and the existing media worker own the
 //! animation. No mpv clock, playback-mode changes, or per-frame file reads.
-use super::{Error, Frame, Viewer};
+use super::{Error, Frame, Purpose, Viewer};
 use iris_base::rt::CancelToken;
 use iris_core::{Action, Command, Receipt};
 use std::{
-    fs::File,
     io::{Read, Seek, SeekFrom},
     path::Path,
     sync::{
@@ -68,7 +67,11 @@ fn dimensions((w, h): (u32, u32)) -> Result<usize, Error> {
 
 // acTL must come before the first IDAT. Skip chunk bodies by offset, never
 // scan compressed data for the string or read an oversized animation first.
-fn animated_png(file: &mut File, len: u64, stop: &CancelToken) -> Result<bool, Error> {
+fn animated_png(
+    file: &mut (impl Read + Seek),
+    len: u64,
+    stop: &CancelToken,
+) -> Result<bool, Error> {
     let mut offset = 8;
     for _ in 0..4096 {
         check(stop)?;
@@ -94,8 +97,9 @@ fn animated_png(file: &mut File, len: u64, stop: &CancelToken) -> Result<bool, E
 
 pub(super) fn probe(
     header: &[u8],
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     len: u64,
+    purpose: Purpose,
     stop: &CancelToken,
 ) -> Result<Option<Plan>, Error> {
     check(stop)?;
@@ -127,6 +131,9 @@ pub(super) fn probe(
     } else {
         return Ok(None);
     };
+    if purpose == Purpose::Reference {
+        return Err(Error::Open);
+    }
     if len > MAX_INPUT as u64 {
         return Err(Error::ImageLimit);
     }
@@ -135,9 +142,16 @@ pub(super) fn probe(
     // disposal backup, conversion, latest delivery). Codec internals and
     // the window's independently owned GPU copy aren't an RSS guarantee.
     let charge = len as usize + super::MAX_METADATA + pixels * 4 * 5;
+    // Visible tiles may share the animation pool but must leave headroom
+    // for one maximum-sized foreground animation when paging.
+    let limit = if purpose == Purpose::Tile {
+        ALL_WINDOWS - (MAX_INPUT + super::MAX_METADATA + MAX_PIXELS as usize * 4 * 5)
+    } else {
+        ALL_WINDOWS
+    };
     RESERVED
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            n.checked_add(charge).filter(|sum| *sum <= ALL_WINDOWS)
+            n.checked_add(charge).filter(|sum| *sum <= limit)
         })
         .map_err(|_| Error::ImageLimit)?;
     Ok(Some(Plan {
@@ -153,6 +167,12 @@ struct TimedFrame {
 }
 
 impl Plan {
+    /// Use the playback compositor, including EXIF orientation, partial
+    /// patches and separate APNG default images. No clock or second frame.
+    pub(super) fn first_frame(&self, bytes: &[u8], stop: &CancelToken) -> Result<Frame, Error> {
+        Ok(codecs::Frames::open(self, bytes, stop)?.next(stop)?.frame)
+    }
+
     pub(super) fn present(
         self,
         bytes: &[u8],
@@ -292,14 +312,14 @@ mod tests {
             header.extend_from_slice(&width.to_le_bytes());
             header.extend_from_slice(&height.to_le_bytes());
             assert!(matches!(
-                probe(&header, &mut file, len, &stop),
+                probe(&header, &mut file, len, Purpose::Viewer, &stop),
                 Err(Error::ImageLimit)
             ));
         }
         assert_eq!(dimensions((4096, 2048)), Ok(8_388_608));
         stop.cancel();
         assert!(matches!(
-            probe(b"GIF89a", &mut file, 6, &stop),
+            probe(b"GIF89a", &mut file, 6, Purpose::Viewer, &stop),
             Err(Error::Closed)
         ));
     }

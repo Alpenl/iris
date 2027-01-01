@@ -34,13 +34,7 @@ fn shared_probe_preserves_media_fallback_but_a_gallery_request_cannot_play_a_mov
     let stop = CancelToken::new();
     for data in [b"abc".as_slice(), &[JPEG, JPEG].concat()] {
         fs::write(&path, data).unwrap();
-        let mut file = File::open(&path).unwrap();
-        let stamp = FileStamp::from_file(&file, &file.metadata().unwrap()).unwrap();
-        assert!(
-            read_pixels(&mut file, stamp, &stop, None)
-                .unwrap()
-                .is_none()
-        );
+        assert!(super::super::load(&path, &stop).unwrap().is_none());
         assert!(matches!(load(&path, None, &stop), Err(Error::Open)));
     }
 }
@@ -100,7 +94,7 @@ fn jpeg_orientation_and_webp_colors_follow_the_playback_decoder() {
 }
 
 #[test]
-fn still_limits_apply_before_reduction_and_animation_never_becomes_a_still() {
+fn still_limits_apply_before_reduction_and_animation_tiles_never_become_references() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tile.png");
     let stop = CancelToken::new();
@@ -122,7 +116,9 @@ fn still_limits_apply_before_reduction_and_animation_never_becomes_a_still() {
     writer.write_image_data(&[254]).unwrap();
     writer.finish().unwrap();
     fs::write(&path, data).unwrap();
-    assert!(matches!(load(&path, None, &stop), Err(Error::Open)));
+    let tile = load(&path, None, &stop).unwrap().unwrap();
+    assert_eq!((tile.width, tile.height), (1, 1));
+    assert_eq!(tile.bgra, [1, 1, 1, 255]);
     assert!(matches!(reference(&path, &stop), Err(Error::Open)));
 
     let movie = dir.path().join("frame.mjpeg");

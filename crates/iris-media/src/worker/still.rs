@@ -1,10 +1,7 @@
 //! Decode one local picture on the existing media worker. A recognized image
 //! that fails validation must not be retried through an unbounded decoder.
 use crate::{Error, Frame, Shared, Update, geometry::Transform};
-use iris_base::{
-    fs_util::{FileStamp, read_file_bounded},
-    rt::CancelToken,
-};
+use iris_base::{fs_util::FileStamp, rt::CancelToken};
 use iris_core::{Action, AudioLevels, Command, LoadId, Receipt, State, VideoAction};
 use std::{
     fs::File,
@@ -54,14 +51,20 @@ const MAX_METADATA: usize = 8 * 1024 * 1024;
 
 pub(super) struct Still {
     image: Image,
-    full_size: Option<(u32, u32)>,
     embedded_sensor: Option<(u32, u32)>,
     revision: FileStamp,
 }
 
 enum Image {
-    Single(Frame),
+    Single(Pixels),
     Sequence(animation::Plan, Vec<u8>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Viewer,
+    Tile,
+    Reference,
 }
 
 struct Viewer<'a> {
@@ -225,7 +228,7 @@ impl Still {
     ) -> Result<(), Error> {
         let mut viewer = Viewer {
             embedded_sensor: self.embedded_sensor,
-            full_size: self.full_size,
+            full_size: None,
             id,
             revision: self.revision,
             shared,
@@ -241,16 +244,15 @@ impl Still {
             transform: Transform::default(),
         };
         let result = match self.image {
-            Image::Single(mut frame) => {
-                let ok = viewer.wait_ready(path).and_then(|()| {
+            Image::Single(pixels) => {
+                viewer.full_size = pixels.full_size();
+                pixels.into_frame(&shared.stop).and_then(|mut frame| {
+                    viewer.wait_ready(path)?;
                     let first = clone_frame(&frame).ok_or(Error::ImageLimit)?;
                     viewer.publish(Some(first), Vec::new());
-                    Ok(())
-                });
-                if ok.is_ok() {
                     viewer.present_static(&mut frame, commands);
-                }
-                ok
+                    Ok(())
+                })
             }
             Image::Sequence(plan, bytes) => plan.present(&bytes, &mut viewer, path, commands),
         };
@@ -269,35 +271,88 @@ pub(super) fn photo(path: &Path, stop: &CancelToken) -> Result<Still, Error> {
     inspect(path, stop, true)?.ok_or(Error::ImageUnsupported)
 }
 
+fn native_image(path: &Path) -> bool {
+    dng::accepts(path)
+        || path.extension().is_some_and(|ext| {
+            thumbnail::still_extension(ext).is_some()
+                || ext.eq_ignore_ascii_case("gif")
+                || ext.eq_ignore_ascii_case("apng")
+        })
+}
+
 fn inspect(path: &Path, stop: &CancelToken, staged: bool) -> Result<Option<Still>, Error> {
     if stop.is_cancelled() {
         return Err(Error::Closed);
     }
     // A bare MJPEG stream also begins with SOI. Leave movie containers and
     // explicit motion formats with the existing clocked backend.
-    let is_dng = dng::accepts(path);
-    let is_tiff = tiff::accepts(path);
-    let is_unsupported_ext = is_unsupported_image_extension(path);
     if !staged
-        && !is_dng
-        && !is_unsupported_ext
-        && let Some(ext) = path.extension()
-        && thumbnail::still_extension(ext).is_none()
-        && !ext.eq_ignore_ascii_case("apng")
-        && !ext.eq_ignore_ascii_case("gif")
+        && path.extension().is_some()
+        && !native_image(path)
+        && !is_unsupported_image_extension(path)
     {
         return Ok(None);
     }
 
-    let mut file = File::open(path).map_err(|_| Error::Open)?;
+    let file = File::open(path).map_err(|_| Error::Open)?;
     let meta = file.metadata().map_err(|_| Error::Open)?;
     let revision = FileStamp::from_file(&file, &meta).map_err(|_| Error::Open)?;
+    read_image(path, file, revision, Purpose::Viewer, stop)
+}
+
+// Read exactly the size charged to this revision. A cancelled gallery job
+// must release its slot without reading the rest of a large file.
+fn snapshot(reader: &mut impl Read, len: u64, stop: &CancelToken) -> Result<Vec<u8>, Error> {
+    if stop.is_cancelled() {
+        return Err(Error::Closed);
+    }
+    if len > MAX_INPUT as u64 {
+        return Err(Error::ImageLimit);
+    }
+    let len = len as usize;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| Error::ImageLimit)?;
+    while bytes.len() < len {
+        if stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        let from = bytes.len();
+        bytes.resize((from + 256 * 1024).min(len), 0);
+        reader
+            .read_exact(&mut bytes[from..])
+            .map_err(|_| Error::Open)?;
+    }
+    if stop.is_cancelled() {
+        return Err(Error::Closed);
+    }
+    if reader.read(&mut [0]).map_err(|_| Error::Open)? != 0 {
+        return Err(Error::Open);
+    }
+    Ok(bytes)
+}
+
+// Viewer, gallery and comparison decode the same immutable bytes. The caller
+// owns path access and must recheck the revision again before presentation.
+fn read_image(
+    path: &Path,
+    mut file: File,
+    revision: FileStamp,
+    purpose: Purpose,
+    stop: &CancelToken,
+) -> Result<Option<Still>, Error> {
+    if stop.is_cancelled() {
+        return Err(Error::Closed);
+    }
+    let is_dng = dng::accepts(path);
+    let is_tiff = tiff::accepts(path);
     let mut header = [0; 30];
     let count = revision.len().min(header.len() as u64) as usize;
     file.read_exact(&mut header[..count])
         .map_err(|_| Error::Open)?;
     let header = &header[..count];
-    if is_unsupported_ext || is_jxl_signature(header) {
+    if is_unsupported_image_extension(path) || is_jxl_signature(header) {
         return Err(Error::ImageUnsupported);
     }
     if path
@@ -323,34 +378,27 @@ fn inspect(path: &Path, stop: &CancelToken, staged: bool) -> Result<Option<Still
     let animation = if is_dng || is_tiff {
         None
     } else {
-        animation::probe(header, &mut file, revision.len(), stop)?
+        animation::probe(header, &mut file, revision.len(), purpose, stop)?
     };
     if !is_dng && !is_tiff && animation.is_none() && decode.is_none() {
         return Ok(None);
     }
-    // Read at most the stamped length reserved for this snapshot.
-    // A file that grows while opening cannot bypass the animation budget.
-    let limit = if animation.is_some() {
-        revision.len() as usize
-    } else {
-        MAX_INPUT
-    };
     file.rewind().map_err(|_| Error::Open)?;
-    let bytes = read_file_bounded(&file, limit).map_err(|e| match e.kind() {
-        std::io::ErrorKind::InvalidData | std::io::ErrorKind::OutOfMemory => Error::ImageLimit,
-        _ => Error::Open,
-    })?;
-    if stop.is_cancelled() {
-        return Err(Error::Closed);
+    let bytes = snapshot(&mut file, revision.len(), stop)?;
+    if !bytes.starts_with(header) {
+        return Err(Error::Open);
     }
-    if let Some(plan) = animation {
-        if bytes.len() as u64 != revision.len() || !bytes.starts_with(header) {
+    if purpose == Purpose::Viewer {
+        if FileStamp::follow(path).ok() != Some(revision) {
             return Err(Error::Open);
         }
+    } else {
+        FileStamp::verify(path, Some(&revision)).map_err(|_| Error::Open)?;
+    }
+    if let Some(plan) = animation {
         return Ok(Some(Still {
             image: Image::Sequence(plan, bytes),
             embedded_sensor: None,
-            full_size: None,
             revision,
         }));
     }
@@ -370,11 +418,8 @@ fn inspect(path: &Path, stop: &CancelToken, staged: bool) -> Result<Option<Still
     if stop.is_cancelled() {
         return Err(Error::Closed);
     }
-    let full_size = pixels.full_size();
-    let frame = pixels.into_frame(stop)?;
     Ok(Some(Still {
-        full_size,
-        image: Image::Single(frame),
+        image: Image::Single(pixels),
         embedded_sensor,
         revision,
     }))

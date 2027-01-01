@@ -211,10 +211,6 @@ pub(super) struct Embedded {
     pub(super) sensor: (u32, u32),
 }
 
-pub(super) fn tile(data: &[u8], stop: &CancelToken) -> Result<Option<Pixels>, Error> {
-    Ok(decode(data, stop)?.map(|image| image.pixels))
-}
-
 pub(super) fn decode(data: &[u8], stop: &CancelToken) -> Result<Option<Embedded>, Error> {
     let preview = inspect(data, stop);
     if stop.is_cancelled() {

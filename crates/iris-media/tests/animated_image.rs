@@ -147,6 +147,91 @@ fn pixels(update: &Update) -> &[u8] {
 }
 
 #[test]
+fn gallery_uses_the_first_composited_frame_but_never_a_static_reference() {
+    use iris_base::{fs_util::FileStamp, rt::CancelToken};
+    use iris_media::thumbnail;
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in [
+        ("photo.GIF", gif(2)),
+        ("photo.apng", apng(2, 0)),
+        ("poster.png", apng(2, 1)),
+        ("photo.webp", webp(2)),
+    ] {
+        let stop = CancelToken::new();
+        let path = dir.path().join(name);
+        fs::write(&path, &bytes).unwrap();
+        let stamp = FileStamp::read(&path).unwrap().unwrap();
+        let tile = thumbnail::load_indexed(&path, stamp, None, &stop)
+            .unwrap()
+            .unwrap();
+        assert_eq!((tile.width, tile.height), (1, 1));
+        // APNG has a separate green default image. The animation starts red.
+        assert_eq!(tile.bgra, RED, "{name}");
+        assert_eq!(tile.revision, stamp);
+        assert!(
+            thumbnail::load(&path, Some(stamp), &stop)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            thumbnail::reference(&path, &stop),
+            Err(Error::Open)
+        ));
+        assert_eq!(
+            thumbnail::decode_bytes(&bytes, &stop).unwrap(),
+            (1, 1, RED.to_vec())
+        );
+        fs::rename(&path, dir.path().join(format!("prev-{name}"))).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            thumbnail::load_indexed(&path, stamp, None, &stop),
+            Err(Error::Open)
+        ));
+        stop.cancel();
+        assert!(matches!(
+            thumbnail::load(&path, None, &stop),
+            Err(Error::Closed)
+        ));
+    }
+}
+
+#[test]
+fn gallery_downscales_a_partial_gif_before_disposal_and_rejects_large_canvases() {
+    use iris_base::rt::CancelToken;
+    use iris_media::thumbnail;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.gif");
+    let stop = CancelToken::new();
+    let mut bytes = Vec::new();
+    let mut writer = gif::Encoder::new(&mut bytes, 320, 2, &[255, 0, 0, 0, 0, 255]).unwrap();
+    let frame = gif::Frame {
+        left: 160,
+        width: 160,
+        height: 2,
+        dispose: gif::DisposalMethod::Background,
+        buffer: Cow::Owned(vec![1; 320]),
+        ..Default::default()
+    };
+    writer.write_frame(&frame).unwrap();
+    drop(writer);
+    fs::write(&path, &bytes).unwrap();
+    let tile = thumbnail::load(&path, None, &stop).unwrap().unwrap();
+    assert_eq!((tile.width, tile.height), (160, 1));
+    assert_eq!(&tile.bgra[..320], &[0; 320]);
+    assert_eq!(&tile.bgra[320..], BLUE.repeat(80));
+    bytes[6..8].copy_from_slice(&4097u16.to_le_bytes());
+    fs::write(&path, &bytes).unwrap();
+    assert!(matches!(
+        thumbnail::load(&path, None, &stop),
+        Err(Error::ImageLimit)
+    ));
+    assert_eq!(
+        thumbnail::decode_bytes(&bytes, &stop),
+        Err(Error::ImageLimit)
+    );
+}
+
+#[test]
 fn three_formats_advance_pause_resume_and_loop_from_the_opened_bytes() {
     let dir = tempfile::tempdir().unwrap();
     for (name, bytes) in [
