@@ -414,6 +414,23 @@ class StaticCatalogTests(unittest.TestCase):
         with self.assertRaisesRegex(topics.Incomplete, "invalid_binding"):
             catalog.policy_file(self.policy_path)
 
+    def test_incremental_windows_must_touch_previous_coverage_on_either_side(self):
+        self.record(2000, {}, first=10, stop=20)
+        self.stage()
+        pointer = self.directory / "current.json"
+        saved = pointer.read_bytes()
+        for first, stop in ((0, 9), (21, 30)):
+            with self.subTest(first=first, stop=stop):
+                self.record(2001, {}, first=first, stop=stop, incremental=True)
+                with self.assertRaisesRegex(topics.Incomplete, "coverage_gap"):
+                    self.stage()
+                self.assertEqual(pointer.read_bytes(), saved)
+        for at, first, stop, end in ((2001, 0, 10, 20), (2002, 20, 30, 30)):
+            self.record(at, {}, first=first, stop=stop, incremental=True)
+            header = self.stage().header
+            self.assertEqual((header["first"], header["stop"]), (0, end))
+            self.assertEqual(header["valid_until"], 2300)
+
     def test_read_only_candidate_and_separate_publisher_recheck_input_and_bind_review_to_exact_bytes(self):
         observation = self.scan()
         self.assertFalse(self.directory.exists())
@@ -533,6 +550,38 @@ class StaticCatalogTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.refresh()
         self.assertEqual((self.cache / "denials.json").read_bytes(), invalid)
+        (self.cache / "denials.json").unlink()
+        for action in (self.refresh, self.view):
+            with self.assertRaisesRegex(topics.Incomplete, "missing_denials"):
+                action()
+            self.assertFalse((self.cache / "denials.json").exists())
+
+    def test_local_denials_survive_empty_cache_and_an_unreadable_current_snapshot(self):
+        self.stage()
+        denial = dict(self.policy["revocations"], versions={PID: ["0.0.1"]})
+        for action in (self.refresh, self.view):
+            for broken in (False, True):
+                with self.subTest(action=action.__name__, broken=broken):
+                    self.cache = self.root / f"{action.__name__}-{broken}"
+                    pointer = self.cache / "current.json"
+                    if broken:
+                        self.refresh()
+                        original = pointer.read_bytes()
+                        pointer.write_bytes(b'{"index":')
+                    with patch.dict(self.policy, revocations=denial):
+                        if broken:
+                            with self.assertRaises(ValueError):
+                                action()
+                            self.assertEqual(pointer.read_bytes(), b'{"index":')
+                            pointer.write_bytes(original)
+                        elif action == self.view:
+                            self.assertEqual(action()["status"], "unavailable")
+                        else:
+                            with patch.object(catalog, "verify", side_effect=topics.Incomplete("unavailable")):
+                                with self.assertRaises(topics.Incomplete):
+                                    action()
+                    self.refresh()
+                    self.assertFalse(self.view()["entries"])
 
     def test_history_survives_delisting_quarantine_incremental_overlap_and_missing_full_coverage(self):
         with self.assertRaisesRegex(topics.Incomplete, "missing_baseline"):

@@ -204,6 +204,7 @@ def collect(root, capture, policy, now, openssl):
     if previous:
         old = previous.header
         if incremental:
+            require(first <= old["stop"] and stop >= old["first"], "coverage_gap")
             first, stop = min(first, old["first"]), max(stop, old["stop"])
             expiry = min(expiry, old["valid_until"])
         else:
@@ -280,23 +281,43 @@ def stage(root, capture, policy, signature, now, openssl):
         return snapshot
 
 
-def denials(root, policy, cached):
+def save_denials(root, denied):
+    raw = topics.encode(denied)
+    require(len(raw) <= MAX_METADATA, "denials_limit")
+    atomic(root / "denials.json", raw)
+
+
+def cached_state(root, policy, openssl, *, writing):
+    """Return None when a reader needs to retry with the cache writer lock."""
+    require(not root.is_symlink(), "invalid_root")
     path = root / "denials.json"
-    incoming = policy["revocations"]
+    pointer = root / "current.json"
+    # An established cache must never silently reinitialize a lost denial log.
+    exists = path.exists() or path.is_symlink()
+    require(exists or not (pointer.exists() or pointer.is_symlink()), "missing_denials")
+    saved = parse_evidence_json(read(path, MAX_METADATA)) if exists else community.revocations()
+    denied = community.revocations(saved, policy["revocations"])
+    # Local denials are independent of both the last cached pointer and the
+    # origin. Commit them before even trying to parse or authenticate either.
+    if saved != denied or (writing and not exists):
+        if not writing:
+            return None
+        save_denials(root, denied)
+    cached = current(root, policy, openssl)
     if cached:
-        incoming = community.revocations(incoming, cached.header["revocations"])
-    if cached or path.exists() or path.is_symlink():
-        incoming = community.revocations(incoming, parse_evidence_json(read(path, MAX_METADATA)))
-    return incoming
+        combined = community.revocations(denied, cached.header["revocations"])
+        if combined != denied:
+            if not writing:
+                return None
+            save_denials(root, combined)
+            denied = combined
+    return cached, denied
 
 
 def refresh(cache, origin, policy, now, openssl):
     require(cache.resolve() != origin.resolve(), "identical_destination")
     with writer(cache):
-        prior = current(cache, policy, openssl)
-        denied = denials(cache, policy, prior)
-        # Keep independent denials even if the CDN fails or an old snapshot returns.
-        atomic(cache / "denials.json", topics.encode(denied))
+        prior, denied = cached_state(cache, policy, openssl, writing=True)
         pointer = parse_evidence_json(read(origin / "current.json", 1024))
         incoming = verify(origin, pointer, policy, openssl)
         header = incoming.header
@@ -306,7 +327,7 @@ def refresh(cache, origin, policy, now, openssl):
                     "stale_snapshot")
         merged = community.revocations(denied, header["revocations"])
         if merged != denied:
-            atomic(cache / "denials.json", topics.encode(merged))
+            save_denials(cache, merged)
         if not prior or prior.digest != incoming.digest:
             switch(cache, incoming, unhex(pointer["signature"], 64), policy, openssl)
         return incoming
@@ -354,16 +375,11 @@ def report(snapshot, policy, denied, now, *, reviews=(), failure=None):
 
 
 def view(cache, policy, now, openssl, *, reviews=(), failure=None):
-    snapshot = current(cache, policy, openssl)
-    if snapshot is None:
-        return report(None, policy, {}, now, failure=failure)
-    denied = denials(cache, policy, snapshot)
-    if topics.encode(denied) != read(cache / "denials.json", MAX_METADATA):
-        # A locally authenticated revocation also takes effect while offline.
+    state = cached_state(cache, policy, openssl, writing=False)
+    if state is None:
         with writer(cache):
-            snapshot = current(cache, policy, openssl)
-            denied = denials(cache, policy, snapshot)
-            atomic(cache / "denials.json", topics.encode(denied))
+            state = cached_state(cache, policy, openssl, writing=True)
+    snapshot, denied = state
     return report(snapshot, policy, denied, now, reviews=reviews, failure=failure)
 
 
