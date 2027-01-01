@@ -2,7 +2,7 @@
 //! `MediaSource` plugins, bookmarks, direct HTTP(S) streams, remote photo header
 //! probing, and `step` navigation to [`iris_app::AppModel`].
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 use iris_api::SourceManageAction;
@@ -379,6 +379,53 @@ impl WindowShell {
         }
         self.catalog_ui.auto_load_more_key = next_key;
         self.apply_plugin_outcome(out, None, cx);
+        if self.catalog_ui.pending_plugin_scroll_restore.is_some() {
+            self.schedule_plugin_directory_scroll_restore(cx);
+        }
+    }
+
+    /// Wait for the parent directory to finish loading and laying out before restoring its
+    /// scroll position. A single frame is not reliable for remote comment pages: their parent
+    /// may be restored from cache or arrive after asynchronous page construction.
+    fn schedule_plugin_directory_scroll_restore(&mut self, cx: &mut Context<Self>) {
+        let Some((plugin_id, source_id, folder_id, ..)) =
+            self.catalog_ui.pending_plugin_scroll_restore.as_ref()
+        else {
+            return;
+        };
+        let plugin_id = plugin_id.clone();
+        let source_id = source_id.clone();
+        let folder_id = folder_id.clone();
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            for _ in 0..50 {
+                executor.timer(Duration::from_millis(80)).await;
+                let completed = this
+                    .update(cx, |this, cx| {
+                        let same_target = this
+                            .catalog_ui
+                            .pending_plugin_scroll_restore
+                            .as_ref()
+                            .is_some_and(|(pid, sid, fid, ..)| {
+                                pid == &plugin_id && sid == &source_id && fid == &folder_id
+                            });
+                        if !same_target {
+                            return true;
+                        }
+                        if this.restore_plugin_directory_scroll() {
+                            this.notify_ui(cx);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(true);
+                if completed {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Restores a saved plugin directory position after the target page has loaded.
