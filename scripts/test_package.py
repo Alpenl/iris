@@ -1555,6 +1555,11 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                          "scripts/test_next_install.py", "scripts/release/next_install.py",
                          "crates/iris-plugin-host/Cargo.toml", "crates/iris-data/Cargo.toml",
                          "examples/plugins/playback-desk/plugin.json", "examples/plugins/slate-minimal/plugin.json",
+                         "examples/plugins/deep-cinema/plugin.json", "examples/plugins/deep-cinema/assets/cinema.json",
+                         "examples/plugins/playback-desk/assets/desk.json", "examples/plugins/playback-desk/assets/notes.json",
+                         *(f"examples/plugins/{project}/assets/{file}"
+                           for project in ("deep-cinema", "playback-desk")
+                           for file in ("play.svg", "locales/en.json", "locales/zh-Hans.json")),
                          "examples/plugins/reading-layout/plugin.json", "examples/plugins/reading-layout/assets/main.json",
                          "tests/probes/plugin_ui/plugin.json", "tests/probes/plugin_ui/command.js", "tests/probes/plugin_ui/panel.jsx",
                          "tests/probes/media/timeline.mkv", "tests/probes/media/generate.py",
@@ -1570,7 +1575,14 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assertTrue((source_root / path).is_file())
                     self.assertEqual((source_root / path).read_bytes(), (package.ROOT / path).read_bytes())
-            self.assertFalse((source_root / "examples/plugins/cinema-ui").exists())
+            # The color preset tests now embed these declarations. Do not
+            # let unrelated, local files next to them into the source bundle.
+            for project in ("cinema-ui", "daylight-studio", "nordic-glass", "pot-studio"):
+                folder = Path("examples/plugins") / project
+                self.assertEqual([p.name for p in (source_root / folder).iterdir()], ["plugin.json"])
+                self.assertEqual((source_root / folder / "plugin.json").read_bytes(),
+                                 (package.ROOT / folder / "plugin.json").read_bytes())
+            self.assertFalse((source_root / "examples/plugins/amber-dial").exists())
             # Load the recovery tools and their frozen inputs without the original checkout on PYTHONPATH.
             for script in ("plugin_rollback", "community_plugins", "verify_upgrade", "rebuild", "verify_payload"):
                 with self.subTest(script=script):

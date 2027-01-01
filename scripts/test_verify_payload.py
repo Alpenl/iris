@@ -194,6 +194,7 @@ class RebuildTests(unittest.TestCase):
                 path.write_bytes(data)
             for name in (".cargo/config.toml", "docs/PLUGINS.md", "tests/fixtures/sdk/0.0.9/en.md",
                          "scripts/unrelated.py", "examples/plugins/reading-layout/assets/local.json",
+                         "examples/plugins/cinema-ui/private.json", "examples/plugins/deep-cinema/assets/private.svg",
                          "apps/desktop/target/build.o", "tools/cli/node_modules/local.js",
                          "tests/probes/feed/private.rs", "out/local.mkv"):
                 path = self.tree / name
@@ -744,6 +745,13 @@ class VerifyPayload(unittest.TestCase):
             )),
             "examples/plugins/reading-layout/plugin.json", "examples/plugins/reading-layout/assets/main.json",
             "examples/plugins/slate-minimal/plugin.json", "examples/plugins/playback-desk/plugin.json",
+            "examples/plugins/cinema-ui/plugin.json", "examples/plugins/daylight-studio/plugin.json",
+            "examples/plugins/nordic-glass/plugin.json", "examples/plugins/pot-studio/plugin.json",
+            "examples/plugins/deep-cinema/plugin.json", "examples/plugins/deep-cinema/assets/cinema.json",
+            "examples/plugins/playback-desk/assets/desk.json", "examples/plugins/playback-desk/assets/notes.json",
+            *(f"examples/plugins/{project}/assets/{file}"
+              for project in ("deep-cinema", "playback-desk")
+              for file in ("play.svg", "locales/en.json", "locales/zh-Hans.json")),
             "tests/probes/plugin_ui/plugin.json", "tests/probes/plugin_ui/panel.jsx", "tests/probes/plugin_ui/command.js",
             "tests/probes/photo_tiles/panorama.rs",
             "tests/probes/sync_group/camera-a.mkv", "tests/probes/sync_group/camera-b.mkv",
@@ -769,7 +777,7 @@ class VerifyPayload(unittest.TestCase):
         unrelated = {"out/local.mkv", "tests/probes/media/debug.mkv", "tests/probes/media/out/local.mkv",
                      "docs/PLUGINS.md", "tests/fixtures/sdk/0.0.9/en.md", "tests/probes/feed/private.rs",
                      "tests/probes/plugin_ui/private.js", "examples/plugins/reading-layout/assets/local.json",
-                     "scripts/fixtures/unrelated.json"}
+                     "examples/plugins/cinema-ui/local.json", "scripts/fixtures/unrelated.json"}
         for name in inputs | extra | unrelated:
             f = root / name
             f.parent.mkdir(parents=True, exist_ok=True)

@@ -162,7 +162,13 @@ def required_inputs(manifest: dict) -> set[str]:
             "media-sdk-prebuilt.lock.json", "fixtures/audio-switch.m4a", "fixtures/audio-switch.mka",
             "fixtures/avs3-8k.ts",
         )),
-        "examples/plugins/playback-desk/plugin.json", "examples/plugins/slate-minimal/plugin.json",
+        *(f"examples/plugins/{name}/plugin.json" for name in (
+            "cinema-ui", "daylight-studio", "nordic-glass", "pot-studio", "slate-minimal",
+        )),
+        *(f"examples/plugins/{name}/{part}" for name in ("deep-cinema", "playback-desk")
+          for part in ("plugin.json", "assets/play.svg", "assets/locales/en.json", "assets/locales/zh-Hans.json")),
+        "examples/plugins/deep-cinema/assets/cinema.json",
+        "examples/plugins/playback-desk/assets/desk.json", "examples/plugins/playback-desk/assets/notes.json",
         "examples/plugins/reading-layout/plugin.json", "examples/plugins/reading-layout/assets/main.json",
         "tests/probes/plugin_ui/command.js", "tests/probes/plugin_ui/panel.jsx", "tests/probes/plugin_ui/plugin.json",
         "scripts/fixtures/iris-next-baseline.json", "scripts/fixtures/iris-legacy-release.json",

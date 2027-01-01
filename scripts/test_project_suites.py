@@ -66,7 +66,7 @@ class ProjectSuiteTests(unittest.TestCase):
             "test_account_uia.py", "test_diagnostics_uia.py",
             "test_iris_governance.py", "test_iris_evidence.py", "test_user_docs.py",
             "test_next_workspace.py", "test_legacy_snapshot.py", "test_component_probe.py",
-            "test_video_probe.py", "test_plugin_ui_probe.py", "test_webdav_probe.py",
+            "test_probe_settings.py", "test_video_probe.py", "test_plugin_ui_probe.py", "test_webdav_probe.py",
             "test_gallery_uia.py", "test_animation_uia.py", "test_slideshow_uia.py", "test_library_uia.py",
             "test_photo_marks_uia.py", "test_recovery_uia.py", "test_dev.py", "test_playback_probes.py",
             "test_profile_uia.py", "test_forward_uia.py", "test_workspace_uia.py", "test_folder_skip_uia.py",
