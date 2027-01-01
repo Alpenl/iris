@@ -149,7 +149,7 @@ impl Desktop {
         if interval == AbLoop::Off || !current(&self.player, owner) {
             return None;
         }
-        let a = self.stage_appearance(cx);
+        let a = self.workspace_appearance(cx);
         let t = a.tokens();
         let label = a.label("清除 A-B 循环", "Clear A-B loop");
         let caption = caption(interval);

@@ -113,11 +113,9 @@ impl Desktop {
             |view, window, cx| view.begin_palette(window, cx),
         )
         .when(!keys.is_empty(), |v| v.aria_description(keys.join("、")));
-        kit::style_round_button(button, Glyph::Menu, t).tooltip(kit::tooltip_view(
-            t,
-            label,
-            keys.into_iter().next().map(Into::into),
-        ))
+        kit::style_title_button(button, Glyph::Menu, self.palette.is_some(), t).tooltip(
+            kit::tooltip_view(t, label, keys.into_iter().next().map(Into::into)),
+        )
     }
 
     fn palette_row(

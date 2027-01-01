@@ -274,7 +274,7 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         }
         foreach ($id in 'transport', 'position', 'volume', 'jump-time', 'screen',
                  'speed-options', 'subtitle-settings', 'audio-settings', 'mute', 'more', 'ab-loop-tag', 'input-status', 'input-play',
-                 'dock-prev', 'dock-next', 'open-palette', 'tools', 'pin-window',
+                 'dock-prev', 'dock-next', 'open-palette', 'settings', 'tools', 'pin-window',
                  'window-minimize', 'window-size', 'window-close') {
             if (Find-IrisNode $id) { throw 'exposed background' }
         }
@@ -404,9 +404,10 @@ public static bool PostKey(IntPtr hwnd, int pid, int key) {
         $null = Get-IrisTab 'subtitle-settings' '字幕与同步'
         $null = Get-IrisTab 'audio-settings' '音轨与音画同步'
         $null = Get-IrisTab 'speed-options' '播放速度设置'
+        $null = Get-IrisTab 'more' '更多'
         $null = Get-IrisTab 'screen' '全屏'
         $null = Get-IrisTab 'open-palette' '命令面板'
-        $null = Get-IrisTab 'more' '更多'
+        $null = Get-IrisTab 'settings' '设置'
         $null = Get-IrisTab 'tools' '展开右栏'
         $null = Get-IrisTab 'pin-window' '窗口置顶'
         $null = Get-IrisTab 'transport' '播放'
@@ -1458,10 +1459,10 @@ def validate(pid, output, *, m2=False):
             volume + "focus=True", level, time + "0/1.5/10",
             subtitles, audio, panel, boost, bound, audio, volume + "0/42/200", volume + "0/137/200",
             volume + "focus=True", subtitles, audio, panel, bound, "retired audio-boost rejected",
-            boost, audio, volume + "0/100/100", level, volume + "focus=True", subtitles, audio, speed,
+            boost, audio, volume + "0/100/100", level, volume + "focus=True", subtitles, audio, speed, more,
             "screen ControlType.Button 全屏 focus=True",
             "open-palette ControlType.Button 命令面板 focus=True",
-            more,
+            "settings ControlType.Button 设置 focus=True",
             "tools ControlType.Button 展开右栏 focus=True",
             "pin-window ControlType.Button 窗口置顶 focus=True", play, mute, unmute, level, second, pause, play, "retired transport rejected", "retired volume rejected",
             "retired mute rejected", level, unmute, mute, time + "0/1.5/18", more, menu, one,

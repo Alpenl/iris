@@ -420,12 +420,12 @@ impl Desktop {
     fn surroundings(&self, window: &Window) -> (f32, f32) {
         // A timeline that comes and goes takes no room of its own.
         let timeline = !self.player.state().still_image && self.timeline_stays();
-        let chrome = if self.chrome_over_picture() {
+        let chrome = if self.chrome_over_picture(window) {
             0.
         } else {
-            crate::ui::titlebar::top_row_height(self.appearance.tokens())
+            f32::from(self.appearance.tokens().titlebar_h)
                 + self.input_bar_height()
-                + self.dock_height(timeline, window)
+                + self.dock_height(timeline)
         };
         (self.tools.beside(window), self.tools.below(window) + chrome)
     }

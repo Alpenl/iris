@@ -4,7 +4,7 @@ use crate::{platform, startup};
 use futures::{FutureExt, future::Shared};
 use gpui::{
     Bounds, Context, Div, Entity, FocusHandle, PathPromptOptions, Pixels, Role, SharedString,
-    Stateful, Task, Window, div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba,
+    Stateful, Task, Window, div, prelude::*, px, rgb,
 };
 use iris_app::{Action, LoadId, OpenRequest, Phase, Player, shortcuts::Command as ShortcutCommand};
 use iris_media::{Error, Playback};
@@ -70,7 +70,6 @@ fn timeline_height(t: ThemeTokens) -> f32 {
     (row * t.ui_scale).round().max(row)
 }
 /// Height of the shade behind the row on top of the picture.
-const TOP_FADE: f32 = 96.;
 pub(super) const PPTX_DISABLED: &str =
     "未启用 PPTX 转换，原件已保留。可在原应用中导出 PDF 后再打开。";
 
@@ -185,6 +184,7 @@ pub(crate) struct Desktop {
     keymap: iris_app::shortcuts::Keymap,
     shortcut_keys: shortcuts::WindowKeys,
     pub(crate) focus: FocusHandle,
+    settings_focus: FocusHandle,
     pub(crate) open_focus: FocusHandle,
     empty_folder_focus: FocusHandle,
     home_search_focus: FocusHandle,
@@ -368,6 +368,7 @@ impl Desktop {
             keymap,
             shortcut_keys: Default::default(),
             focus,
+            settings_focus: tab(23),
             open_focus: tab(0),
             empty_folder_focus: tab(1),
             home_search_focus: tab(2),
@@ -1010,7 +1011,7 @@ impl Desktop {
             && window.is_visible()
         {
             self.music_fitted = Some(id);
-            let size = self.music_mode_target_size(None, self.appearance.tokens(), window);
+            let size = self.music_mode_target_size(None, self.appearance.tokens());
             self.place_music_fit(size, window, cx);
         }
         if self.hwdec_applied != Some(id)
@@ -1265,15 +1266,15 @@ impl Desktop {
         if self.home_listed() {
             &self.open_focus
         } else {
-            self.more_focus()
+            &self.settings_focus
         }
     }
 
-    /// Nothing is played, so the window offers what was played lately.
     pub(in crate::ui) fn timeline_stays(&self) -> bool {
         self.timeline_visibility == windows::TimelineVisibility::Always
     }
 
+    /// Nothing is played, so the window offers what was played lately.
     pub(in crate::ui) fn at_home(&self) -> bool {
         matches!(self.player.phase(), Phase::Empty | Phase::Failed)
     }
@@ -1802,29 +1803,15 @@ impl Render for Desktop {
         // What lies on the picture is dark in every theme.
         let stage_a = self.stage_appearance(cx);
         let s = stage_a.tokens();
-        let over = self.chrome_over_picture();
+        let over = self.chrome_over_picture(window);
 
-        let top = div()
+        let header = div()
             .flex_none()
             .w_full()
             .flex()
             .flex_col()
-            .when(over, |v| {
-                v.absolute().top_0().left_0().occlude().child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .w_full()
-                        .h(px(TOP_FADE))
-                        .bg(linear_gradient(
-                            180.,
-                            linear_color_stop(rgba(0x0000008c), 0.),
-                            linear_color_stop(rgba(0), 1.),
-                        )),
-                )
-            })
-            .child(self.top_row(stage_a, shown, window, cx))
+            .when(over, |v| v.absolute().top_0().left_0().occlude())
+            .child(self.render_titlebar(a, shown, window, cx))
             .children(self.render_input_bar(cx));
 
         let video_canvas = active && !still && !self.show_lyrics();
@@ -1891,12 +1878,14 @@ impl Render for Desktop {
                 self.render_playback_dock(window, cx).into_any_element()
             }
         });
-        let strip = (active && still)
-            .then(|| self.filmstrip(window, cx))
-            .flatten();
         let seat = self.tools.seat(window);
         // The list keeps the keyboard while the column is on its way out.
         let list = self.gallery.rest().filter(|_| seat.is_none());
+        let (bar, header) = if over {
+            (None, Some(header))
+        } else {
+            (Some(header), None)
+        };
         let picture = div()
             .id("playback-stage")
             .relative()
@@ -1910,14 +1899,9 @@ impl Render for Desktop {
                 if !shown {
                     // Hidden controls lie behind the picture, out of reach of
                     // the pointer. Screen readers still find and press them.
-                    v.child(top)
-                        .children(dock)
-                        .children(strip)
-                        .child(stage.occlude())
-                } else if over {
-                    v.child(stage).children(dock).children(strip).child(top)
+                    v.children(header).children(dock).child(stage.occlude())
                 } else {
-                    v.child(top).child(stage).children(dock).children(strip)
+                    v.child(stage).children(dock).children(header)
                 }
             })
             .children(list)
@@ -1954,20 +1938,32 @@ impl Render for Desktop {
                     .text_color(t.text)
                     .size_full()
                     .flex()
-                    .when(below, |body| body.flex_col())
+                    .flex_col()
                     .when(self.modal_open(), |body| {
                         // The scrim occludes pointer input. Exclude the same
                         // subtree from assistive navigation until focus returns.
                         body.role(Role::Group)
                             .a11y_synthetic_children(|tree| tree.parent_node().set_hidden())
                     })
-                    .child(picture)
-                    .children(column.map(|(_, column)| column))
+                    .children(bar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .when(below, |body| body.flex_col())
+                            .child(picture)
+                            .children(column.map(|(_, column)| column)),
+                    )
                     .children(self.tools_drag_layer(cx))
                     .when(self.gallery.dragging(), |body| {
                         body.children(self.gallery_drag_layer(cx))
                     }),
             )
+            .when_some(self.titlebar_preset_overlay(t, window, cx), |v, panel| {
+                v.child(panel)
+            })
             .when_some(self.speed_overlay(window, cx), |v, panel| v.child(panel))
             .when_some(self.more_overlay(window, cx), |v, panel| v.child(panel))
             .when_some(self.gallery_menu_overlay(window, cx), |v, panel| {

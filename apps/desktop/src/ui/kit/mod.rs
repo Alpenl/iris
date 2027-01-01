@@ -21,7 +21,7 @@ pub(crate) mod tokens;
 pub(crate) use button::{
     Button, ButtonSize, ButtonStyle, ButtonVariant, GHOST_GROUP, icon_on_ghost, pill_row,
     style_back_button, style_button, style_chip_button, style_icon_button, style_mono_button,
-    style_pill_button, style_round_button,
+    style_pill_button, style_round_button, style_title_button,
 };
 pub(crate) use command_button::command_button;
 #[allow(unused_imports)]

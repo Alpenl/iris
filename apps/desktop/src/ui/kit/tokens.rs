@@ -22,8 +22,8 @@ pub const FLOAT_GAP: f32 = SPACE_LG;
 
 pub const ROW_H: f32 = 28.;
 
-pub const TIMELINE_IDLE_H: f32 = 3.;
-pub const TIMELINE_ACTIVE_H: f32 = 5.;
+pub const TIMELINE_IDLE_H: f32 = 4.;
+pub const TIMELINE_ACTIVE_H: f32 = 6.;
 pub const TIMELINE_HIT_H: f32 = 18.;
 
 const SHARP_END_RADIUS_PX: f32 = 1.;
@@ -360,6 +360,13 @@ impl ThemeTokens {
     #[inline]
     pub fn timeline_end_radius(self) -> Pixels {
         px(SHARP_END_RADIUS_PX)
+    }
+
+    /// `(width, height, radius)` for the timeline scrub thumb, a slim upright bar.
+    #[inline]
+    pub fn timeline_thumb_geometry(self, active: bool) -> (f32, f32, Pixels) {
+        let (w, h) = if active { (6., 12.) } else { (4., 10.) };
+        (w, h, px(SHARP_END_RADIUS_PX))
     }
 
     /// Layered drop shadow calibrated for floating docks, palette spotlight, and modals.

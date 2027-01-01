@@ -6,7 +6,6 @@ use super::{
 };
 use crate::ui::{
     side::Seat,
-    titlebar::top_row_height,
     window_drag::{PULLED, grip_window, pull_window},
 };
 use gpui::{
@@ -376,18 +375,16 @@ impl Desktop {
         self.placement.policy.frameless
     }
 
-    /// The controls lie on a moving picture, so that showing them never moves
-    /// it. A frameless window has no bars of its own, whatever it shows.
-    pub(in crate::ui) fn chrome_over_picture(&self) -> bool {
-        self.frameless()
-            || self.at_home()
-            || (self.video.layout().is_some() && !self.player.state().still_image)
+    /// The title bar and controls lie on the picture and wait for the pointer.
+    /// A frameless window has no bars of its own, whatever it shows.
+    pub(in crate::ui) fn chrome_over_picture(&self, window: &Window) -> bool {
+        self.frameless() || (window.is_fullscreen() && self.video.layout().is_some())
     }
 
-    /// Height that the top row on the picture takes from what lies below it.
+    /// Height that a title bar on the picture takes from what lies below it.
     pub(in crate::ui) fn floating_header(&self, window: &Window) -> f32 {
-        if self.chrome_over_picture() && self.chrome_shown(window) {
-            top_row_height(self.appearance.tokens()) + self.input_bar_height()
+        if self.chrome_over_picture(window) && self.chrome_shown(window) {
+            f32::from(self.appearance.tokens().titlebar_h) + self.input_bar_height()
         } else {
             0.
         }
@@ -395,25 +392,23 @@ impl Desktop {
 
     /// Height that the controls take from the lower edge of the picture.
     pub(in crate::ui) fn floating_dock(&self, window: &Window) -> f32 {
-        if self.chrome_over_picture() && self.dock_shown() && self.chrome_shown(window) {
-            self.dock_height(self.timeline_visible(window), window)
+        if self.chrome_over_picture(window) && self.dock_shown() && self.chrome_shown(window) {
+            self.dock_height(self.timeline_visible(window))
         } else {
             0.
         }
     }
 
-    /// The timeline, the controls and the space below them.
-    pub(in crate::ui) fn dock_height(&self, timeline: bool, window: &Window) -> f32 {
+    /// The timeline or the strip of photos, and the controls below it.
+    pub(in crate::ui) fn dock_height(&self, timeline: bool) -> f32 {
         let t = self.appearance.tokens();
         let timeline = if timeline {
             crate::ui::timeline_height(t)
         } else {
             0.
         };
-        timeline
-            + crate::ui::controls::dock_row_height(t)
-            + crate::ui::controls::DOCK_END
-            + self.strip_height(window)
+        // The line above the controls.
+        1. + timeline + f32::from(t.dock_h) + self.strip_height()
     }
 
     pub(in crate::ui) fn dock_shown(&self) -> bool {
@@ -557,12 +552,8 @@ impl Desktop {
 
     /// Something other than the pointer needs the controls.
     fn holds_chrome(&self, window: &Window) -> bool {
-        !self.chrome_over_picture()
+        !self.chrome_over_picture(window)
             || self.at_home()
-            // A paused picture in a window waits for the next command.
-            || (self.player.phase() == Phase::Paused
-                && !self.frameless()
-                && !window.is_fullscreen())
             // Keep them while the keyboard moves through them. A button that
             // was merely clicked also has the focus, but needs no controls.
             || (window.last_input_was_keyboard()
@@ -662,7 +653,7 @@ impl Desktop {
         if self.chrome_shown(window) != self.placement.chrome.drawn {
             cx.notify();
         }
-        if !self.chrome_over_picture() {
+        if !self.chrome_over_picture(window) {
             self.placement.idle = None;
             return;
         }

@@ -1,14 +1,11 @@
 //! The column on screen: its name, the row of tabs and the grip for its width.
 use super::{Desktop, Tab, layout::fitting};
-use crate::{
-    platform,
-    ui::{
-        controls::{command_button, time_label},
-        kit::{self, Button, Glyph, ThemeTokens},
-        side::{self, Form, Seat},
-        titlebar::drag_region,
-        window_drag,
-    },
+use crate::ui::{
+    controls::{command_button, time_label},
+    kit::{self, Button, Glyph, ThemeTokens},
+    side::{self, Form, Seat},
+    titlebar::drag_region,
+    window_drag,
 };
 use accesskit::ActionData;
 use gpui::{
@@ -38,7 +35,7 @@ fn title_size(t: ThemeTokens) -> Pixels {
 }
 
 impl Desktop {
-    /// Opens and closes the column. The arrows point where it goes.
+    /// Opens and closes the column.
     pub(in crate::ui) fn tools_button(
         &self,
         a: kit::Appearance,
@@ -46,17 +43,11 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let t = a.tokens();
-        let seat = self.tools.seat(window);
-        let open = seat.is_some();
+        let open = self.tools.seat(window).is_some();
         let label = if open {
             a.label("收起右栏", "Hide the column")
         } else {
             a.label("展开右栏", "Show the column")
-        };
-        let glyph = match seat.map(|seat| seat.form) {
-            Some(Form::Below) => Glyph::ChevronsDown,
-            Some(Form::Beside) => Glyph::ChevronsRight,
-            None => Glyph::ChevronsLeft,
         };
         let news = self.tools.layout.any_news();
         let action = if open {
@@ -79,10 +70,10 @@ impl Desktop {
         .on_a11y_action(action, move |_, window, cx| {
             _ = weak.update(cx, |view, cx| view.toggle_tools(window, cx));
         });
-        kit::style_round_button(button, glyph, t)
+        kit::style_title_button(button, Glyph::PanelRight, open, t)
             .relative()
             .when(news, |el| {
-                el.child(dot(t).absolute().top(px(5.)).right(px(5.)))
+                el.child(dot(t).absolute().top(px(3.)).right(px(3.)))
             })
             .tooltip(kit::tooltip_view(t, label, None))
     }
@@ -112,11 +103,12 @@ impl Desktop {
             .flex_none()
             .map(|el| {
                 if beside {
-                    el.h_full().w(px(seat.size))
+                    el.h_full().w(px(seat.size)).border_l_1()
                 } else {
-                    el.w_full().h(px(seat.size))
+                    el.w_full().h(px(seat.size)).border_t_1()
                 }
             })
+            .border_color(t.line)
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -129,9 +121,6 @@ impl Desktop {
                 cx.stop_propagation();
             })
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            .when(beside && platform::DRAWS_CAPTION, |el| {
-                el.child(self.caption_row(a, window, cx))
-            })
             .when(!self.tools.home, |el| {
                 el.child(self.column_head(a, window, cx))
             })
@@ -219,7 +208,7 @@ impl Desktop {
         div()
             .flex_none()
             .w_full()
-            .pt(px(if platform::DRAWS_CAPTION { 4. } else { 18. }))
+            .pt(px(14.))
             .pb(px(10.))
             .pl(px(COLUMN_PAD))
             .pr(px(12.))
@@ -250,13 +239,7 @@ impl Desktop {
         let home = self.tools.home;
         let size = if home { title_size(t) } else { t.text_lg };
         let actions = match front {
-            Some(Tab::Files) if home => Some(
-                div()
-                    .flex()
-                    .gap(px(4.))
-                    .child(self.home_search(a, cx))
-                    .child(self.more_button(a, window, cx)),
-            ),
+            Some(Tab::Files) if home => Some(div().flex().child(self.home_search(a, cx))),
             Some(Tab::Files) => self.files_actions(a, cx),
             Some(Tab::Notes) => self.notes_actions(window, cx),
             _ => None,
@@ -315,7 +298,7 @@ impl Desktop {
                 .flex_none()
                 .w_full()
                 .h(px(if home { HOME_ROW } else { ROW } * scale))
-                .when(home && !platform::DRAWS_CAPTION, |el| el.mt(px(8.)))
+                .when(home, |el| el.mt(px(8.)))
                 .pl(px(COLUMN_PAD))
                 .pr(px(12.))
                 .flex()

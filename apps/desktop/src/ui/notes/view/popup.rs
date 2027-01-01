@@ -1,10 +1,13 @@
 //! Menus and short lists that lie over the view.
 use super::super::{NotesEvent, Spot};
-use super::{NotesView, keys, parts::section_head, progress::Job};
+use super::{
+    NotesView, keys,
+    parts::{head_height, section_head},
+    progress::Job,
+};
 use crate::ui::{
     context_menu::{ContextMenuKey, ContextMenuState, MenuEntry, render_context_menu},
     kit,
-    titlebar::top_row_height,
 };
 use gpui::{
     AnyElement, Context, Pixels, Point, Role, SharedString, Window, anchored, deferred, div, point,
@@ -262,7 +265,7 @@ impl NotesView {
                             .top(if self.docked {
                                 self.area.get().top()
                             } else {
-                                px(top_row_height(t))
+                                px(head_height(t))
                             })
                             .right(px(12.))
                             .w(px(LIST_W * t.ui_scale.max(1.)))

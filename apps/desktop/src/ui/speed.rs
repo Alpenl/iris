@@ -376,7 +376,7 @@ impl Desktop {
     }
 
     pub(super) fn speed_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let a = self.stage_appearance(cx);
+        let a = self.workspace_appearance(cx);
         let t = a.tokens();
         let rate = self.player.state().speed_percent;
         let speed = format!("{:.2}×", f64::from(rate) / 100.);

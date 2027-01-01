@@ -2,14 +2,14 @@
 use super::super::{Kind, NotesEvent, store::Row};
 use super::{
     NotesView,
-    parts::{PAD, badge, focus, hrow, section_head, vcol},
+    parts::{PAD, badge, focus, head_height, hrow, section_head, vcol},
     tabs::note_of,
 };
 use crate::{
     platform,
     ui::{
         kit::{self, Button, Glyph, IconSize, icons},
-        titlebar::{drag_region, top_row_height},
+        titlebar::drag_region,
     },
 };
 use gpui::{
@@ -225,7 +225,7 @@ impl NotesView {
             .child(
                 hrow()
                     .flex_none()
-                    .h(px(top_row_height(t)))
+                    .h(px(head_height(t)))
                     .pr(px(PAD - BLEED))
                     .gap(px(4.))
                     .child(drag_region(

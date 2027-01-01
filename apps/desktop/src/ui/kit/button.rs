@@ -272,6 +272,34 @@ pub fn style_back_button(el: Stateful<Div>, t: ThemeTokens) -> Stateful<Div> {
     .child("‹")
 }
 
+/// Decorates an existing `Stateful<Div>` as a title bar icon button. An open
+/// panel is already on screen, so the button marks it by ink alone.
+pub fn style_title_button(
+    el: Stateful<Div>,
+    glyph: Glyph,
+    open: bool,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    let ink = if open { t.text } else { t.text_dim };
+    el.flex_none()
+        .size(t.control_h_sm)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(t.r_sm)
+        .border_1()
+        .border_color(rgba(0))
+        .group(GHOST_GROUP)
+        .cursor_pointer()
+        .hover(move |s| s.bg(t.hover))
+        .active(move |s| s.bg(t.selected))
+        .focus_visible(move |s| s.border_color(t.accent))
+        .child(
+            icons::render(glyph, IconSize::Md, ink, t)
+                .group_hover(GHOST_GROUP, move |s| s.text_color(t.text)),
+        )
+}
+
 /// Decorates an existing `Stateful<Div>` as a round icon button. It has no
 /// ground until the pointer is on it, so it works on a picture as well.
 pub fn style_round_button(el: Stateful<Div>, glyph: Glyph, t: ThemeTokens) -> Stateful<Div> {

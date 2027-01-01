@@ -4,7 +4,6 @@ use super::{
     Desktop,
     controls::command_button,
     kit::{self, Glyph, tokens::with_alpha},
-    titlebar::top_row_height,
 };
 use gpui::{
     Context, Div, FocusHandle, MouseButton, Rgba, Role, ScrollHandle, Window, div,
@@ -103,12 +102,11 @@ impl Desktop {
         &self,
         cover_size: Option<[u32; 2]>,
         t: kit::ThemeTokens,
-        window: &Window,
     ) -> [f32; 2] {
         let ratio = cover_size
             .filter(|[w, h]| *w > 0 && *h > 0)
             .map_or(1., |[w, h]| (w as f32 / h as f32).clamp(0.6, 1.8));
-        let chrome_h = top_row_height(t) + self.dock_height(true, window) + 28.;
+        let chrome_h = f32::from(t.titlebar_h) + self.dock_height(true) + 28.;
         let cover_h = (320. * t.ui_scale.max(1.)).round();
         let cover_w = (cover_h * ratio).round().clamp(300., 560.);
         let has_lyrics =

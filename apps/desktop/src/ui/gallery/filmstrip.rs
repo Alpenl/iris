@@ -40,12 +40,8 @@ pub(in crate::ui) struct PhotoGridEntry {
     pub current: bool,
 }
 
-/// Room for the buttons at each end of the strip.
-const STRIP_SIDE: f32 = 250.;
-/// The cards with the space above and below them.
-const STRIP_BAND: f32 = 88.;
 /// The cards on a line of their own, above the buttons.
-const STRIP_ROW: f32 = 64.;
+const STRIP_ROW: f32 = 60.;
 
 pub(super) struct Strip {
     pub focus: FocusHandle,
@@ -249,33 +245,18 @@ impl Desktop {
         }
     }
 
-    /// Whether the buttons leave room for the strip between them.
-    pub(in crate::ui) fn strip_inline(&self, window: &Window) -> bool {
-        let scale = self.appearance.tokens().ui_scale.max(1.);
-        self.tools.room(window)[0] >= (2. * STRIP_SIDE + 3. * state::CARD) * scale
-    }
-
     /// Height that the strip adds to the row of buttons.
-    pub(in crate::ui) fn strip_height(&self, window: &Window) -> f32 {
-        if self.gallery.strip.is_none() {
-            0.
-        } else if self.strip_inline(window) {
-            let row = crate::ui::controls::dock_row_height(self.appearance.tokens());
-            (STRIP_BAND - row - crate::ui::controls::DOCK_END).max(0.)
-        } else {
+    pub(in crate::ui) fn strip_height(&self) -> f32 {
+        if self.gallery.strip.is_some() {
             STRIP_ROW
+        } else {
+            0.
         }
     }
 
     /// The files that the strip has room for.
     pub(super) fn strip_shown(&self, window: &Window) -> std::ops::Range<usize> {
-        let room = self.tools.room(window)[0];
-        let sides = if self.strip_inline(window) {
-            2. * STRIP_SIDE * self.appearance.tokens().ui_scale.max(1.)
-        } else {
-            0.
-        };
-        self.gallery.rows.strip_range(room - sides)
+        self.gallery.rows.strip_range(self.tools.room(window)[0])
     }
 
     pub(in crate::ui) fn hide_filmstrip(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -350,7 +331,7 @@ impl Desktop {
         } else {
             self.strip_shown(window)
         };
-        let a = self.stage_appearance(cx);
+        let a = self.workspace_appearance(cx);
         let t = a.tokens();
         let view = cx.weak_entity();
         let owner = gallery.mount.clone();
@@ -419,19 +400,14 @@ impl Desktop {
             });
         }
 
-        let bottom = if self.strip_inline(window) {
-            20.
-        } else {
-            self.dock_height(false, window) - STRIP_ROW + 8.
-        };
         let wheel_mount = gallery.mount.clone();
         Some(
             div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom(px(bottom))
+                .flex_none()
+                .w_full()
+                .h(px(STRIP_ROW))
                 .flex()
+                .items_end()
                 .justify_center()
                 .child(
                     div()

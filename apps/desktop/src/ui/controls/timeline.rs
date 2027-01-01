@@ -15,7 +15,7 @@ use crate::ui::kit::tokens::{
 use gpui::{
     Bounds, BoxShadow, Context, Div, FocusHandle, HoverListenerMode, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Stateful, Subscription, Window, div, point, prelude::*,
-    px, relative, rgba,
+    px, relative,
 };
 use iris_plugin_host::highlights::{Highlights, Scene};
 use scrub::{Pointer, Range, Scale, Scrub};
@@ -106,7 +106,7 @@ impl Desktop {
     }
 
     pub(super) fn live_timeline_track(&self, cx: &Context<Self>) -> Div {
-        let t = self.stage_appearance(cx).tokens();
+        let t = self.workspace_appearance(cx).tokens();
         let r = t.timeline_end_radius();
         let live_tint = with_alpha(t.accent, 0.45);
         div()
@@ -123,7 +123,7 @@ impl Desktop {
                     .h(t.timeline_idle)
                     .rounded(r)
                     .overflow_hidden()
-                    .bg(rgba(0xffffff47))
+                    .bg(t.timeline_track)
                     .child(div().absolute().inset_0().rounded(r).bg(live_tint))
                     .child(
                         div()
@@ -144,7 +144,7 @@ impl Desktop {
         state: iris_app::State,
         cx: &Context<Self>,
     ) -> Div {
-        let t = self.stage_appearance(cx).tokens();
+        let t = self.workspace_appearance(cx).tokens();
         let preview = self
             .timeline
             .scrub
@@ -169,23 +169,34 @@ impl Desktop {
                 inset: false,
             }]
         };
-        // On a curve the dot sits on the crest, otherwise on the bar.
-        let (y, radius) = match crest_y {
-            Some(y) => (y - RAIL_CENTER_Y, if active { 4.5 } else { 3.5 }),
-            None => (0., if active { 6.5 } else { 5.5 }),
+        let playhead = if let Some(y) = crest_y {
+            let radius = if active { 4.5 } else { 3.5 };
+            div()
+                .absolute()
+                .left(relative(progress))
+                .ml(px(-radius))
+                .top(relative(0.5))
+                .mt(px(y - RAIL_CENTER_Y - radius))
+                .size(px(radius * 2.))
+                .rounded_full()
+                .border_2()
+                .border_color(t.timeline_fill)
+                .bg(gpui::white())
+                .when(active, |d| d.shadow(glow(6.)))
+        } else {
+            let (thumb_w, thumb_h, thumb_r) = t.timeline_thumb_geometry(active);
+            div()
+                .absolute()
+                .left(relative(progress))
+                .ml(px(-thumb_w * 0.5))
+                .top(relative(0.5))
+                .mt(px(-thumb_h * 0.5))
+                .w(px(thumb_w))
+                .h(px(thumb_h))
+                .rounded(thumb_r)
+                .bg(t.timeline_fill)
+                .when(active, |d| d.shadow(glow(6.)))
         };
-        let playhead = div()
-            .absolute()
-            .left(relative(progress))
-            .ml(px(-radius))
-            .top(relative(0.5))
-            .mt(px(y - radius))
-            .size(px(radius * 2.))
-            .rounded_full()
-            .bg(gpui::white())
-            .when(crest_y.is_some(), |d| {
-                d.border_2().border_color(t.timeline_fill)
-            });
 
         div()
             .relative()
@@ -200,7 +211,7 @@ impl Desktop {
                             .inset_0()
                             .rounded(track_r)
                             .overflow_hidden()
-                            .bg(rgba(0xffffff47))
+                            .bg(t.timeline_track)
                             .child(rail.clone().buffered_canvas(scale)),
                     )
                     .child(

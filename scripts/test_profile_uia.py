@@ -19,7 +19,7 @@ transport ControlType.Button 播放 focus=True
 """
 NAV = """\
 open-palette ControlType.Button 命令面板 focus=True
-more ControlType.Button 更多 focus=True
+settings ControlType.Button 设置 focus=True
 tools ControlType.Button 展开右栏 focus=True
 open-palette ControlType.Button 命令面板 focus=True
 """

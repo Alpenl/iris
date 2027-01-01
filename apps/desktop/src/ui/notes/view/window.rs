@@ -2,13 +2,13 @@
 use super::super::NotesEvent;
 use super::{
     NotesView,
-    parts::{hrow, root_box},
+    parts::{head_height, hrow, root_box},
 };
 use crate::{
     platform,
     ui::{
         kit::Glyph,
-        titlebar::{caption_buttons, drag_region, top_row_height},
+        titlebar::{caption_buttons, drag_region},
         tools::{DOCK_GLYPH, DOCK_WORDS},
         window_placement::remember_notes,
     },
@@ -31,7 +31,7 @@ impl NotesWindow {
 impl Render for NotesWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let a = self.view.read(cx).appearance;
-        platform::window_placement::align_lights(window, top_row_height(a.tokens()));
+        platform::window_placement::align_lights(window, head_height(a.tokens()));
         root_box("notes-window", a).child(div().flex_1().min_h_0().child(self.view.clone()))
     }
 }
@@ -49,7 +49,7 @@ impl NotesView {
             cx,
             move |v, w, cx| {
                 v.open_menu(
-                    point(w.viewport_size().width - px(12.), px(top_row_height(t))),
+                    point(w.viewport_size().width - px(12.), px(head_height(t))),
                     cx,
                 );
             },
@@ -67,7 +67,7 @@ impl NotesView {
         hrow()
             .flex_none()
             .w_full()
-            .h(px(top_row_height(t)))
+            .h(px(head_height(t)))
             .gap(px(4.))
             .when(!self.wide, |v| v.pl(px(Self::lights(window))))
             .when(!platform::DRAWS_CAPTION, |v| v.pr(px(12.)))

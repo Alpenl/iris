@@ -222,7 +222,7 @@ PROFILE = r"""
         $target = if ($privateMode) { 25 } else { 15 }
         Test-IrisRange 'position' $target $true
         $null = Get-IrisFocus 'open-palette' '命令面板' $true
-        $null = Get-IrisTab 'more' '更多'
+        $null = Get-IrisTab 'settings' '设置'
         $null = Get-IrisTab 'tools' '展开右栏'
         $launcher = Get-IrisFocus 'open-palette' '命令面板' $true
         if (!$privateMode) { $launcher = Test-ProfileSettings $launcher }
@@ -264,7 +264,7 @@ def validate(pid, stage, output):
         panel = "dialog ControlType.Window 命令面板 background=hidden"
         search = "palette-search ControlType.Edit 搜索命令和设置 focus=True"
         guide = "palette-guide ControlType.Button 帮助与入门 focus=True"
-        expected.extend([time, launcher, "more ControlType.Button 更多 focus=True",
+        expected.extend([time, launcher, "settings ControlType.Button 设置 focus=True",
                          "tools ControlType.Button 展开右栏 focus=True", launcher])
         if not private:
             expected.extend([

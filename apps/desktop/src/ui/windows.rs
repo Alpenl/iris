@@ -1329,7 +1329,7 @@ fn schedule_dev_snapshot(
                         "palette" => view.begin_palette(window, cx),
                         "help" => view.begin_help(window, cx),
                         "gallery" => view.toggle_directory(window, cx),
-                        "more" => view.show_more(window, cx),
+                        "more" => view.show_more(view.command_owner(), window, cx),
                         "feedback" => view.begin_feedback(window, cx),
                         "plugins" => view.begin_plugins(window, cx),
                         "sources" => view.begin_sources(window, cx),

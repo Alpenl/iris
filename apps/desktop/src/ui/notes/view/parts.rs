@@ -8,6 +8,11 @@ use gpui::{
 /// Where every line of the notes starts.
 pub(super) const PAD: f32 = 20.;
 
+/// Height of the row that names the note.
+pub(super) fn head_height(t: ThemeTokens) -> f32 {
+    (48. * t.ui_scale.max(1.)).round()
+}
+
 pub(super) fn hrow() -> Div {
     div().flex().items_center()
 }

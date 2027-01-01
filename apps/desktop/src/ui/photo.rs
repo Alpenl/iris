@@ -2,12 +2,10 @@
 //! the logical rectangle changes while panning, zooming or changing DPI.
 use super::{
     Desktop,
-    controls::dock_row_height,
     kit::{
         self, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize, command_button, dock_sep,
         hstack, icons,
     },
-    titlebar::top_row_height,
 };
 use geometry::{Change, Geometry, View};
 use gpui::{
@@ -130,13 +128,13 @@ impl Desktop {
     fn photo_geometry(&self, window: &Window) -> Option<Geometry> {
         let room = self.tools.room(window);
         // Bars that lie on the picture take no room from it.
-        let (title, inputs, dock) = if self.chrome_over_picture() {
+        let (title, inputs, dock) = if self.chrome_over_picture(window) {
             (0., 0., 0.)
         } else {
             (
-                top_row_height(self.appearance.tokens()),
+                self.appearance.tokens().titlebar_h.into(),
                 self.input_bar_height(),
-                self.dock_height(false, window),
+                self.dock_height(false),
             )
         };
         Geometry::new(
@@ -485,7 +483,7 @@ impl Desktop {
 
     pub(super) fn photo_toolbar(&self, window: &Window, cx: &Context<Self>) -> Div {
         use Change::*;
-        let a = self.stage_appearance(cx);
+        let a = self.workspace_appearance(cx);
         let t = a.tokens();
         let width = self.tools.room(window)[0];
         let logical_w = width / t.ui_scale.max(1.);
@@ -493,7 +491,7 @@ impl Desktop {
         let tight = compact || logical_w < 840.;
         let ultra_tight = logical_w < 580.;
         let mut toolbar = div()
-            .h(px(dock_row_height(t)))
+            .h(t.dock_h)
             .w_full()
             .flex_none()
             .flex()
@@ -528,11 +526,7 @@ impl Desktop {
         // matching main's photo dock layout (`photos-zh.webp`).
         let queue_total = self.player.queue_order().len();
         let mut has_left_counter = false;
-        // The strip shows the place among the files and goes to any of them.
-        let strip = self.filmstrip_open();
-        let inline = strip && self.strip_inline(window);
-        if !strip
-            && queue_total > 1
+        if queue_total > 1
             && let Some(row) = self.player.queue_row()
             && let Some(pos) = self.player.queue_order().position(|entry| entry == row)
         {
@@ -577,7 +571,9 @@ impl Desktop {
                     .items_center()
                     .gap(px(5.))
                     .rounded(t.r_sm)
-                    .bg(t.hover)
+                    .bg(t.surface)
+                    .border_1()
+                    .border_color(t.line_strong)
                     .font_family(t.font_mono)
                     .text_size(t.text_xs)
                     .text_color(t.text_muted)
@@ -589,9 +585,7 @@ impl Desktop {
                     }),
             );
         }
-        if !inline {
-            toolbar = toolbar.child(div().flex_1().min_w_0());
-        }
+        toolbar = toolbar.child(div().flex_1().min_w_0());
 
         // Right cluster (exact Tab order `buttons[0..6]` preserved):
         // [ − | scale% | + ] | [ Fit | 1:1 | Width | Keep view ] | (animation + fullscreen in controls.rs)
@@ -656,9 +650,6 @@ impl Desktop {
             if matches!(change, Fit) {
                 toolbar = toolbar.child(dock_sep(t));
             }
-            if inline && matches!(change, Keep) {
-                toolbar = toolbar.child(div().flex_1().min_w_0());
-            }
             let selected = match change {
                 Fit => Some(view.fits()),
                 Actual(_) => Some(is_actual),
@@ -713,7 +704,7 @@ impl Desktop {
                     .px(px(if tight { 5. } else { 7. }))
                     .gap(px(4.))
                     .child(glyph_el);
-                    if tight || strip {
+                    if tight {
                         styled.min_w(t.icon_hit)
                     } else {
                         styled.child(caption)

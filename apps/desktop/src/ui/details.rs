@@ -152,6 +152,37 @@ impl Dialog {
 }
 
 impl Desktop {
+    /// Compact real-time media summary for wide titlebars. Only observed
+    /// backend/frame properties are included; never invents codec/fps strings.
+    pub(in crate::ui) fn titlebar_media_info(&self) -> Option<String> {
+        if !self.details_available() {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(3);
+        if let Some((w, h)) = self.details.full_size.or(self.details.pixels) {
+            parts.push(format!("{w}×{h}"));
+        }
+        if let Some(color) = self.details.source_color.as_deref() {
+            if let Some(fmt) = color.pixel_format {
+                parts.push(fmt.to_owned());
+            }
+            if matches!(
+                color.transfer,
+                Some("pq" | "hlg" | "smpte2084" | "arib-std-b67")
+            ) {
+                parts.push("HDR".to_owned());
+            }
+        }
+        if !self.player.state().still_image
+            && let Some(rate) = self.details.stats.rate()
+            && rate.is_finite()
+            && rate >= 1.
+        {
+            parts.push(format!("{rate:.0}fps"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
     pub(super) fn details_available(&self) -> bool {
         self.details.owner.is_some()
             && self.details.owner == self.command_owner()
