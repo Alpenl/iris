@@ -3,7 +3,7 @@
 //! data or the ordinary TIFF thumbnail for JPEG markers.
 use super::{
     CancelToken, Error, MAX_METADATA, Pixels, Purpose, Reservation, jpeg_sized, pixel_count,
-    tiff::TiffHeader,
+    tiff::{TiffHeader, cr2_signature},
 };
 use std::{io::Cursor, ops::Range, path::Path};
 use tiff::{
@@ -64,8 +64,7 @@ pub(super) fn format(path: &Path) -> Option<RawFormat> {
 }
 
 fn identified(root: &mut IfdDecoder<'_>, data: &[u8], format: RawFormat) -> Option<()> {
-    let cr2 = data.get(8..12) == Some(b"CR\x02\0");
-    if (format == RawFormat::Cr2) != cr2 {
+    if (format == RawFormat::Cr2) != cr2_signature(data) {
         return None;
     }
     let brand = match format {

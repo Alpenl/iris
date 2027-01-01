@@ -182,6 +182,23 @@ fn wrong_camera_or_ambiguous_ranges_never_publish_a_frame() {
 }
 
 #[test]
+fn a_broken_cr2_directory_chain_does_not_turn_the_thumbnail_into_a_tiff() {
+    let mut bytes = camera(b"Canon\0", true, true);
+    // Disconnect IFD0 from the rest of the chain. The CR2 header still
+    // identifies the sensor directory independently of this pointer.
+    let next = 16 + 2 + 12 * 12;
+    bytes[next..next + 4].fill(0);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("disconnected.tiff");
+    std::fs::write(&path, &bytes).unwrap();
+    let stop = CancelToken::new();
+    assert!(thumbnail::decode_bytes(&bytes, &stop).is_err());
+    assert!(thumbnail::load(&path, None, &stop).is_err());
+    assert!(matches!(load(&path), Err(Error::ImageUnsupported)));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
 fn a_single_reduced_tiff_with_no_secondary_directories_is_still_an_image() {
     let mut bytes = camera(b"Canon\0", true, true);
     bytes[8..16].fill(0);

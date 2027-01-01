@@ -62,6 +62,10 @@ pub(super) fn signature(data: &[u8]) -> bool {
     matches!(data.get(..4), Some(b"II*\0" | b"MM\0*"))
 }
 
+pub(super) fn cr2_signature(data: &[u8]) -> bool {
+    data.get(8..12) == Some(b"CR\x02\0")
+}
+
 pub(super) fn is_bigtiff(data: &[u8]) -> bool {
     matches!(data.get(..4), Some(b"II+\0" | b"MM\0+"))
 }
@@ -77,6 +81,11 @@ fn validate_ifd0(data: &[u8]) -> Result<(), Error> {
         });
     }
     let hdr = TiffHeader::parse(data).ok_or(Error::Open)?;
+    // CR2 stores a separate sensor pointer in its header. A broken IFD
+    // chain cannot establish that the first directory is a standalone TIFF.
+    if cr2_signature(data) {
+        return Err(Error::ImageUnsupported);
+    }
     let bytes = data.get(hdr.first_ifd..).ok_or(Error::Open)?;
     let count = usize::from(hdr.u16(*bytes.first_chunk().ok_or(Error::Open)?));
     if !(1..=MAX_IFD_ENTRIES).contains(&count) {
