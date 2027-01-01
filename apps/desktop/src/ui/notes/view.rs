@@ -79,8 +79,6 @@ pub(in crate::ui) struct NotesView {
     opening: Option<Task<()>>,
     /// The list lies over the text. Only where both do not fit.
     browsing: bool,
-    /// The window has room for the list beside the text.
-    wide: bool,
     /// The search field was asked for.
     finding: bool,
     /// Where the view lies in its window.
@@ -188,7 +186,6 @@ impl NotesView {
             next_tab: 0,
             opening: None,
             browsing: false,
-            wide: false,
             finding: false,
             area: Default::default(),
             search,
@@ -213,7 +210,7 @@ impl NotesView {
         }
     }
 
-    pub fn show(&mut self, docked: bool, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn show(&mut self, docked: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.docked != docked {
             self.docked = docked;
             self.popup = None;
@@ -225,6 +222,7 @@ impl NotesView {
                 });
             }
         }
+        self.run_pending(window, cx);
         self.refresh_list(Duration::ZERO, cx);
         self.refresh_mentions(true, cx);
         self.focus_editor(cx);
@@ -360,7 +358,16 @@ impl NotesView {
         act: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
         self.later.push(Box::new(act));
+        if self.later.len() == 1 {
+            cx.emit(NotesEvent::WindowWork);
+        }
         cx.notify();
+    }
+
+    pub(in crate::ui) fn run_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for action in std::mem::take(&mut self.later) {
+            action(self, window, cx);
+        }
     }
 
     pub(super) fn run_db<T: Send + 'static>(
@@ -501,22 +508,16 @@ fn search_style(a: Appearance) -> Style {
 
 impl Render for NotesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.later.is_empty() {
-            let queue = std::mem::take(&mut self.later);
-            cx.defer_in(window, |view, window, cx| {
-                queue.into_iter().for_each(|act| act(view, window, cx))
-            });
-        }
         let (a, t) = (self.appearance, self.appearance.tokens());
         let room = window.viewport_size().width / t.ui_scale.max(1.);
-        self.wide = !self.docked && room >= px(WIDE);
-        let listed = !self.wide && (self.browsing || self.active().is_none());
+        let wide = !self.docked && room >= px(WIDE);
+        let listed = !wide && (self.browsing || self.active().is_none());
         let area = self.area.clone();
         let main = parts::vcol()
             .flex_1()
             .min_w_0()
             .h_full()
-            .children((!self.docked).then(|| self.render_top(window, cx)))
+            .children((!self.docked).then(|| self.render_top(wide, window, cx)))
             .map(|el| {
                 if listed {
                     el.child(self.render_list(window, cx))
@@ -549,7 +550,7 @@ impl Render for NotesView {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .children(self.wide.then(|| self.render_side(window, cx)))
+                    .children(wide.then(|| self.render_side(window, cx)))
                     .child(main),
             )
             .children(self.render_popup(window, cx))

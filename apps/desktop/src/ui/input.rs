@@ -23,7 +23,11 @@ impl Global for WindowAppearances {}
 /// and light themes without leaking across peers.
 pub(super) fn sync_window_appearance(window: &Window, appearance: Appearance, cx: &mut App) {
     let id = window.window_handle().window_id();
-    if !cx.has_global::<WindowAppearances>() {
+    if let Some(map) = cx.try_global::<WindowAppearances>() {
+        if map.0.get(&id) == Some(&appearance) {
+            return;
+        }
+    } else {
         cx.set_global(WindowAppearances::default());
     }
     cx.global_mut::<WindowAppearances>()

@@ -128,6 +128,7 @@ enum Step {
     Send(Request),
     Waiting(Request),
     Discard,
+    AwaitDecoder,
     Confirmed(Option<bool>),
     Failed,
 }
@@ -217,6 +218,9 @@ impl Change {
             } if *id == serial => {
                 self.step = match (self.step, error, value) {
                     (Step::Discard, _, _) => Step::Send(Request::Read(self.key)),
+                    (Step::Waiting(Request::Read(ACTIVE)), &iris_mpv::PROPERTY_UNAVAILABLE, _) => {
+                        Step::AwaitDecoder
+                    }
                     (Step::Waiting(Request::Read(ACTIVE)), 0, Value::Str(text))
                         if name == ACTIVE =>
                     {
@@ -244,7 +248,7 @@ impl Change {
         // answer in the same event batch. Drain and only re-read.
         self.step = match self.step {
             Step::Waiting(Request::Read(_)) => Step::Discard,
-            Step::Confirmed(_) | Step::Send(Request::Read(_)) => {
+            Step::AwaitDecoder | Step::Confirmed(_) | Step::Send(Request::Read(_)) => {
                 Step::Send(Request::Read(self.key))
             }
             other => other,

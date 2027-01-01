@@ -21,26 +21,41 @@ pub(in crate::ui) struct NotesWindow {
 
 impl NotesWindow {
     pub fn new(view: Entity<NotesView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.observe(&view, |_, _, cx| cx.notify()).detach();
-        cx.observe_window_bounds(window, |_, window, cx| remember_notes(window, cx))
-            .detach();
+        let align = |view: &NotesView, window: &Window| {
+            platform::window_placement::align_lights(window, head_height(view.appearance.tokens()));
+        };
+        align(view.read(cx), window);
+        cx.observe_in(&view, window, move |_, view, window, cx| {
+            align(view.read(cx), window);
+            cx.notify();
+        })
+        .detach();
+        cx.observe_window_bounds(window, move |host, window, cx| {
+            align(host.view.read(cx), window);
+            remember_notes(window, cx);
+        })
+        .detach();
         Self { view }
     }
 }
 
 impl Render for NotesWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let a = self.view.read(cx).appearance;
-        platform::window_placement::align_lights(window, head_height(a.tokens()));
         root_box("notes-window", a).child(div().flex_1().min_h_0().child(self.view.clone()))
     }
 }
 
 impl NotesView {
     /// The top of the text: a stretch that moves the window, and its buttons.
-    pub(super) fn render_top(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_top(
+        &self,
+        wide: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let t = self.appearance.tokens();
-        let all = (!self.wide).then(|| self.list_button(window, cx));
+        let all = (!wide).then(|| self.list_button(window, cx));
         let more = self.icon(
             "notes-more",
             Glyph::More,
@@ -69,7 +84,7 @@ impl NotesView {
             .w_full()
             .h(px(head_height(t)))
             .gap(px(4.))
-            .when(!self.wide, |v| v.pl(px(Self::lights(window))))
+            .when(!wide, |v| v.pl(px(Self::lights(window))))
             .when(!platform::DRAWS_CAPTION, |v| v.pr(px(12.)))
             .child(drag_region(
                 div().id("notes-drag").flex_1().h_full(),

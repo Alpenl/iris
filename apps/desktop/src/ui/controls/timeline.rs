@@ -47,14 +47,19 @@ pub(in crate::ui) struct Timeline {
     info: Option<Arc<iris_media::TimelineInfo>>,
     curve_cache: RefCell<Option<rail::CachedCurve>>,
     moments_cache: RefCell<Rc<[Duration]>>,
-    _listeners: [Subscription; 3],
+    _listeners: [Subscription; 6],
 }
 
 impl Timeline {
     pub(in crate::ui) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         let focus = cx.focus_handle().tab_index(3).tab_stop(true);
+        let jump = cx.focus_handle().tab_index(2).tab_stop(true);
+        let focus_in = cx.on_focus(&focus, window, |_, _, cx| cx.notify());
+        let jump_in = cx.on_focus(&jump, window, |_, _, cx| cx.notify());
+        let jump_out = cx.on_blur(&jump, window, |_, _, cx| cx.notify());
         let blur = cx.on_blur(&focus, window, |view, _, cx| {
             view.cancel_preview(cx);
+            cx.notify();
         });
         let activation = cx.observe_window_activation(window, |view, window, cx| {
             if !window.is_window_active() {
@@ -66,7 +71,7 @@ impl Timeline {
         });
         Self {
             focus,
-            jump: cx.focus_handle().tab_index(2).tab_stop(true),
+            jump,
             scrub: Scrub::default(),
             highlights: None,
             frame: None,
@@ -75,7 +80,7 @@ impl Timeline {
             info: None,
             curve_cache: RefCell::new(None),
             moments_cache: RefCell::new(Rc::from([])),
-            _listeners: [blur, activation, resize],
+            _listeners: [focus_in, blur, jump_in, jump_out, activation, resize],
         }
     }
 

@@ -203,6 +203,17 @@ impl SettingsWindow {
             initial.alternate_mono,
         );
         sync_window_appearance(window, appearance, cx);
+        crate::platform::window_placement::align_lights(
+            window,
+            appearance.tokens().titlebar_h.into(),
+        );
+        cx.observe_window_bounds(window, |view, window, _| {
+            crate::platform::window_placement::align_lights(
+                window,
+                view.appearance.tokens().titlebar_h.into(),
+            );
+        })
+        .detach();
         let english = appearance.english();
 
         let [search, shortcut_search] =
@@ -266,6 +277,10 @@ impl SettingsWindow {
         self.state = state;
         self.appearance = appearance;
         sync_window_appearance(window, self.appearance, cx);
+        crate::platform::window_placement::align_lights(
+            window,
+            appearance.tokens().titlebar_h.into(),
+        );
 
         if english_changed {
             let english = self.appearance.english();
@@ -1977,7 +1992,6 @@ pub(super) fn confirm_buttons(
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        sync_window_appearance(window, self.appearance, cx);
         let t = self.appearance.tokens();
         let english = self.appearance.english();
         let sidebar = self.render_sidebar(t, english, window, cx);

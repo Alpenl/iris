@@ -1,6 +1,6 @@
 """Run the real desktop profile writer in successive isolated processes.
 
-No window, account, installed profile or existing media is needed. Use
+Only --notes-window needs a visible desktop. No account, installed profile or existing media is needed. Use
 --ordinary-bin alone for the user-facing profile commands. The optional
 portable check runs only a private copy beside its own new profile.
 """
@@ -9,6 +9,7 @@ from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import sqlite3
@@ -394,6 +395,36 @@ def verify_ordinary(binary, root, env, *, portable_copy=False):
         require(identity != second, "portable and independent profiles share an identity")
 
 
+def note_time(output, restart):
+    rows = [line for line in output.splitlines() if line.startswith(b"iris-probe:")]
+    pattern = (rb"iris-probe: restored note time ([0-9]+) ms" if restart else
+               rb"iris-probe: note time ([0-9]+) ms returned to column")
+    match = re.fullmatch(pattern, rows[0]) if len(rows) == 1 else None
+    require(match and 1000 <= int(match[1]) < 10000, "missing or invalid note time")
+    return int(match[1])
+
+
+def verify_notes(binary, root, env):
+    fixture = Restart(binary, root, env)
+    fixture.probe("init")
+    media = root / "media"
+    media.mkdir()
+    clip = media / "clip.y4m"
+    write_clip(clip)
+    times = []
+    for panel in ("note-roundtrip", "note-restart"):
+        image = root / f"{panel}.png"
+        child = dict(env, IRIS_DEV_SNAPSHOT=str(image), IRIS_DEV_SNAPSHOT_PANEL=panel)
+        result = subprocess.run([binary, "--dev-profile", fixture.path, "--", clip],
+                                cwd=root, env=child, capture_output=True, timeout=50)
+        require(not result.returncode and b"iris-snapshot: err" not in result.stderr
+                and b"iris-next-dev:" not in result.stderr and image.is_file()
+                and image.stat().st_size > 0, f"{panel} window failed")
+        times.append(note_time(result.stdout, panel == "note-restart"))
+    require(times[0] == times[1], "note time changed across restart")
+    print(f"profile-restart: note at {times[0]} ms survived pop-out, docking and restart")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, help="desktop built with devtools")
@@ -401,11 +432,14 @@ def main():
     parser.add_argument("--portable-copy", action="store_true",
                         help="copy the ordinary binary to a temporary directory to test --portable")
     parser.add_argument("--mpv-lib-dir", type=Path, help="explicit Linux development library directory")
+    parser.add_argument("--notes-window", action="store_true", help="also check notes with a visible macOS desktop and --bin")
     args = parser.parse_args()
     if not (args.bin or args.ordinary_bin):
         parser.error("provide --bin or --ordinary-bin")
     if args.portable_copy and not args.ordinary_bin:
         parser.error("--portable-copy requires --ordinary-bin")
+    if args.notes_window and (not args.bin or sys.platform != "darwin"):
+        parser.error("--notes-window requires macOS and --bin")
     binary = args.bin.resolve(strict=True) if args.bin else None
     ordinary = args.ordinary_bin.resolve(strict=True) if args.ordinary_bin else None
     with tempfile.TemporaryDirectory(prefix="iris-restart-") as tmp:
@@ -419,6 +453,10 @@ def main():
             verify_ordinary(ordinary, root, player_env(ordinary), portable_copy=args.portable_copy)
         if binary:
             Restart(binary, root, player_env(binary)).verify(ordinary)
+    if args.notes_window:
+        with tempfile.TemporaryDirectory(prefix="iris-notes-") as tmp:
+            root = Path(tmp).resolve(strict=True)
+            verify_notes(binary, root, environment("profile", root, os.environ))
     if ordinary:
         print("profile-restart: ordinary initialization, reopen, locks and preservation passed")
     if args.portable_copy:

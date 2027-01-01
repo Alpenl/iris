@@ -103,6 +103,78 @@ fn paused_restart_uses_the_fresh_decoder_read_when_the_observer_stays_unavailabl
 }
 
 #[test]
+fn a_temporarily_missing_decoder_waits_for_reconfiguration_without_replaying_the_write() {
+    let now = Instant::now();
+    for resume in [
+        Event::VideoReconfig,
+        Event::PlaybackRestart,
+        Event::PropertyChange {
+            id: 0x151,
+            name: ACTIVE.into(),
+            value: Value::Str("no".into()),
+        },
+    ] {
+        let mut current = video(false);
+        let mut change = Change::new(Action::Hwdec(Hwdec::AutoSafe), &current, now).unwrap();
+        assert_eq!(
+            change.poll(&mut current, now),
+            Send(Set(HWDEC, "auto-copy"))
+        );
+        current.property(HWDEC, Value::Str("auto-copy".into()));
+        change.observe(3, &cmd_ok(3));
+        assert_eq!(change.poll(&mut current, now), Send(Read(HWDEC)));
+        change.observe(4, &reply(4, HWDEC, "auto-copy"));
+        assert_eq!(change.poll(&mut current, now), Send(Read(ACTIVE)));
+        change.observe(
+            5,
+            &Event::GetPropertyReply {
+                id: 5,
+                error: iris_mpv::PROPERTY_UNAVAILABLE,
+                name: String::new(),
+                value: Value::None,
+            },
+        );
+        assert_eq!(change.poll(&mut current, now), Wait);
+        change.observe(5, &reply(5, ACTIVE, "no"));
+        assert_eq!(change.poll(&mut current, now), Wait);
+        change.observe(5, &resume);
+        assert_eq!(change.poll(&mut current, now), Send(Read(HWDEC)));
+        change.observe(6, &reply(6, HWDEC, "auto-copy"));
+        assert_eq!(change.poll(&mut current, now), Send(Read(ACTIVE)));
+        change.observe(7, &reply(7, ACTIVE, "no"));
+        assert_eq!(change.poll(&mut current, now), Applied);
+    }
+}
+
+#[test]
+fn decoder_read_errors_cannot_confirm_a_change_or_extend_the_deadline() {
+    let now = Instant::now();
+    for (error, expected) in [(iris_mpv::PROPERTY_UNAVAILABLE, Wait), (-1, Rejected)] {
+        let mut current = video(true);
+        let mut change = Change::new(Action::Hwdec(Hwdec::Off), &current, now).unwrap();
+        assert_eq!(change.poll(&mut current, now), Send(Set(HWDEC, "no")));
+        change.observe(1, &cmd_ok(1));
+        assert_eq!(change.poll(&mut current, now), Send(Read(HWDEC)));
+        change.observe(2, &reply(2, HWDEC, "no"));
+        assert_eq!(change.poll(&mut current, now), Send(Read(ACTIVE)));
+        change.observe(
+            3,
+            &Event::GetPropertyReply {
+                id: 3,
+                error,
+                name: String::new(),
+                value: Value::None,
+            },
+        );
+        assert_eq!(change.poll(&mut current, now), expected);
+        assert_eq!(
+            change.poll(&mut current, now + Duration::from_secs(3)),
+            Rejected
+        );
+    }
+}
+
+#[test]
 fn active_hardware_unavailable_and_late_reads_cannot_confirm_software_only() {
     let now = Instant::now();
     for name in ["videotoolbox", "unknown", "no"] {

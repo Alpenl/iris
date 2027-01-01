@@ -75,7 +75,9 @@ enum Stage {
     ResetStep,
     SelectStep(usize),
     HoldOption,
+    HoldDisabled,
     HoldEnabled,
+    HoldRate(usize),
     Audio(Duration),
     AudioStatus,
     Overlay,
@@ -358,7 +360,17 @@ impl Probe {
                 }
             }
             Stage::HoldOption
-                if macos_probe::inspect(window, "speed-hold-right", Some("长按 → 加速，关"))? =>
+                if macos_probe::inspect(window, "speed-hold-right", Some("长按 → 加速，开"))? =>
+            {
+                if !macos_probe::inspect(window, "speed-rate", Some("临时倍速，2×"))?
+                    || !macos_probe::press(window, "speed-hold-right")?
+                {
+                    return Err("cannot verify and disable default hold-right");
+                }
+                self.stage = Stage::HoldDisabled;
+            }
+            Stage::HoldDisabled
+                if macos_probe::button_updated(window, "speed-hold-right", "长按 → 加速，关")? =>
             {
                 if !macos_probe::press(window, "speed-hold-right")? {
                     return Err("cannot enable hold-right");
@@ -368,6 +380,21 @@ impl Probe {
             Stage::HoldEnabled
                 if macos_probe::button_updated(window, "speed-hold-right", "长按 → 加速，开")? =>
             {
+                self.stage = Stage::HoldRate(0);
+            }
+            Stage::HoldRate(index) => {
+                let rates = ["临时倍速，2×", "临时倍速，2.5×", "临时倍速，3×"];
+                if !macos_probe::button_updated(window, "speed-rate", rates[index])? {
+                    window.refresh();
+                    return Ok(false);
+                }
+                if index + 1 < rates.len() {
+                    if !macos_probe::press(window, "speed-rate")? {
+                        return Err("cannot change hold speed");
+                    }
+                    self.stage = Stage::HoldRate(index + 1);
+                    return Ok(false);
+                }
                 send_key("escape", window, cx)?;
                 let start = state.position;
                 send_key("a", window, cx)?;
@@ -636,18 +663,21 @@ impl Probe {
                     self.reopen(window, cx)?;
                 }
             }
-            Stage::Lost if phase == Phase::Failed => {
-                if view.video.has_frame() || !view.open_focus.is_focused(window) {
-                    return Err("lost surface did not retire playback and return focus");
+            Stage::Lost | Stage::ReleaseFailed if phase == Phase::Failed => {
+                if view.video.has_frame() {
+                    return Err("failed playback retained a stale frame");
                 }
-                println!("iris-probe: injected surface loss");
-                self.reopen(window, cx)?;
-            }
-            Stage::ReleaseFailed if phase == Phase::Failed => {
-                if view.video.has_frame() || !view.open_focus.is_focused(window) {
-                    return Err("failed cleanup kept stale video or focus");
+                if !view.settings_focus.is_focused(window) {
+                    return Err("failed playback did not return focus to settings");
                 }
-                println!("iris-probe: injected release failure");
+                if !macos_probe::inspect(window, "settings", Some("设置"))? {
+                    return Ok(false);
+                }
+                if matches!(self.stage, Stage::Lost) {
+                    println!("iris-probe: injected surface loss");
+                } else {
+                    println!("iris-probe: injected release failure");
+                }
                 self.reopen(window, cx)?;
             }
             Stage::Restarted

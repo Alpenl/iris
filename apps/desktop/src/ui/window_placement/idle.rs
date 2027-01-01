@@ -9,8 +9,7 @@ pub struct Idle {
     rested: bool,
     inside: bool,
     pressed: bool,
-    /// What the last frame drew.
-    pub drawn: bool,
+    pub visible: bool,
 }
 
 impl Idle {
@@ -48,7 +47,7 @@ impl Idle {
         // A slider keeps the controls while the drag strays from it, and
         // dragging the window must not call them.
         if self.pressed {
-            return self.drawn;
+            return self.visible;
         }
         self.inside && !self.rested
     }
@@ -86,11 +85,11 @@ mod tests {
     fn a_press_keeps_what_is_drawn_and_held_controls_are_checked_again() {
         let t = Instant::now();
         let mut idle = moved(t);
-        idle.drawn = true;
+        idle.visible = true;
         idle.pointer(false, true);
         assert!(idle.shown());
         assert_eq!(idle.tick(t + DELAY * 2, DELAY, false), Some(DELAY));
-        idle.drawn = false;
+        idle.visible = false;
         idle.pointer(true, true);
         assert!(!idle.shown());
         idle.pointer(true, false);

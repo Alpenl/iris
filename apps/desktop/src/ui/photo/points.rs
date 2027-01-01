@@ -98,7 +98,7 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(in crate::ui) fn draw_photo_point(&mut self, window: &Window) {
+    pub(in crate::ui) fn apply_photo_point(&mut self, window: &Window) {
         if let Some(point) = self.photo.show
             && let Some(g) = self.photo_geometry(window)
         {

@@ -16,6 +16,16 @@ else:
 
 
 class RestartTests(unittest.TestCase):
+    def test_note_window_requires_one_in_range_receipt_from_the_correct_stage(self):
+        returned = b"iris-probe: note time 1200 ms returned to column\n"
+        restored = b"iris-probe: restored note time 1200 ms\n"
+        self.assertEqual(probe.note_time(returned, False), 1200)
+        self.assertEqual(probe.note_time(restored, True), 1200)
+        for invalid in (b"", returned, restored * 2, restored.replace(b"1200", b"0"),
+                        restored.replace(b"1200", b"10000"), restored + returned):
+            with self.assertRaises(RuntimeError):
+                probe.note_time(invalid, True)
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         inherited = dict(os.environ, IRIS_SETTINGS="legacy", IRIS_DATA_DIR="old", IRIS_TEST_VAULT="vault")

@@ -62,9 +62,23 @@ impl PanelWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let align = |desktop: &Desktop, window: &Window| {
+            platform::window_placement::align_lights(
+                window,
+                desktop.appearance.tokens().titlebar_h.into(),
+            );
+        };
+        align(desktop.read(cx), window);
+        cx.observe_window_bounds(window, move |view, window, cx| {
+            if let Some(owner) = view.desktop.upgrade() {
+                align(owner.read(cx), window);
+            }
+        })
+        .detach();
         let watch = [
-            cx.observe_in(&desktop, window, |view, desktop, window, cx| {
+            cx.observe_in(&desktop, window, move |view, desktop, window, cx| {
                 if desktop.read(cx).has_panel(&view.tab) {
+                    align(desktop.read(cx), window);
                     cx.notify();
                 } else {
                     window.remove_window();

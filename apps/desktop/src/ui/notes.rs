@@ -54,6 +54,7 @@ pub(in crate::ui) enum Insert {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) enum NotesEvent {
+    WindowWork,
     Jump(Place, Spot),
     Insert(Insert),
     Begin,

@@ -175,7 +175,13 @@ impl Tools {
 }
 
 impl Desktop {
-    /// What the column shows, taken once for a frame and after every change.
+    pub(super) fn observe_column(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_focus_in(&self.tools.focus, window, |_, _, cx| cx.notify())
+            .detach();
+        cx.on_focus_out(&self.tools.focus, window, |_, _, _, cx| cx.notify())
+            .detach();
+    }
+
     pub(super) fn sync_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let docked = self.notes.docked();
         let notes = docked || (self.notes_eligible() && !Self::notes_apart(cx));

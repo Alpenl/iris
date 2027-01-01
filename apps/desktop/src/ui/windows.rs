@@ -1372,6 +1372,14 @@ fn schedule_dev_snapshot(
                     });
                     panel_capture = Some(gpui::AnyWindowHandle::from(settings_handle));
                 }
+            } else if matches!(panel_kind, "note-roundtrip" | "note-restart") {
+                if let Err(error) =
+                    probe::note_roundtrip(handle, panel_kind == "note-restart", cx).await
+                {
+                    eprintln!("iris-snapshot: err {error}");
+                    let _ = cx.update(|cx| handle.update(cx, Desktop::request_close));
+                    return;
+                }
             } else if panel_kind == "note-window" {
                 cx.update(|cx| {
                     let _ = handle.update(cx, |view, window, cx| {

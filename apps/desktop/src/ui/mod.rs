@@ -111,6 +111,7 @@ pub(crate) struct Desktop {
     local_preferences: iris_data::config::Preferences,
     /// The keyboard is in the column, which needs no controls.
     column_keyboard: bool,
+    light_hover: titlebar::LightHover,
     dock_hover: bool,
     fine_tools: bool,
     music_mode_fit: bool,
@@ -185,8 +186,8 @@ pub(crate) struct Desktop {
     keymap: iris_app::shortcuts::Keymap,
     shortcut_keys: shortcuts::WindowKeys,
     pub(crate) focus: FocusHandle,
-    settings_focus: FocusHandle,
-    pub(crate) open_focus: FocusHandle,
+    pub(crate) settings_focus: FocusHandle,
+    open_focus: FocusHandle,
     empty_folder_focus: FocusHandle,
     home_search_focus: FocusHandle,
     pub(crate) toggle_focus: FocusHandle,
@@ -290,8 +291,11 @@ impl Desktop {
             }
         })
         .detach();
-        cx.observe_window_bounds(window, |view, _, cx| view.gallery.cancel_drag(cx))
-            .detach();
+        cx.observe_window_bounds(window, |view, window, cx| {
+            view.gallery.cancel_drag(cx);
+            view.sync_picture(window, cx);
+        })
+        .detach();
         let video = platform::Video::attach(window, cx);
         let timeline = controls::Timeline::new(window, cx);
         let placement = window_placement::Placement::new(mode, window, cx);
@@ -303,6 +307,7 @@ impl Desktop {
             appearance,
             local_preferences: preferences.clone(),
             column_keyboard: false,
+            light_hover: titlebar::LightHover::default(),
             dock_hover: false,
             fine_tools,
             music_mode_fit,
@@ -405,8 +410,53 @@ impl Desktop {
             preferences.photo_dblclick == "follow",
         );
         view.gallery.want_filmstrip(preferences.photo_filmstrip);
+        view.observe_column(window, cx);
+        Self::observe_notes_window(window, cx);
+        cx.on_focus(&view.focus, window, |_, _, cx| cx.notify())
+            .detach();
+        cx.on_blur(&view.focus, window, |_, _, cx| cx.notify())
+            .detach();
+        cx.observe_in(&view.plugin_center, window, |view, _, window, cx| {
+            view.sync_appearance(window, cx);
+        })
+        .detach();
+        cx.observe_in(&cx.entity(), window, |view, _, window, cx| {
+            view.sync_presentation(window, cx);
+        })
+        .detach();
+        view.sync_presentation(window, cx);
         view.refresh_recent_items(cx);
         view
+    }
+
+    fn sync_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.player.phase() == Phase::Closed {
+            return;
+        }
+        self.sync_tools(window, cx);
+        self.sync_appearance(window, cx);
+        self.sync_picture(window, cx);
+    }
+
+    fn sync_appearance(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.player.phase() != Phase::Closed {
+            let appearance = self.workspace_appearance(cx);
+            input::sync_window_appearance(window, appearance, cx);
+            self.dress_notes(appearance, cx);
+        }
+    }
+
+    fn sync_picture(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.player.phase() == Phase::Closed {
+            return;
+        }
+        self.sync_chrome(window, cx);
+        self.sync_fullscreen_clock(window, cx);
+        if self.player.state().still_image {
+            self.apply_photo_point(window);
+        } else {
+            self.lift_embedded_captions(window);
+        }
     }
 
     fn timeline_visible(&self, window: &Window) -> bool {
@@ -641,6 +691,7 @@ impl Desktop {
             return false;
         }
         self.diagnostics.close();
+        self.clock_task = None;
         self.inputs.stop();
         self.gallery.retire_slideshow();
         self.close_feed(cx);
@@ -1711,16 +1762,10 @@ impl Desktop {
         ))
     }
 
-    fn render_fullscreen_clock(
-        &mut self,
-        window: &Window,
-        a: kit::Appearance,
-        t: ThemeTokens,
-        cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
+    fn sync_fullscreen_clock(&mut self, window: &Window, cx: &mut Context<Self>) {
         if !window.is_fullscreen() || self.fullscreen_clock == "off" {
             self.clock_task = None;
-            return None;
+            return;
         }
         if self.clock_task.is_none() {
             let interval = if self.fullscreen_clock == "hms" {
@@ -1742,6 +1787,15 @@ impl Desktop {
                 }
             }));
         }
+    }
+
+    fn render_fullscreen_clock(
+        &self,
+        window: &Window,
+        a: kit::Appearance,
+        t: ThemeTokens,
+    ) -> Option<Stateful<Div>> {
+        self.clock_task.as_ref()?;
         let (h, m, s) = platform::local_time();
         let text = if self.fullscreen_clock == "hms" {
             format!("{h:02}:{m:02}:{s:02}")
@@ -1822,14 +1876,11 @@ impl Render for Desktop {
         let state = self.player.state();
         let phase = self.player.phase();
         let owner = self.media.as_ref().map(|media| media.id());
-        self.sync_tools(window, cx);
         let empty = self.at_home();
         let active = matches!(phase, Phase::Playing | Phase::Paused | Phase::Ended);
         let still = active && state.still_image;
-        let shown = self.draw_chrome(window, cx);
+        let shown = self.chrome_shown(window);
         let a = self.workspace_appearance(cx);
-        input::sync_window_appearance(window, a, cx);
-        self.dress_notes(a, cx);
         let t = a.tokens();
         // What lies on the picture is dark in every theme.
         let stage_a = self.stage_appearance(cx);
@@ -1842,14 +1893,10 @@ impl Render for Desktop {
             .flex()
             .flex_col()
             .when(over, |v| v.absolute().top_0().left_0().occlude())
-            .child(self.render_titlebar(a, shown, window, cx))
+            .child(self.render_titlebar(a, window, cx))
             .children(self.render_input_bar(cx));
 
         let video_canvas = active && !still && !self.show_lyrics();
-        self.lift_embedded_captions(window);
-        if still {
-            self.draw_photo_point(window);
-        }
         let ground = if self.show_lyrics() {
             lyrics::GROUND
         } else {
@@ -1876,7 +1923,7 @@ impl Render for Desktop {
             self.video
                 .compose_capture(stage, self.capture_cues(window, a.font()))
         };
-        let clock_pill = self.render_fullscreen_clock(window, stage_a, s, cx);
+        let clock_pill = self.render_fullscreen_clock(window, stage_a, s);
         let stage = self
             .stage_gestures(stage, cx)
             .when_some(self.stats_overlay(), |v, overlay| v.child(overlay))

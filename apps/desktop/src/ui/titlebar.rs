@@ -33,7 +33,7 @@ const CAPTION_GROUP: &str = "caption";
 
 /// One rollover shared by the native lights and the pin.
 #[derive(Default)]
-struct LightHover {
+pub(super) struct LightHover {
     /// The pointer is over the pin's end of the row.
     pin: bool,
     hovered: bool,
@@ -52,37 +52,38 @@ impl LightHover {
         (row, row && x >= right - light.spacing)
     }
 
-    /// Returns how visible the symbols are.
-    fn update(&mut self, light: Option<WindowLight>, window: &mut Window) -> f32 {
-        let at = window.mouse_position();
-        let (hovered, pin) = light
-            .map(|light| Self::hit(light, at.x.into(), at.y.into()))
+    pub(super) fn update(
+        &mut self,
+        at: Option<gpui::Point<gpui::Pixels>>,
+        window: &Window,
+    ) -> bool {
+        let (hovered, pin) = at
+            .and_then(|at| {
+                native::next_light(window).map(|light| Self::hit(light, at.x.into(), at.y.into()))
+            })
             .unwrap_or_default();
         // Moving on to a native light hands the rollover back to AppKit.
         if std::mem::replace(&mut self.pin, pin) != pin && (pin || !hovered) {
             native::hover_lights(window, pin);
         }
+        if hovered == self.hovered {
+            return false;
+        }
         let now = Instant::now();
         let opacity = self.opacity(now);
-        if hovered != self.hovered {
-            self.hovered = hovered;
-            self.transition = Some((now, opacity));
-        }
-        if self.transition.is_some() {
-            window.request_animation_frame();
-        }
-        opacity
+        self.hovered = hovered;
+        self.transition = Some((now, opacity));
+        true
     }
 
     /// AppKit's short delay and quick fade, measured on macOS 27.
-    fn opacity(&mut self, now: Instant) -> f32 {
+    fn opacity(&self, now: Instant) -> f32 {
         let target = f32::from(self.hovered);
         let Some((start, from)) = self.transition else {
             return target;
         };
         let ms = now.duration_since(start).as_secs_f32() * 1000.;
         if ms >= 170. || from == target {
-            self.transition = None;
             return target;
         }
         let delay = if self.hovered { 27. } else { 42. };
@@ -511,7 +512,6 @@ impl Desktop {
     pub(super) fn render_titlebar(
         &self,
         a: kit::Appearance,
-        shown: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -602,8 +602,6 @@ impl Desktop {
                 )
             });
 
-        native::align_lights(window, f32::from(t.titlebar_h));
-        native::show_lights(window, shown);
         let light = native::next_light(window);
         let inset = match light {
             Some(light) => light.center[0] + light.diameter / 2. + LIGHTS_GAP,
@@ -611,9 +609,10 @@ impl Desktop {
         };
         let fs_displays = self.fullscreen_display_buttons(a, t, window, cx);
         let preset_pill = self.preset_pill(a, t, narrow, window, cx);
-        let hover = window.use_keyed_state("light-hover", cx, |_, _| LightHover::default());
-        let lit = light.filter(|_| shown && !window.is_fullscreen());
-        let symbols = hover.update(cx, |hover, _| hover.update(lit, window));
+        let symbols = self.light_hover.opacity(Instant::now());
+        if symbols != f32::from(self.light_hover.hovered) {
+            window.request_animation_frame();
+        }
         div()
             .id("titlebar")
             .relative()
@@ -787,8 +786,6 @@ impl Desktop {
                         inset: false,
                     }])
                 });
-        // Repaint when the pointer enters or leaves the row, and when it
-        // crosses between the native lights and the pin.
         let span = 3. * light.spacing;
         div()
             .id("window-lights")
@@ -797,7 +794,6 @@ impl Desktop {
             .top(px(y - d / 2.))
             .w(px(span + d))
             .h(px(d))
-            .hover(|style| style)
             .child(
                 div()
                     .id("pin-light-end")
@@ -806,7 +802,6 @@ impl Desktop {
                     .top_0()
                     .w(px(light.spacing))
                     .h_full()
-                    .hover(|style| style)
                     .child(button),
             )
     }
@@ -926,7 +921,6 @@ pub(super) fn plain_titlebar(
         return None;
     }
     let t = a.tokens();
-    native::align_lights(window, f32::from(t.titlebar_h));
     let inset = if platform::IS_MACOS && !window.is_fullscreen() {
         platform::TITLE_INSET
     } else {
@@ -1030,7 +1024,7 @@ mod tests {
     #[test]
     fn rollover_fades_in_and_settles() {
         let start = Instant::now();
-        let mut hover = LightHover {
+        let hover = LightHover {
             hovered: true,
             transition: Some((start, 0.)),
             ..Default::default()
@@ -1039,6 +1033,6 @@ mod tests {
         let middle = hover.opacity(start + Duration::from_millis(44));
         assert!((0.4..0.6).contains(&middle));
         assert_eq!(hover.opacity(start + Duration::from_millis(200)), 1.);
-        assert!(hover.transition.is_none());
+        assert_eq!(hover.opacity(start + Duration::from_secs(1)), 1.);
     }
 }

@@ -164,7 +164,7 @@ impl Windows {
         Self::vacate_notes(cx);
         let look = Self::notes_appearance(&prefs, cx);
         let view = cx.new(|cx| NotesView::new(client, look, cx));
-        let events = cx.subscribe(&view, |_, e, cx| Self::notes_event(e.clone(), cx));
+        let events = cx.subscribe(&view, Self::notes_event);
         cx.global_mut::<Self>().notes = Some(Host {
             view: view.clone(),
             owner,
@@ -188,8 +188,29 @@ impl Windows {
             .map_or(Seat::Away, |h| h.seat)
     }
 
-    fn notes_event(event: NotesEvent, cx: &mut App) {
-        match event {
+    fn notes_event(source: Entity<NotesView>, event: &NotesEvent, cx: &mut App) {
+        let Some(host) = cx
+            .global::<Self>()
+            .notes
+            .as_ref()
+            .filter(|host| host.view == source)
+        else {
+            return;
+        };
+        match event.clone() {
+            NotesEvent::WindowWork => {
+                let seat = host.seat;
+                if let Seat::Beside(player) = seat
+                    && !player
+                        .read(cx)
+                        .is_ok_and(|view| view.tools.shows(&Tab::Notes))
+                {
+                    return;
+                }
+                seat.with_window(cx, |window, cx| {
+                    source.update(cx, |view, cx| view.run_pending(window, cx));
+                });
+            }
             NotesEvent::Jump(place, spot) => Self::jump_from_notes(place, spot, cx),
             NotesEvent::Insert(kind) => match Self::notes_player(cx) {
                 Some(player) => {
@@ -849,6 +870,20 @@ impl Desktop {
         cx.try_global::<Windows>()
             .and_then(|windows| windows.notes.as_ref())
             .is_some_and(|host| matches!(host.seat, Seat::Alone(_)) || host.open_gate.opening)
+    }
+
+    pub(in crate::ui) fn observe_notes_window(window: &Window, cx: &mut Context<Self>) {
+        let mut apart = Self::notes_apart(cx);
+        cx.observe_global_in::<Windows>(window, move |view, _, cx| {
+            let next = Self::notes_apart(cx);
+            if next != apart {
+                apart = next;
+                if view.notes_available() {
+                    cx.notify();
+                }
+            }
+        })
+        .detach();
     }
 
     pub(in crate::ui) fn lead_notes(&self, window: &Window, cx: &mut Context<Self>) {

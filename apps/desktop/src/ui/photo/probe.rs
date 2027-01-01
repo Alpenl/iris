@@ -36,6 +36,7 @@ pub(super) fn start(root: &Entity<Desktop>, window: &mut Window, file: PathBuf) 
 #[derive(Clone, Copy, Debug)]
 enum Step {
     Single,
+    Filmstrip,
     Batch,
     FocusWidth,
     Width,
@@ -93,14 +94,13 @@ impl Trial {
         Ok(true)
     }
 
-    // Expect the independently specified 480 x 2400 fixture between a 32px
-    // title and a 36px footer. Two photos add no row of their own.
     fn check_scale(&self, window: &Window) -> Result<()> {
         let screen = window.viewport_size();
         let width = f64::from(f32::from(screen.width));
         let height = f64::from(f32::from(screen.height));
         let scale = f64::from(window.scale_factor());
         let ratio = match self.step {
+            Step::Filmstrip => (height - 68. - 60.) / 2400. * scale,
             Step::Single | Step::Batch | Step::Reset => (height - 68.) / 2400. * scale,
             Step::Actual => 1.,
             Step::AxZoom => width / 480. * scale * 2f64.powf(0.25),
@@ -182,7 +182,7 @@ impl Trial {
         }
         if !matches!(self.step, FocusWidth | FocusBottom) {
             self.check_scale(window)?;
-            if !matches!(self.step, AxZoom) && !self.capture(window)? {
+            if !matches!(self.step, AxZoom | Filmstrip) && !self.capture(window)? {
                 return Ok(false);
             }
         }
@@ -194,9 +194,20 @@ impl Trial {
                 ]);
                 self.root
                     .update(cx, |view, cx| view.accept_inputs(batch, window, cx));
+                Filmstrip
+            }
+            Filmstrip => {
+                if !ax::named(window, "photo-filmstrip", "AXList", Some("胶片条"))? {
+                    return Err("missing default filmstrip");
+                }
+                send_key("f6", window, cx)?;
+                send_key("escape", window, cx)?;
                 Batch
             }
             Batch | Actual => {
+                if ax::named(window, "photo-filmstrip", "AXList", None)? {
+                    return Err("filmstrip still visible after Escape");
+                }
                 send_key("escape", window, cx)?;
                 // Smaller, larger, fit, actual, fit width.
                 for _ in 0..5 {

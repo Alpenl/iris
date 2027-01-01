@@ -569,13 +569,14 @@ impl Desktop {
         self.holds_chrome(window) || self.placement.chrome.shown()
     }
 
-    /// Record what this frame draws, so that a pointer event repaints only
-    /// when it changes that.
-    pub(in crate::ui) fn draw_chrome(&mut self, window: &Window, cx: &App) -> bool {
+    pub(in crate::ui) fn sync_chrome(&mut self, window: &Window, cx: &App) {
         self.column_keyboard = self.tools_focused(window, cx);
-        let shown = self.chrome_shown(window);
-        self.placement.chrome.drawn = shown;
-        shown
+        self.placement.chrome.visible = self.chrome_shown(window);
+        native::align_lights(window, self.appearance.tokens().titlebar_h.into());
+        native::show_lights(window, self.placement.chrome.visible);
+        if !self.placement.chrome.visible || window.is_fullscreen() {
+            self.light_hover.update(None, window);
+        }
     }
 
     /// The bars lie on the player and take its pointer events, so the whole
@@ -644,13 +645,19 @@ impl Desktop {
         });
         self.placement.chrome.pointer(inside, pressed);
         self.window_activity(window, cx);
+        let title = at.filter(|point| {
+            point.y <= self.appearance.tokens().titlebar_h && self.chrome_shown(window)
+        });
+        if self.light_hover.update(title, window) {
+            cx.notify();
+        }
     }
 
     pub(in crate::ui) fn window_activity(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.placement
             .chrome
             .activity(Instant::now(), self.placement.policy.hide);
-        if self.chrome_shown(window) != self.placement.chrome.drawn {
+        if self.chrome_shown(window) != self.placement.chrome.visible {
             cx.notify();
         }
         if !self.chrome_over_picture(window)

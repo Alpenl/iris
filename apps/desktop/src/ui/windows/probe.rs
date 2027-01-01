@@ -1,7 +1,7 @@
 //! Development-only real-window regression. The driver supplies one synthetic
-//! file. Only file selection and the shutdown barrier bypass normal UI input.
+//! file. Notes use an isolated profile and the desktop's panel commands.
 use super::{Desktop, Windows};
-use crate::platform;
+use crate::{platform, ui::notes::NotesWindow};
 use futures::{FutureExt, channel::oneshot};
 use gpui::{AnyWindowHandle, App, AsyncApp, Entity, WeakEntity, Window, WindowHandle};
 use iris_app::Phase;
@@ -43,7 +43,82 @@ async fn wait<T>(cx: &AsyncApp, mut check: impl FnMut(&mut App) -> Result<Option
             .timer(Duration::from_millis(20))
             .await;
     }
-    Err("two-window trial timed out")
+    Err("window trial timed out")
+}
+
+pub(super) async fn note_roundtrip(handle: Handle, restart: bool, cx: &AsyncApp) -> Result<()> {
+    cx.update(|cx| {
+        handle
+            .update(cx, |view, window, cx| {
+                if !view.is_dev_profile(cx) || !view.notes_available() || view.notes.docked() {
+                    return Err("expected a fresh isolated notes fixture");
+                }
+                view.open_notes(window, cx);
+                Ok(())
+            })
+            .map_err(|_| CLOSED)?
+    })?;
+    wait(cx, |cx| {
+        handle
+            .update(cx, |view, window, cx| {
+                (view.notes_focused(window, cx)
+                    && view.notes.followed()
+                    && view.player.phase() == Phase::Playing
+                    && view.player.state().position >= Duration::from_secs(1))
+                .then_some(())
+            })
+            .map_err(|_| CLOSED)
+    })
+    .await?;
+    if !restart {
+        cx.update(|cx| press(handle, "alt-t", cx))?;
+    }
+    let moment = wait(cx, |cx| {
+        let view = handle.read(cx).map_err(|_| CLOSED)?;
+        Ok(match view.notes.moments() {
+            [at] if !at.is_zero() => Some(*at),
+            [] => None,
+            _ => return Err("expected one nonzero note time"),
+        })
+    })
+    .await?;
+    if restart {
+        println!("iris-probe: restored note time {} ms", moment.as_millis());
+        return Ok(());
+    }
+    cx.update(|cx| handle.update(cx, |_, _, cx| Desktop::pop_out_notes(cx)))
+        .map_err(|_| CLOSED)?;
+    wait(cx, |cx| {
+        let view = handle.read(cx).map_err(|_| CLOSED)?;
+        Ok((!view.notes.docked()
+            && Desktop::notes_apart(cx)
+            && view.notes.moments() == [moment]
+            && cx
+                .windows()
+                .iter()
+                .any(|window| window.downcast::<NotesWindow>().is_some()))
+        .then_some(()))
+    })
+    .await?;
+    cx.update(|cx| handle.update(cx, Desktop::bring_notes))
+        .map_err(|_| CLOSED)?;
+    wait(cx, |cx| {
+        handle
+            .update(cx, |view, window, cx| {
+                (view.notes.docked()
+                    && view.notes_focused(window, cx)
+                    && !Desktop::notes_apart(cx)
+                    && view.notes.moments() == [moment])
+                .then_some(())
+            })
+            .map_err(|_| CLOSED)
+    })
+    .await?;
+    println!(
+        "iris-probe: note time {} ms returned to column",
+        moment.as_millis()
+    );
+    Ok(())
 }
 
 fn press(handle: Handle, name: &str, cx: &mut App) -> Result<()> {
@@ -243,10 +318,25 @@ async fn run(
             .map_err(|_| CLOSED)?
     })?;
     next_frame.await.map_err(|_| CLOSED)?;
-    cx.update(|cx| {
-        press(second, "space", cx)?;
-        press(second, "secondary-n", cx)
-    })?;
+    cx.update(|cx| press(second, "space", cx))?;
+    wait(cx, |cx| {
+        second
+            .update(cx, |view, window, _| {
+                (view.directory_open() && view.gallery.focused(window)).then_some(())
+            })
+            .map_err(|_| CLOSED)
+    })
+    .await?;
+    cx.update(|cx| press(second, "escape", cx))?;
+    wait(cx, |cx| {
+        second
+            .update(cx, |view, window, _| {
+                (!view.directory_open() && view.tools.trigger.is_focused(window)).then_some(())
+            })
+            .map_err(|_| CLOSED)
+    })
+    .await?;
+    cx.update(|cx| press(second, "secondary-n", cx))?;
     let third = new_peer(second, cx).await?;
     cx.update(|cx| {
         if clock(second, cx)?.2 != 2 || clock(third, cx)?.0 != Phase::Empty {
