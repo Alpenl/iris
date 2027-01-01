@@ -325,10 +325,17 @@ impl Desktop {
             && plugin.skipped
         {
             available -= 62.;
-            let msg = appearance.label(
-                "不支持的布局和来源未启用。可随时恢复。",
-                "Unsupported settings or sources are inactive. Restore at any time.",
-            );
+            let msg = if surface.is_some_and(|s| s.player_page.is_some()) {
+                appearance.label(
+                    "仅预览播放页。其他页面和工具未启用。",
+                    "Player preview only. Other pages and tools are inactive.",
+                )
+            } else {
+                appearance.label(
+                    "不支持的布局和来源未启用。可随时恢复。",
+                    "Unsupported settings or sources are inactive. Restore at any time.",
+                )
+            };
             bar = add_banner(bar, "workspace-unsupported", msg, BannerTone::Info);
         }
         if let Origin::Host(host) = &active.origin
@@ -506,6 +513,7 @@ mod tests {
     #[test]
     fn tab_reveals_the_live_button_even_when_labels_take_the_first_rows() {
         let mut surface = Surface {
+            player_page: None,
             commands: vec![Command::TogglePause, Command::ToggleMute],
             left: true,
             content: true,

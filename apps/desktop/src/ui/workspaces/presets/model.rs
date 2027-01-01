@@ -154,6 +154,7 @@ impl Layout {
 
     pub(super) fn surface(&self) -> Surface {
         Surface {
+            player_page: None,
             commands: self.buttons.clone(),
             left: self.left,
             content: false,

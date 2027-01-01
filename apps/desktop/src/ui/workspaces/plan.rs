@@ -20,6 +20,8 @@ const UNSUPPORTED: &str = "当前窗口不支持这份布局，已保留原有�
 
 #[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) struct Surface {
+    /// A multi-page document can preview only its single player page.
+    pub player_page: Option<String>,
     pub commands: Vec<Command>,
     pub left: bool,
     pub content: bool,
@@ -31,16 +33,30 @@ pub(in crate::ui) struct Surface {
 
 impl Surface {
     pub(in crate::ui) fn read(doc: &WorkbenchViewDoc) -> Option<Self> {
+        let (root, player_page) = match &doc.root {
+            ViewNode::Pages { children, .. } => {
+                // The start page can be a browser. Count *all* viewport
+                // pages before reducing one, including unsupported layouts.
+                let mut candidates = children.iter().filter(|page| contains_viewport(page));
+                let page = candidates.next()?;
+                if candidates.next().is_some() {
+                    return None;
+                }
+                (page, Some(page.id()?.to_owned()))
+            }
+            root => (root, None),
+        };
         let ViewNode::Flow {
             children,
             direction,
             gap,
             ..
-        } = &doc.root
+        } = root
         else {
             return None;
         };
         let mut view = Self {
+            player_page,
             commands: Vec::new(),
             left: *direction == FlowDirection::Row
                 && matches!(children.first(), Some(ViewNode::ContentPanel { .. })),
@@ -51,7 +67,7 @@ impl Surface {
             gap: gap.unwrap_or(6.).clamp(3., 12.),
         };
         let mut viewport = false;
-        view.visit(&doc.root, &mut viewport)?;
+        view.visit(root, &mut viewport)?;
         (viewport && (!view.commands.is_empty() || view.content)).then_some(view)
     }
 
@@ -75,6 +91,27 @@ impl Surface {
                 ..
             } => self.duration = Some(self.commands.len()),
             ViewNode::Slot { accept, .. } if accept == "media.tools" => self.tools = true,
+            // These page-specific controls have no native preview. Drop
+            // their labels and destinations together. A targeted direct
+            // action or component invocation still rejects the entire page.
+            ViewNode::Button {
+                action:
+                    ViewAction::NavigateBack
+                    | ViewAction::NavigateTo
+                    | ViewAction::OpenAuxiliary
+                    | ViewAction::ChooseSubtitle
+                    | ViewAction::TranslateTrack
+                    | ViewAction::ChooseVariant
+                    | ViewAction::RetryStream,
+                ..
+            }
+            | ViewNode::Text { .. }
+            | ViewNode::TimedText { .. }
+            | ViewNode::Range {
+                bind: ViewBinding::PlaybackPosition,
+                action: ViewAction::SeekAbsolute,
+                ..
+            } if self.player_page.is_some() => {}
             ViewNode::Button {
                 action,
                 target: None,
@@ -105,6 +142,17 @@ impl Surface {
             _ => return None,
         }
         Some(())
+    }
+}
+
+fn contains_viewport(node: &ViewNode) -> bool {
+    match node {
+        ViewNode::Viewport { .. } => true,
+        ViewNode::Flow { children, .. }
+        | ViewNode::Canvas { children, .. }
+        | ViewNode::Pages { children, .. } => children.iter().any(contains_viewport),
+        // Validation forbids viewports in templates and region fallbacks.
+        _ => false,
     }
 }
 
@@ -258,7 +306,9 @@ impl Plan {
         };
         let surface = manifest.workbench.as_ref().and(surface).cloned();
         let skipped = manifest.workbench.as_ref().is_some_and(|work| {
-            surface.as_ref().is_none_or(|view| view.tools)
+            surface
+                .as_ref()
+                .is_none_or(|view| view.tools || view.player_page.is_some())
                 || work.window.is_some()
                 || !work.auxiliary.is_empty()
         }) || preset

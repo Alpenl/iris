@@ -668,6 +668,11 @@ fn review_panel(
         changes.push("会替换当前工作区。".to_owned());
     }
     if let Some(surface) = &plan.surface {
+        if let Some(page) = &surface.player_page {
+            changes.push(format!(
+                "仅预览播放页（{page}）的原生控件。不会启用其他页面、导航、来源浏览或附加工具。"
+            ));
+        }
         let edge = if surface.left { "左" } else { "右" };
         let cmds: Vec<_> = surface.commands.iter().map(|c| c.zh()).collect();
         changes.push(if cmds.is_empty() {
@@ -677,6 +682,9 @@ fn review_panel(
         });
         if surface.content {
             changes.push("内容面板不会自动启动查看器。".to_owned());
+        }
+        if surface.position.is_some() || surface.duration.is_some() {
+            changes.push("播放时间由本窗口直接显示。".to_owned());
         }
     }
     if let Some(open) = plan.directory {

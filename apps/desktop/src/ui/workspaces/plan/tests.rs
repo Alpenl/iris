@@ -31,6 +31,58 @@ fn commands_cannot_be_retargeted_or_turned_into_component_invocations() {
 }
 
 #[test]
+fn a_preview_never_combines_pages_or_retargets_playback() {
+    let raw = br#"{
+        "kind":"pages","start":"home","children":[
+            {"kind":"flow","id":"home","children":[
+                {"kind":"button","id":"mute","action":"toggle_mute","label":{"value":"Mute"}}
+            ]},
+            {"kind":"flow","id":"screen","children":[
+                {"kind":"flow","children":[{"kind":"viewport","id":"video"}]},
+                {"kind":"button","id":"toggle","action":"toggle_playback","label":{"value":"Pause"}}
+            ]}
+        ]
+    }"#;
+    let mut doc: WorkbenchViewDoc = iris_base::bounded_json::decode_exact(raw, raw.len()).unwrap();
+    doc.validate_for_api("assets/main.json", &Default::default(), Some("0.0.9"))
+        .unwrap();
+    let view = Surface::read(&doc).unwrap();
+    assert_eq!(view.player_page.as_deref(), Some("screen"));
+    assert_eq!(view.commands, [Command::TogglePause]);
+    let mut ambiguous = doc.clone();
+    let ViewNode::Pages { children, .. } = &mut ambiguous.root else {
+        unreachable!()
+    };
+    children.push(ViewNode::Viewport {
+        id: "another".into(),
+    });
+    ambiguous
+        .validate_for_api("assets/main.json", &Default::default(), Some("0.0.9"))
+        .unwrap();
+    assert!(Surface::read(&ambiguous).is_none());
+
+    for (action, target) in [
+        (ViewAction::TogglePlayback, Some("home".to_owned())),
+        (ViewAction::InvokeComponentCommand, None),
+    ] {
+        let ViewNode::Pages { children, .. } = &mut doc.root else {
+            unreachable!()
+        };
+        let Some(ViewNode::Button {
+            action: current,
+            target: dest,
+            ..
+        }) = first_action(&mut children[1])
+        else {
+            unreachable!()
+        };
+        *current = action;
+        *dest = target;
+        assert!(Surface::read(&doc).is_none());
+    }
+}
+
+#[test]
 fn an_invisible_foreground_and_unknown_theme_cannot_replace_host_colors() {
     let base = Appearance::default().colors();
     let spec = UiThemeSpec {

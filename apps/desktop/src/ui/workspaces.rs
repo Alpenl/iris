@@ -435,6 +435,7 @@ mod tests {
     #[test]
     fn workspace_declarative_controls_mount_and_invalidate_through_live_semantic_control_set() {
         let surface = Surface {
+            player_page: None,
             commands: vec![Command::TogglePause, Command::ToggleMute],
             left: false,
             content: false,

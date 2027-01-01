@@ -28,6 +28,87 @@ fn setup(tag: Tag) -> (PluginCenter, crate::ui::kit::Colors, Snapshot, Plan) {
 }
 
 #[test]
+fn installed_multipage_examples_offer_only_the_player_controls_without_guest_authority() {
+    use crate::ui::plugins::test_package::{KEY, SignedScriptEnv, stored_zip};
+    use Command::{OpenNext, OpenPrev, ToggleFullscreen, TogglePause};
+    let mut env = SignedScriptEnv::new();
+    let base = Appearance::default().colors();
+    let examples = [
+        (
+            "deep-cinema",
+            "player",
+            &["assets/cinema.json"][..],
+            &[TogglePause, ToggleFullscreen][..],
+            (Some(1), None),
+        ),
+        (
+            "playback-desk",
+            "course",
+            &["assets/desk.json", "assets/notes.json"][..],
+            &[OpenPrev, TogglePause, OpenNext, ToggleFullscreen][..],
+            (Some(3), Some(3)),
+        ),
+    ];
+    for (name, player, views, commands, clock) in examples {
+        // Repack the repository examples, including the original localized
+        // strings and auxiliary pages. Only the test issuer approves them.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/plugins")
+            .join(name);
+        let entries: Vec<_> = [
+            "plugin.json",
+            "assets/play.svg",
+            "assets/locales/en.json",
+            "assets/locales/zh-Hans.json",
+        ]
+        .into_iter()
+        .chain(views.iter().copied())
+        .map(|file| (file, std::fs::read(root.join(file)).unwrap()))
+        .collect();
+        let manifest = iris_plugin_host::manifest::parse_manifest(&entries[0].1).unwrap();
+        let bytes: Vec<_> = entries
+            .iter()
+            .map(|(path, b)| (*path, b.as_slice()))
+            .collect();
+        let owner = env.install_archive(&manifest.id, &manifest.version, &stored_zip(&bytes));
+        let page = env
+            .center
+            .snapshot(ProfileMode::Normal, Filters::default(), Some(&owner));
+        let plan = env.center.proposal(&page, base, None).expect(name);
+        let surface = plan.surface.as_ref().unwrap();
+        assert_eq!(surface.player_page.as_deref(), Some(player));
+        assert!(plan.skipped && !plan.needs_theme && !surface.content);
+        assert_eq!(surface.commands, commands);
+        assert_eq!((surface.position, surface.duration), clock);
+        let mut edited = plan.clone();
+        edited
+            .surface
+            .as_mut()
+            .unwrap()
+            .commands
+            .push(Command::ToggleMute);
+        assert!(
+            env.center
+                .activate(&page, &edited, base, Some(KEY), false)
+                .is_err()
+        );
+        let (binding, expiry) = env
+            .center
+            .activate(&page, &plan, base, Some(KEY), false)
+            .unwrap();
+        assert!(expiry.is_none() && env.center.live_configuration(&binding));
+        assert!(env.center.sessions.iter().all(|s| !s.is_active()));
+        assert!(
+            env.center
+                .activate(&page, &plan, base, Some(KEY), false)
+                .is_err()
+        );
+        assert!(env.center.release(&binding) && !env.center.live_configuration(&binding));
+        assert!(env.center.sessions.is_empty());
+    }
+}
+
+#[test]
 fn all_five_declarative_themes_can_be_reviewed_from_every_builtin_palette() {
     use crate::ui::plugins::test_package::{KEY, SignedScriptEnv, stored_zip};
     let mut env = SignedScriptEnv::new();
