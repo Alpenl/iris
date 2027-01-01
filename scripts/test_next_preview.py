@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import tomllib
+import unittest
 
 if __package__:
     from . import test_next_install as fixtures
