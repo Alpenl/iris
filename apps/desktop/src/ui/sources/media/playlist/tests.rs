@@ -78,7 +78,7 @@ fn manifest_only(
     let Prepared::Manifest(plan) = result.unwrap() else {
         panic!("manifest reached playback")
     };
-    (server, session, source, plan)
+    (server, session, source, *plan)
 }
 
 fn read_manifest(

@@ -114,7 +114,7 @@ enum Job {
 
 enum Prepared {
     Input(Box<Input>),
-    Manifest(Plan),
+    Manifest(Box<Plan>),
 }
 
 impl Job {
@@ -123,6 +123,7 @@ impl Job {
             Self::File(file) => prepare(root, file)?,
             Self::Manifest(file) => {
                 return Plan::open(file)
+                    .map(Box::new)
                     .map(Prepared::Manifest)
                     .map_err(Failure::hls);
             }
@@ -828,7 +829,7 @@ impl Desktop {
                 let Some(row) = panel.selected else {
                     return;
                 };
-                match Playlist::review(session, row, plan, revision) {
+                match Playlist::review(session, row, *plan, revision) {
                     Ok(playlist) => {
                         panel.playlist = Some(playlist);
                         panel.reading = Some(source);

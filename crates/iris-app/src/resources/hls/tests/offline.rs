@@ -6,7 +6,8 @@ use crate::{
         hls::offline::{self as package, End, Intent, Selection},
     },
 };
-use iris_base::fs_util::new_file::NewFile;
+use iris_base::fs_util::{self, new_file::NewFile};
+use std::path::Path;
 
 const VTT: &[u8] = b"WEBVTT\n\n00:00:00.100 --> 00:00:02.000\nSynthetic text\n";
 
@@ -50,6 +51,14 @@ fn reviewed(net: &TcpListener) -> Plan {
 fn archive(bytes: Vec<u8>) -> Archive {
     let source = ReadSource::from_bytes(ID, bytes.into()).no_store();
     Archive::open(grant(&source)).unwrap()
+}
+
+fn saved_bytes(path: &Path, expected: u64) -> Vec<u8> {
+    let bytes = fs_util::read_regular_file_bounded(path, expected.try_into().unwrap())
+        .unwrap()
+        .expect("expected a published file");
+    assert_eq!(bytes.len() as u64, expected);
+    bytes
 }
 
 #[test]
@@ -134,9 +143,8 @@ fn selected_vod_and_caption_survive_cache_cleanup_disconnect_and_offline_verific
         file.revoke_all();
     }
     drop(net);
-    let saved = std::fs::read(path).unwrap();
+    let saved = saved_bytes(&path, summary.bytes);
     assert_eq!(dir.path().read_dir().unwrap().count(), 1);
-    assert_eq!(summary.bytes, saved.len() as u64);
     for needle in ["127.0.0.1", "/vod/", "approved", "list.M3U8"] {
         assert!(
             !saved
@@ -173,7 +181,7 @@ fn changed_destination_revocation_and_rejected_caption_never_publish_a_prefix() 
     }
     let download = vod(&net, &files, NewFile::selected(&path).unwrap());
     let replacement = || {
-        std::fs::write(&path, b"occupied").unwrap();
+        fs_util::atomic_write(&path, b"occupied").unwrap();
         true
     };
     assert!(
@@ -181,7 +189,7 @@ fn changed_destination_revocation_and_rejected_caption_never_publish_a_prefix() 
             .finish(|_| replacement()))
         .is_err()
     );
-    assert_eq!(std::fs::read(&path).unwrap(), b"occupied");
+    assert_eq!(saved_bytes(&path, 8), b"occupied");
     let other = dir.path().join("other.zip");
     let download = vod(&net, &files, NewFile::selected(&other).unwrap());
     let withdraw = || files[1].revoke_all();
@@ -302,7 +310,7 @@ fn recording_never_fetches_beyond_the_limit_or_across_a_gap_and_keeps_the_exact_
         assert_eq!(download_task.interval(), None);
         let summary = serve(&net, &[], || download_task.finish(|_| false)).unwrap();
         assert_eq!(summary.end, end);
-        let replay = package::verify(&archive(std::fs::read(path).unwrap())).unwrap();
+        let replay = package::verify(&archive(saved_bytes(&path, summary.bytes))).unwrap();
         assert_eq!(replay.summary, summary);
         assert_eq!(
             replay.media,
@@ -417,8 +425,9 @@ fn live_does_not_extend_grants_or_accept_retimed_overlaps_and_marks_an_idle_stre
         .unwrap();
         assert_eq!(recording.interval().is_none(), i == 2);
     }
-    assert_eq!(recording.finish(|_| false).unwrap().end, End::Stalled);
-    let result = package::verify(&archive(std::fs::read(path).unwrap())).unwrap();
-    assert_eq!(result.summary.end, End::Stalled);
+    let summary = recording.finish(|_| false).unwrap();
+    assert_eq!(summary.end, End::Stalled);
+    let result = package::verify(&archive(saved_bytes(&path, summary.bytes))).unwrap();
+    assert_eq!(result.summary, summary);
     assert_eq!(result.media, ONE);
 }
