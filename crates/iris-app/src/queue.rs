@@ -211,7 +211,7 @@ impl Player {
 
     /// Last row confirmed by the active queue's backend, in original batch order.
     pub fn queue_row(&self) -> Option<usize> {
-        (!self.queue.playback.interrupted())
+        (!self.playing_insert())
             .then_some(self.queue.confirmed)
             .flatten()
     }

@@ -95,14 +95,25 @@ impl Playing {
     }
 }
 
-fn withdrawal(
-    source: &ReadSource,
-) -> Result<(CancelCallbackRegistration, async_channel::Receiver<()>), ReadError> {
+type Withdrawal = (CancelCallbackRegistration, async_channel::Receiver<()>);
+
+fn withdrawal(source: &ReadSource) -> Result<Withdrawal, ReadError> {
     let (wake, withdrawn) = async_channel::bounded(1);
     let registration = source.on_revoke(move || {
         let _ = wake.try_send(());
     })?;
     Ok((registration, withdrawn))
+}
+
+/// Reserve the revocation listener while the original player is still
+/// intact. A failed registration or replaced stage must not advance it.
+pub(super) fn queued_withdrawal(source: &ReadSource, input: &Input) -> Option<Withdrawal> {
+    if !matches!(&input.grant, input::Grant::Single(file) if file.identity() == source.identity()) {
+        return None;
+    }
+    let watch = withdrawal(source).ok()?;
+    input.check().ok()?;
+    Some(watch)
 }
 
 enum Job {
@@ -150,7 +161,7 @@ pub(super) struct QueuedRemote {
     pub key: MediaKey,
     pub profile: (u64, u64),
     pub input: Input,
-    pub source: Rc<ReadSource>,
+    pub withdrawal: Withdrawal,
     pub expires: Instant,
     pub title: String,
     pub explicit_user: bool,
@@ -491,18 +502,13 @@ impl Desktop {
             key,
             profile,
             input,
-            source,
+            withdrawal: (revoke, withdrawn),
             expires,
             title,
             explicit_user,
         } = queued;
         let a = self.appearance;
         let id = request.id();
-        let Some((revoke, withdrawn)) = withdrawal(&source).ok().filter(|_| input.check().is_ok())
-        else {
-            self.failed(id, window, cx);
-            return;
-        };
         self.inputs.clear_pending_resolution();
         let watch = self.watch_source_expiry(id, withdrawn, expires, window, cx);
         let full_title = format!("{} · {}", title, a.label("来源点播", "Source playback"));

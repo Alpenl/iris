@@ -290,6 +290,44 @@ fn one_local_item_can_be_interrupted_and_return_to_its_original_grant() {
 }
 
 #[test]
+fn a_rejected_insert_keeps_the_exact_duplicate_playing_until_retry_is_authorized() {
+    let mut player = Player::default();
+    let batch = LocalBatch::route([
+        LocalInput::File(path(1)),
+        LocalInput::File(path(1)),
+        LocalInput::File(path(3)),
+    ]);
+    let first = player.open_batch(&batch, 1).unwrap();
+    assert!(player.observe(first.id(), State::default()));
+    player.play_next(first.id(), PROFILE, &[key(6)]).unwrap();
+    let request = resolving(player.step_queue(QueueStep::Next));
+    assert_eq!(player.queue_row(), Some(1));
+    assert!(player.follows_batch(&batch));
+    assert_eq!(
+        player
+            .resolve_playlist(request, &library(None), mat_grant(75, path(6)))
+            .err(),
+        Some(PlaylistError::Stale)
+    );
+    assert!(player.observe(first.id(), State::default()));
+    assert_eq!(player.queue_row(), Some(1));
+    assert!(player.follows_batch(&batch));
+    let retry = player.retry_playlist().unwrap();
+    let open = player
+        .resolve_playlist(retry, &library(None), mat_grant(81, path(6)))
+        .unwrap();
+    assert!(player.observe(open.id(), State::default()));
+    assert_eq!(player.queue_row(), None);
+    assert!(!player.follows_batch(&batch));
+    let Some(QueueAction::Open(next)) = player.step_queue(QueueStep::Next) else {
+        panic!()
+    };
+    assert_eq!(next.path(), path(3));
+    assert!(player.observe(next.id(), State::default()));
+    assert_eq!(player.queue_row(), Some(2));
+}
+
+#[test]
 fn a_single_local_anchor_is_reopened_once_after_the_last_insert_ends() {
     let mut player = Player::default();
     let batch = LocalBatch::route([LocalInput::File(path(1)), LocalInput::Listed(path(3))]);

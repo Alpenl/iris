@@ -87,6 +87,9 @@ pub(super) struct Playback {
     // The queue cursor remains on the source occurrence during these inserts.
     inserts: Vec<MediaKey>,
     current: Option<usize>,
+    // Navigation can select a pending insert while a source occurrence
+    // is still playing. Only an accepted grant changes the active load.
+    inserted_load: Option<LoadId>,
 }
 
 pub(super) enum InterludeStep {
@@ -230,11 +233,17 @@ impl Queue {
 }
 
 impl Player {
+    pub(super) fn playing_insert(&self) -> bool {
+        self.queue
+            .playback
+            .inserted_load
+            .is_some_and(|id| self.is_current(id))
+    }
+
     /// Browser UI must not apply an ordered playlist's row number to an
     /// unrelated local gesture which happens to be visible.
     pub fn follows_batch(&self, batch: &crate::LocalBatch) -> bool {
-        self.queue.gesture.ptr_eq(&Arc::downgrade(&batch.gesture))
-            && !self.queue.playback.interrupted()
+        self.queue.gesture.ptr_eq(&Arc::downgrade(&batch.gesture)) && !self.playing_insert()
     }
 
     pub fn play_playlist(
@@ -438,6 +447,7 @@ impl Player {
         let open = self
             .begin_ordered(path, *request.token)
             .ok_or(PlaylistError::Stale)?;
+        self.queue.playback.inserted_load = self.queue.playback.interrupted().then_some(open.id());
         self.queue.playback.clear_pending();
         Ok(open)
     }

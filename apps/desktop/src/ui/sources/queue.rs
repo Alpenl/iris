@@ -38,6 +38,39 @@ impl QueuedRemote {
         self.source
             .grant(ReadPurpose::Open, 0..self.size, self.expires)
     }
+
+    /// Only hand off the playlist request once all asynchronous reads
+    /// and their grants still belong to this window and profile session.
+    fn resolve(
+        self,
+        session: u64,
+        profile: Option<(u64, u64)>,
+        request: PlaylistRequest,
+        input: media::Input,
+        explicit_user: bool,
+        switch: impl FnOnce(PlaylistRequest, PlaylistGrant) -> Option<iris_app::OpenRequest>,
+    ) -> Option<media::QueuedRemote> {
+        let key = request.media();
+        let profile = profile.filter(|p| *p == (key.profile.0, session))?;
+        let withdrawal = media::queued_withdrawal(&self.source, &input)?;
+        if self.cancel.is_cancelled() || Instant::now() >= self.expires {
+            return None;
+        }
+        let grant = PlaylistGrant::Materialized {
+            identity: *self.source.identity(),
+            path: input.path.clone(),
+        };
+        Some(media::QueuedRemote {
+            request: switch(request, grant)?,
+            key,
+            profile,
+            input,
+            withdrawal,
+            expires: self.expires,
+            title: self.title,
+            explicit_user,
+        })
+    }
 }
 
 /// Window-local, memory-only table of authorized remote rows explicitly
@@ -345,7 +378,6 @@ impl Desktop {
             return;
         };
         let session = client.session_id();
-        let identity = *entry.source.identity();
         let token_req = crate::library::Request::default();
         let token = token_req.token();
         let cancel = token.clone();
@@ -380,12 +412,7 @@ impl Desktop {
                     return;
                 }
                 view.inputs.resolving = None;
-                if !view.player.awaiting_playlist(&request)
-                    || !view.library_available()
-                    || !view.profile.as_ref().is_some_and(|p| {
-                        p.session_id() == session && p.profile_id() == key.profile.0
-                    })
-                {
+                if !view.player.awaiting_playlist(&request) || !view.library_available() {
                     view.stop_slideshow(window, cx);
                     return;
                 }
@@ -398,50 +425,35 @@ impl Desktop {
                         ),
                     })
                     .and_then(|(input, index)| {
-                        let open = view
-                            .player
-                            .resolve_playlist(
+                        entry
+                            .resolve(
+                                session,
+                                view.source_profile(),
                                 request,
-                                index.view(),
-                                PlaylistGrant::Materialized {
-                                    identity,
-                                    path: input.path.clone(),
+                                input,
+                                explicit_user,
+                                |request, grant| {
+                                    view.checkpoint_progress(cx);
+                                    view.player
+                                        .resolve_playlist(request, index.view(), grant)
+                                        .ok()
                                 },
                             )
-                            .map_err(|_| {
+                            .ok_or_else(|| {
                                 a.label(
-                                    "队列或远端版本已更改，无法播放。",
-                                    "Queue or remote revision changed.",
+                                    "队列、来源授权或媒体版本已更改，请重新选择。",
+                                    "Queue, source access or media changed. Select again.",
                                 )
-                            })?;
-                        Ok((input, open))
+                            })
                     });
-                let (input, open) = match resolved {
-                    Ok(pair) => pair,
+                match resolved {
+                    Ok(queued) => view.start_queued_remote(queued, window, cx),
                     Err(msg) => {
                         view.stop_slideshow(window, cx);
                         view.message = Some(msg);
                         cx.notify();
-                        return;
                     }
-                };
-                let Some(profile) = view.source_profile() else {
-                    return;
-                };
-                view.start_queued_remote(
-                    super::media::QueuedRemote {
-                        request: open,
-                        key,
-                        profile,
-                        input,
-                        source: entry.source,
-                        expires: entry.expires,
-                        title: entry.title,
-                        explicit_user,
-                    },
-                    window,
-                    cx,
-                );
+                }
             });
         })
         .detach();
@@ -568,19 +580,63 @@ mod tests {
         let scratch = SourceRoot::capture(&run_scope)
             .for_window(Mode::Normal)
             .unwrap();
+        // A completed read is not authorization to replace the current
+        // player. Revocation, replacement and profile changes happen while
+        // the library snapshot is waiting on the profile writer.
+        for change in ["revoked", "replaced", "expired", "detached", "switched"] {
+            let mut playing = Player::default();
+            let active = playing.open_batch(&batch, 0).unwrap();
+            assert!(playing.observe(active.id(), State::default()));
+            playing
+                .play_next(active.id(), ProfileId(profile_id), &[remote_key])
+                .unwrap();
+            let Some(QueueAction::Resolve(pending)) = playing.step_queue(QueueStep::Next) else {
+                panic!("expected an interlude");
+            };
+            let mut candidate = QueuedRemote {
+                source: Rc::new(
+                    ReadSource::from_bytes(*source.identity(), wav.clone().into()).no_store(),
+                ),
+                ..queued.clone()
+            };
+            let storage = SourceRoot::capture(&run_scope)
+                .for_window(Mode::Normal)
+                .unwrap();
+            let staged = media::prepare_direct(storage, candidate.grant().unwrap()).unwrap();
+            let mut profile = Some(scope);
+            match change {
+                "revoked" => candidate.source.revoke_all(),
+                "replaced" => std::fs::write(&staged.path, b"replacement").unwrap(),
+                "expired" => candidate.expires = Instant::now(),
+                "detached" => profile = None,
+                "switched" => profile = Some((scope.0, scope.1 + 1)),
+                _ => unreachable!(),
+            }
+            let mut saved = None;
+            let accepted =
+                candidate.resolve(scope.1, profile, pending, staged, true, |request, grant| {
+                    saved = Some(playing.is_current(active.id()));
+                    playing.resolve_playlist(request, index.view(), grant).ok()
+                });
+            assert!(accepted.is_none(), "{change}");
+            assert_eq!(saved, None, "{change}");
+            assert!(playing.is_current(active.id()), "{change}");
+            assert_eq!(playing.phase(), Phase::Playing);
+            assert!(playing.follows_batch(&batch));
+            assert_eq!(playing.queue_row(), Some(0));
+        }
         let staged = media::prepare_direct(scratch, queued.grant().unwrap()).unwrap();
-        let open_remote = player
-            .resolve_playlist(
-                req,
-                index.view(),
-                PlaylistGrant::Materialized {
-                    identity: *source.identity(),
-                    path: staged.path.clone(),
-                },
-            )
+        let ready = queued
+            .resolve(scope.1, Some(scope), req, staged, true, |request, grant| {
+                assert!(player.is_current(first.id()));
+                player.resolve_playlist(request, index.view(), grant).ok()
+            })
             .unwrap();
+        let (open_remote, staged) = (&ready.request, &ready.input);
         assert_eq!(open_remote.path(), staged.path);
         assert!(player.observe(open_remote.id(), State::default()));
+        assert!(!player.follows_batch(&batch));
+        assert_eq!(player.queue_row(), None);
 
         // Stepping Next after the remote track returns to row 1 (B), then row 2 (duplicate A)!
         let Some(QueueAction::Open(row1)) = player.step_queue(QueueStep::Next) else {
@@ -675,7 +731,8 @@ mod tests {
                 .err(),
             Some(ReadError::Revoked)
         );
-        drop(staged);
+        assert!(ready.withdrawal.1.try_recv().is_ok());
+        drop(ready);
         run_scope.finish().unwrap();
         worker.shutdown().unwrap();
     }
