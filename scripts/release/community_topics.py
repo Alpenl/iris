@@ -138,7 +138,7 @@ def verified_signature(openssl, key, message, signature):
         return verified.returncode == 0
 
 
-def inspect_release(rid, repo, sample, key, licenses, host, openssl, *, frozen=None):
+def inspect_release(rid, repo, sample, key, licenses, host, openssl, *, frozen=None, cli=None):
     """Static preview only. Verify the host's detached signature over raw SHA256SUMS."""
     pid, name = community.source({"id": sample.plugin_id, "github_spec": repo["full_name"]})
     if len(sample.license_text) > 128 << 10:
@@ -176,7 +176,9 @@ def inspect_release(rid, repo, sample, key, licenses, host, openssl, *, frozen=N
     if not verified_signature(openssl, key, sample.sums, sample.signature):
         raise Quarantine("signature")
     try:
-        manifest = community.checked_manifest(sample.archive)
+        manifest = community.checked_manifest(sample.archive, frozen=frozen, cli=cli)
+    except community.CheckerUnavailable as error:
+        raise Incomplete(str(error)) from error
     except community.InvalidEntry as error:
         raise Quarantine("entry_point") from error
     if pid != manifest["id"] or version != manifest["version"]:
@@ -256,9 +258,10 @@ class Preview:
 class TopicIndex:
     """A full or incremental observation. Only complete snapshots can be retained."""
 
-    def __init__(self, first, stop, *, host, keys, licenses, openssl, denials=None):
+    def __init__(self, first, stop, *, host, keys, licenses, openssl, denials=None, cli=None):
         self.first, self.stop = first, stop
         self.host, self.openssl = host, openssl
+        self.cli = cli
         self.keys, self.licenses = dict(keys), dict(licenses)
         # The manual inventory is inspected only to reserve its IDs. Never
         # modify it, fold it into search results or infer withdrawal from it.
@@ -390,7 +393,7 @@ class TopicIndex:
         if (key, None) in self._removed:
             raise Quarantine("withdrawn")
         public = self.keys.get((rid, name.lower()))
-        row = inspect_release(rid, repo, sample, public, self.licenses, self.host, self.openssl)
+        row = inspect_release(rid, repo, sample, public, self.licenses, self.host, self.openssl, cli=self.cli)
         if (key, row.version) in self._removed:
             raise Quarantine("withdrawn")
         old = self._known.get(key)

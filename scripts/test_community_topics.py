@@ -6,6 +6,7 @@ from hashlib import sha256
 import io
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,7 @@ from test_package import _openssl_with_ed25519_rawin
 PID = "sample.reader"
 MIT = (ROOT / "LICENSE-MIT").read_bytes()
 APACHE = (ROOT / "third_party/gpui_renderer_d3d11/LICENSE-APACHE").read_bytes()
+wasm_fixture = runpy.run_path(str(ROOT / "tools/cli/tests/author_archive.py"))["minimal_v2_wasm"]
 
 
 def repository(rid, **changes):
@@ -96,10 +98,12 @@ class SignedCaptures:
         with zipfile.ZipFile(stream, "w") as archive:
             archive.writestr(zipfile.ZipInfo("plugin.json"), topics.encode(manifest))
             if guest and manifest.get("entry") == "plugin.wasm":
-                archive.writestr(zipfile.ZipInfo("plugin.wasm"), b"\0asm\1\0\0\0")
+                archive.writestr(zipfile.ZipInfo("plugin.wasm"), wasm_fixture())
             if extra:
                 archive.writestr(zipfile.ZipInfo(extra), b"unexecuted")
-        raw = stream.getvalue()
+        return self.signed_archive(rid, pid, version, stream.getvalue())
+
+    def signed_archive(self, rid, pid, version, raw):
         filename = f"{pid}-v{version}.irisplugin"
         sums = f"{sha256(raw).hexdigest()}  {filename}\n".encode()
         signature = self.sign(sums)
@@ -354,6 +358,26 @@ class StaticCatalogTests(unittest.TestCase):
         self.assertEqual(offline["entries"], refreshed["entries"])
         self.assertEqual(offline["observed_at"], 2000)
 
+    def test_unavailable_checker_never_downgrades_an_executable_to_a_manifest_only_check(self):
+        known = self.stage()
+        guest = (ROOT / "tests/fixtures/learning/document-viewer/plugin.json").read_bytes()
+        executable = self.author.capture(2, pid="other.reader", guest=guest)
+        self.record(2001, {2: executable})
+        with self.assertRaisesRegex(topics.Incomplete, "static_checker_required"):
+            self.scan()
+        # An incorrectly pinned binary cannot participate in scan or stage.
+        tool = self.root / "iris-cli"
+        tool.write_bytes(b"not a real checker")
+        tool.chmod(0o700)
+        args = ["scan", "--policy", str(self.policy_path), "--directory", str(self.directory),
+                "--capture", str(self.capture), "--cli", str(tool.resolve()), "--cli-sha256", "0" * 64]
+        with redirect_stdout(io.StringIO()) as output, patch.object(catalog.time, "time", return_value=2010):
+            self.assertEqual(catalog.main(args, openssl=self.openssl), 1)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["snapshot_sha256"], known.digest)
+        self.assertEqual(report["status"], "unverified")
+        self.assertEqual(self.refresh().digest, known.digest)
+
     def test_manual_audit_rechecks_signatures_without_topic_and_keeps_team_trial_unregistered(self):
         pid = "studio.document-viewer"
         guest = (ROOT / "tests/fixtures/learning/document-viewer/plugin.json").read_bytes()
@@ -370,11 +394,37 @@ class StaticCatalogTests(unittest.TestCase):
         review = dict(id=PID, repository=entry["github_spec"], version="0.0.1", sha256="0" * 64,
                       publisher=sha256(self.author.public).hexdigest(), featured=True)
 
-        def inspect(previous=None, now=2010):
+        def inspect(previous=None, now=2010, cli=None):
             return audit.audit(raw, trials={pid: proposed}, capture=self.capture, policy=self.policy,
-                               reviews=[review], previous=previous, openssl=self.openssl, now=now)
+                               reviews=[review], previous=previous, openssl=self.openssl, now=now, cli=cli)
 
-        checked = inspect()
+        missing = inspect()
+        self.assertNotIn(pid, missing["observations"])
+        self.assertTrue(any(row["reason"] == "static_checker_required" for row in missing["notices"].values()))
+        # Model only the external checker's response in the fast Python suite.
+        # signed_matrix.py --cli exercises the actual checker and signed archives.
+        checker = self.root / "iris-cli"
+        checksum = sha256(team.archive).hexdigest()
+        reply = dict(ok=True, scope="local_v2_archive", digest_matched=True, sha256=checksum, size=len(team.archive),
+                     api_version="0.0.10", diagnostics=[], verification="UNVERIFIED",
+                     id=pid, version=team.release["tag_name"][1:], minimum_api=proposed["api_version"],
+                     permissions=proposed["permissions_hint"], runtime_executed=False, grants=[],
+                     publishable=False, signed=False, wasm_check="sections_imports_exports")
+        run = subprocess.run
+
+        def answer(args, **opts):
+            if args[0] != str(checker):
+                return run(args, **opts)
+            self.assertEqual(args[1:], ["check", "--sha256", checksum, "candidate.irisplugin"])
+            self.assertEqual((opts["cwd"] / args[-1]).read_bytes(), team.archive)
+            return subprocess.CompletedProcess(args, 0, stdout=topics.encode(reply))
+
+        self.enterContext(patch.object(subprocess, "run", side_effect=answer))
+        for override in (dict(runtime_executed=True), dict(grants=["read_selected_resource"]), dict(ok=False),
+                         dict(sha256="0" * 64), dict(wasm_check="no_entry"), dict(size=float(len(team.archive)))):
+            with self.subTest(override=override), patch.dict(reply, override):
+                self.assertNotIn(pid, inspect(cli=checker)["observations"])
+        checked = inspect(cli=checker)
         self.assertEqual(set(checked["observations"]), {pid, PID})
         self.assertNotIn(pid, checked["supported"])
         self.assertNotIn(PID, checked["supported"])
@@ -383,8 +433,8 @@ class StaticCatalogTests(unittest.TestCase):
         self.assertEqual(trial["proposed"]["repository"], proposed["github_spec"])
         self.assertEqual(trial["signature"], "not_verified")
         self.assertIn("reviewed_identity_changed", {n["reason"] for n in checked["notices"].values()})
-        self.assertFalse(inspect(checked)["new_notices"])
-        stale = inspect(checked, now=2300)
+        self.assertFalse(inspect(checked, cli=checker)["new_notices"])
+        stale = inspect(checked, now=2300, cli=checker)
         self.assertEqual(stale["observations"], {})
         self.assertEqual(stale["last_observed"], checked["last_observed"])
         self.record(2002, {1: self.author.capture(name="Repacked"), 2: self.author.capture(2, pid=pid)})

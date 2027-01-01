@@ -8,6 +8,7 @@ Its retained support remains in scope when a newer registry omits an entry.
 For static verification, give --policy and --capture in community_catalog.py's
 format. For each author save the GitHub repository response as repository.json
 beside release.json. Manual entries do not require a Topic or any stars.
+Use --cli and --cli-sha256 for new script and Wasm packages.
 --team-trial is a separate registry of proposed on-demand candidate sources.
 --responses contains local {plugin_id: declined|unreachable|responded} notes.
 --reviews follows community_catalog.py show. These inputs cannot approve a
@@ -89,7 +90,7 @@ def products(trials, pins):
     return rows
 
 
-def inspect(entry, policy, files, pin, openssl, expected):
+def inspect(entry, policy, files, pin, openssl, expected, cli):
     pid, repository = community.source(entry)
     bindings = [(rid, key) for (rid, name), key in policy["keys"].items() if name == repository.lower()]
     if len(bindings) != 1:
@@ -106,7 +107,7 @@ def inspect(entry, policy, files, pin, openssl, expected):
     if sample.plugin_id != pid:
         raise topics.Quarantine("wrong_release")
     row = topics.inspect_release(rid, repo, sample, key, policy["licenses"], policy["host_version"], openssl,
-                                 frozen=pin)
+                                 frozen=pin, cli=cli)
     if expected:
         manifest, _ = legacy_snapshot.archive_manifest(sample.archive)
         if not community.same_json(manifest, expected):
@@ -117,7 +118,7 @@ def inspect(entry, policy, files, pin, openssl, expected):
 
 
 def audit(raw, *, previous=None, trials=None, responses=None, policy=None, capture=None, reviews=(),
-          openssl="openssl", now=None):
+          openssl="openssl", now=None, cli=None):
     previous, trials, responses = previous or {}, trials or {}, responses or {}
     supported, pins = retained_sources(previous)
     official = products(trials, pins)
@@ -180,7 +181,10 @@ def audit(raw, *, previous=None, trials=None, responses=None, policy=None, captu
             manifest = legacy_snapshot.ROOT / row["candidate_source"] / "plugin.json"
             expected = parse_evidence_json(catalog.read(manifest, 64 << 10))
         try:
-            row = inspect(entry, policy, files, pins["community"].get(pid), openssl, expected)
+            row = inspect(entry, policy, files, pins["community"].get(pid), openssl, expected, cli)
+        except topics.Incomplete as issue:
+            note(pid, "unverified", str(issue))
+            continue
         except topics.Quarantine as issue:
             code = str(issue)
             kind = {"revoked": "revoked", "source_changed": "changed", "replaced_version": "changed"}.get(
@@ -241,6 +245,7 @@ def main(argv=None):
     parser.add_argument("--candidate", type=Path, default=community.BASELINE)
     parser.add_argument("--previous", type=Path)
     parser.add_argument("--previous-sha256")
+    community.cli_arguments(parser)
     for option in ("policy", "capture", "team-trial", "responses", "reviews"):
         parser.add_argument("--" + option, type=Path)
     args = parser.parse_args(argv)
@@ -257,11 +262,12 @@ def main(argv=None):
             catalog.require(catalog.digest(old) == args.previous_sha256, "wrong_previous_report")
             previous = parse_evidence_json(old)
             catalog.require(community.same_json(previous["schema"], 1) and previous["supported"], "empty_previous")
-        result = audit(catalog.read(args.candidate, community.REGISTRY_LIMIT), previous=previous,
-                       trials=entries(catalog.read(args.team_trial, community.REGISTRY_LIMIT)) if args.team_trial else {},
-                       responses=read_json(args.responses) if args.responses else {},
-                       reviews=read_json(args.reviews) if args.reviews else [],
-                       policy=catalog.policy_file(args.policy) if args.policy else None, capture=args.capture)
+        with community.static_cli(args) as cli:
+            trials = entries(catalog.read(args.team_trial, community.REGISTRY_LIMIT)) if args.team_trial else {}
+            result = audit(catalog.read(args.candidate, community.REGISTRY_LIMIT), previous=previous, trials=trials,
+                           responses=read_json(args.responses) if args.responses else {},
+                           reviews=read_json(args.reviews) if args.reviews else [],
+                           policy=catalog.policy_file(args.policy) if args.policy else None, capture=args.capture, cli=cli)
     except catalog.INVALID:
         print(json.dumps(dict(status="unverified", reason="invalid_audit_input")))
         return 2

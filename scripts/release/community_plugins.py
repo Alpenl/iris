@@ -2,13 +2,16 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import re
 import runpy
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import legacy_snapshot
@@ -72,10 +75,83 @@ def source(entry):
     return pid, repository(repo)
 
 
-def checked_manifest(data, *, official=False):
-    """Use the author's bounded archive reader, never the package's own code."""
+class InvalidEntry(ValueError):
+    pass
+
+
+class CheckerUnavailable(OSError):
+    pass
+
+
+def cli_arguments(parser):
+    parser.add_argument("--cli", type=Path, help="absolute path to a trusted local iris-cli for new executable packages")
+    parser.add_argument("--cli-sha256", help="independently verified SHA-256 of that executable")
+
+
+@contextmanager
+def static_cli(args):
+    """Only run a private copy of the operator's pinned tool, never a path from a capture."""
+    if args.cli is None and args.cli_sha256 is None:
+        yield None
+        return
+    from release import next_install
+    path = args.cli
+    if path is None or not path.is_absolute() or not re.fullmatch(r"[a-f0-9]{64}", args.cli_sha256 or ""):
+        raise CheckerUnavailable("invalid_cli")
+    next_install._local(path)
+    size = path.lstat().st_size
+    if not 0 < size <= 128 << 20 or not os.access(path, os.X_OK):
+        raise CheckerUnavailable("invalid_cli")
+    with tempfile.TemporaryDirectory() as tmp:
+        cli = Path(tmp).absolute() / ("iris-cli.exe" if os.name == "nt" else "iris-cli")
+        with cli.open("xb") as output:
+            next_install._transfer(path, dict(size=size, sha256=args.cli_sha256), output)
+        if os.name != "nt":
+            cli.chmod(0o500)
+        yield cli
+
+
+def checked_executable(data, cli):
+    if cli is None:
+        raise CheckerUnavailable("static_checker_required")
+    checksum = hashlib.sha256(data).hexdigest()
+    with staged_archive(cli.parent, "candidate.irisplugin", data) as archive:
+        result = subprocess.run([str(cli), "check", "--sha256", checksum, archive.name], cwd=archive.parent,
+                                capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+    try:
+        report = parse_evidence_json(result.stdout)
+    except (ValueError, RecursionError) as error:
+        raise CheckerUnavailable("invalid_static_check") from error
+    if not isinstance(report, dict) or report.get("runtime_executed") is not False:
+        raise CheckerUnavailable("invalid_static_check")
+    if result.returncode == 1 and report.get("ok") is False and report.get("diagnostics"):
+        raise InvalidEntry("Rejected executable archive")
+    if result.returncode:
+        raise CheckerUnavailable("invalid_static_check")
+    manifest, _ = legacy_snapshot.archive_manifest(data)
+    if manifest["entry"] not in ("plugin.js", "plugin.wasm") or not author["compatible_api"](manifest["api_version"]):
+        raise InvalidEntry("Invalid executable manifest")
+    script = manifest["entry"] == "plugin.js"
+    expected = dict(ok=True, scope="local_v2_archive", digest_matched=True, sha256=checksum, size=len(data),
+                    api_version=author["PLUGIN_API_VERSION"], diagnostics=[], verification="UNVERIFIED",
+                    id=manifest["id"], version=manifest["version"], minimum_api=manifest["api_version"],
+                    permissions=manifest.get("permissions", []), grants=[], publishable=False, signed=False,
+                    wasm_check="no_entry" if script else "sections_imports_exports")
+    if script:
+        expected.update(entry="plugin.js", script_check="compiled_ast_sandbox")
+    if not all(same_json(report.get(k), v) for k, v in expected.items()):
+        raise CheckerUnavailable("invalid_static_check")
+    return manifest
+
+
+def checked_manifest(data, *, official=False, frozen=None, cli=None):
+    """Freeze historical contracts. New executable entries require the static CLI."""
     if len(data) > author["PACKAGE_LIMIT"]:
         raise ValueError("Archive exceeds package limit")
+    if not official and not (frozen and frozen["sha256"] == hashlib.sha256(data).hexdigest()):
+        with zipfile.ZipFile(io.BytesIO(data)) as package:
+            if {"plugin.js", "plugin.wasm"}.intersection(package.namelist()):
+                return checked_executable(data, cli)
     with tempfile.TemporaryDirectory() as tmp:
         archive = Path(tmp) / "sample.irisplugin"
         archive.write_bytes(data)
@@ -87,10 +163,6 @@ def checked_manifest(data, *, official=False):
     if bool(manifest.get("entry")) != ("plugin.wasm" in parts):
         raise InvalidEntry("Unexpected archive entry point")
     return manifest
-
-
-class InvalidEntry(ValueError):
-    pass
 
 
 def revocations(*records):

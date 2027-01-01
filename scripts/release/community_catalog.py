@@ -7,6 +7,8 @@ releases/REPOSITORY_ID/ contains release.json with plugin_id, min_iris_version
 and release (the original release object), LICENSE, SHA256SUMS, SHA256SUMS.sig
 (raw Ed25519) and package.irisplugin. A literal null release.json means a
 confirmed absence of public releases. Missing responses interrupt collection.
+For new script and Wasm entries, supply --cli and --cli-sha256 to both scan
+and stage. The local checker runs only "check --sha256" on the signed bytes.
 
 Use an independent policy file with source (owner/repo), directory_key (hex
 Ed25519 public key), host_version, max_age_seconds, licenses (SHA-256 to SPDX),
@@ -127,9 +129,9 @@ class Captures:
                               archive=asset("package.irisplugin", community.author["PACKAGE_LIMIT"]))
 
 
-def index_for(policy, first, stop, openssl):
+def index_for(policy, first, stop, openssl, *, cli=None):
     return topics.TopicIndex(first, stop, host=policy["host_version"], keys=policy["keys"],
-                             licenses=policy["licenses"], openssl=openssl, denials=policy["revocations"])
+                             licenses=policy["licenses"], openssl=openssl, denials=policy["revocations"], cli=cli)
 
 
 def statement(checksum):
@@ -190,7 +192,7 @@ def current(root, policy, openssl):
     return verify(root, parse_evidence_json(read(path, 1024)), policy, openssl)
 
 
-def collect(root, capture, policy, now, openssl):
+def collect(root, capture, policy, now, openssl, *, cli=None):
     previous = current(root, policy, openssl)
     files = Captures(capture)
     meta = parse_evidence_json(read(capture / "capture.json", 1024))
@@ -200,7 +202,7 @@ def collect(root, capture, policy, now, openssl):
     require(type(incremental) is bool and all(type(t) is int for t in (first, stop, at))
             and 0 <= first < stop <= at <= now, "invalid_capture_time")
     expiry = at + policy["max_age_seconds"]
-    index = index_for(policy, first, stop, openssl)
+    index = index_for(policy, first, stop, openssl, cli=cli)
     if previous:
         old = previous.header
         if incremental:
@@ -274,9 +276,9 @@ def switch(root, snapshot, signature, policy, openssl):
     atomic(root / "current.json", topics.encode(pointer))
 
 
-def stage(root, capture, policy, signature, now, openssl):
+def stage(root, capture, policy, signature, now, openssl, *, cli=None):
     with writer(root):
-        snapshot = collect(root, capture, policy, now, openssl)
+        snapshot = collect(root, capture, policy, now, openssl, cli=cli)
         switch(root, snapshot, signature, policy, openssl)
         return snapshot
 
@@ -393,6 +395,7 @@ def main(argv=None, *, openssl="openssl"):
             command.add_argument("--directory", type=Path, required=True)
         if name in ("scan", "stage"):
             command.add_argument("--capture", type=Path, required=True)
+            community.cli_arguments(command)
         else:
             command.add_argument("--cache", type=Path, required=True)
             command.add_argument("--reviews", type=Path, help="independent list of id, repository, version, sha256, "
@@ -409,10 +412,12 @@ def main(argv=None, *, openssl="openssl"):
         policy = policy_file(args.policy)
         if args.command in ("scan", "stage"):
             try:
-                if args.command == "scan":
-                    snapshot = collect(args.directory, args.capture, policy, now, openssl)
-                else:
-                    snapshot = stage(args.directory, args.capture, policy, read(args.signature, 64), now, openssl)
+                with community.static_cli(args) as cli:
+                    if args.command == "scan":
+                        snapshot = collect(args.directory, args.capture, policy, now, openssl, cli=cli)
+                    else:
+                        snapshot = stage(args.directory, args.capture, policy, read(args.signature, 64), now,
+                                         openssl, cli=cli)
                 result = report(snapshot, policy, snapshot.header["revocations"], now)
                 if args.command == "scan":
                     result.update(status="candidate", statement=snapshot.statement.decode())

@@ -6,13 +6,15 @@ repository, publisher (SHA-256 of the public key), version, sha256, host_version
 and data_format in both. The installation records pinned, enabled and grants.
 The rollback records approved_at and valid_until (Unix seconds), min_iris_version
 and the reviewed dependencies. Read current denials separately in the host's
-Revocations JSON format. This tool does not select, install or enable a package.
+Revocations JSON format. New executable archives require --cli and --cli-sha256.
+This tool does not select, install or enable a package.
 """
 import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 import zipfile
@@ -28,7 +30,7 @@ class Blocked(ValueError):
     """Only fixed reasons are safe for the report."""
 
 
-def review_restore(plan, data, denials, now):
+def review_restore(plan, data, denials, now, *, cli=None):
     """Check one explicitly selected version. Do not guess a predecessor."""
     if (not isinstance(plan, dict) or set(plan) != {"schema", "installation", "rollback"}
             or not community.same_json(plan["schema"], 1)):
@@ -71,6 +73,7 @@ def review_restore(plan, data, denials, now):
     digest = sha256(data).hexdigest()
     if target["sha256"] != digest:
         raise Blocked("untrusted_archive")
+    original = None
     if pid in plugin_rollback.IDS:
         # A historical label alone is ambiguous. Some early releases served
         # different archives under one label; compare both content and ZIP pins.
@@ -79,16 +82,22 @@ def review_restore(plan, data, denials, now):
         if len(pins) != 1 or target["repository"].lower() != "alpenl/iris":
             raise Blocked("unretained_distribution")
         plugin_rollback.verify_archive(pins[0], data)
-    elif community.version(version)[:2] != (0, 0):
+    else:
         # Only the original historical identity may cross numbering series.
         _, pins = legacy_snapshot.inputs()
-        original = pins["community"].get(pid)
-        manual = community.committed_directory(community.BASELINE.read_bytes(), pins)
-        sources = dict(map(community.source, manual["entries"]))
-        if (not original or original["tag"] != "v" + version or original["sha256"] != digest
-                or sources[pid].lower() != target["repository"].lower()):
+        retained = pins["community"].get(pid)
+        if retained and retained["tag"] == "v" + version:
+            manual = community.committed_directory(community.BASELINE.read_bytes(), pins)
+            sources = dict(map(community.source, manual["entries"]))
+            if retained["sha256"] != digest or sources[pid].lower() != target["repository"].lower():
+                raise Blocked("unretained_distribution")
+            original = retained
+        elif community.version(version)[:2] != (0, 0):
             raise Blocked("unretained_distribution")
-    manifest = community.checked_manifest(data, official=pid in plugin_rollback.IDS)
+    try:
+        manifest = community.checked_manifest(data, official=pid in plugin_rollback.IDS, frozen=original, cli=cli)
+    except community.CheckerUnavailable as error:
+        raise Blocked(str(error)) from error
     if (manifest["id"], manifest["version"]) != (pid, version):
         raise Blocked("wrong_identity")
     if not community.same_json(target["dependencies"], manifest.get("dependencies", [])):
@@ -105,6 +114,7 @@ def main():
     parser.add_argument("--plan-sha256", required=True)
     parser.add_argument("--revocations", type=Path, required=True)
     parser.add_argument("--archive", type=Path, required=True)
+    community.cli_arguments(parser)
     args = parser.parse_args()
     try:
         raw = legacy_snapshot.read_pinned(args.plan.parent, args.plan.name, args.plan_sha256, 1 << 20)
@@ -117,8 +127,10 @@ def main():
             denied = src.read((64 << 10) + 1)
         if len(denied) > 64 << 10:
             raise Blocked("unavailable_revocations")
-        result = review_restore(plan, data, parse_evidence_json(denied), int(time.time()))
-    except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError, zipfile.BadZipFile, zlib.error) as e:
+        with community.static_cli(args) as cli:
+            result = review_restore(plan, data, parse_evidence_json(denied), int(time.time()), cli=cli)
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError, zipfile.BadZipFile,
+            zlib.error, subprocess.TimeoutExpired) as e:
         result = dict(status="blocked", reason=str(e) if isinstance(e, Blocked) else "unverified_input")
     print(json.dumps(result, sort_keys=True))
     return int(result["status"] == "blocked")
