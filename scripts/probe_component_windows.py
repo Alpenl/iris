@@ -76,7 +76,7 @@ open_token = bind(SECURITY, "OpenProcessToken", BOOL, HANDLE, DWORD, LPVOID)
 token_info = bind(SECURITY, "GetTokenInformation", BOOL, HANDLE, DWORD, LPVOID, DWORD, LPVOID)
 equal_sid = bind(SECURITY, "EqualSid", BOOL, LPVOID, LPVOID)
 resume = bind(KERNEL, "ResumeThread", DWORD, HANDLE)
-get_handles = bind(KERNEL, "GetProcessHandleCount", BOOL, HANDLE, LPVOID)
+handle_info = bind(KERNEL, "GetHandleInformation", BOOL, HANDLE, LPVOID)
 loopback_exemptions = bind(NETISO, "NetworkIsolationGetAppContainerConfig", DWORD, LPVOID, LPVOID)
 
 
@@ -86,10 +86,25 @@ def checked(result):
     return result
 
 
-def handle_count():
-    count = DWORD()
-    checked(get_handles(_winapi.GetCurrentProcess(), c.byref(count)))
-    return count.value
+def require_closed(role, handle):
+    # Check the exact handle immediately, before another launch can reuse its value.
+    flags = DWORD()
+    if handle_info(handle, c.byref(flags)):
+        raise AssertionError(f"{role} handle still open")
+    error = c.get_last_error()
+    if error != 6:  # ERROR_INVALID_HANDLE
+        raise c.WinError(error)
+
+
+def close_handle(role, handle):
+    _winapi.CloseHandle(handle)
+    require_closed(role, handle)
+
+
+def close_inherited(role, fd):
+    handle = msvcrt.get_osfhandle(fd)
+    os.close(fd)
+    require_closed(role, handle)
 
 
 def available(pipe):
@@ -211,7 +226,7 @@ def verify_isolation(process, job, sid):
             raise PermissionError("unexpected AppContainer capabilities")
         verify_no_exemption(sid)
     finally:
-        _winapi.CloseHandle(token.value)
+        close_handle("token", token.value)
 
 
 def launch(worker, args, env, handles, job, sid):
@@ -293,24 +308,25 @@ def process(worker, args, env, sid):
         raise PermissionError("no test AppContainer")
     with ExitStack() as owned:
         job = checked(create_job(None, None))
-        owned.callback(_winapi.CloseHandle, job)
+        owned.callback(close_handle, "job", job)
         # ACTIVE_PROCESS | JOB_MEMORY | KILL_ON_JOB_CLOSE
         limits = JobLimits(flags=0x8 | 0x200 | 0x2000, processes=1, job_memory=64 * 1024 * 1024)
         checked(set_limits(job, 9, c.byref(limits), c.sizeof(limits)))
         with ExitStack() as inherited:
             reader, writer = os.pipe()
             parent_in = owned.enter_context(os.fdopen(writer, "wb", buffering=0))
-            inherited.callback(os.close, reader)
+            inherited.callback(close_inherited, "worker stdin", reader)
             output, sender = os.pipe()
             parent_out = owned.enter_context(os.fdopen(output, "rb", buffering=0))
-            inherited.callback(os.close, sender)
-            error = inherited.enter_context(open(os.devnull, "wb"))
-            handles = [msvcrt.get_osfhandle(fd) for fd in (reader, sender, error.fileno())]
+            inherited.callback(close_inherited, "worker stdout", sender)
+            error = os.open(os.devnull, os.O_WRONLY | os.O_BINARY)
+            inherited.callback(close_inherited, "worker stderr", error)
+            handles = [msvcrt.get_osfhandle(fd) for fd in (reader, sender, error)]
             for handle in handles:
                 os.set_handle_inheritable(handle, True)
             info = launch(worker, args, env, handles, job, sid)
-            owned.callback(_winapi.CloseHandle, info.process)
-            owned.callback(_winapi.CloseHandle, info.thread)
+            owned.callback(close_handle, "process", info.process)
+            owned.callback(close_handle, "thread", info.thread)
             child = Child(info.process, parent_in, parent_out)
             owned.callback(child.reap)
             verify_isolation(info.process, job, sid)

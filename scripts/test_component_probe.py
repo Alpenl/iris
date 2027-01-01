@@ -581,7 +581,8 @@ class NativeTests(unittest.TestCase):
         self.assertEqual(children[2].returncode, 0)
         self.assertEqual(self.convert("convert"), GRAYMAP)
 
-    def test_cleanup_after_abort_timeout_and_output_faults(self):
+    @contextmanager
+    def observe_cleanup(self, expected):
         original = start_worker
         children = []
 
@@ -591,11 +592,55 @@ class NativeTests(unittest.TestCase):
                 children.append(child)
                 yield child
 
+        if sys.platform == "win32":
+            # A process-wide count includes unrelated handles and can even hide
+            # a leak. Observe each launch, including failures before process yields.
+            reap, verify, endpoints = windows.Child.reap, windows.require_closed, windows.endpoints
+            api = windows._winapi
+            released, sockets = [], []
+
+            @contextmanager
+            def observe_endpoints(listener):
+                with endpoints(listener) as receiver:
+                    sockets.extend((listener, receiver))
+                    yield receiver
+
+            def record(role, handle):
+                verify(role, handle)
+                released.append(role)
+
+            def confirm(child):
+                reap(child)
+                self.assertEqual(api.WaitForSingleObject(child.handle, 0), api.WAIT_OBJECT_0)
+                self.assertEqual(api.GetExitCodeProcess(child.handle), child.returncode)
+                children.append(child)
+                released.append("exit")
+
+            with (patch.object(windows, "endpoints", new=observe_endpoints),
+                  patch.object(windows.Child, "reap", new=confirm),
+                  patch.object(windows, "require_closed", new=record)):
+                yield children
+            self.assertEqual([s.fileno() for s in sockets], [-1, -1] * expected)
+            self.assertEqual(released, ["token", "worker stderr", "worker stdout", "worker stdin",
+                                        "exit", "thread", "process", "job"] * expected)
+        else:
+            with patch(f"{__name__}.start_worker", new=observe):
+                yield children
+        self.assertEqual(len(children), expected)
+        for child in children:
+            self.assertTrue(child.stdin.closed and child.stdout.closed)
+            self.assertIsNotNone(child.returncode)
+            if sys.platform == "win32":
+                self.assertTrue(child.stdin.closefd and child.stdout.closefd)
+            else:
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(child.pid, os.WNOHANG)
+
+    def test_cleanup_after_abort_timeout_and_output_faults(self):
         win = sys.platform == "win32"
         if win:
             self.assertEqual(self.convert("convert"), GRAYMAP)
-            handles = windows.handle_count()
-        with patch(f"{__name__}.start_worker", new=observe):
+        with self.observe_cleanup(8) as children:
             self.assertEqual(self.convert("cancel"), windows.CANCELLED if win else -signal.SIGTERM)
             with self.assertRaisesRegex(TimeoutError, "conversion overdue"):
                 self.convert("timeout")
@@ -610,31 +655,35 @@ class NativeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     self.convert(mode)
             self.assertEqual(self.convert("convert"), GRAYMAP)
-        self.assertEqual(len(children), 8)
-        for child in children:
-            self.assertTrue(child.stdin.closed and child.stdout.closed)
-            self.assertIsNotNone(child.returncode)
-            if not win:
-                with self.assertRaises(ChildProcessError):
-                    os.waitpid(child.pid, os.WNOHANG)
-        if win:
-            self.assertEqual(windows.handle_count(), handles)
         self.assertEqual((self.worker.parent / "neighbor").read_bytes(), b"unrelated")
         if __name__ == "__main__":
-            counts = f", parent handles stable at {handles}" if win else ""
-            print(f"M0-6e reaped {len(children)} workers, exits {[c.returncode for c in children]}{counts}",
+            verified = ", verified each worker's token, pipes, sockets, thread, process and job closure" if win else ""
+            print(f"M0-6e reaped {len(children)} workers, exits {[c.returncode for c in children]}{verified}",
                   flush=True)
 
     if sys.platform == "win32":
+        def test_closing_another_job_cannot_hide_an_open_handle(self):
+            first = windows.checked(windows.create_job(None, None))
+            try:
+                other = windows.checked(windows.create_job(None, None))
+                windows.close_handle("other job", other)
+                with self.assertRaisesRegex(AssertionError, "job handle still open"):
+                    windows.require_closed("job", first)
+            finally:
+                windows.close_handle("job", first)
+
         def test_unverified_suspended_worker_is_reaped(self):
             self.assertEqual(self.convert("convert"), GRAYMAP)
-            handles = windows.handle_count()
-            with patch.object(windows, "equal_sid", return_value=False), patch.object(windows, "resume") as resume:
+            with (self.observe_cleanup(1) as children, patch.object(windows, "equal_sid", return_value=False),
+                  patch.object(windows, "resume") as resume):
                 with self.assertRaisesRegex(PermissionError, "AppContainer SID"):
                     self.convert("convert")
                 resume.assert_not_called()
-            self.assertEqual(windows.handle_count(), handles)
+            self.assertEqual(children[0].returncode, windows.ABORTED)
             self.assertEqual(self.convert("convert"), GRAYMAP)
+            if __name__ == "__main__":
+                print(f"M0-6e SID rejected before resume, exit {children[0].returncode}, worker handles closed",
+                      flush=True)
 
 
 if __name__ == "__main__":
