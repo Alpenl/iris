@@ -288,7 +288,7 @@ impl Desktop {
         let range = if stale {
             0..0
         } else {
-            rows.strip_range(self.gallery.stage(window).width.into())
+            rows.strip_range(self.gallery.room(window))
         };
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
@@ -382,10 +382,11 @@ impl Desktop {
         .w(px(26.))
         .h(px(26.));
 
+        let [left, right] = self.gallery.insets(window);
         div()
             .absolute()
-            .left_0()
-            .right_0()
+            .left(px(left))
+            .right(px(right))
             .bottom(px(12. + self.dock_clearance(window)))
             .flex()
             .justify_center()

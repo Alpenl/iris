@@ -57,7 +57,6 @@ enum Item {
     PrevChapter,
     NextChapter,
     ClearLoop,
-    Notes,
     Info,
     Frameless,
     Color,
@@ -66,7 +65,7 @@ enum Item {
 
 impl Item {
     /// The keyboard visits these in the order in which they are drawn.
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 20] = [
         Self::Subtitles,
         Self::Audio,
         Self::Speed,
@@ -83,7 +82,6 @@ impl Item {
         Self::PrevChapter,
         Self::NextChapter,
         Self::ClearLoop,
-        Self::Notes,
         Self::Info,
         Self::Frameless,
         Self::Color,
@@ -122,7 +120,6 @@ impl Item {
             Self::PrevChapter => "prev-chapter",
             Self::NextChapter => "next-chapter",
             Self::ClearLoop => "ab-loop-action",
-            Self::Notes => "more-notes",
             Self::Info => "media-info",
             Self::Frameless => "more-frameless",
             Self::Color => "video-color",
@@ -144,7 +141,6 @@ impl Item {
             Self::PrevChapter => a.label("上一章", "Previous chapter"),
             Self::NextChapter => a.label("下一章", "Next chapter"),
             Self::ClearLoop => a.label("清除 A-B 循环", "Clear A-B loop"),
-            Self::Notes => a.label("笔记", "Notes"),
             Self::Info => a.label("媒体信息", "Media info"),
             Self::Frameless => a.label("无边框窗口", "Frameless window"),
             Self::Color => a.label("画面调节", "Picture adjustments"),
@@ -159,7 +155,6 @@ impl Item {
             Self::Speed | Self::Color => Glyph::Sliders,
             Self::Screenshot => Glyph::Camera,
             Self::Jump => Glyph::Next,
-            Self::Notes => Glyph::PanelRight,
             Self::Info => Glyph::Info,
             Self::Frameless => Glyph::Frameless,
             _ => Glyph::Video,
@@ -204,7 +199,6 @@ impl Desktop {
             }
             Item::PrevChapter | Item::NextChapter => state.chapter.is_some(),
             Item::ClearLoop => state.ab_loop != AbLoop::Off,
-            Item::Notes => self.mode == crate::startup::Mode::Normal && self.profile.is_some(),
             Item::Color | Item::Decode => available(Command::CycleAspect),
         }
     }
@@ -284,7 +278,6 @@ impl Desktop {
             Item::Subtitles => self.show_subtitles(self.subtitle_owner(), window, cx),
             Item::Audio => self.show_audio(window, cx),
             Item::Speed => self.show_speed(owner, window, cx),
-            Item::Notes => self.open_notes(window, cx),
             Item::Color => self.begin_color(window, cx),
             Item::Decode => self.begin_decode(window, cx),
             _ => {
@@ -549,7 +542,6 @@ impl Desktop {
                 );
             lines.push((focus.is_focused(window), line.into_any_element()));
         }
-        lines.extend(row(Item::Notes, None));
         lines.extend(row(Item::Info, None));
         lines.extend(row(
             Item::Frameless,

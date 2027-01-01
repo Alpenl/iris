@@ -2,16 +2,17 @@
 //! The view outlives every move, so tabs and undo history stay with it.
 use super::{Windows, window_placement};
 use crate::{
-    platform,
+    platform::window_placement as native,
     startup::Mode,
     ui::{
         Desktop, kit,
         notes::{NotesEvent, NotesView, NotesWindow, Piece, Place, Spot},
+        sides::TOOLS,
     },
 };
 use gpui::{
-    App, AppContext, Context, Entity, Subscription, Task, Window, WindowBounds, WindowHandle,
-    WindowId, px, size,
+    App, AppContext, Bounds, Context, Entity, Pixels, Size, Subscription, Task, Window,
+    WindowHandle, WindowId,
 };
 use iris_app::Phase;
 use iris_data::config::Preferences;
@@ -37,6 +38,10 @@ pub(super) struct Host {
     opening: bool,
     /// Pieces for the caret that arrived before the window did.
     waiting: Vec<Piece>,
+    /// Only this player is followed, whichever one is in front.
+    fixed: bool,
+    /// Put away together with the minimized player.
+    tucked: bool,
     /// The window being opened by a jump must not keep the focus.
     refocus: bool,
     leaving: Leaving,
@@ -72,6 +77,16 @@ fn raise(window: &mut Window) {
     window.activate_window();
 }
 
+/// How much of the notes a player in front of them may hide before its button
+/// brings them forward instead of closing them.
+const HIDDEN: f32 = 0.25;
+
+fn hides(front: Bounds<Pixels>, notes: Bounds<Pixels>) -> bool {
+    let shared = front.intersect(&notes).size;
+    let area = |size: Size<Pixels>| f32::from(size.width).max(0.) * f32::from(size.height).max(0.);
+    area(shared) > area(notes.size) * HIDDEN
+}
+
 fn title(english: bool) -> &'static str {
     if english { "Notes" } else { "笔记" }
 }
@@ -102,6 +117,8 @@ impl Windows {
             player: None,
             opening: false,
             waiting: Vec::new(),
+            fixed: false,
+            tucked: false,
             refocus: false,
             leaving: Leaving::default(),
             _events: events,
@@ -145,6 +162,14 @@ impl Windows {
                 Self::vacate_notes(cx);
                 Self::open_notes_window(cx);
             }
+            NotesEvent::Fix => {
+                let Some(host) = &mut cx.global_mut::<Self>().notes else {
+                    return;
+                };
+                host.fixed = !host.fixed && host.player.is_some();
+                let (view, fixed) = (host.view.clone(), host.fixed);
+                view.update(cx, |view, cx| view.set_fixed(fixed, cx));
+            }
             NotesEvent::Close => Self::close_notes(cx),
         }
     }
@@ -161,7 +186,14 @@ impl Windows {
         };
         match Self::notes_seat(cx) {
             Seat::Alone(handle) => {
-                let _ = handle.update(cx, |_, window, _| raise(window));
+                let followed = cx.global::<Self>().notes.as_ref().and_then(|h| h.player);
+                if excerpt.is_none()
+                    && followed.is_none_or(|player| player == from)
+                    && Self::notes_visible(from, handle, cx)
+                {
+                    return Self::close_notes(cx);
+                }
+                Self::raise_notes(handle, cx);
             }
             Seat::Beside(handle) if covered(handle, cx) => {
                 Self::vacate_notes(cx);
@@ -178,7 +210,7 @@ impl Windows {
             }
             Seat::Away => {
                 let fits = from
-                    .update(cx, |view, window, _| view.notes_fit(window))
+                    .update(cx, |view, _, _| view.notes_fit())
                     .unwrap_or(false);
                 if fits {
                     Self::seat_notes(from, cx);
@@ -191,6 +223,82 @@ impl Windows {
         if let Some(excerpt) = excerpt {
             Self::hand_to_notes(Piece::Excerpt(excerpt), cx);
         }
+    }
+
+    /// The notes' own window can be seen behind this player.
+    fn notes_visible(
+        player: WindowHandle<Desktop>,
+        notes: WindowHandle<NotesWindow>,
+        cx: &mut App,
+    ) -> bool {
+        fn place(window: &Window, cx: &App) -> (bool, Bounds<Pixels>, Option<gpui::DisplayId>) {
+            let display = window.display(cx).map(|display| display.id());
+            (window.is_visible(), window.bounds(), display)
+        }
+        let Ok((_, front, screen)) = player.update(cx, |_, window, cx| place(window, cx)) else {
+            return false;
+        };
+        notes
+            .update(cx, |_, window, cx| place(window, cx))
+            .is_ok_and(|(visible, bounds, display)| {
+                visible && (display != screen || !hides(front, bounds))
+            })
+    }
+
+    fn raise_notes(handle: WindowHandle<NotesWindow>, cx: &mut App) {
+        let tucked = cx
+            .global_mut::<Self>()
+            .notes
+            .as_mut()
+            .is_some_and(|host| std::mem::take(&mut host.tucked));
+        let own = handle.update(cx, |_, window, _| {
+            raise(window);
+            native::Stacked::of(window)
+        });
+        if tucked && let Ok(Some(own)) = own {
+            cx.spawn(async move |_| own.show()).detach();
+        }
+    }
+
+    /// The followed player came to the front, was minimized or came back. The
+    /// notes go along right behind it and never take the keyboard from it.
+    fn stack_notes(player: WindowHandle<Desktop>, cx: &mut App) {
+        let Some(host) = cx.global::<Self>().notes.as_ref() else {
+            return;
+        };
+        let (Seat::Alone(notes), tucked) = (host.seat, host.tucked) else {
+            return;
+        };
+        if host.player != Some(player) {
+            return;
+        }
+        let front = player.update(cx, |_, window, _| {
+            // Ordering behind a full screen player would pull the notes into its space.
+            let active = window.is_window_active() && !window.is_fullscreen();
+            native::Stacked::of(window).map(|own| (own, active))
+        });
+        let back = notes.update(cx, |_, window, _| {
+            native::Stacked::of(window).filter(|_| !window.is_fullscreen())
+        });
+        let (Ok(Some((front, active))), Ok(Some(back))) = (front, back) else {
+            return;
+        };
+        let away = front.minimized();
+        if back.minimized() || (away && tucked) || (!away && !tucked && !active) {
+            return;
+        }
+        if let Some(host) = &mut cx.global_mut::<Self>().notes {
+            host.tucked = away;
+        }
+        // Ordering windows can call back into GPUI at once.
+        cx.spawn(async move |_| {
+            if away {
+                back.hide();
+            } else {
+                back.behind(&front);
+            }
+        })
+        .detach();
     }
 
     fn hand_to_notes(piece: Piece, cx: &mut App) {
@@ -265,6 +373,9 @@ impl Windows {
             return;
         };
         let (previous, view) = (host.player, host.view.clone());
+        if host.fixed && previous.is_some() {
+            return;
+        }
         let follow = match host.seat {
             Seat::Away if !host.opening => false,
             Seat::Beside(seat) => seat == handle,
@@ -295,13 +406,13 @@ impl Windows {
         if Self::notes_seat(cx) == Seat::Beside(player) {
             return;
         }
-        let Ok(fits) = player.update(cx, |view, window, _| view.notes_fit(window)) else {
+        let Ok(fits) = player.update(cx, |view, _, _| view.notes_fit()) else {
             return;
         };
         if !fits {
             return Self::report_notes(
-                "先在播放窗口里打开文件，并把窗口拉宽一些",
-                "Open a file in the player and make its window wider",
+                "先在播放窗口里打开文件",
+                "Open a file in the player first",
                 cx,
             );
         }
@@ -316,7 +427,7 @@ impl Windows {
         host.seat = Seat::Beside(player);
         let view = host.view.clone();
         let _ = player.update(cx, |desktop, window, cx| {
-            desktop.seat_notes(view.clone(), cx);
+            desktop.seat_notes(view.clone(), window, cx);
             raise(window);
             view.update(cx, |view, cx| view.show(true, window, cx));
         });
@@ -330,6 +441,11 @@ impl Windows {
         };
         let seat = std::mem::replace(&mut host.seat, Seat::Away);
         let player = host.player.take();
+        host.tucked = false;
+        if std::mem::take(&mut host.fixed) {
+            let view = host.view.clone();
+            view.update(cx, |view, cx| view.set_fixed(false, cx));
+        }
         match seat {
             Seat::Away => {}
             Seat::Alone(handle) => {
@@ -360,9 +476,13 @@ impl Windows {
         );
         // Docked notes wore the colors of that window.
         view.update(cx, |view, cx| view.set_appearance(look, cx));
-        let mut options = platform::options(cx);
-        options.window_bounds = Some(WindowBounds::centered(None, size(px(1180.), px(760.)), cx));
-        options.window_min_size = Some(size(px(560.), px(400.)));
+        let beside = Self::notes_neighbor(cx).and_then(|player| {
+            player
+                .update(cx, |view, window, cx| view.beside_picture(window, cx))
+                .ok()
+                .flatten()
+        });
+        let mut options = window_placement::notes(beside, cx);
         if let Some(titlebar) = options.titlebar.as_mut() {
             titlebar.title = Some(title(english).into());
         }
@@ -372,7 +492,7 @@ impl Windows {
                 cx.defer(Self::close_notes);
                 false
             });
-            cx.new(|cx| NotesWindow::new(content, cx))
+            cx.new(|cx| NotesWindow::new(content, window, cx))
         });
         cx.spawn(async move |cx| {
             let result = task.await;
@@ -453,7 +573,7 @@ impl Windows {
         if std::mem::take(&mut host.refocus)
             && let Seat::Alone(handle) = host.seat
         {
-            let _ = handle.update(cx, |_, window, _| raise(window));
+            Self::raise_notes(handle, cx);
         }
     }
 
@@ -500,13 +620,24 @@ impl Windows {
         cx.spawn(async move |cx| {
             let stored = stored.await;
             cx.update(|cx| {
+                let beside = match seat {
+                    Seat::Beside(handle) => Some(handle),
+                    _ => None,
+                };
                 if !stored {
+                    if let Some(player) = beside {
+                        let _ = player.update(cx, |view, _, cx| view.show_kept_sides(cx));
+                    }
                     Self::report_notes(
                         "有文字没能保存，笔记先不关",
                         "Some text could not be saved, so notes stay open",
                         cx,
                     );
                 } else if Self::notes_seat(cx) == seat {
+                    // What waited for room goes too, or it would take the place.
+                    if let Some(player) = beside {
+                        let _ = player.update(cx, Desktop::hide_waiting_gallery);
+                    }
                     Self::vacate_notes(cx);
                 }
             });
@@ -539,9 +670,7 @@ impl Windows {
                 }
                 // Show the text that would be lost, wherever it was.
                 match host.seat {
-                    Seat::Alone(handle) => {
-                        let _ = handle.update(cx, |_, window, _| raise(window));
-                    }
+                    Seat::Alone(handle) => Self::raise_notes(handle, cx),
                     Seat::Beside(handle) => {
                         let _ = handle.update(cx, |_, window, _| raise(window));
                     }
@@ -587,6 +716,15 @@ impl Windows {
             }
         } else if host.player.is_some_and(|player| player.window_id() == id) {
             host.player = None;
+            host.fixed = false;
+            let (view, tucked) = (host.view.clone(), std::mem::take(&mut host.tucked));
+            view.update(cx, |view, cx| view.set_fixed(false, cx));
+            if tucked && let Seat::Alone(handle) = Self::notes_seat(cx) {
+                let own = handle.update(cx, |_, window, _| native::Stacked::of(window));
+                if let Ok(Some(own)) = own {
+                    cx.spawn(async move |_| own.show()).detach();
+                }
+            }
             if let Some(next) = Self::notes_player(cx) {
                 Self::offer_notes(next, cx);
             }
@@ -634,8 +772,60 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        if self.gallery.waits(TOOLS, window) && !self.notes_covered() {
+            self.gallery.bring_forward(TOOLS);
+            cx.notify();
+            if excerpt.is_none() {
+                return self.focus_notes(cx);
+            }
+        }
         if let Some(handle) = window.window_handle().downcast::<Self>() {
             cx.defer(move |cx| Windows::open_notes(handle, excerpt, cx));
+        }
+    }
+
+    fn focus_notes(&self, cx: &mut Context<Self>) {
+        cx.defer(|cx| {
+            let Some((handle, view)) =
+                cx.global::<Windows>()
+                    .notes
+                    .as_ref()
+                    .and_then(|host| match host.seat {
+                        Seat::Beside(handle) => Some((handle, host.view.clone())),
+                        _ => None,
+                    })
+            else {
+                return;
+            };
+            let _ = handle.update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| view.show(true, window, cx));
+            });
+        });
+    }
+
+    /// Put away notes beside this player.
+    pub(in crate::ui) fn close_notes(&self, cx: &mut Context<Self>) {
+        if self.notes.docked() {
+            cx.defer(Windows::close_notes);
+        }
+    }
+
+    /// The notes are up in a window of their own.
+    pub(in crate::ui) fn notes_window_shows(cx: &App) -> bool {
+        cx.try_global::<Windows>()
+            .and_then(|windows| windows.notes.as_ref())
+            .is_some_and(|host| matches!(host.seat, Seat::Alone(_)) && !host.tucked)
+    }
+
+    /// This player was activated, minimized or shown again.
+    pub(in crate::ui) fn lead_notes(&self, window: &Window, cx: &mut Context<Self>) {
+        if window.is_window_active() {
+            self.offer_to_notes(window, cx);
+        }
+        if let Some(handle) = window.window_handle().downcast::<Self>()
+            && cx.has_global::<Windows>()
+        {
+            cx.defer(move |cx| Windows::stack_notes(handle, cx));
         }
     }
 
@@ -722,6 +912,7 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{point, px, size};
 
     #[test]
     fn quitting_waits_for_text_and_gives_it_up_only_when_asked_twice() {
@@ -739,6 +930,16 @@ mod tests {
         assert!(!leaving.may_leave(false));
         assert!(leaving.begin());
         assert!(leaving.may_leave(false));
+    }
+
+    #[test]
+    fn notes_count_as_hidden_once_a_good_part_of_them_is() {
+        let at = |x: f32, w: f32| Bounds::new(point(px(x), px(0.)), size(px(w), px(400.)));
+        let notes = at(1000., 800.);
+        assert!(!hides(at(0., 1000.), notes));
+        assert!(!hides(at(0., 1150.), notes));
+        assert!(hides(at(0., 1300.), notes));
+        assert!(hides(at(900., 1000.), notes));
     }
 
     #[test]

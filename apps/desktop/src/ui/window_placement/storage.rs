@@ -19,14 +19,69 @@ struct Snapshot {
     display: Option<DisplayKey>,
     maximized: bool,
     fullscreen: bool,
+    /// Where the notes last stood in a window of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notes: Option<Place>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct Place {
+    normal: [f32; 4],
+    display: Option<DisplayKey>,
+}
+
+fn frame([x, y, w, h]: [f32; 4]) -> io::Result<Rect> {
+    let normal = Rect::new(x, y, w, h);
+    if normal.valid() {
+        Ok(normal)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid saved window bounds",
+        ))
+    }
+}
+
+impl TryFrom<Place> for Saved {
+    type Error = io::Error;
+    fn try_from(record: Place) -> io::Result<Self> {
+        Ok(Self {
+            normal: frame(record.normal)?,
+            display: record.display,
+            mode: Mode::Windowed,
+        })
+    }
+}
+
+impl From<Saved> for Place {
+    fn from(saved: Saved) -> Self {
+        let Rect { x, y, w, h } = saved.normal;
+        Self {
+            normal: [x, y, w, h],
+            display: saved.display,
+        }
+    }
+}
+
+impl Snapshot {
+    fn windows(self) -> io::Result<(Saved, Option<Saved>)> {
+        let notes = self.notes.map(Saved::try_from).transpose()?;
+        Ok((Saved::try_from(self)?, notes))
+    }
+
+    fn new(player: Saved, notes: Option<Saved>) -> Self {
+        Self {
+            notes: notes.map(Place::from),
+            ..Self::from(player)
+        }
+    }
 }
 
 impl TryFrom<Snapshot> for Saved {
     type Error = io::Error;
     fn try_from(record: Snapshot) -> io::Result<Self> {
-        let [x, y, w, h] = record.normal;
-        let normal = Rect::new(x, y, w, h);
-        if !normal.valid() || (record.fullscreen && record.maximized) {
+        let normal = frame(record.normal)?;
+        if record.fullscreen && record.maximized {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid saved window bounds",
@@ -54,6 +109,7 @@ impl From<Saved> for Snapshot {
             display: saved.display,
             maximized: saved.mode == Mode::Maximized,
             fullscreen: saved.mode == Mode::Fullscreen,
+            notes: None,
         }
     }
 }
@@ -115,12 +171,14 @@ impl Policy {
 #[derive(Clone, Copy, Default)]
 struct Changes {
     pending: Option<Saved>,
+    notes: Option<Saved>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct LayoutState {
     pub(in crate::ui) policy: Policy,
     pub(super) original: Option<Saved>,
+    original_notes: Option<Saved>,
     pub(in crate::ui) start_default: bool,
     active: Option<WindowId>,
     changes: Arc<Mutex<Changes>>,
@@ -147,6 +205,23 @@ impl LayoutState {
         }
     }
 
+    pub(super) fn notes(&self) -> Option<Saved> {
+        let changes = self.changes.lock().unwrap_or_else(PoisonError::into_inner);
+        changes
+            .notes
+            .or(self.original_notes.filter(|_| !self.start_default))
+    }
+
+    /// Kept for this run even when positions are not stored.
+    pub(super) fn remember_notes(&self, value: Saved) {
+        if !self.frozen && value.normal.valid() {
+            self.changes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .notes = Some(value);
+        }
+    }
+
     /// Process-wide quit may bring a different sibling to the front.
     pub(in crate::ui) fn freeze(&mut self) {
         self.frozen = true;
@@ -162,7 +237,7 @@ pub(crate) struct Layout<'profile> {
 
 impl<'profile> Layout<'profile> {
     pub(crate) fn damaged(profile: &Profile) -> io::Result<Option<iris_data::config::DamagedFile>> {
-        DeviceFile::layout(profile)?.damaged::<Snapshot>(|value| Saved::try_from(value).is_ok())
+        DeviceFile::layout(profile)?.damaged::<Snapshot>(|value| value.windows().is_ok())
     }
 
     fn disabled() -> Self {
@@ -189,9 +264,13 @@ impl<'profile> Layout<'profile> {
         result.state.start_default = prefs.start_window == "default";
         if prefs.remember_window_size {
             let mut store = DeviceFile::layout(profile)?;
-            let original = store.read::<Snapshot>()?.map(Saved::try_from).transpose();
+            let original = store.read::<Snapshot>()?.map(Snapshot::windows).transpose();
             match original {
-                Ok(saved) => result.state.original = saved,
+                Ok(saved) => {
+                    let (player, notes) = saved.unzip();
+                    result.state.original = player;
+                    result.state.original_notes = notes.flatten();
+                }
                 Err(error) if recover_position && error.kind() == io::ErrorKind::InvalidData => {
                     // Keep the verified preferences, but drop the device file.
                     // No resize, including on quit, may replace the original.
@@ -232,10 +311,12 @@ impl<'profile> Layout<'profile> {
             .unwrap_or_else(PoisonError::into_inner);
         if config.preferences().remember_window_size
             && let Some(store) = &mut self.store
-            && let Some(saved) = changed.pending
-            && Some(saved) != self.state.original
+            && let Some(player) = changed.pending.or(self.state.original)
         {
-            store.commit(&Snapshot::from(saved))?;
+            let notes = changed.notes.or(self.state.original_notes);
+            if (Some(player), notes) != (self.state.original, self.state.original_notes) {
+                store.commit(&Snapshot::new(player, notes))?;
+            }
         }
         Ok(())
     }
@@ -364,6 +445,7 @@ mod tests {
             display: Some([9; 16]),
             maximized: false,
             fullscreen: true,
+            notes: None,
         };
         assert_eq!(Snapshot::from(Saved::try_from(snapshot).unwrap()), snapshot);
         for bad in [0., -40., f32::NAN, f32::INFINITY] {
@@ -406,5 +488,38 @@ mod tests {
                 .unwrap(),
             Some(snapshot)
         );
+    }
+
+    #[test]
+    fn the_notes_keep_their_place_beside_that_of_the_player() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = Profile::open(root.path(), iris_data::ProfileMode::Normal).unwrap();
+        let mut config = Config::open(&profile).unwrap();
+        let at = |x| Saved {
+            normal: Rect::new(x, 32., 1024., 576.),
+            display: Some([3; 16]),
+            mode: Mode::Windowed,
+        };
+        let id = WindowId::from(1u64);
+        let mut run = |player: Option<Saved>, notes: Option<Saved>| {
+            let layout = Layout::open(startup::Mode::Normal, &profile, &config, false).unwrap();
+            let mut state = layout.state();
+            state.activate(id);
+            if let Some(saved) = player {
+                state.remember(id, saved);
+            }
+            if let Some(saved) = notes {
+                state.remember_notes(saved);
+                assert_eq!(state.notes(), notes);
+            }
+            layout.finish(Some(&profile), Some(&mut config)).unwrap();
+            let state = Layout::open(startup::Mode::Normal, &profile, &config, false)
+                .unwrap()
+                .state();
+            (state.original, state.notes())
+        };
+        assert_eq!(run(Some(at(10.)), None), (Some(at(10.)), None));
+        assert_eq!(run(None, Some(at(20.))), (Some(at(10.)), Some(at(20.))));
+        assert_eq!(run(Some(at(30.)), None), (Some(at(30.)), Some(at(20.))));
     }
 }

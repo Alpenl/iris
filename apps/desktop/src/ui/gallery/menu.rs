@@ -90,7 +90,6 @@ impl Command {
         match self {
             Self::Lists => "gallery-playlists",
             Self::Files => "gallery-files",
-            Self::Close => "gallery-close",
             Self::Cancel => "gallery-cancel",
             Self::Add => "gallery-add",
             Self::Collection => "gallery-library",
@@ -110,7 +109,6 @@ impl Command {
         match self {
             Self::Lists => a.label("播放列表", "Playlists"),
             Self::Files => a.label("文件", "Files"),
-            Self::Close => a.label("收起侧栏", "Close sidebar"),
             Self::Cancel => a.label("取消扫描", "Cancel scan"),
             Self::Add => a.label("添加目录到资料库", "Add folder to library"),
             Self::Collection => a.label("资料库", "Library"),
@@ -157,7 +155,7 @@ impl Desktop {
             Item::Mode(mode) => self.player.playback_mode() == mode,
             Item::Run(Command::Filter(filter)) => gallery.rows.filter == filter,
             Item::Run(Command::Compact(compact)) => gallery.rows.compact == compact,
-            Item::Run(Command::Right(right)) => gallery.dock.right == right,
+            Item::Run(Command::Right(right)) => gallery.right == right,
             Item::Run(Command::Hover) => gallery.hover,
             _ => false,
         }
@@ -325,8 +323,8 @@ impl Desktop {
         )
     }
 
-    /// Two views on the left. What happens at the end of an item, the menu and
-    /// Close on the right.
+    /// Two views on the left. What happens at the end of an item and the menu
+    /// on the right. The button in the title bar closes the sidebar.
     pub(super) fn gallery_header(
         &self,
         panel: &Panel,
@@ -402,7 +400,6 @@ impl Desktop {
             }
         });
         let more = a.label("更多", "More");
-        let close = Command::Close.label(a);
         let anchor = gallery.menus.anchor.clone();
         div()
             .flex_none()
@@ -452,17 +449,6 @@ impl Desktop {
                                 .when(open != Some(Head::More), |v| {
                                     v.tooltip(kit::tooltip_view(t, more, None))
                                 }),
-                            )
-                            .child(
-                                kit::style_icon_button(
-                                    self.gallery_control(panel, Head::Close, a, cx),
-                                    Glyph::Close,
-                                    true,
-                                    false,
-                                    false,
-                                    t,
-                                )
-                                .tooltip(kit::tooltip_view(t, close, None)),
                             ),
                     ),
             )

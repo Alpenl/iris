@@ -105,6 +105,7 @@ define_glyphs! {
     More => "more",
     Music => "music",
     Next => "next",
+    Notes => "notes",
     PanelLeft => "panel-left",
     PanelRight => "panel-right",
     Pause => "pause",

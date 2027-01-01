@@ -4,7 +4,11 @@
 use super::{Insert, Kind, Media, NotesView, Place, Spot};
 use crate::{
     startup::{Mode, Selection},
-    ui::{Desktop, kit::Appearance},
+    ui::{
+        Desktop,
+        kit::Appearance,
+        sides::{Side, TOOLS, Width},
+    },
 };
 use gpui::{Context, Entity, Subscription, Task, Window};
 use iris_app::{Action, LoadId, Phase, Receipt, resume::MediaKey};
@@ -56,11 +60,10 @@ struct Link {
 }
 
 /// Held by each player window.
-#[derive(Default)]
 pub(in crate::ui) struct Capture {
     /// Present while notes sit beside this player.
     panel: Option<panel::Panel>,
-    width: panel::Width,
+    width: Width,
     /// Whether the keyboard was in the panel at the last frame.
     typing: bool,
     link: Option<Link>,
@@ -71,7 +74,26 @@ pub(in crate::ui) struct Capture {
     enrolling: Vec<enroll::Enrolling>,
 }
 
+impl Default for Capture {
+    fn default() -> Self {
+        Self {
+            panel: None,
+            width: Width::tools(),
+            typing: false,
+            link: None,
+            look: None,
+            jump: Default::default(),
+            flash: None,
+            enrolling: Vec::new(),
+        }
+    }
+}
+
 impl Capture {
+    pub(in crate::ui) fn side(&self) -> Option<Side> {
+        self.panel.as_ref().map(|_| self.width.side(false))
+    }
+
     pub(in crate::ui) fn docked(&self) -> bool {
         self.panel.is_some()
     }
@@ -159,7 +181,7 @@ impl Desktop {
         if self.player.phase() == Phase::Closed {
             return false;
         }
-        let ready = self.mode == Mode::Normal && self.profile.is_some() && self.reference.is_none();
+        let ready = self.keeps_notes();
         if !ready {
             self.message = Some(self.appearance.label(
                 "这个窗口不保存资料，不能记笔记",
@@ -170,16 +192,14 @@ impl Desktop {
         ready
     }
 
-    /// Room and a reason to sit beside this player: something is showing, and
-    /// no document covers the place where the panel would stand.
-    pub(in crate::ui) fn notes_fit(&self, window: &Window) -> bool {
-        self.takes_media()
-            && self.document.is_none()
-            && self
-                .notes
-                .width
-                .within(window.viewport_size().width.into())
-                .is_some()
+    /// A reason to sit beside this player: something is showing, and no
+    /// document covers the place where the panel would stand.
+    pub(in crate::ui) fn notes_fit(&self) -> bool {
+        self.takes_media() && self.document.is_none()
+    }
+
+    pub(in crate::ui) fn keeps_notes(&self) -> bool {
+        self.mode == Mode::Normal && self.profile.is_some() && self.reference.is_none()
     }
 
     fn takes_media(&self) -> bool {
@@ -190,25 +210,35 @@ impl Desktop {
     }
 
     pub(in crate::ui) fn notes_showing(&self) -> bool {
-        self.mode == Mode::Normal
-            && self.profile.is_some()
-            && self.reference.is_none()
-            && self.takes_media()
+        self.keeps_notes() && self.takes_media()
     }
 
     pub(in crate::ui) fn notes_covered(&self) -> bool {
         self.document.is_some()
     }
 
-    pub(in crate::ui) fn seat_notes(&mut self, view: Entity<NotesView>, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn seat_notes(
+        &mut self,
+        view: Entity<NotesView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was = self.gallery.seats(window);
         self.notes.panel = Some(panel::Panel::new(view, cx));
         self.notes.look = None;
+        self.gallery.bring_forward(TOOLS);
+        self.sync_sides(window, cx);
+        self.fit_sides(TOOLS, was, window, cx);
         cx.notify();
     }
 
     pub(in crate::ui) fn unseat_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.notes_focused(window, cx);
+        self.gallery.release();
+        let was = self.gallery.seats(window);
         self.notes.panel = None;
+        self.sync_sides(window, cx);
+        self.fit_sides(TOOLS, was, window, cx);
         if focused {
             window.focus(&self.focus, cx);
         }

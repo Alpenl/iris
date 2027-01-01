@@ -146,11 +146,8 @@ impl NotesView {
         let english = a.english();
         let mut place = None;
         let mut facts: Vec<SharedString> = Vec::new();
-        if let Some(media) = self.media.as_ref().filter(|_| !self.docked) {
-            facts.push(match self.position {
-                Some(at) => format!("{} {}", media.title, clock(at)).into(),
-                None => media.title.clone().into(),
-            });
+        if let Some(at) = self.position.filter(|_| !self.docked) {
+            facts.push(clock(at).into());
         }
         let mut state = None;
         if let Some(tab) = self.active() {
@@ -178,7 +175,6 @@ impl NotesView {
                 None
             };
         }
-        let last = facts.pop();
         div()
             .flex_none()
             .w_full()
@@ -198,15 +194,7 @@ impl NotesView {
                 v.children(self.insert_buttons(true, window, cx))
             })
             .child(div().flex_1())
-            // Only the file name may be cut short.
-            .children(facts.into_iter().map(kit::ellipsis_text))
-            .children(last.map(|text| {
-                if self.active.is_some() {
-                    div().flex_none().child(text)
-                } else {
-                    kit::ellipsis_text(text)
-                }
-            }))
+            .children(facts.into_iter().map(|text| div().flex_none().child(text)))
             .children(state.map(|(text, failed)| {
                 div()
                     .flex_none()

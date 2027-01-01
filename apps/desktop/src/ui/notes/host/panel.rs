@@ -1,5 +1,8 @@
-//! Notes beside the player: their width, the grip and keeping input apart.
-use crate::ui::{Desktop, kit};
+//! Notes beside the player: the panel, its grip and keeping input apart.
+use crate::ui::{
+    Desktop, kit,
+    sides::{CARD_EDGE, Form, Seat, TOOLS},
+};
 use accesskit::ActionData;
 use gpui::{
     AccessibleAction, Context, CursorStyle, Div, Entity, FocusHandle, MouseButton, MouseDownEvent,
@@ -8,8 +11,6 @@ use gpui::{
 
 use super::super::NotesView;
 
-const DEFAULT: f32 = 440.;
-const MIN: f32 = 320.;
 const STEP: f32 = 16.;
 
 pub(super) struct Panel {
@@ -28,61 +29,9 @@ impl Panel {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Width {
-    wanted: f32,
-    /// Pointer and panel width when the drag began.
-    drag: Option<(f32, f32)>,
-}
-
-impl Default for Width {
-    fn default() -> Self {
-        Self {
-            wanted: DEFAULT,
-            drag: None,
-        }
-    }
-}
-
-impl Width {
-    /// At most half the window goes to notes. `None` when that is too little.
-    pub fn within(self, window: f32) -> Option<f32> {
-        let most = (window * 0.5).floor();
-        (most >= MIN).then(|| self.wanted.clamp(MIN, most))
-    }
-
-    fn set(&mut self, wanted: f32, window: f32) {
-        if wanted.is_finite() {
-            self.wanted = Self { wanted, drag: None }
-                .within(window)
-                .unwrap_or(self.wanted);
-        }
-    }
-
-    fn begin(&mut self, pointer: f32, window: f32) {
-        self.drag = self.within(window).map(|width| (pointer, width));
-    }
-
-    /// The panel stands on the right, so it grows as the pointer goes left.
-    fn drag(&mut self, pointer: f32, window: f32) {
-        if let Some((from, width)) = self.drag {
-            self.set(width + from - pointer, window);
-        }
-    }
-}
-
-fn full_width(window: &Window) -> f32 {
-    window.viewport_size().width.into()
-}
-
 impl Desktop {
-    /// Width that docked notes take from the player.
-    pub(in crate::ui) fn notes_width(&self, window: &Window) -> f32 {
-        self.notes
-            .panel
-            .as_ref()
-            .and_then(|_| self.notes.width.within(full_width(window)))
-            .unwrap_or_default()
+    fn notes_seat(&self, window: &Window) -> Option<Seat> {
+        self.gallery.seats(window)[TOOLS]
     }
 
     /// Keys typed into docked notes never reach the player, except for the
@@ -98,15 +47,21 @@ impl Desktop {
         self.notes.typing = self.notes_focused(window, cx);
     }
 
+    /// On a picture without a frame the notes are a card that leaves its edges
+    /// free. Elsewhere they run along the side of the window.
     pub(in crate::ui) fn notes_panel(
         &self,
-        a: kit::Appearance,
+        seat: Seat,
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let panel = self.notes.panel.as_ref()?;
-        let width = self.notes.width.within(full_width(window))?;
+        let a = self.workspace_appearance(cx);
         let t = a.tokens();
+        let right = self.gallery.on_right(TOOLS);
+        let over = seat.form == Form::Over;
+        let card = over && self.gallery.unframed(window);
+        let edge = if card { CARD_EDGE } else { 0. };
         Some(
             div()
                 .id("notes-panel")
@@ -114,14 +69,30 @@ impl Desktop {
                 .role(Role::Group)
                 .aria_label(a.label("笔记", "Notes"))
                 .track_focus(&panel.focus)
-                .relative()
-                .flex_none()
-                .w(px(width))
-                .h_full()
+                .absolute()
+                .top(px(if card && self.gallery.header_side(window) == 0. {
+                    edge + self.floating_header(window)
+                } else {
+                    edge
+                }))
+                .bottom(px(edge + self.panel_clearance(TOOLS, window)))
+                .map(|el| {
+                    if right {
+                        el.right(px(edge))
+                    } else {
+                        el.left(px(edge))
+                    }
+                })
+                .w(px(seat.width))
                 .overflow_hidden()
                 .bg(t.bg)
-                .border_l_1()
-                .border_color(t.line)
+                .border_color(if over { t.line_strong } else { t.line })
+                .map(|el| match (card, right) {
+                    (true, _) => el.border_1().rounded(px(10.)),
+                    (false, true) => el.border_l_1(),
+                    (false, false) => el.border_r_1(),
+                })
+                .when(over, |el| el.shadow(t.elevation_shadow()))
                 .occlude()
                 // A press here must neither pull the window nor reach the player.
                 .on_any_mouse_down(|_, _, cx| {
@@ -130,20 +101,20 @@ impl Desktop {
                 })
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(panel.view.clone())
-                .child(self.notes_grip(panel, width, a, window, cx)),
+                .child(self.notes_grip(panel, seat, a, cx)),
         )
     }
 
     fn notes_grip(
         &self,
         panel: &Panel,
-        width: f32,
+        seat: Seat,
         a: kit::Appearance,
-        window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let t = a.tokens();
-        let dragging = self.notes.width.drag.is_some();
+        let right = self.gallery.on_right(TOOLS);
+        let dragging = self.notes.width.resizing();
         let mut grip = div()
             .id("notes-width")
             .track_focus(&panel.grip)
@@ -155,14 +126,15 @@ impl Desktop {
                 "Use arrow keys to resize. Press Home or double-click to reset.",
             ))
             .aria_orientation(Orientation::Horizontal)
-            .aria_numeric_value(f64::from(width))
-            .aria_min_numeric_value(f64::from(MIN))
-            .aria_max_numeric_value(f64::from((full_width(window) * 0.5).floor()))
+            .aria_numeric_value(f64::from(seat.width))
+            .aria_min_numeric_value(f64::from(self.notes.width.minimum))
+            .aria_max_numeric_value(f64::from(seat.maximum))
             .aria_numeric_value_step(f64::from(STEP))
             .absolute()
             .top_0()
             .bottom_0()
-            .left_0()
+            .when(right, |el| el.left_0())
+            .when(!right, |el| el.right_0())
             .w(px(5.))
             .occlude()
             .cursor(CursorStyle::ResizeLeftRight)
@@ -175,13 +147,20 @@ impl Desktop {
                     if stroke.modifiers.modified() {
                         return;
                     }
-                    let wanted = match stroke.key.as_str() {
-                        "home" => DEFAULT,
-                        "left" | "up" => view.notes_width(window) + STEP,
-                        "right" | "down" => view.notes_width(window) - STEP,
-                        _ => return,
+                    let Some(seat) = view.notes_seat(window) else {
+                        return;
                     };
-                    view.notes.width.set(wanted, full_width(window));
+                    let width = &mut view.notes.width;
+                    match (stroke.key.as_str(), right) {
+                        ("home", _) => width.auto(),
+                        ("up", _) | ("left", true) | ("right", false) => {
+                            width.set(seat.width + STEP, seat);
+                        }
+                        ("down", _) | ("right", true) | ("left", false) => {
+                            width.set(seat.width - STEP, seat);
+                        }
+                        _ => return,
+                    }
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -194,10 +173,9 @@ impl Desktop {
                         window.focus(&panel.grip, cx);
                     }
                     if event.click_count == 2 {
-                        view.notes.width = Width::default();
-                    } else {
-                        let pointer = event.position.x.into();
-                        view.notes.width.begin(pointer, full_width(window));
+                        view.notes.width.auto();
+                    } else if let Some(seat) = view.notes_seat(window) {
+                        view.notes.width.begin(event.position.x.into(), seat);
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -211,16 +189,18 @@ impl Desktop {
             let weak = cx.weak_entity();
             grip = grip.on_a11y_action(action, move |value, window, cx| {
                 let _ = weak.update(cx, |view, cx| {
-                    let width = view.notes_width(window);
+                    let Some(seat) = view.notes_seat(window) else {
+                        return;
+                    };
                     let wanted = match (action, value) {
-                        (AccessibleAction::Increment, _) => width + STEP,
-                        (AccessibleAction::Decrement, _) => width - STEP,
+                        (AccessibleAction::Increment, _) => seat.width + STEP,
+                        (AccessibleAction::Decrement, _) => seat.width - STEP,
                         (AccessibleAction::SetValue, Some(ActionData::NumericValue(v))) => {
                             *v as f32
                         }
                         _ => return,
                     };
-                    view.notes.width.set(wanted, full_width(window));
+                    view.notes.width.set(wanted, seat);
                     cx.notify();
                 });
             });
@@ -230,10 +210,12 @@ impl Desktop {
 
     /// Follows the pointer over the whole window while the grip is held.
     pub(in crate::ui) fn notes_drag_layer(&self, cx: &Context<Self>) -> Option<Div> {
-        self.notes.width.drag?;
+        if !self.notes.width.resizing() {
+            return None;
+        }
         let finish =
             |view: &mut Self, _: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
-                view.notes.width.drag = None;
+                view.notes.width.finish();
                 cx.notify();
             };
         Some(
@@ -242,12 +224,12 @@ impl Desktop {
                 .inset_0()
                 .occlude()
                 .cursor(CursorStyle::ResizeLeftRight)
-                .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, cx| {
+                .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
                     if event.dragging() {
-                        let pointer = event.position.x.into();
-                        view.notes.width.drag(pointer, full_width(window));
+                        let right = view.gallery.on_right(TOOLS);
+                        view.notes.width.drag(event.position.x.into(), right);
                     } else {
-                        view.notes.width.drag = None;
+                        view.notes.width.finish();
                     }
                     cx.notify();
                 }))
@@ -256,71 +238,26 @@ impl Desktop {
         )
     }
 
-    /// Shown instead of the panel when half the window is too narrow for it.
-    pub(in crate::ui) fn notes_no_room(&self, a: kit::Appearance, window: &Window) -> Option<Div> {
-        let panel = self.notes.panel.as_ref()?;
-        if self.notes.width.within(full_width(window)).is_some() {
-            return None;
-        }
+    pub(in crate::ui) fn notes_button(&self, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+        let a = self.workspace_appearance(cx);
         let t = a.tokens();
-        let view = panel.view.downgrade();
-        Some(
-            div()
-                .absolute()
-                .top(t.sp_3)
-                .right(t.sp_3)
-                .occlude()
-                .flex()
-                .items_center()
-                .gap(t.sp_2)
-                .p(t.sp_2)
-                .rounded(t.r_md)
-                .bg(t.surface_raised)
-                .border_1()
-                .border_color(t.line_strong)
-                .shadow(t.popover_shadow())
-                .text_size(t.text_sm)
-                .text_color(t.text)
-                .child(a.label("窗口太窄，放不下笔记", "Too narrow for notes"))
-                .child(
-                    kit::Button::secondary(
-                        "notes-pop-out",
-                        a.label("单独打开", "Open in a window"),
-                        t,
-                    )
-                    .accessibility_id("notes-pop-out")
-                    .on_press(move |_, cx| {
-                        let _ = view.update(cx, |_, cx| {
-                            cx.emit(crate::ui::notes::NotesEvent::PopOut);
-                        });
-                    }),
-                ),
-        )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn width_stays_between_the_minimum_and_half_the_window() {
-        let mut width = Width::default();
-        assert_eq!(width.within(1280.), Some(440.));
-        assert_eq!(width.within(800.), Some(400.));
-        assert_eq!(width.within(640.), Some(320.));
-        assert_eq!(width.within(639.), None);
-        // A narrow window does not forget the chosen width.
-        assert_eq!(width.within(1280.), Some(440.));
-
-        width.begin(840., 1280.);
-        width.drag(700., 1280.);
-        assert_eq!(width.within(1280.), Some(580.));
-        width.drag(0., 1280.);
-        assert_eq!(width.within(1280.), Some(640.));
-        width.drag(1270., 1280.);
-        assert_eq!(width.within(1280.), Some(320.));
-        width.set(f32::NAN, 1280.);
-        assert_eq!(width.within(1280.), Some(320.));
+        let open = self.notes_seat(window).is_some() || Self::notes_window_shows(cx);
+        let label = a.label("笔记", "Notes");
+        let action = if open {
+            AccessibleAction::Collapse
+        } else {
+            AccessibleAction::Expand
+        };
+        let weak = cx.weak_entity();
+        let button =
+            kit::command_button("notes", label, &self.notes_focus, cx, |view, window, cx| {
+                view.open_notes(window, cx)
+            })
+            .aria_expanded(open)
+            .on_a11y_action(action, move |_, window, cx| {
+                let _ = weak.update(cx, |view, cx| view.open_notes(window, cx));
+            });
+        kit::style_title_button(button, kit::Glyph::Notes, open, t)
+            .tooltip(kit::tooltip_view(t, label, None))
     }
 }

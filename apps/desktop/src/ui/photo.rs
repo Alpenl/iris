@@ -142,7 +142,7 @@ impl Desktop {
     // The input bar, chrome visibility and a docked gallery may change without a
     // new photo. Layout and pointer conversion must use the same live stage bounds.
     fn photo_geometry(&self, window: &Window) -> Option<Geometry> {
-        let full = self.gallery.stage(window);
+        let full = window.viewport_size();
         let metrics = self.appearance.metrics();
         // Bars that lie on the picture take no room from it.
         let (title, inputs, dock) = if self.chrome_over_picture(window) {
@@ -496,7 +496,7 @@ impl Desktop {
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
         let [left, right] = self.gallery.insets(window);
-        let width = f32::from(self.gallery.stage(window).width) - left - right;
+        let width = f32::from(window.viewport_size().width) - left - right;
         let logical_w = width / t.ui_scale.max(1.);
         let compact = kit::compact(width, a);
         let tight = compact || logical_w < 840.;

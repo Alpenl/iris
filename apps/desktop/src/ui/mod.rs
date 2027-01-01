@@ -46,6 +46,7 @@ mod seek_probe;
 mod semantic_control;
 mod settings;
 mod shortcuts;
+mod sides;
 mod skip;
 mod sources;
 mod speed;
@@ -176,6 +177,7 @@ pub(crate) struct Desktop {
     palette: Option<palette::Palette>,
     menu_focus: FocusHandle,
     settings_focus: FocusHandle,
+    notes_focus: FocusHandle,
     pin_focus: FocusHandle,
     keymap: iris_app::shortcuts::Keymap,
     shortcut_keys: shortcuts::WindowKeys,
@@ -259,7 +261,7 @@ impl Desktop {
                 view.cancel_speed(cx);
                 view.photo.release(cx);
             } else {
-                view.offer_to_notes(window, cx);
+                view.lead_notes(window, cx);
             }
         })
         .detach();
@@ -274,6 +276,7 @@ impl Desktop {
                 view.cancel_preview(cx);
                 view.photo.release(cx);
             }
+            view.lead_notes(window, cx);
             if let Some(media) = &view.media {
                 media.set_visible(visibility.is_visible());
             }
@@ -361,6 +364,7 @@ impl Desktop {
             palette: None,
             menu_focus: tab(12),
             settings_focus: tab(24),
+            notes_focus: tab(23),
             pin_focus: tab(25),
             keymap,
             shortcut_keys: Default::default(),
@@ -1798,8 +1802,7 @@ impl Render for Desktop {
         let state = self.player.state();
         let phase = self.player.phase();
         let owner = self.media.as_ref().map(|media| media.id());
-        self.gallery.over_picture = self.chrome_over_picture(window);
-        self.gallery.beside_width = self.notes_width(window).into();
+        self.sync_sides(window, cx);
         let empty = matches!(phase, Phase::Empty | Phase::Failed);
         let active = matches!(phase, Phase::Playing | Phase::Paused | Phase::Ended);
         let still = active && state.still_image;
@@ -1815,12 +1818,18 @@ impl Render for Desktop {
         let header = (!hidden.header).then(|| {
             div()
                 .flex_none()
-                .w_full()
                 .flex()
                 .flex_col()
                 .child(header)
                 .children(self.render_input_bar(cx))
-                .when(over_picture, |v| v.absolute().top_0().left_0().occlude())
+                .map(|v| {
+                    if over_picture {
+                        let right = px(self.gallery.header_side(window));
+                        v.absolute().top_0().left_0().right(right).occlude()
+                    } else {
+                        v.w_full()
+                    }
+                })
         });
         let (header, floating_header) = if over_picture {
             (None, header)
@@ -1948,32 +1957,25 @@ impl Render for Desktop {
                     })
                     .children(header)
                     .child(
-                        div()
-                            .flex()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .child(
-                                div()
-                                    .id("playback-stage")
-                                    .relative()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .flex()
-                                    .flex_col()
-                                    .map(|v| self.gallery_stage(v, stage, dock, window, cx))
-                                    .children(floating_header)
-                                    .when_some(
-                                        self.workspace_bar(window, cx, controls::time_label),
-                                        |v, bar| v.child(bar),
-                                    )
-                                    .when_some(self.script_panel_overlay(window, cx), |v, panel| {
-                                        v.child(panel)
-                                    })
-                                    .children(self.notes_no_room(a, window)),
-                            )
-                            .children(self.notes_panel(a, window, cx)),
+                        div().flex().flex_1().min_h_0().w_full().child(
+                            div()
+                                .id("playback-stage")
+                                .relative()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .flex()
+                                .flex_col()
+                                .map(|v| self.gallery_stage(v, stage, dock, window, cx))
+                                .children(floating_header)
+                                .when_some(
+                                    self.workspace_bar(window, cx, controls::time_label),
+                                    |v, bar| v.child(bar),
+                                )
+                                .when_some(self.script_panel_overlay(window, cx), |v, panel| {
+                                    v.child(panel)
+                                }),
+                        ),
                     )
                     .children(self.notes_drag_layer(cx)),
             )

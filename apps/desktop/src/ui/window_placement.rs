@@ -7,12 +7,12 @@ mod storage;
 pub(in crate::ui) use storage::Policy;
 pub(crate) use storage::{Layout, LayoutState};
 
-use super::Desktop;
+use super::{Desktop, sides::PICTURE_MIN};
 use crate::{
     platform::{self, window_placement as native},
     startup,
 };
-use geometry::{Cycle, Mode, Rect, Saved, Scale, Screen, Size, record, restore, target};
+use geometry::{Cycle, Growth, Mode, Rect, Saved, Scale, Screen, Size, record, restore, target};
 use gpui::{
     App, Bounds, Context, DisplayId, Pixels, PlatformDisplay, Subscription, Task, Window,
     WindowBounds, WindowOptions, point, px, size,
@@ -94,6 +94,34 @@ pub(super) fn initial(mode: startup::Mode, cx: &App) -> WindowOptions {
     options
 }
 
+/// The notes come back where they last stood in a window of their own, and
+/// stand `beside` the player the first time.
+pub(super) fn notes(beside: Option<Saved>, cx: &App) -> WindowOptions {
+    let (default, min) = ((1180., 760.), (560., 400.));
+    let mut options = platform::options(cx);
+    options.window_min_size = Some(size(px(min.0), px(min.1)));
+    let list = displays(cx);
+    let screens: Vec<_> = list.iter().map(|d| screen(d.as_ref())).collect();
+    let saved = cx.global::<LayoutState>().notes().or(beside);
+    if let Some((index, saved)) = restore(saved, &screens, default, min) {
+        configure(&mut options, list[index].id(), screens[index].work, saved);
+    }
+    options
+}
+
+pub(super) fn remember_notes(window: &Window, cx: &App) {
+    if mode(window) != Mode::Windowed || !window.is_visible() {
+        return;
+    }
+    if let Some(display) = window.display(cx) {
+        cx.global::<LayoutState>().remember_notes(Saved {
+            normal: rect(window.bounds()),
+            display: screen(display.as_ref()).uuid,
+            mode: Mode::Windowed,
+        });
+    }
+}
+
 pub(super) fn peer(window: &Window, cx: &App) -> WindowOptions {
     let mut options = platform::options(cx);
     if let Some(display) = window.display(cx) {
@@ -161,6 +189,7 @@ pub(super) struct Placement {
     source: Option<(LoadId, Size)>,
     zoom: Option<Scale>,
     requested: Option<Rect>,
+    growth: Growth,
     audience: Option<DisplayId>,
     pending: Option<Task<()>>,
     settle: Option<Task<()>>,
@@ -228,6 +257,7 @@ impl Placement {
             source: None,
             zoom: None,
             requested: None,
+            growth: Growth::default(),
             audience: None,
             pending: None,
             settle: None,
@@ -269,8 +299,10 @@ impl Desktop {
         record(&mut self.placement.saved, sample);
         if self.mode == startup::Mode::Normal
             && self.reference.is_none()
-            && let Some(saved) = self.placement.saved
+            && let Some(mut saved) = self.placement.saved
         {
+            // The next start opens the window without these panels.
+            saved.normal = self.placement.growth.without(saved.normal);
             let id = window.window_handle().window_id();
             let state = cx.global_mut::<LayoutState>();
             if window.is_window_active() {
@@ -294,6 +326,9 @@ impl Desktop {
     fn reconcile_placement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.player.phase() == Phase::Closed {
             return;
+        }
+        if self.placement.pending.is_none() && self.gallery.release() {
+            cx.notify();
         }
         if self.pin_focus.is_focused(window) && self.titlebar_end(window) != &self.pin_focus {
             window.focus(self.entry_focus(), cx);
@@ -379,22 +414,29 @@ impl Desktop {
             + self.input_bar_height()
     }
 
-    fn scaled(&self, scale: Scale, current: Rect, output: Output) -> Option<Rect> {
+    fn scaled(&self, scale: Scale, current: Rect, output: Output, window: &Window) -> Option<Rect> {
         let (_, picture) = self.placement.source?;
         let chrome = if self.placement.policy.frameless {
             0.
         } else {
             self.chrome_height()
         };
-        target(
-            scale,
-            picture,
-            output.dpi,
-            output.work,
-            current,
-            self.placement.min,
-            (0., chrome),
-        )
+        let beside = self.gallery.insets(window).into_iter().sum::<f32>();
+        let fit = |beside| {
+            target(
+                scale,
+                picture,
+                output.dpi,
+                output.work,
+                current,
+                self.placement.min,
+                (beside, chrome),
+            )
+        };
+        // Beside a picture this narrow the panels lie on it instead.
+        fit(beside)
+            .filter(|frame| beside == 0. || frame.w - beside >= PICTURE_MIN)
+            .or_else(|| fit(0.))
     }
 
     /// Observe only accepted backend state. Pictures and album art never

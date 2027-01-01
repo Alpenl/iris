@@ -289,8 +289,10 @@ STEPS = r"""
             if (!$list) { throw 'gallery missing' }
             $cond = [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty,$types::ListItem)
             if ($list.FindAll($scope,$cond).Count -ne 0) { throw 'album retained' }
-            $close = Get-IrisFocus 'gallery-close' '收起侧栏' $true
-            Invoke-IrisButton $close
+            # The gallery trigger exposes ExpandCollapse, not Invoke.
+            $trigger = Get-IrisFocus 'gallery' '图库侧栏' $true
+            $expand = [System.Windows.Automation.ExpandCollapsePattern]::Pattern
+            $trigger.GetCurrentPattern($expand).Collapse()
             $null = Wait-Iris 'gallery-closed' { !(Find-IrisNode 'gallery-list') }
         } elseif ($case -ceq 'split') {
             Source-Button 'video' '\.mp4'

@@ -58,7 +58,7 @@ def transcript(pid=42, nonce=NONCE):
     status("slides-range", "轮播选区 1–4")
     button("slides-start", "按队列顺序轮播照片")
     position(1)
-    button("gallery-close", "收起侧栏")
+    button("gallery", "图库侧栏")
     rows.append("gallery ControlType.Button 图库侧栏 state=Collapsed")
     rows.append("retired setup rejected")
     photo(1, "R")
@@ -251,7 +251,8 @@ class SlideshowUIA(unittest.TestCase):
     def test_gallery_requires_disclosure_and_action_failures_are_identifiable(self):
         source = probe.SLIDESHOW
         self.assertIn("[System.Windows.Automation.ExpandCollapsePattern]::Pattern", source)
-        self.assertIn("Get-SlidePattern 'gallery' $trigger $expand", source)
+        self.assertEqual(source.count("Get-SlidePattern 'gallery' $trigger $expand"), 2)
+        self.assertEqual(source.count("$disclosure.Collapse()"), 1)
         self.assertIn("Assert-IrisOwner $trigger\n    $disclosure.Expand()", source)
         self.assertEqual(source.count("$disclosure.Expand()"), 1)
         self.assertEqual(source.count("$disclosure.Current.ExpandCollapseState.ToString()"), 3)

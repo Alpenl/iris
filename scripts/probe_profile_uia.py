@@ -223,6 +223,7 @@ PROFILE = r"""
         Test-IrisRange 'position' $target $true
         $null = Get-IrisFocus 'open-palette' '命令面板' $true
         $null = Get-IrisTab 'gallery' '图库侧栏'
+        if (!$privateMode) { $null = Get-IrisTab 'notes' '笔记' }
         $null = Get-IrisTab 'settings' '设置'
         $launcher = Get-IrisFocus 'open-palette' '命令面板' $true
         if (!$privateMode) { $launcher = Test-ProfileSettings $launcher }
@@ -264,8 +265,10 @@ def validate(pid, stage, output):
         panel = "dialog ControlType.Window 命令面板 background=hidden"
         search = "palette-search ControlType.Edit 搜索命令和设置 focus=True"
         guide = "palette-guide ControlType.Button 帮助与入门 focus=True"
-        expected.extend([time, launcher, "gallery ControlType.Button 图库侧栏 focus=True",
-                         "settings ControlType.Button 设置 focus=True", launcher])
+        expected.extend([time, launcher, "gallery ControlType.Button 图库侧栏 focus=True"])
+        if not private:
+            expected.append("notes ControlType.Button 笔记 focus=True")
+        expected.extend(["settings ControlType.Button 设置 focus=True", launcher])
         if not private:
             expected.extend([
                 panel, search, "text getting started", guide,

@@ -78,6 +78,7 @@ M2_ROWS = """\
 42 screen ControlType.Button 全屏 focus=True
 42 open-palette ControlType.Button 命令面板 focus=True
 42 gallery ControlType.Button 图库侧栏 focus=True
+42 notes ControlType.Button 笔记 focus=True
 42 settings ControlType.Button 设置 focus=True
 42 pin-window ControlType.Button 窗口置顶 focus=True
 42 transport ControlType.Button 播放 focus=True

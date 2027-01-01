@@ -257,8 +257,9 @@ SLIDESHOW = r"""
     $clock = [Diagnostics.Stopwatch]::StartNew()
     Send-IrisKey 13
     Test-IrisStatus 'slides-status' $one
-    $close = Get-IrisFocus 'gallery-close' '收起侧栏' $true
-    Invoke-SlideButton 'gallery-close' $close
+    $trigger = Get-IrisFocus 'gallery' '图库侧栏' $true
+    $disclosure = Get-SlidePattern 'gallery' $trigger $expand
+    $disclosure.Collapse()
     $null = Wait-Iris 'gallery-hidden' { !(Find-IrisNode 'gallery-list') }
     $script:stage = 'gallery-collapsed'
     $state = $disclosure.Current.ExpandCollapseState.ToString()
@@ -434,7 +435,7 @@ def validate(pid, nonce, output):
     expect("slides-range ControlType.StatusBar 轮播选区 1–4 observed")
     button("slides-start", "按队列顺序轮播照片")
     expect("slides-status ControlType.StatusBar 1/3 · 轮播 observed")
-    button("gallery-close", "收起侧栏")
+    button("gallery", "图库侧栏")
     expect("gallery ControlType.Button 图库侧栏 state=Collapsed")
     expect("retired setup rejected")
     picture(1, "R")

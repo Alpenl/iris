@@ -216,7 +216,7 @@ async fn run(
     let (painted, next_frame) = oneshot::channel();
     cx.update(|cx| {
         // Reverse traversal starts with the pin where the title bar has one,
-        // then settings and the gallery.
+        // then settings, the notes and the gallery.
         press(second, "shift-tab", cx)?;
         let (reached, pin) = second
             .update(cx, |view, window, _| {
@@ -236,6 +236,7 @@ async fn run(
         {
             return Err("settings not reachable by keyboard");
         }
+        press(second, "shift-tab", cx)?;
         press(second, "shift-tab", cx)?;
         second
             .update(cx, |view, window, _| {

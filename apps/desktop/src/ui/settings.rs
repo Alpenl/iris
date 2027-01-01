@@ -1813,6 +1813,8 @@ impl Render for SettingsWindow {
         let weak = cx.weak_entity();
         let titlebar = plain_titlebar(
             self.appearance.label("设置", "Settings"),
+            None,
+            None,
             self.appearance,
             window,
             move |window, cx| {

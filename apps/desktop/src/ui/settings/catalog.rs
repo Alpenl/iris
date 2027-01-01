@@ -687,7 +687,10 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
         advanced: false,
         section: None,
         title: LocalizedText::new("侧栏位置", "Sidebar side"),
-        desc: None,
+        desc: Some(LocalizedText::new(
+            "笔记在另一侧",
+            "Notes open on the other side",
+        )),
         keywords: "sidebar left right 侧边栏 左侧 右侧",
         kind: ControlKind::Segmented(OPT_SIDEBAR_SIDE),
     },

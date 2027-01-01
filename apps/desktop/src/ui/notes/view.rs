@@ -60,6 +60,8 @@ pub(in crate::ui) struct NotesView {
     profile: ProfileClient,
     appearance: Appearance,
     docked: bool,
+    /// Another player in front does not take over these notes.
+    fixed: bool,
     media: Option<Media>,
     position: Option<Duration>,
     focus: FocusHandle,
@@ -171,6 +173,7 @@ impl NotesView {
             profile,
             appearance,
             docked: false,
+            fixed: false,
             media: None,
             position: None,
             focus: cx.focus_handle(),
@@ -239,6 +242,11 @@ impl NotesView {
     }
 
     /// The host calls this whenever the file in charge changes.
+    pub fn set_fixed(&mut self, fixed: bool, cx: &mut Context<Self>) {
+        self.fixed = fixed;
+        cx.notify();
+    }
+
     pub fn set_media(&mut self, media: Option<Media>, cx: &mut Context<Self>) {
         let key = media.as_ref().and_then(|media| media.key);
         let changed = key != self.media.as_ref().and_then(|media| media.key);

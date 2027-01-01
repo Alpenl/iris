@@ -69,7 +69,7 @@ impl UniformListDecoration for Scrollbar {
                     window.focus(&panel.list, cx);
                     let pointer = f32::from(event.position.y);
                     let drag = thumb.grab(origin, pointer);
-                    view.gallery.dock.cancel();
+                    view.gallery.width.cancel();
                     view.gallery.scroll_drag = Some(drag);
                     view.gallery.seek(drag.top(pointer));
                     cx.stop_propagation();

@@ -294,7 +294,7 @@ impl Desktop {
     /// them above the controls itself.
     pub(super) fn lift_embedded_captions(&self, window: &Window) {
         let Some(media) = &self.media else { return };
-        let stage = self.gallery.stage(window);
+        let stage = window.viewport_size();
         let stage_h = f64::from(f32::from(stage.height));
         let shown = self
             .video

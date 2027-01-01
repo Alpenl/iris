@@ -619,7 +619,7 @@ impl Desktop {
         let colors = appearance.colors();
         let t = appearance.tokens();
         let [left, right] = self.gallery.insets(window);
-        let size = self.gallery.stage(window);
+        let size = window.viewport_size();
         let width = (f32::from(size.width) - left - right - 24.).clamp(196., 304.);
         let expected_window = panel.window_id;
         let expected_gen = panel.mount_generation;

@@ -71,6 +71,71 @@ pub(crate) fn workspace(window: &Window, work: Bounds<Pixels>) -> Bounds<Pixels>
     }
 }
 
+/// A window in the system's stack. Ordering it can call back into GPUI, so
+/// every change runs outside of an App borrow.
+pub(crate) struct Stacked {
+    #[cfg(target_os = "macos")]
+    view: macos::View,
+    #[cfg(target_os = "windows")]
+    hwnd: windows::Handle,
+}
+
+impl Stacked {
+    /// `None` where the compositor alone decides on the order.
+    pub(crate) fn of(window: &Window) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            macos::view(window).ok().map(|view| Self { view })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            windows::handle(window).ok().map(|hwnd| Self { hwnd })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = window;
+            None
+        }
+    }
+
+    pub(crate) fn minimized(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            macos::minimized(&self.view)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            windows::minimized(self.hwnd)
+        }
+        #[cfg(target_os = "linux")]
+        false
+    }
+
+    /// Show this window right behind another one, without activating it.
+    pub(crate) fn behind(&self, front: &Self) {
+        #[cfg(target_os = "macos")]
+        macos::behind(&self.view, &front.view);
+        #[cfg(target_os = "windows")]
+        windows::behind(self.hwnd, front.hwnd);
+        #[cfg(target_os = "linux")]
+        let _ = front;
+    }
+
+    pub(crate) fn hide(&self) {
+        #[cfg(target_os = "macos")]
+        macos::hide(&self.view);
+        #[cfg(target_os = "windows")]
+        windows::show(self.hwnd, false);
+    }
+
+    pub(crate) fn show(&self) {
+        #[cfg(target_os = "macos")]
+        macos::show(&self.view);
+        #[cfg(target_os = "windows")]
+        windows::show(self.hwnd, true);
+    }
+}
+
 /// A window light drawn by Iris beside the native ones, in window points.
 #[derive(Clone, Copy)]
 pub(crate) struct WindowLight {

@@ -7,12 +7,16 @@ use std::ops::Range;
 pub(super) const INSET: f32 = 11.;
 
 impl Desktop {
-    pub(in crate::ui) fn gallery_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+    pub(in crate::ui) fn gallery_button(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let gallery = &self.gallery;
         let mount = gallery.mount.clone();
         let disclosure = mount.clone();
         let weak = cx.weak_entity();
-        let expanded = gallery.panel.is_some();
+        let expanded = gallery.beside(window);
         let action = if expanded {
             AccessibleAction::Collapse
         } else {
@@ -20,7 +24,7 @@ impl Desktop {
         };
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
-        let glyph = if gallery.dock.right {
+        let glyph = if gallery.right {
             Glyph::PanelRight
         } else {
             Glyph::PanelLeft
@@ -51,7 +55,7 @@ impl Desktop {
             let _ = weak.update(cx, |view, cx| {
                 if !view.gallery_enabled()
                     || !view.gallery.mount.same(&disclosure)
-                    || view.gallery.panel.is_some() != expanded
+                    || view.gallery.beside(window) != expanded
                 {
                     return;
                 }
@@ -499,7 +503,13 @@ impl Desktop {
         )
     }
 
-    fn gallery_panel(&self, panel: &Panel, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
+    fn gallery_panel(
+        &self,
+        panel: &Panel,
+        seat: Seat,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let gallery = &self.gallery;
         let confirming = gallery.confirming();
         // Host-controlled confirmations never inherit a workspace theme override.
@@ -509,16 +519,15 @@ impl Desktop {
             self.workspace_appearance(cx)
         };
         let t = a.tokens();
-        let layout = gallery.layout(window);
+        let over = seat.form == Form::Over;
         let mount = gallery.mount.clone();
         // The title bar lies on the picture here, not above this panel.
         let top = px(self.floating_header(window));
-        let floating_bg =
-            if layout.mode == Mode::Side && (window.is_fullscreen() || gallery.over_picture) {
-                t.overlay
-            } else {
-                t.sidebar_bg
-            };
+        let floating_bg = if over && gallery.unframed(window) {
+            t.overlay
+        } else {
+            t.sidebar_bg
+        };
         let shell = div()
             .id("gallery-panel")
             .role(Role::Group)
@@ -534,41 +543,16 @@ impl Desktop {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .w(px(layout.width))
-            .bottom(px(self.dock_clearance(window)))
+            .w(px(seat.width))
+            .bottom(px(self.panel_clearance(FILES, window)))
             .bg(floating_bg)
             .font_family(t.font_ui)
             .text_color(t.text)
-            .when(layout.mode == Mode::Docked, |el| {
-                el.top(top)
-                    .when(gallery.dock.right, |el| {
-                        el.right_0().border_l_1().border_color(t.line)
-                    })
-                    .when(!gallery.dock.right, |el| {
-                        el.left_0().border_r_1().border_color(t.line)
-                    })
-            })
-            .when(layout.mode == Mode::Side, |el| {
-                el.top(top)
-                    .shadow(t.elevation_shadow())
-                    .when(gallery.dock.right, |el| {
-                        el.right_0().border_l_1().border_color(t.line_strong)
-                    })
-                    .when(!gallery.dock.right, |el| {
-                        el.left_0().border_r_1().border_color(t.line_strong)
-                    })
-            })
-            .when(layout.mode == Mode::Bottom, |el| {
-                el.left_0()
-                    .h(px((f32::from(window.viewport_size().height) * 0.62)
-                        .round()
-                        .max(220.)))
-                    .max_h(relative(1.))
-                    .rounded_t(t.r_lg)
-                    .border_t_1()
-                    .border_color(t.line_strong)
-                    .shadow(t.elevation_shadow())
-            })
+            .top(top)
+            .when(gallery.right, |el| el.right_0().border_l_1())
+            .when(!gallery.right, |el| el.left_0().border_r_1())
+            .border_color(if over { t.line_strong } else { t.line })
+            .when(over, |el| el.shadow(t.elevation_shadow()))
             .on_hover(cx.listener(move |view, hover: &bool, window, cx| {
                 if !*hover
                     && view.gallery_live(&mount)
@@ -587,7 +571,7 @@ impl Desktop {
                     shell.child(lists.render(a, cx))
                 });
         }
-        let shell = shell.child(self.gallery_header(panel, layout.width, a, cx));
+        let shell = shell.child(self.gallery_header(panel, seat.width, a, cx));
         let page = || div().w_full().flex_1().min_h_0();
         if let Some(view) = &gallery.collection {
             return shell.when(view.owned_by(self), |shell| {
@@ -739,16 +723,13 @@ impl Desktop {
                     && !self.gallery_stale(),
                 |el| el.child(self.slideshow_setup(panel, cx)),
             )
-            // Dock resize slider grip
-            .when(layout.mode != Mode::Bottom, |el| {
-                el.child(self.gallery_grip(panel, layout, t, cx))
-            })
+            .child(self.gallery_grip(panel, seat, t, cx))
     }
 
-    /// The stage and the panel are siblings. The sidebar never delivers a wheel
-    /// or pointer event to the image underneath a floating drawer.
-    /// A docked sidebar runs the full height beside the stage and its dock.
-    /// Other forms cover the stage only, so the dock stays reachable.
+    /// The stage and the panels are siblings. A panel never delivers a wheel or
+    /// pointer event to the image underneath it. With room of its own it runs
+    /// the full height beside the stage and its dock. On the picture it covers
+    /// the stage only, so the dock stays reachable.
     pub(in crate::ui) fn gallery_stage(
         &self,
         content: Stateful<Div>,
@@ -773,6 +754,8 @@ impl Desktop {
     ) -> Div {
         let gallery = &self.gallery;
         let [left, right] = gallery.insets(window);
+        let seats = gallery.seats(window);
+        let notes = seats[TOOLS].and_then(|seat| self.notes_panel(seat, window, cx));
         let body = div()
             .relative()
             .w_full()
@@ -790,18 +773,21 @@ impl Desktop {
                         .child(stage)
                         .children(dock),
                 ),
-            );
+            )
+            .children(self.sides_scrim(window, cx))
+            .children(notes);
         if let Some(strip) = &gallery.strip {
             return body.child(self.filmstrip(strip, window, cx));
         }
-        if let Some(panel) = &gallery.panel {
+        if let Some((panel, seat)) = gallery.panel.as_ref().zip(seats[FILES]) {
             return body
-                .child(self.gallery_panel(panel, window, cx))
+                .child(self.gallery_panel(panel, seat, window, cx))
                 .when(gallery.dragging(), |el| {
                     el.child(self.gallery_drag_layer(cx))
                 });
         }
-        body.when(gallery.hover || window.is_fullscreen(), |body| {
+        let reveal = gallery.panel.is_none() && (gallery.hover || window.is_fullscreen());
+        body.when(reveal, |body| {
             let mount = gallery.mount.clone();
             body.child(
                 div()
@@ -809,8 +795,8 @@ impl Desktop {
                     .top_0()
                     .bottom_0()
                     .w(px(4.))
-                    .when(gallery.dock.right, |el| el.right_0())
-                    .when(!gallery.dock.right, |el| el.left_0())
+                    .when(gallery.right, |el| el.right_0())
+                    .when(!gallery.right, |el| el.left_0())
                     .on_mouse_move(
                         cx.listener(move |view, event: &MouseMoveEvent, window, cx| {
                             if !event.dragging()
@@ -823,5 +809,29 @@ impl Desktop {
                     ),
             )
         })
+    }
+
+    /// Takes the press that puts away a panel lying on the picture for want of
+    /// room. Panels that a wide picture carries stay until their button is used.
+    fn sides_scrim(&self, window: &Window, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let gallery = &self.gallery;
+        let pinned = gallery.wanted();
+        let panel = [FILES, TOOLS].into_iter().find(|panel| {
+            pinned[*panel].is_some()
+                && gallery.seats(window)[*panel].is_some_and(|seat| seat.form == Form::Over)
+                && (!gallery.unframed(window) || gallery.over_dock(*panel, window))
+        })?;
+        let [left, right] = gallery.insets(window);
+        Some(
+            div()
+                .id("sides-scrim")
+                .absolute()
+                .top_0()
+                .left(px(left))
+                .right(px(right))
+                .bottom(px(self.panel_clearance(panel, window)))
+                .occlude()
+                .on_click(cx.listener(|view, _, window, cx| view.leave_sides(window, cx))),
+        )
     }
 }

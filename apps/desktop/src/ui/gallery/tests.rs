@@ -284,49 +284,6 @@ fn keyboard_pages_beyond_the_virtual_window_and_does_not_wrap() {
 }
 
 #[test]
-fn windowed_fullscreen_and_narrow_layouts_keep_manual_width_and_cancel_drag() {
-    let mut dock = Dock::default();
-    let wide = [1800., 980.];
-    let layout = dock.layout(wide, false, false);
-    assert_eq!(layout.mode, Mode::Docked);
-    assert_eq!(layout.width, 384.);
-    assert_eq!(layout.insets(false), [384., 0.]);
-    assert_eq!(layout.insets(true), [0., 384.]);
-    assert_eq!(dock.layout(wide, true, false).insets(false), [0.; 2]);
-    assert_eq!(
-        dock.layout([430., 280.], false, false).insets(true),
-        [0.; 2]
-    );
-    assert_eq!(dock.layout(wide, false, true).width, 360.);
-    assert_eq!(dock.layout([1200., 760.], false, true).width, 282.);
-    assert_eq!(dock.layout([780., 720.], false, false).mode, Mode::Side);
-    assert_eq!(dock.layout([840., 1200.], false, false).mode, Mode::Bottom);
-    assert_eq!(dock.layout([430., 280.], false, false).mode, Mode::Bottom);
-    dock.begin(384., layout);
-    assert!(dock.resizing());
-    assert!(dock.drag(490.));
-    assert_eq!(dock.layout(wide, false, false).width, 490.);
-    assert!(dock.cancel());
-    assert!(!dock.drag(310.));
-    assert_eq!(dock.layout(wide, false, false), layout);
-    dock.right = true;
-    dock.begin(1416., layout);
-    assert!(dock.drag(1300.));
-    dock.finish();
-    assert_eq!(dock.layout(wide, true, false).mode, Mode::Side);
-    assert_eq!(dock.layout([824., 600.], false, false).width, 271.92);
-    assert_eq!(dock.layout(wide, false, false).width, 500.);
-    assert!(!dock.cancel());
-    assert!(!dock.resizing());
-    dock.set_width(f32::NAN, layout);
-    assert_eq!(dock.layout(wide, false, false).width, 500.);
-    dock.set_width(999., layout);
-    assert_eq!(dock.layout(wide, false, false).width, 520.);
-    dock.auto();
-    assert_eq!(dock.layout(wide, false, false).width, 384.);
-}
-
-#[test]
 fn stale_controls_cannot_rebind_after_refilter_or_remount() {
     let mut ticket = Mount::default();
     let old = ticket.clone();
@@ -366,20 +323,6 @@ fn filmstrip_is_centered_on_a_stable_occurrence_and_never_materializes_the_direc
     rows.filter_to(Filter::Photos, 0.);
     assert_eq!(rows.strip_range(800.), 188..199);
     assert_eq!(rows.selected().unwrap().slot, 396);
-}
-
-#[test]
-fn no_op_at_a_temporary_viewport_cap_does_not_overwrite_the_saved_width() {
-    let mut dock = Dock::default();
-    let wide = [1800., 920.];
-    dock.set_width(500., dock.layout(wide, false, false));
-    let small = dock.layout([840., 660.], false, false);
-    dock.set_width(small.maximum + 16., small);
-    assert_eq!(dock.layout(wide, false, false).width, 500.);
-    dock.begin(small.width, small);
-    dock.drag(small.width + 64.);
-    dock.finish();
-    assert_eq!(dock.layout(wide, false, false).width, 500.);
 }
 
 #[test]

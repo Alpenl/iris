@@ -2,11 +2,16 @@
 //! falls back to another window, file or audience display.
 use super::geometry::{Next, Pin};
 use super::idle::{Hidden, Zones};
-use super::{Desktop, Mode, Rect, Scale, bounds, displays, mode, native, output, rect};
-use crate::ui::window_drag::{PULLED, grip_window, pull_window};
+use super::{
+    Desktop, Mode, Rect, Saved, Scale, bounds, displays, mode, native, output, rect, screen,
+};
+use crate::ui::{
+    sides::{Seats, TOOLS},
+    window_drag::{PULLED, grip_window, pull_window},
+};
 use gpui::{
-    Context, DispatchPhase, DisplayId, IntoElement, KeyDownEvent, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Styled, Window, canvas, px,
+    App, Context, DispatchPhase, DisplayId, IntoElement, KeyDownEvent, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Styled, Window, canvas, px,
 };
 use iris_app::{LoadId, Phase};
 use std::time::{Duration, Instant};
@@ -89,7 +94,7 @@ impl Desktop {
                             .source
                             .is_some_and(|(source, _)| source == id);
                     let scaled = if current_video {
-                        self.scaled(scale, current, now)
+                        self.scaled(scale, current, now, window)
                     } else {
                         None
                     };
@@ -110,6 +115,9 @@ impl Desktop {
             }
             if current.near(planned, 0.25) {
                 return Ok(Step::Done);
+            }
+            if matches!(goal, Goal::Scale(..) | Goal::Recover(..)) {
+                self.placement.growth.follow(current, planned);
             }
             self.placement.requested = Some(planned);
             native::Move::Windowed(bounds(planned))
@@ -141,7 +149,7 @@ impl Desktop {
                 }) {
                     Err(_) => return,
                     Ok(Err(reason)) => break Err(reason),
-                    Ok(Ok(Step::Done)) => return,
+                    Ok(Ok(Step::Done)) => break Ok(()),
                     // No yield between checking the live target and applying
                     // the operation outside the reentrant GPUI borrow.
                     Ok(Ok(Step::Apply(apply))) => break apply(),
@@ -155,16 +163,87 @@ impl Desktop {
                     }
                 }
             };
-            if let Err(reason) = outcome {
-                let _ = view.update(cx, |view, cx| {
-                    if view.player.phase() != Phase::Closed {
-                        view.placement.requested = None;
-                        view.message = Some(reason);
-                        cx.notify();
-                    }
-                });
-            }
+            let _ = view.update(cx, |view, cx| {
+                let released = view.gallery.release();
+                if let Err(reason) = outcome
+                    && view.player.phase() != Phase::Closed
+                {
+                    view.placement.requested = None;
+                    view.message = Some(reason);
+                    cx.notify();
+                } else if released {
+                    cx.notify();
+                }
+            });
         }));
+    }
+
+    /// Widen the window for a panel that was just opened, so that the picture
+    /// keeps its size, or take that width back after it closed.
+    pub(in crate::ui) fn fit_sides(
+        &mut self,
+        panel: usize,
+        was: Seats,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = rect(window.bounds());
+        let open = self.gallery.wanted()[panel].is_some();
+        let back = (!open)
+            .then(|| self.placement.growth.take(panel, current))
+            .flatten();
+        if mode(window) != Mode::Windowed
+            || self.gallery.unframed(window)
+            || self.player.phase() == Phase::Closed
+        {
+            return;
+        }
+        let planned = if open {
+            output(window, cx).and_then(|now| {
+                let width = self
+                    .gallery
+                    .window_for(panel, &was, current.w, now.work.w)?;
+                let right = self.gallery.on_right(panel);
+                let growth = &mut self.placement.growth;
+                Some(growth.add(panel, right, current, width, now.work))
+            })
+        } else {
+            // The screen may now have the room that the other panel missed.
+            let other = 1 - panel;
+            back.map(|back| {
+                let growth = &mut self.placement.growth;
+                match growth.short(other).zip(output(window, cx)) {
+                    Some((short, now)) => {
+                        let right = self.gallery.on_right(other);
+                        growth.add(other, right, back, back.w + short, now.work)
+                    }
+                    None => back,
+                }
+            })
+        };
+        if let Some(planned) = planned.filter(|planned| !planned.near(current, 1.)) {
+            self.gallery.hold(was, window);
+            self.place(Goal::Bounds(planned), window, cx);
+        }
+    }
+
+    /// A frame next to the picture, on the side where the notes dock.
+    pub(in crate::ui) fn beside_picture(&self, window: &Window, cx: &App) -> Option<Saved> {
+        const WIDTH: f32 = 620.;
+        let display = window.display(cx)?;
+        let player = rect(window.inner_window_bounds().get_bounds());
+        // Room that docked notes are about to give back.
+        let docked = self.gallery.docked(TOOLS, window);
+        let x = if self.gallery.on_right(TOOLS) {
+            player.x + player.w - docked
+        } else {
+            player.x + docked - WIDTH
+        };
+        Some(Saved {
+            normal: Rect::new(x, player.y, WIDTH, player.h),
+            display: screen(display.as_ref()).uuid,
+            mode: Mode::Windowed,
+        })
     }
 
     pub(in crate::ui) fn place_music_fit(
@@ -179,7 +258,7 @@ impl Desktop {
         let Some(now) = output(window, cx) else {
             return;
         };
-        let w = w + self.notes_width(window);
+        let w = w + self.gallery.insets(window).into_iter().sum::<f32>();
         let current = rect(window.bounds());
         let planned = Rect::new(
             current.x + (current.w - w) * 0.5,
@@ -189,6 +268,7 @@ impl Desktop {
         )
         .constrain(now.work, self.placement.min);
         if planned.valid() && !planned.near(current, 1.0) {
+            self.placement.growth.follow(current, planned);
             self.place(Goal::Bounds(planned), window, cx);
         }
     }
@@ -351,13 +431,31 @@ impl Desktop {
         }
     }
 
-    /// Height that a panel or filmstrip leaves to the controls below it.
-    pub(in crate::ui) fn dock_clearance(&self, window: &Window) -> f32 {
-        let shown = matches!(
+    fn dock_shown(&self) -> bool {
+        matches!(
             self.player.phase(),
             Phase::Playing | Phase::Paused | Phase::Ended
-        );
-        if shown && self.gallery.above_dock(window) {
+        )
+    }
+
+    /// Height that a panel on the picture leaves to the controls below it.
+    pub(in crate::ui) fn panel_clearance(&self, panel: usize, window: &Window) -> f32 {
+        if !self.dock_shown() || !self.gallery.over_dock(panel, window) {
+            0.
+        } else if self.dock_floats(window) {
+            self.floating_dock(window)
+        } else if self.gallery.insets(window) == [0.; 2] {
+            // The controls stand below the whole picture.
+            0.
+        } else {
+            let t = self.appearance.tokens();
+            self.effective_timeline_height(t) + f32::from(t.dock_h)
+        }
+    }
+
+    /// Height that the filmstrip leaves to the controls below it.
+    pub(in crate::ui) fn dock_clearance(&self, window: &Window) -> f32 {
+        if self.dock_shown() && self.gallery.above_dock(window) {
             self.floating_dock(window)
         } else {
             0.
@@ -532,20 +630,25 @@ impl Desktop {
         };
         let pointer = window.mouse_position();
         let [left, right] = self.gallery.dock_sides(window);
-        let width = f32::from(self.gallery.stage(window).width);
+        let width = f32::from(window.viewport_size().width);
         let x = f32::from(pointer.x);
         let mut hidden = self.placement.chrome.hidden(
             f32::from(pointer.y),
             Zones {
                 window: f32::from(window.viewport_size().height),
-                header: f32::from(t.titlebar_h) + self.input_bar_height(),
+                // Notes on the picture reach up beside the title bar.
+                header: if x > width - self.gallery.header_side(window) {
+                    -1.
+                } else {
+                    f32::from(t.titlebar_h) + self.input_bar_height()
+                },
                 dock: timeline + f32::from(t.dock_h) + self.dock_gap() + DOCK_REACH,
                 covered: x < left || x > width - right,
             },
         );
         // A side panel stands below the title bar and must not jump under the
         // pointer. What lies above the controls must not either.
-        hidden.header &= !self.gallery.beside(window);
+        hidden.header &= !self.gallery.under_header(window);
         hidden.dock &= !self.gallery.above_dock(window);
         hidden
     }

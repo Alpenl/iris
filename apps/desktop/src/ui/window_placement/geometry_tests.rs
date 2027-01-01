@@ -169,3 +169,59 @@ fn temporary_fullscreen_or_zoom_never_replaces_normal_restore_frame() {
     record(&mut bounds, saved(SIDE_NORMAL, SIDE, Mode::Windowed));
     assert_eq!(bounds, Some(saved(SIDE_NORMAL, SIDE, Mode::Windowed)));
 }
+
+#[test]
+fn closing_panels_gives_back_exactly_what_opening_them_added() {
+    let work = Rect::new(0., 0., 2000., 1000.);
+    let start = Rect::new(500., 100., 800., 500.);
+    let mut growth = Growth::default();
+    let files = growth.add(0, false, start, 1100., work);
+    assert_eq!(files, Rect::new(200., 100., 1100., 500.));
+    let both = growth.add(1, true, files, 1500., work);
+    assert_eq!(both, Rect::new(200., 100., 1500., 500.));
+    assert_eq!(growth.without(both), start);
+    // In any order, and wherever the window was moved meanwhile.
+    let moved = Rect::new(240., 150., 1500., 500.);
+    let notes = growth.take(0, moved).unwrap();
+    assert_eq!(notes, Rect::new(540., 150., 1200., 500.));
+    assert_eq!(
+        growth.take(1, notes),
+        Some(Rect::new(540., 150., 800., 500.))
+    );
+    assert_eq!(growth.take(1, start), None);
+}
+
+#[test]
+fn the_picture_gets_its_width_back_once_the_screen_has_room() {
+    let work = Rect::new(0., 0., 1470., 900.);
+    let start = Rect::new(255., 100., 960., 600.);
+    let mut growth = Growth::default();
+    let files = growth.add(0, false, start, 1260., work);
+    assert_eq!(files, Rect::new(0., 100., 1260., 600.));
+    assert_eq!(growth.short(0), None);
+    let both = growth.add(1, true, files, 1660., work);
+    assert_eq!(both, Rect::new(0., 100., 1470., 600.));
+    assert_eq!(growth.short(1), Some(190.));
+    let left = growth.take(0, both).unwrap();
+    let notes = growth.add(1, true, left, left.w + 190., work);
+    assert_eq!(notes, Rect::new(110., 100., 1360., 600.));
+    assert_eq!(growth.short(1), None);
+    assert_eq!(growth.take(1, notes), Some(start));
+}
+
+#[test]
+fn a_window_grows_away_from_the_screen_edge_and_a_width_chosen_since_is_kept() {
+    let work = Rect::new(0., 0., 1440., 900.);
+    let start = Rect::new(600., 100., 800., 500.);
+    let mut growth = Growth::default();
+    let wide = growth.add(1, true, start, 1200., work);
+    assert_eq!(wide, Rect::new(240., 100., 1200., 500.));
+    let chosen = Rect::new(240., 100., 1000., 500.);
+    assert_eq!(growth.without(chosen), chosen);
+    assert_eq!(growth.take(1, chosen), None);
+    // Iris fitting the window to another file is not such a choice.
+    let wide = growth.add(1, true, start, 1200., work);
+    let fitted = Rect::new(240., 100., 1300., 500.);
+    growth.follow(wide, fitted);
+    assert_eq!(growth.take(1, fitted).unwrap().w, 900.);
+}

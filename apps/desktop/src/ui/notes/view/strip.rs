@@ -240,14 +240,6 @@ impl NotesView {
                 cx,
                 |_, _, cx| cx.emit(NotesEvent::PopOut),
             ));
-            end.push(self.icon(
-                "notes-close",
-                Glyph::Close,
-                a.label("关闭笔记", "Close notes"),
-                window,
-                cx,
-                |_, _, cx| cx.emit(NotesEvent::Close),
-            ));
         } else {
             let more = a.label("更多", "More");
             let weak = cx.weak_entity();

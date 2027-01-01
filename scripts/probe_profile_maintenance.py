@@ -585,7 +585,7 @@ class Maintenance(restart.Player):
                       theme="graphite", ui_size="standard", language="zh",
                       ui_font="iris", mono_font="iris", timeline_style="energy",
                       timeline_visibility="always", dock_style="docked",
-                      sidebar_side="right", sidebar_edge_reveal=False,
+                      sidebar_side="left", sidebar_edge_reveal=False,
                       end_behavior="pause", hold_speed=200, speed_step=10,
                       single_window=False, hardware_decoding=True,
                       screenshot_format="png", screenshot_subtitles=True,

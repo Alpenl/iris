@@ -151,7 +151,7 @@ impl Desktop {
         .active(move |s| s.bg(t.selected).text_color(t.text))
         .focus_visible(move |s| s.border_color(t.accent).text_color(t.text));
         let [left, right] = self.gallery.insets(window);
-        let size = self.gallery.stage(window);
+        let size = window.viewport_size();
         let width = (f32::from(size.width) - left - right - 24.).clamp(156., 264.);
         let mut available = f32::from(size.height) - 166.;
         let align_left = surface.is_some_and(|s| s.left);

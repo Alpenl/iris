@@ -300,7 +300,7 @@ preferences! {
     timeline_style, TimelineStyle: String = "energy";
     timeline_visibility, TimelineVisibility: String = "always";
     dock_style, DockStyle: String = "docked";
-    sidebar_side, SidebarSide: String = "right";
+    sidebar_side, SidebarSide: String = "left";
     sidebar_edge_reveal, SidebarEdgeReveal: bool = false;
     end_behavior, EndBehavior: String = "pause";
     /// Percent while the right arrow is held. Zero leaves the key alone.

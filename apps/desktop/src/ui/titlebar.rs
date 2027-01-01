@@ -9,9 +9,9 @@ use crate::platform::{
 };
 use crate::startup;
 use gpui::{
-    AccessibleAction, App, Context, Div, Entity, FocusHandle, FontWeight, MouseButton,
-    MouseMoveEvent, Rgba, Role, Stateful, Window, WindowControlArea, div, linear_color_stop,
-    linear_gradient, prelude::*, px, rgb,
+    AccessibleAction, AnyElement, App, Context, Div, Entity, FocusHandle, FontWeight, MouseButton,
+    MouseMoveEvent, Rgba, Role, SharedString, Stateful, Window, WindowControlArea, div,
+    linear_color_stop, linear_gradient, prelude::*, px, rgb,
 };
 use iris_app::shortcuts::Command as ShortcutCommand;
 use kit::{Glyph, ThemeTokens, icons};
@@ -468,13 +468,11 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let width = f32::from(if self.gallery.over_picture {
-            self.gallery.stage(window).width
-        } else {
-            window.viewport_size().width
-        });
+        let mut width = f32::from(window.viewport_size().width);
+        if self.gallery.over_picture {
+            width -= self.gallery.header_side(window);
+        }
         let narrow = kit::compact(width, a);
-        let sidebar_right = self.gallery.dock.right;
         let show_brand = !narrow && width >= 560.;
         let indicator = self
             .mode
@@ -496,6 +494,13 @@ impl Desktop {
         let media_info = (!narrow && width >= 900.)
             .then(|| self.titlebar_media_info())
             .flatten();
+        let files = Some(self.gallery_button(window, cx));
+        let notes = self.keeps_notes().then(|| self.notes_button(window, cx));
+        let (left, notes_right, files_right) = if self.gallery.right {
+            (notes, None, files)
+        } else {
+            (files, notes, None)
+        };
         let drag_area = div()
             .id("titlebar-drag")
             .flex_1()
@@ -628,14 +633,16 @@ impl Desktop {
             // macOS reaches commands from the keyboard, so its corner holds
             // only the window lights.
             .when(!platform::IS_MACOS, |v| v.child(self.menu_button(cx)))
-            .when(!sidebar_right, |v| v.child(self.gallery_button(cx)))
+            // Each button stands on the side where its panel opens.
+            .children(left)
             .child(drag_area)
             .children(status)
             .children(fs_displays)
             .child(preset_pill)
             .child(self.frameless_button(a, t, window, cx))
+            .children(notes_right)
             .child(self.settings_button(cx))
-            .when(sidebar_right, |v| v.child(self.gallery_button(cx)))
+            .children(files_right)
             .when_some(light, |v, light| {
                 v.child(self.pin_light(light, symbols, a, t, window, cx))
             })
@@ -895,10 +902,13 @@ fn caption_buttons(
         }))
 }
 
-/// A themed bar holding only the window's name and its native controls.
+/// A themed bar holding the window's name, what it is about, a few buttons and
+/// its native controls.
 /// Linux keeps the bar of its own decorations.
 pub(super) fn plain_titlebar(
     title: &'static str,
+    detail: Option<SharedString>,
+    buttons: Option<AnyElement>,
     a: kit::Appearance,
     window: &Window,
     close: impl Fn(&mut Window, &mut App) + Clone + 'static,
@@ -932,7 +942,9 @@ pub(super) fn plain_titlebar(
                     .h_full()
                     .flex()
                     .items_center()
+                    .gap(t.sp_3)
                     .pl(px(inset))
+                    .pr(t.sp_3)
                     .text_size(t.text_sm)
                     .text_color(if window.is_window_active() {
                         t.text
@@ -940,8 +952,12 @@ pub(super) fn plain_titlebar(
                         t.text_dim
                     })
                     .map(|v| drag_region(v, window))
-                    .child(title),
+                    .child(div().flex_none().child(title))
+                    .children(
+                        detail.map(|text| kit::ellipsis_text(text).flex_1().text_color(t.text_dim)),
+                    ),
             )
+            .children(buttons)
             .when(platform::DRAWS_CAPTION, |v| {
                 v.child(caption_buttons(a, t, window, close))
             }),

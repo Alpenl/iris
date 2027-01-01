@@ -549,7 +549,7 @@ impl Desktop {
     }
 
     /// The dock lies on the picture. Only the floating style is a narrow card.
-    fn dock_floats(&self, window: &Window) -> bool {
+    pub(super) fn dock_floats(&self, window: &Window) -> bool {
         window.is_fullscreen() || self.chrome_over_picture(window) || self.dock_floating
     }
 
@@ -566,8 +566,7 @@ impl Desktop {
     fn dock_visibility(&self, window: &Window, cx: &Context<Self>) -> DockVisibility {
         let [left, right] = self.gallery.insets(window);
         let [over_left, over_right] = self.gallery.dock_sides(window);
-        let width =
-            f32::from(self.gallery.stage(window).width) - left - right - over_left - over_right;
+        let width = f32::from(window.viewport_size().width) - left - right - over_left - over_right;
         let width = if self.dock_floating {
             width.min(FLOATING_DOCK_MAX_W)
         } else {

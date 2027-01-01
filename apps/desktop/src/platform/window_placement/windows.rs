@@ -7,12 +7,15 @@ use windows_sys::Win32::{
     UI::Input::KeyboardAndMouse::ReleaseCapture,
     UI::WindowsAndMessaging::{
         GWL_EXSTYLE, GetClientRect, GetWindowLongW, GetWindowRect, HTCAPTION, HWND_NOTOPMOST,
-        HWND_TOPMOST, IsIconic, IsWindow, PostMessageW, SC_MOVE, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_SYSCOMMAND, WS_EX_TOPMOST,
+        HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, PostMessageW, SC_MOVE, SW_HIDE,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SetWindowPos, ShowWindow, WM_SYSCOMMAND, WS_EX_TOPMOST,
     },
 };
 
-fn handle(window: &Window) -> Result<HWND, &'static str> {
+pub(super) type Handle = HWND;
+
+pub(super) fn handle(window: &Window) -> Result<Handle, &'static str> {
     let handle = HasWindowHandle::window_handle(window).map_err(|_| FAILED)?;
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         return Err(FAILED);
@@ -131,6 +134,43 @@ pub(super) fn present(window: &Window, display: DisplayId) -> Result<Apply, &'st
         r.right - r.left,
         r.bottom - r.top,
     ))
+}
+
+pub(super) fn minimized(hwnd: Handle) -> bool {
+    // SAFETY: Querying a stale handle only answers FALSE.
+    unsafe { IsIconic(hwnd) != 0 }
+}
+
+pub(super) fn behind(hwnd: Handle, front: Handle) {
+    // SAFETY: Runs on the thread that owns both windows, outside of a GPUI
+    // borrow. Neither activation nor geometry changes.
+    unsafe {
+        if IsWindow(hwnd) == 0 || IsWindow(front) == 0 {
+            return;
+        }
+        // A pinned player is in a band of its own, which notes do not join.
+        let pinned = GetWindowLongW(front, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+        SetWindowPos(
+            hwnd,
+            if pinned { HWND_TOP } else { front },
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+}
+
+pub(super) fn show(hwnd: Handle, visible: bool) {
+    let command = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
+    // SAFETY: Runs on the owning thread, outside of a GPUI borrow. A stale
+    // handle is refused by the system.
+    unsafe {
+        if IsWindow(hwnd) != 0 {
+            ShowWindow(hwnd, command);
+        }
+    }
 }
 
 pub(super) fn pin(window: &Window, previous: Option<isize>) -> Result<Option<isize>, &'static str> {

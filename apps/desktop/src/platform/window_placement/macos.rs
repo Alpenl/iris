@@ -20,7 +20,9 @@ struct Rect {
     height: f64,
 }
 
-fn view(window: &Window) -> Result<StrongPtr, &'static str> {
+pub(super) type View = StrongPtr;
+
+pub(super) fn view(window: &Window) -> Result<View, &'static str> {
     let handle = HasWindowHandle::window_handle(window).map_err(|_| FAILED)?;
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
         return Err(FAILED);
@@ -58,6 +60,48 @@ pub(super) fn prepare(window: &Window, bounds: Bounds<Pixels>) -> Result<Apply, 
             Ok(())
         }
     }))
+}
+
+pub(super) fn minimized(view: &View) -> bool {
+    // SAFETY: Main thread, and messaging a missing window answers NO.
+    unsafe {
+        let win: *mut Object = msg_send![**view, window];
+        let away: objc::runtime::BOOL = msg_send![win, isMiniaturized];
+        away != NO
+    }
+}
+
+pub(super) fn behind(view: &View, front: &View) {
+    const BELOW: isize = -1;
+    // SAFETY: Main thread. Both retained views are asked for their current
+    // window, and a closed one is left alone.
+    unsafe {
+        let win: *mut Object = msg_send![**view, window];
+        let front: *mut Object = msg_send![**front, window];
+        if !win.is_null() && !front.is_null() {
+            let number: isize = msg_send![front, windowNumber];
+            let _: () = msg_send![win, orderWindow: BELOW relativeTo: number];
+        }
+    }
+}
+
+/// Leaves the screen without a second tile in the Dock.
+pub(super) fn hide(view: &View) {
+    // SAFETY: Main thread, and messaging a missing window is a no-op.
+    unsafe {
+        let win: *mut Object = msg_send![**view, window];
+        let nil: *mut Object = std::ptr::null_mut();
+        let _: () = msg_send![win, orderOut: nil];
+    }
+}
+
+pub(super) fn show(view: &View) {
+    // SAFETY: Main thread, and messaging a missing window is a no-op.
+    unsafe {
+        let win: *mut Object = msg_send![**view, window];
+        let nil: *mut Object = std::ptr::null_mut();
+        let _: () = msg_send![win, orderFront: nil];
+    }
 }
 
 pub(super) fn pin(window: &Window, previous: Option<isize>) -> Result<Option<isize>, &'static str> {

@@ -499,8 +499,8 @@ fn custom_palette_derives_safe_contrast_tokens_and_rounded_override() {
 }
 
 #[test]
-fn bundled_svg_glyphs_cover_all_63_icons_and_round_trip_names() {
-    assert_eq!(Glyph::ALL.len(), 63);
+fn bundled_svg_glyphs_cover_all_64_icons_and_round_trip_names() {
+    assert_eq!(Glyph::ALL.len(), 64);
     for &g in Glyph::ALL {
         let name = g.name();
         assert_eq!(Glyph::from_name(name), Some(g), "lookup failed for {name}");
