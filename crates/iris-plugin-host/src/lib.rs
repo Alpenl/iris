@@ -69,7 +69,7 @@ impl ManifestIndex {
         &mut self,
         package: &install::InstalledPackage,
     ) -> Result<Registration, ManifestError> {
-        self.insert(package.manifest().clone(), Some(package.installation()))
+        self.insert(package.manifest().clone(), Some(package.installation()?))
     }
 
     pub fn resolve<'a>(

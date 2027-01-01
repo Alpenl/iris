@@ -93,8 +93,9 @@ impl Selection {
                         package.manifest.version.clone(),
                     ));
                 }
+                // An installation changes the selected bytes, never a
+                // separate decision to suspend the plugin in this profile.
                 state.removed = false;
-                state.suspended = false;
                 state
             }
             None => Self {
@@ -170,8 +171,7 @@ impl InstallStore {
         };
         let state: Selection = bounded_json::decode_exact(&bytes, MESSAGE_LIMIT)
             .map_err(|_| InstallError::CorruptRecord)?;
-        if (state.removed && state.suspended)
-            || !is_valid_id(&state.id)
+        if !is_valid_id(&state.id)
             || !state.id.eq_ignore_ascii_case(id)
             || !state.source.valid()
             || !state.versions.contains_key(&state.current)
@@ -307,9 +307,7 @@ impl InstallStore {
         FileStamp::verify(&self.selection_path(id)?, Some(&stamp))?;
         Ok(Some(InstalledPackage {
             package,
-            owner: self.owner.clone(),
-            record_stamp: stamp,
-            pinned: state.pinned,
+            selected: self.snapshot(state, stamp),
         }))
     }
 
@@ -452,9 +450,7 @@ impl InstallStore {
         })?;
         Ok(InstalledPackage {
             package: review.package,
-            owner: self.owner.clone(),
-            record_stamp,
-            pinned: next.pinned,
+            selected: self.snapshot(next, record_stamp),
         })
     }
 
@@ -520,8 +516,11 @@ impl InstallStore {
             {
                 return Err(InstallError::Stale);
             }
-            state.removed = status == Status::Removed;
-            state.suspended = status == Status::Suspended;
+            match status {
+                Status::Removed => state.removed = true,
+                Status::Suspended => state.suspended = true,
+                Status::Active => state.suspended = false,
+            }
             Ok(true)
         })
     }
@@ -544,12 +543,7 @@ impl InstallStore {
     }
 
     pub fn set_pinned(&self, package: &InstalledPackage, pinned: bool) -> Result<(), InstallError> {
-        self.set_record_pinned(
-            &package.manifest().id,
-            &package.owner,
-            package.record_stamp,
-            pinned,
-        )
+        self.set_selection_pinned(&package.selected, pinned)
     }
 
     pub fn set_selection_pinned(

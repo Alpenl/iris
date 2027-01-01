@@ -293,6 +293,46 @@ fn changed_approval_or_revocation_between_confirmation_and_write_is_rejected() {
 }
 
 #[test]
+fn a_reviewed_update_preserves_the_recovery_suspension_without_loading_the_old_package() {
+    let mut case = Case::new();
+    case.approve(BASE_VERSION);
+    case.apply(case.review(BASE_VERSION).unwrap());
+    let key = case.scope();
+    let active = case.page();
+    let (store, _) = case.center.installer(key, &active).unwrap();
+    let store = store.unwrap();
+    let selected = case.center.selected_release(key, &active).unwrap();
+    store.set_suspended(&selected, true).unwrap();
+    case.scan();
+    let paused = case.page();
+    assert!(paused.current().unwrap().owner.registration().is_none());
+    assert!(paused.offers.is_empty());
+    case.approve(UPDATE_VERSION);
+    let update = case.review(UPDATE_VERSION).unwrap();
+    let summary = update.summary();
+    assert!(summary.contains("仍将停用") && summary.contains("读取播放状态"));
+    case.apply(update);
+    let updated = case.page();
+    let selected = case.center.selected_release(key, &updated).unwrap();
+    assert_eq!(selected.version(), UPDATE_VERSION);
+    assert!(selected.suspended() && updated.offers.is_empty());
+    assert!(updated.current().unwrap().owner.registration().is_none());
+    assert!(store.current(ID, &case.trust).unwrap().is_none());
+    store.set_suspended(&selected, false).unwrap();
+    case.scan();
+    let resumed = case.page();
+    assert_eq!(resumed.current().unwrap().status, Status::Disabled);
+    assert!(
+        resumed
+            .current()
+            .unwrap()
+            .permissions
+            .iter()
+            .all(|(_, g)| !g.granted())
+    );
+}
+
+#[test]
 fn install_pin_uninstall_and_reinstall_leave_no_session_or_grant() {
     let mut case = Case::new();
     case.approve(BASE_VERSION);

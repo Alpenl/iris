@@ -252,9 +252,7 @@ impl InstallReview {
         }
     }
     pub(crate) fn replaces(&self, prior: &InstalledPackage) -> bool {
-        self.manifest().id == prior.manifest().id
-            && Arc::ptr_eq(&self.owner, &prior.owner)
-            && self.record_stamp == Some(prior.record_stamp)
+        self.manifest().id == prior.manifest().id && self.matches_prior(Some(&prior.selected))
     }
 }
 
@@ -271,6 +269,17 @@ pub struct SelectedRelease {
 }
 
 impl SelectedRelease {
+    fn installation(&self) -> Result<Installation, ManifestError> {
+        if self.suspended {
+            return Err(ManifestError::Invalid("installation is suspended"));
+        }
+        Ok(Installation {
+            store: self.owner.clone(),
+            record: self.record_stamp,
+            digest: self.sha256,
+        })
+    }
+
     pub(crate) fn matches_registration(&self, registration: &Registration) -> bool {
         !self.suspended
             && self.id() == registration.id()
@@ -278,6 +287,9 @@ impl SelectedRelease {
     }
 
     pub(crate) fn verify(&self, trust: &impl ReleaseVerifier) -> Result<(), InstallError> {
+        if self.suspended {
+            return Err(InstallError::Stale);
+        }
         (verified_release(trust, &self.id, &self.version, self.sha256)?.source == self.source)
             .then_some(())
             .ok_or(InstallError::SourceChanged)
@@ -288,7 +300,7 @@ impl SelectedRelease {
         manifest: &Manifest,
         trust: &impl ReleaseVerifier,
     ) -> Result<(), InstallError> {
-        if manifest.id != self.id || manifest.version != self.version {
+        if self.suspended || manifest.id != self.id || manifest.version != self.version {
             return Err(InstallError::Stale);
         }
         verify_manifest_source(trust, manifest, self.sha256, &self.source)
@@ -341,52 +353,25 @@ impl SelectedRelease {
 
 pub struct InstalledPackage {
     package: Package,
-    owner: Arc<()>,
-    record_stamp: FileStamp,
-    pinned: bool,
+    selected: SelectedRelease,
 }
 
 impl InstalledPackage {
-    pub(crate) fn installation(&self) -> Installation {
-        Installation {
-            store: self.owner.clone(),
-            record: self.record_stamp,
-            digest: self.sha256(),
-        }
+    pub(crate) fn installation(&self) -> Result<Installation, ManifestError> {
+        self.selected.installation()
     }
     pub(crate) fn matches_registration(&self, registration: &Registration) -> bool {
-        self.manifest().id == registration.id()
-            && registration.installed(&self.owner, self.record_stamp, self.sha256())
+        self.selected.matches_registration(registration)
     }
     pub fn verify(&self, trust: &impl ReleaseVerifier) -> Result<(), InstallError> {
-        self.package.recheck(trust)
+        self.selected.verify_manifest(self.manifest(), trust)
     }
     pub fn matches_selection(&self, selection: &SelectedRelease) -> bool {
-        !selection.suspended
-            && selection.matches_parts(
-                &self.owner,
-                self.record_stamp,
-                (
-                    &self.manifest().id,
-                    &self.manifest().version,
-                    self.source(),
-                    self.sha256(),
-                ),
-                self.pinned,
-            )
+        !selection.suspended && self.selected.same_selection(selection)
     }
     pub fn into_declaration(self) -> InstalledDeclaration {
         InstalledDeclaration {
-            selected: SelectedRelease {
-                id: self.package.manifest.id.clone(),
-                version: self.package.manifest.version.clone(),
-                source: self.package.source,
-                sha256: self.package.sha256,
-                pinned: self.pinned,
-                suspended: false,
-                owner: self.owner,
-                record_stamp: self.record_stamp,
-            },
+            selected: self.selected,
             manifest: self.package.manifest,
             workspace: self.package.workspace,
         }
@@ -416,7 +401,10 @@ impl InstalledPackage {
         self.package.sha256
     }
     pub fn pinned(&self) -> bool {
-        self.pinned
+        self.selected.pinned()
+    }
+    pub fn suspended(&self) -> bool {
+        self.selected.suspended()
     }
 }
 
@@ -448,11 +436,11 @@ impl InstalledDeclaration {
         index
             .insert(
                 self.manifest.clone(),
-                Some(Installation {
-                    store: self.selected.owner.clone(),
-                    record: self.selected.record_stamp,
-                    digest: self.selected.sha256,
-                }),
+                Some(
+                    self.selected
+                        .installation()
+                        .map_err(InstallError::Manifest)?,
+                ),
             )
             .map_err(InstallError::Manifest)
     }

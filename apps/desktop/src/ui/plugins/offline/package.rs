@@ -75,6 +75,9 @@ impl Source {
         }
         let changes = match &prior {
             None => String::new(),
+            Some(selected) if selected.suspended() => {
+                "当前插件已停用，确认后仍将停用。未读取旧版，请核对全部权限和依赖。\n".to_owned()
+            }
             Some(selected) => match self.store.current(selected.id(), &self.trust) {
                 Ok(Some(old)) if old.matches_selection(selected) => update_summary(
                     &catalog::changes(&package, &old)?,
@@ -200,7 +203,7 @@ impl Review {
             }
             Operation::Manage(Management::Pin) => "固定此版本，取消固定前阻止更新和回退。",
             Operation::Manage(Management::Uninstall) => {
-                "移除此资料的安装选择。保留归档、版本固定记录和用户作品。重新安装需再次核验和授权。"
+                "移除此资料的安装选择。保留归档、停用和版本固定记录及用户作品。重新安装需再次核验和授权。"
             }
             Operation::Manage(Management::Revoke) => {
                 "在此资料中永久阻止该版本安装、运行或回退。保留安装记录和用户作品，可另行卸载。"
@@ -247,7 +250,7 @@ impl Review {
         let store = &source.store;
         if let Operation::Install(package, window, _) = operation {
             source.trust.restore_revocations(store)?;
-            store.install(
+            let installed = store.install(
                 *package,
                 &Guard {
                     source: &source,
@@ -256,6 +259,9 @@ impl Review {
                     window,
                 },
             )?;
+            if installed.suspended() {
+                return Ok("已安装到本资料，仍处于停用状态。可在安全模式的启动修复中解除停用。");
+            }
             return Ok("已安装到本资料，未启用或授权。");
         }
         let selected = prior.as_ref().ok_or(InstallError::Stale)?;
@@ -270,7 +276,7 @@ impl Review {
             }
             Operation::Manage(Management::Uninstall) => {
                 store.uninstall(selected)?;
-                Ok("已卸载，归档、固定记录和用户作品均保留。")
+                Ok("已卸载，归档、停用和固定记录及用户作品均保留。")
             }
             Operation::Manage(Management::Revoke) => {
                 if !matches!(

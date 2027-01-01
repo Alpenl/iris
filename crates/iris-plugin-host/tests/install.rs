@@ -244,6 +244,51 @@ fn pinned_and_replaced_candidates_never_displace_the_installed_version() {
 }
 
 #[test]
+fn changing_or_reinstalling_a_suspended_selection_never_reactivates_it() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let first = plugin(ID, "0.0.1", &[]);
+    let second = plugin(ID, "0.0.2", &["read_state"]);
+    let trust = Fixture::new(&[&first, &second]);
+    let review = store.review(&temp.input(&first), &trust).unwrap();
+    store.install(review, &trust).unwrap();
+    let selected = store.selected(ID).unwrap().unwrap();
+    store.set_suspended(&selected, true).unwrap();
+    let mut index = ManifestIndex::default();
+    for step in ["update", "rollback", "reinstall"] {
+        let review = match step {
+            "update" => store.review(&temp.input(&second), &trust).unwrap(),
+            "rollback" => store.review_rollback(ID, &trust).unwrap(),
+            _ => {
+                store
+                    .uninstall(&store.selected(ID).unwrap().unwrap())
+                    .unwrap();
+                assert!(store.selected(ID).unwrap().is_none());
+                store.review(&temp.input(&first), &trust).unwrap()
+            }
+        };
+        let changed = store.install(review, &trust).unwrap();
+        let reopened = temp.store();
+        let paused = reopened.selected(ID).unwrap().unwrap();
+        assert!(paused.suspended(), "{step}");
+        assert_eq!(paused.version(), changed.manifest().version);
+        assert!(reopened.current(ID, &trust).unwrap().is_none());
+        assert!(index.register_installed(&changed).is_err());
+        assert!(changed.verify(&trust).is_err());
+        let declaration = changed.into_declaration();
+        assert!(declaration.verify(&trust).is_err());
+        assert!(declaration.register(&mut index, &trust).is_err());
+        assert_eq!(index.declarations().len(), 0);
+    }
+    store
+        .set_suspended(&store.selected(ID).unwrap().unwrap(), false)
+        .unwrap();
+    let active = store.current(ID, &trust).unwrap().unwrap();
+    assert_eq!(active.archive_bytes(), first);
+    index.register_installed(&active).unwrap();
+}
+
+#[test]
 fn rollback_reuses_the_previous_directory_only_while_still_trusted() {
     let temp = Temp::new();
     let store = temp.store();
