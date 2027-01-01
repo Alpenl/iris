@@ -1,4 +1,4 @@
-"""Unit and live-importer verification tests for legacy annotations.json and folder-skips.json."""
+"""Run unit and live-importer checks for legacy marks, folder rules, notes and history."""
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -31,7 +31,11 @@ def _classify_binary(binary: Path, explicit: bool) -> str:
     if not binary.is_file():
         raise AssertionError(f"IRIS_ORDINARY_BIN does not exist: {binary}")
     try:
-        probe_check = subprocess.run([str(binary), "--probe-video"], capture_output=True, timeout=15)
+        with tempfile.TemporaryDirectory(prefix="") as tmp:
+            root = Path(tmp).resolve(strict=True)
+            env = verify_import.restart.environment("windows" if os.name == "nt" else "profile", root, os.environ)
+            probe_check = subprocess.run([str(binary.resolve(strict=True)), "--probe-video"],
+                                         env=env, cwd=root, capture_output=True, timeout=15)
     except OSError as error:
         raise AssertionError(f"failed to launch iris binary {binary}: {error}") from None
     if ORDINARY_MARKER in probe_check.stderr:
@@ -101,6 +105,8 @@ class VerifyImportHelpersTests(unittest.TestCase):
         # 80 UTF-16 units for TEMP, separator, 8 random chars, '/s/', relative path, NUL.
         for name in run.corpus():
             self.assertLessEqual(80 + 1 + 8 + len("/s/" + name) + 1, 260, name)
+        media_frame = "/m/n/notes/media.attachments/" + "a" * 64 + "/" + "b" * 64 + ".jpg"
+        self.assertLessEqual(80 + 1 + 8 + len(media_frame) + 1, 260)
 
     def test_sha256_tree_detects_single_byte_change(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -165,6 +171,9 @@ class LiveImporterVerificationTests(unittest.TestCase):
         self.assertEqual(summary["same_instant_ms"], 6400)
         self.assertEqual(summary["out_of_range_ms"], 185000)
         self.assertEqual(summary["folder_skips"], 2)
+        self.assertIn("progress-and-watched-intervals", summary["checks"])
+        self.assertIn("independent-recent-playlist", summary["checks"])
+        self.assertIn("legacy-note-link-binding-and-ambiguity", summary["checks"])
 
 
 if __name__ == "__main__":

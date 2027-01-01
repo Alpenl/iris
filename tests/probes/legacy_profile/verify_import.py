@@ -1,9 +1,9 @@
-"""End-to-end verification of frozen 0.0.67 marks, folder rules and history
+"""End-to-end verification of frozen 0.0.67 marks, folder rules, notes and history
 acceptance samples against the real Iris Next ordinary binary (`iris-data` importer).
 
 Runs entirely in private temporary directories with isolated environment variables.
-Never opens real user profiles, never touches media contents, and checks SHA-256
-digests of every legacy original before and after every preview/import/conflict.
+Never opens real user profiles. Verifies the SHA-256 digests of the synthetic
+media and legacy originals before and after the import scenarios.
 """
 import argparse
 from contextlib import closing
@@ -24,6 +24,7 @@ restart = probe.restart
 
 COLLECTION_LIBRARY = 1
 COLLECTION_PHOTO_MARKS = 2
+COLLECTION_NOTES = 3
 COLLECTION_PROGRESS = 5
 COLLECTION_QUEUE = 6
 COLLECTION_TIME_MARKERS = 7
@@ -339,6 +340,59 @@ def verify_history(player: probe.Maintenance, parent: Path, clip_a: Path, clip_b
     probe.require(sha256_tree(folder) == before, "history originals changed")
 
 
+def verify_note_links(player: probe.Maintenance, unique: Path, ambiguous: Path, clip: Path) -> None:
+    """a0453e73 uses SHA256(uri) for the file and SHA256(asset_dir || uri) inside it."""
+    old = player.case / "n"
+    notes = old / "notes"
+    uri = frozen_local_uri(clip).encode()
+    stem = sha256(uri).hexdigest()
+    assets = notes / "media.attachments" / sha256(stem.encode()).hexdigest()
+    assets.mkdir(mode=0o700, parents=True)
+    for lock in (old / ".iris-instance.lock", old / ".iris-profile-restore.lock",
+                 notes / (stem + ".lock"), assets / ".lock"):
+        probe.create(lock)
+    probe.create(assets / (probe.FRAME_DIGEST + ".jpg"), probe.FRAME)
+    token = sha256(str(assets).encode() + uri).hexdigest()
+    literal = f"\r\n`[原样](#t=2&media={token})`\r\n![帧](attachment:{probe.FRAME_DIGEST})\r\n"
+
+    def body(digest: str) -> bytes:
+        return (f"# 原稿\r\n> 字幕与转写摘录\r\n[定位](#t=1234&media={digest})" + literal).encode()
+
+    original = body(token)
+    probe.create(notes / (stem + ".md"), original)
+    source = sha256_tree(old)
+    size = len(original) + len(probe.FRAME)
+    for parent, media, markdown in ((unique, [1, 1], body(sha256(clip.read_bytes()).hexdigest())),
+                                    (ambiguous, None, original)):
+        profile = parent / "iris-next"
+        identity, before, previous = read_db(profile)
+        args = player.args("import-note", parent=parent, folder=old, stem=stem)
+        fields = dict(status="ready", source_bytes=size, write_bytes=size, issues=0,
+                      missing_frames=0, damaged_frames=0, unmatched="true" if media is None else "false")
+        probe.review(player, args, "import-note", fields, decision="cancel")
+        probe.review(player, args, "import-note", fields, completed=dict(outcome="imported"), watch=(old,))
+        player.reopen(parent=parent)
+        key = sha256(b"iris legacy note" + identity.to_bytes(8, "big") + stem.encode()).hexdigest()[:32]
+        digest = sha256(markdown).hexdigest()
+        owner = list(bytes.fromhex(key))
+        card = dict(profile=identity, id=owner, assets=owner, conflict_of=None, media=media, legacy_digest=stem)
+        _, after, records = read_db(profile)
+        revision, raw = records.pop((COLLECTION_NOTES, key))
+        probe.require(revision == after == before + 1 and records == previous,
+                      "note import wrote an unrelated record or duplicated an earlier note")
+        probe.require(restart.parse_evidence_json(raw) == dict(card=card, digest=digest),
+                      "a selected note was associated with the wrong indexed revision")
+        probe.check_originals(profile / "works", {
+            f"{key}-{digest}.md": markdown,
+            f"{key}-{probe.FRAME_DIGEST}.jpg": probe.FRAME,
+        })
+        snapshot = probe.snapshot(profile)
+        probe.review(player, args, "import-note", dict(fields, status="already-matches", write_bytes=0),
+                     completed=dict(outcome="already-matches"), watch=(old,))
+        probe.require(probe.snapshot(profile) == snapshot, "retry changed a reviewed media note")
+        probe.require(sha256_tree(old) == source, "media note import changed its legacy originals")
+
+
 def verify_end_to_end_import(player: probe.Maintenance, work: Path) -> None:
     """Verify full positive import, object disambiguation, out-of-range marker retention,
     idempotency, target conflict safety, unattributable/ambiguous rejection, and byte-identical originals.
@@ -557,6 +611,7 @@ def verify_end_to_end_import(player: probe.Maintenance, work: Path) -> None:
                   "ambiguous entry partially published records")
 
     verify_history(player, parent1, clip_a, clip_b)
+    verify_note_links(player, parent1, parent3, clip_a)
     # 8. Final byte-identical SHA-256 verification for all legacy originals and media files.
     probe.require(sha256_tree(legacy_base) == before_legacy_sha, "legacy_base originals changed during import")
     probe.require(sha256_tree(media) == before_media_sha, "media originals changed during import")
@@ -597,6 +652,7 @@ def verify(binary: Path, mpv_lib_dir: Path | None = None) -> dict:
             "byte-identical-originals-sha256",
             "progress-and-watched-intervals",
             "independent-recent-playlist",
+            "legacy-note-link-binding-and-ambiguity",
         ],
     )
 
