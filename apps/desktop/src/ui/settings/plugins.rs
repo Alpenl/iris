@@ -141,15 +141,11 @@ pub(super) fn render_plugins_page(
             let pid_detail = plugin.id.clone();
             let name = plugin.name.clone();
             let enabled = plugin.enabled;
-            let subtitle = if !enabled {
-                tr(english, "已停用", "Disabled").to_owned()
-            } else {
-                plugin
-                    .status_label
-                    .clone()
-                    .unwrap_or_else(|| plugin.summary.clone())
-            };
-            let warn = enabled && plugin.is_error;
+            let subtitle = plugin
+                .status_label
+                .clone()
+                .unwrap_or_else(|| plugin.summary.clone());
+            let warn = plugin.is_error;
             let entity_open = cx.entity().downgrade();
 
             items.push(

@@ -341,18 +341,14 @@ impl PluginCenter {
         scope: (u64, u64),
         snapshot: &super::Snapshot,
     ) -> bool {
-        if self.installer(scope, snapshot).is_none() {
-            return false;
-        }
-        let Some((_, selected, trust)) = snapshot
-            .current()
-            .and_then(|item| item.owner.registration())
-            .and_then(|owner| self.installation(scope, owner))
-        else {
+        let Some(selected) = self.selected_release(scope, snapshot).filter(|_| {
+            snapshot
+                .current()
+                .is_some_and(|item| item.owner.registration().is_some())
+        }) else {
             return false;
         };
-        trust.revoke_version(selected.id(), selected.version());
-        self.edit(|_, _| ()).is_some()
+        self.retire_selection(scope, snapshot, &selected, true)
     }
 
     pub(in crate::ui) fn installation(

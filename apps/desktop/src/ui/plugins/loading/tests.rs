@@ -103,6 +103,7 @@ fn pending_open_preserves_target_intent_until_taken_and_cancels_on_drop() {
             row: 1,
         },
         PendingOpen::Bundled("iris.guides".into()),
+        PendingOpen::Enable("example.viewer".into()),
         PendingOpen::Select("example.slate-minimal".into()),
     ] {
         loading.pending = Some(next.clone());
@@ -143,6 +144,12 @@ fn a_hundred_records_reopen_only_the_approved_package_and_leave_it_disabled() {
     assert_eq!(disabled.items.len(), 1);
     let item = disabled.current().unwrap();
     assert_eq!(item.owner.id(), "sample.viewer");
+    assert!(
+        activation_review(&checked, &disabled, "sample.viewer")
+            .unwrap_err()
+            .contains("打开文件后选择此查看器")
+    );
+    assert!(activation_review(&checked, &disabled, "other.viewer").is_err());
     assert!(item.permissions.iter().all(|(_, grant)| !grant.granted()));
     assert!(
         checked
@@ -150,6 +157,18 @@ fn a_hundred_records_reopen_only_the_approved_package_and_leave_it_disabled() {
             .unwrap()
     );
     assert!(!refresh(&client, &mut checked, 1) && checked.current(ProfileMode::Normal, &disabled));
+    #[cfg(feature = "devtools")]
+    {
+        let scope = (client.profile_id(), client.session_id());
+        assert!(disabled.offers.is_empty());
+        assert!(checked.revoke_fixture(scope, &disabled));
+        assert!(!checked.revoke_fixture(scope, &disabled));
+        assert!(
+            checked
+                .inspect(|index, _| index.declarations().next().is_none())
+                .unwrap()
+        );
+    }
     drop(checked);
     writer.shutdown().unwrap();
 

@@ -172,7 +172,10 @@ impl Page {
         #[cfg(feature = "devtools")]
         if offline::available(fixture, &snapshot) {
             add(Action::ReviewInstall);
-            if !snapshot.offers.is_empty() {
+            if snapshot
+                .current()
+                .is_some_and(|item| item.owner.registration().is_some())
+            {
                 add(Action::RevokeInstall);
             }
         }
@@ -517,6 +520,15 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.begin_plugins_with(Some(PendingOpen::Bundled(id)), window, cx);
+    }
+
+    pub(in crate::ui) fn begin_plugin_enable(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_plugins_with(Some(PendingOpen::Enable(id)), window, cx);
     }
 
     pub(in crate::ui) fn begin_plugin_package_review(

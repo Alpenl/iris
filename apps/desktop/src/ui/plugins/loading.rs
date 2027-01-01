@@ -1,7 +1,7 @@
 //! A local discovery file is chosen by the user. Only the normal profile can
 //! open its private installation store. Neither route gives authority to run.
 use super::{
-    Action, Desktop, Filters, Page,
+    Action, Desktop, Filters, Page, PluginCenter, Snapshot, Status,
     catalog::{Item, Scan, ScanRequest, discover},
     profile,
 };
@@ -17,6 +17,7 @@ mod tests;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PendingOpen {
     Select(String),
+    Enable(String),
     PackageReview,
     Bundled(String),
     InputArchive { revision: u64, row: usize },
@@ -26,10 +27,52 @@ pub(super) enum PendingOpen {
 impl PendingOpen {
     pub(super) fn selection(&self) -> Option<&str> {
         match self {
-            Self::Select(id) | Self::Uninstall(id) => Some(id),
+            Self::Select(id) | Self::Enable(id) | Self::Uninstall(id) => Some(id),
             Self::PackageReview | Self::Bundled(_) | Self::InputArchive { .. } => None,
         }
     }
+}
+
+// The settings switch opens the same confirmation as the center. Grants to a
+// viewer or source additionally need the exact selected resource or account.
+pub(super) fn activation_review(
+    center: &PluginCenter,
+    snapshot: &Snapshot,
+    target: &str,
+) -> Result<Action, &'static str> {
+    let item = snapshot
+        .current()
+        .filter(|it| it.owner.id() == target && center.current(ProfileMode::Normal, snapshot))
+        .ok_or("所选插件已变化，请重新核对。")?;
+    if item.can_disable() {
+        return Err("此插件已启用。");
+    }
+    if item.status != Status::Disabled {
+        return Err("当前安装记录不可启用，请核对签名审批、撤销和停用状态。");
+    }
+    if item.configurable {
+        return Ok(Action::Preview);
+    }
+    if !snapshot.offers.is_empty() {
+        return Ok(Action::ReviewRun);
+    }
+    const UNSUPPORTED: &str = "当前版本没有可以在此启用的功能。";
+    let owner = item.owner.registration().ok_or(UNSUPPORTED)?;
+    Err(center
+        .inspect(|index, _| match index.get(owner) {
+            Some(manifest)
+                if manifest.source_provider.is_some()
+                    && iris_plugin_host::PackageEntry::from_manifest(manifest)
+                        == Ok(iris_plugin_host::PackageEntry::Script) =>
+            {
+                "在命令面板选择“浏览来源”，确认来源和账号后再启用。"
+            }
+            Some(_) if item.tags.has(super::catalog::Tag::Viewer) => {
+                "打开文件后选择此查看器，核对本次所需的权限后再启用。"
+            }
+            _ => UNSUPPORTED,
+        })
+        .unwrap_or(UNSUPPORTED))
 }
 
 pub(super) struct Loading {
@@ -321,7 +364,7 @@ impl Desktop {
             Action::Browse
         };
         let focus = match &pending {
-            Some(PendingOpen::Select(target_id))
+            Some(PendingOpen::Select(target_id) | PendingOpen::Enable(target_id))
                 if snapshot
                     .current()
                     .is_some_and(|item| item.owner.id() == target_id) =>
@@ -329,6 +372,19 @@ impl Desktop {
                 Action::Select(snapshot.selected)
             }
             _ => default_focus,
+        };
+        let activation = if let Some(PendingOpen::Enable(id)) = &pending
+            && message.is_none()
+        {
+            match activation_review(self.plugin_center.read(cx), &snapshot, id) {
+                Ok(action) => Some(action),
+                Err(reason) => {
+                    message = Some(Ok(reason));
+                    None
+                }
+            }
+        } else {
+            None
         };
         let next_page = Page::new(
             snapshot,
@@ -339,6 +395,10 @@ impl Desktop {
         );
         next_page.focus(focus, window, cx);
         panel.page = next_page.clone();
+        if let Some(action) = activation.filter(|action| next_page.has(*action)) {
+            self.plugin_action(&next_page, action, window, cx);
+            return;
+        }
         match pending {
             Some(PendingOpen::Bundled(id)) if message.is_none() => {
                 if let Err(err) = self.inspect_selected_bundle(&next_page, id, window, cx) {

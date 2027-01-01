@@ -205,6 +205,10 @@ fn ordinary_delivery_requires_separate_install_activation_and_grant_then_respect
         let owner = item.owner.registration().unwrap().clone();
         assert_eq!(item.owner.id(), id);
         assert_eq!(item.status, Status::Disabled);
+        assert_eq!(
+            crate::ui::plugins::loading::activation_review(&center, &installed, id),
+            Ok(Action::ReviewRun)
+        );
         assert!(item.permissions.iter().all(|(_, grant)| !grant.granted()));
         assert!(center.bundled_status(package).2);
         assert!(center.inspect(|_, sessions| sessions.is_empty()).unwrap());
@@ -235,6 +239,7 @@ fn ordinary_delivery_requires_separate_install_activation_and_grant_then_respect
         center.publish_activation(view, &lease, session).unwrap();
         let active = scan(&mut center);
         assert!(active.current().unwrap().can_disable());
+        assert!(crate::ui::plugins::loading::activation_review(&center, &active, id).is_err());
         for &(cap, grant) in &active.current().unwrap().permissions {
             assert_eq!(grant.granted(), cap == Capability::Notifications);
         }

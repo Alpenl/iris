@@ -1002,7 +1002,7 @@ impl Windows {
             SettingsCommand::PluginToggle { id, enabled } => {
                 if enabled {
                     raise_target(mode, &owner, cx, |v, w, cx| {
-                        v.begin_plugins_for(Some(&id), w, cx)
+                        v.begin_plugin_enable(id, w, cx)
                     });
                     Self::sync_settings_for(mode, Some(owner), None, cx);
                 } else {
