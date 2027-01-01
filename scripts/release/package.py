@@ -303,19 +303,22 @@ def _application_input_paths():
             "LICENSE-MIT",
             "CHANGELOG.md",
             "examples/registry.json",
-            # Desktop tests embed the palette declarations and read both
-            # workspace packages from disk, including all translated pages.
+            # Host discovery and the example packer read manifests and
+            # assets at runtime. Cargo members are included below.
             *(f"examples/plugins/{name}/plugin.json" for name in (
-                "cinema-ui", "daylight-studio", "nordic-glass", "pot-studio", "slate-minimal",
-                "deep-cinema", "playback-desk", "reading-layout",
+                "amber-dial", "cinema-ui", "daylight-studio", "deep-cinema", "nordic-glass",
+                "playback-desk", "pot-studio", "reading-layout", "skyline", "slate-minimal",
             )),
             *(f"examples/plugins/{name}/assets/{asset}"
-              for name in ("deep-cinema", "playback-desk")
+              for name in ("amber-dial", "deep-cinema", "playback-desk")
               for asset in ("locales/en.json", "locales/zh-Hans.json", "play.svg")),
+            *(f"examples/plugins/amber-dial/assets/{asset}"
+              for asset in ("disc-grooves.svg", "locales/ja.json", "lyrics.json", "player.json")),
             "examples/plugins/deep-cinema/assets/cinema.json",
             "examples/plugins/playback-desk/assets/desk.json",
             "examples/plugins/playback-desk/assets/notes.json",
             "examples/plugins/reading-layout/assets/main.json",
+            "examples/plugins/skyline/assets/skyline.json",
             "tests/fixtures/preview/README.md",
             "tests/fixtures/preview/generate.py",
             "tests/fixtures/preview/plain.jxl",

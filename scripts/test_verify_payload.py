@@ -155,6 +155,21 @@ class RebuildTests(unittest.TestCase):
         self.assertFalse(self.out.exists())
         run.assert_not_called()
 
+    def test_cold_rebuild_requires_manifests_of_cargo_plugin_examples(self):
+        import package
+
+        manifest = self.tree / "Cargo.toml"
+        member = "examples/plugins/minutes"
+        manifest.write_text(manifest.read_text(encoding="utf-8").replace(
+            'members = [', f'members = ["{member}", '), encoding="utf-8")
+        folder = self.tree / member
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "Cargo.toml").write_text('[package]\nname="minutes"\nversion="0.0.1"\n', encoding="utf-8")
+        package.source_archive(self.tree, self.iris, 0)
+        with self.assertRaisesRegex(ValueError, "minutes/plugin.json"):
+            rebuild.main(self.arguments())
+        self.assertFalse(self.out.exists())
+
     def test_rehashed_incomplete_app_or_contaminated_tree_cannot_enter_cargo(self):
         import package
 
@@ -180,6 +195,8 @@ class RebuildTests(unittest.TestCase):
                          "Resources/NextInstall/windows.iss.in", "Resources/NextInstall/type2-runtime.LICENSE",
                          "scripts/official_packages.py", "scripts/build-example-plugins.py", "tools/cli/tests/legacy_packages.py",
                          "crates/iris-plugin-host/examples/distribution.rs",
+                         "examples/plugins/amber-dial/plugin.json", "examples/plugins/skyline/plugin.json",
+                         "examples/plugins/amber-dial/assets/player.json", "examples/plugins/skyline/assets/skyline.json",
                          "plugins/bundled/webdav/plugin.json", "plugins/bundled/webdav/plugin.js",
                          "tests/fixtures/learning/document-viewer/src/lib.rs", "tests/fixtures/learning/culling/plugin.json",
                          "tests/fixtures/learning/highlights/Cargo.lock", "tests/fixtures/learning/notebook/Cargo.toml"):
@@ -660,6 +677,26 @@ class VerifyPayload(unittest.TestCase):
                         missing.add(target.relative_to(root).as_posix())
         self.assertEqual(missing, set())
 
+    def test_source_bundle_preserves_host_discovery_and_example_archive_inputs(self):
+        import package
+
+        # bundled_runtime scans the manifests, and build-example-plugins
+        # collects assets at run time. Neither dependency is a Rust include.
+        root = package.ROOT
+        tracked = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", ":(glob)examples/plugins/*/plugin.json",
+             ":(glob)examples/plugins/*/assets/**"], cwd=root,
+        ).decode("utf-8").split("\0")
+        expected = set(tracked) - {""}
+        self.assertTrue(expected)
+        packed = {file.relative_to(root).as_posix() for file in package._application_input_paths()}
+        verified = payload.source_manifest(root)
+        required = payload.required_inputs(tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8")))
+        for name, files in (("package", packed), ("verifier", verified), ("cold rebuild", required)):
+            with self.subTest(inventory=name):
+                self.assertEqual({p for p in files if p.startswith("examples/plugins/") and
+                                  (p.endswith("/plugin.json") or "/assets/" in p)}, expected)
+
     def test_cli_sdk_replay_inputs_exclude_engineering_and_site_pages(self):
         import package
 
@@ -745,6 +782,12 @@ class VerifyPayload(unittest.TestCase):
             )),
             "examples/plugins/reading-layout/plugin.json", "examples/plugins/reading-layout/assets/main.json",
             "examples/plugins/slate-minimal/plugin.json", "examples/plugins/playback-desk/plugin.json",
+            "examples/plugins/amber-dial/plugin.json", "examples/plugins/skyline/plugin.json",
+            "examples/plugins/skyline/assets/skyline.json",
+            *(f"examples/plugins/amber-dial/assets/{part}" for part in (
+                "disc-grooves.svg", "lyrics.json", "play.svg", "player.json",
+                "locales/en.json", "locales/ja.json", "locales/zh-Hans.json",
+            )),
             "examples/plugins/cinema-ui/plugin.json", "examples/plugins/daylight-studio/plugin.json",
             "examples/plugins/nordic-glass/plugin.json", "examples/plugins/pot-studio/plugin.json",
             "examples/plugins/deep-cinema/plugin.json", "examples/plugins/deep-cinema/assets/cinema.json",

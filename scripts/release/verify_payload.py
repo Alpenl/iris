@@ -136,6 +136,8 @@ def verify_dmg(dmg: Path, archive: Path) -> None:
 
 
 def required_inputs(manifest: dict) -> set[str]:
+    dial_assets = ("disc-grooves.svg", "locales/en.json", "locales/ja.json", "locales/zh-Hans.json",
+                   "lyrics.json", "play.svg", "player.json")
     required = {
         "Cargo.toml", "Cargo.lock", "deny.toml", "rust-toolchain.toml", "CHANGELOG.md",
         "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
@@ -163,13 +165,15 @@ def required_inputs(manifest: dict) -> set[str]:
             "fixtures/avs3-8k.ts",
         )),
         *(f"examples/plugins/{name}/plugin.json" for name in (
-            "cinema-ui", "daylight-studio", "nordic-glass", "pot-studio", "slate-minimal",
+            "amber-dial", "cinema-ui", "daylight-studio", "nordic-glass", "pot-studio", "skyline", "slate-minimal",
         )),
         *(f"examples/plugins/{name}/{part}" for name in ("deep-cinema", "playback-desk")
           for part in ("plugin.json", "assets/play.svg", "assets/locales/en.json", "assets/locales/zh-Hans.json")),
         "examples/plugins/deep-cinema/assets/cinema.json",
         "examples/plugins/playback-desk/assets/desk.json", "examples/plugins/playback-desk/assets/notes.json",
         "examples/plugins/reading-layout/plugin.json", "examples/plugins/reading-layout/assets/main.json",
+        *(f"examples/plugins/amber-dial/assets/{asset}" for asset in dial_assets),
+        "examples/plugins/skyline/assets/skyline.json",
         "tests/probes/plugin_ui/command.js", "tests/probes/plugin_ui/panel.jsx", "tests/probes/plugin_ui/plugin.json",
         "scripts/fixtures/iris-next-baseline.json", "scripts/fixtures/iris-legacy-release.json",
         "tests/probes/photo_tiles/panorama.rs",
@@ -186,9 +190,17 @@ def required_inputs(manifest: dict) -> set[str]:
         *("tests/fixtures/preview/" + f for f in ("README.md", "generate.py", "plain.jxl", "alpha.jxl", "right.dng")),
     }
     # Cargo vendor does not provide workspace members or local patches.
-    required.update((Path(m) / "Cargo.toml").as_posix() for m in manifest["workspace"]["members"]
-                    if not any(c in m for c in "*?["))
+    for member in manifest["workspace"]["members"]:
+        if any(c in member for c in "*?["):
+            continue
+        required.add((Path(member) / "Cargo.toml").as_posix())
+        if Path(member).parent == Path("examples/plugins"):
+            required.add(f"{member}/plugin.json")
     for member, names in {
+        "examples/plugins/amber-dial-marks": tuple(f"assets/{asset}" for asset in dial_assets),
+        "examples/plugins/video-discussion": ("assets/discussion.json",),
+        "examples/plugins/virtual-audio": ("assets/series.json",),
+        "examples/plugins/watch-stats": ("assets/watch-tools.json", "assets/locales/en.json", "assets/locales/zh-Hans.json"),
         "apps/desktop": (
             "src/main.rs", "build.rs", "app.ico", "app.manifest",
             *(f"native/thumbnails/{name}" for name in (

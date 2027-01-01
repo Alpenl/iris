@@ -1575,14 +1575,12 @@ class PackagingSecurityAndComplianceTests(unittest.TestCase):
                 with self.subTest(path=path):
                     self.assertTrue((source_root / path).is_file())
                     self.assertEqual((source_root / path).read_bytes(), (package.ROOT / path).read_bytes())
-            # The color preset tests now embed these declarations. Do not
-            # let unrelated, local files next to them into the source bundle.
-            for project in ("cinema-ui", "daylight-studio", "nordic-glass", "pot-studio"):
+            # Host discovery reads the manifest alone for these examples.
+            for project in ("cinema-ui", "daylight-studio", "nordic-glass", "pot-studio", "slate-minimal"):
                 folder = Path("examples/plugins") / project
                 self.assertEqual([p.name for p in (source_root / folder).iterdir()], ["plugin.json"])
                 self.assertEqual((source_root / folder / "plugin.json").read_bytes(),
                                  (package.ROOT / folder / "plugin.json").read_bytes())
-            self.assertFalse((source_root / "examples/plugins/amber-dial").exists())
             # Load the recovery tools and their frozen inputs without the original checkout on PYTHONPATH.
             for script in ("plugin_rollback", "community_plugins", "verify_upgrade", "rebuild", "verify_payload"):
                 with self.subTest(script=script):
