@@ -1,5 +1,5 @@
 //! Edits that act on every caret at once.
-use super::{Edit, Kind, Model, Motion, Selection, find::occurrences};
+use super::{Edit, Kind, Model, Motion, Selection, Step, find::occurrences};
 use crate::markdown;
 use std::ops::Range;
 
@@ -8,6 +8,11 @@ const INDENT: &str = "  ";
 impl Model {
     pub fn insert(&mut self, text: &str, kind: Kind) -> bool {
         let text = self.clean(text);
+        // GPUI's Windows IME reports an empty string without a replacement
+        // range for a cancelled composition, sometimes before any preedit.
+        if kind == Kind::Type && text.is_empty() {
+            return self.cancel_composition();
+        }
         let (ranges, composed) = (self.targets(), !self.marks.is_empty());
         let prev_sealed = self.sealed;
         if !composed && kind == Kind::Type && text.chars().any(char::is_whitespace) {
@@ -19,8 +24,7 @@ impl Model {
             return false;
         }
         if composed {
-            self.marks.clear();
-            self.sealed = true;
+            self.commit();
         }
         true
     }
@@ -37,17 +41,31 @@ impl Model {
             }
         };
         let ok = self.replace_ranges(&ranges, self.primary, f, Kind::Other);
-        if ok {
-            self.marks.clear();
+        if ok && !self.marks.is_empty() {
+            self.commit();
         }
         ok
     }
 
     pub fn compose(&mut self, text: &str, selected: Option<Range<usize>>) -> bool {
         let (text, selected) = self.clean_with_utf16(text, selected);
+        if text.is_empty() {
+            return self.cancel_composition();
+        }
         let prev_sealed = self.sealed;
-        if self.marks.is_empty() {
-            self.sealed = true;
+        let first = self.marks.is_empty();
+        if first {
+            // Reserve one reversible step even when the first candidate is
+            // identical to the selection. Until commit, this step cannot
+            // discard existing redo entries or evict older undo history.
+            self.undo.push_back(Step {
+                batches: Vec::new(),
+                before: (self.selections.clone(), self.primary),
+                after: (Vec::new(), 0),
+                kind: Kind::Compose,
+                bytes: 0,
+            });
+            self.sealed = false;
         }
         let (ranges, inner) = (self.targets(), selected.unwrap_or(text.len()..text.len()));
         let (edits, ends) = build_edits(&ranges, |_| text.clone());
@@ -62,20 +80,41 @@ impl Model {
             Some((sels, self.primary.min(ranges.len() - 1))),
             Kind::Compose,
         ) {
+            if first {
+                self.undo.pop_back();
+            }
             self.sealed = prev_sealed;
             return false;
         }
-        self.marks = if text.is_empty() {
-            Vec::new()
-        } else {
-            starts.into_iter().zip(ends).map(|(s, e)| s..e).collect()
-        };
+        self.marks = starts.into_iter().zip(ends).map(|(s, e)| s..e).collect();
+        true
+    }
+
+    fn cancel_composition(&mut self) -> bool {
+        if !self.marks.is_empty() {
+            self.marks.clear();
+            let step = self.undo.pop_back().expect("marked input owns one step");
+            debug_assert_eq!(step.kind, Kind::Compose);
+            self.replay(&step, true);
+        }
         true
     }
 
     pub fn commit(&mut self) -> bool {
         self.sealed = true;
-        !std::mem::take(&mut self.marks).is_empty()
+        if self.marks.is_empty() {
+            return false;
+        }
+        self.marks.clear();
+        let step = self.undo.back_mut().expect("marked input owns one step");
+        debug_assert_eq!(step.kind, Kind::Compose);
+        if step.batches.is_empty() {
+            self.undo.pop_back();
+        } else {
+            step.after = (self.selections.clone(), self.primary);
+            self.record_edit();
+        }
+        true
     }
     fn targets(&self) -> Vec<Range<usize>> {
         if self.marks.is_empty() {
@@ -126,10 +165,13 @@ impl Model {
             ranges = vec![range];
         }
         let keep = !self.marks.is_empty() && !ranges.iter().all(Range::is_empty);
-        let next_marks = if keep { ranges.clone() } else { Vec::new() };
+        if keep {
+            self.marks = ranges.clone();
+        } else if !self.marks.is_empty() {
+            self.commit();
+        }
         let p = self.primary.min(ranges.len() - 1);
         self.place(ranges.into_iter().map(Selection::from_range).collect(), p);
-        self.marks = next_marks;
     }
 
     fn replace_ranges(

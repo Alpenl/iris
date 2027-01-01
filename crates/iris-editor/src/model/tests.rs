@@ -115,6 +115,56 @@ fn a_cancelled_composition_restores_the_text() {
 }
 
 #[test]
+fn cancelling_input_keeps_reversed_selections_and_the_previous_redo() {
+    for marked in [false, true] {
+        let mut m = model("原稿/👩/原稿|");
+        assert!(m.insert("!", Kind::Other));
+        assert!(m.undo());
+        let end = m.text.len();
+        let ranges = vec![Selection::new(6, 0), Selection::new(end - 6, end)];
+        m.select(ranges.clone(), 1);
+        let cancel = |m: &mut Model| {
+            if marked {
+                m.compose("", None)
+            } else {
+                m.insert("", Kind::Type)
+            }
+        };
+        assert!(cancel(&mut m));
+        assert_eq!(show(&m), "<原稿>/👩/<原稿>");
+        assert!(m.compose("原稿", Some(0..1)));
+        assert!(m.compose("x", None));
+        assert!(m.compose("xiu", Some(1..1)));
+        assert!(cancel(&mut m) && cancel(&mut m));
+        assert_eq!(m.selections, ranges);
+        assert_eq!(m.primary, 1);
+        assert_eq!(m.text, "原稿/👩/原稿");
+        assert!(m.marks.is_empty());
+        assert!(m.redo() && m.text == "原稿/👩/原稿!");
+        assert!(m.undo() && !m.undo());
+    }
+}
+
+#[test]
+fn cancelling_input_is_distinct_from_committing_or_deleting_the_marked_text() {
+    let mut m = model("山<水>");
+    assert!(m.compose("shui", None));
+    assert!(m.insert("", Kind::Type));
+    assert_eq!(show(&m), "山<水>");
+    assert!(!m.undo() && !m.redo());
+    assert!(m.compose("水", None));
+    assert!(m.compose("", None));
+    assert_eq!(show(&m), "山<水>");
+    assert!(m.compose("树", None) && m.commit());
+    assert!(m.insert("", Kind::Type));
+    assert_eq!(show(&m), "山树|");
+    assert!(m.undo() && show(&m) == "山<水>");
+    assert!(m.insert("", Kind::Other));
+    assert_eq!(show(&m), "山|");
+    assert!(m.undo() && show(&m) == "山<水>");
+}
+
+#[test]
 fn a_correction_moves_every_caret_by_the_same_amount() {
     let mut m = model("teh|, teh|");
     m.retarget(0..3);

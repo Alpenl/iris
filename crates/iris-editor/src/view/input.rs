@@ -88,8 +88,14 @@ impl EntityInputHandler for Editor {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.aim(range);
-        self.edit(w, cx, |m| m.insert(text, Kind::Type));
+        let delete = text.is_empty()
+            && range.is_some()
+            && range != self.model.primary_mark().map(|mark| self.units(mark));
+        if !text.is_empty() || delete {
+            self.aim(range);
+        }
+        let kind = if delete { Kind::Other } else { Kind::Type };
+        self.edit(w, cx, |m| m.insert(text, kind));
     }
 
     fn replace_and_mark_text_in_range(
@@ -100,7 +106,9 @@ impl EntityInputHandler for Editor {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.aim(range);
+        if !text.is_empty() {
+            self.aim(range);
+        }
         self.edit(w, cx, |m| m.compose(text, selected));
     }
 

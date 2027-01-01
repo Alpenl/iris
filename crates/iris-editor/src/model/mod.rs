@@ -171,9 +171,11 @@ impl Model {
         self.previous_line(self.line_count()).unwrap_or(0)
     }
     pub fn undo(&mut self) -> bool {
+        self.commit();
         self.time_travel(true)
     }
     pub fn redo(&mut self) -> bool {
+        self.commit();
         self.time_travel(false)
     }
     pub fn clean(&self, text: &str) -> String {
@@ -356,9 +358,8 @@ impl Model {
     }
 
     pub fn select(&mut self, selections: Vec<Selection>, primary: usize) {
-        self.marks.clear();
+        self.commit();
         self.place(selections, primary);
-        self.sealed = true;
         self.reveal_carets();
     }
 
@@ -653,7 +654,9 @@ impl Model {
         if self.text.len() - rm + add > self.limit {
             return false;
         }
-        self.marks.clear();
+        if kind != Kind::Compose && !self.marks.is_empty() {
+            self.commit();
+        }
         let before = (self.selections.clone(), self.primary);
         let raw: Vec<_> = edits.iter().map(|(r, t)| (r.clone(), t.as_str())).collect();
         let (sels, primary) = after.unwrap_or_else(|| {
@@ -664,7 +667,7 @@ impl Model {
             };
             (self.selections.iter().map(f).collect(), before.1)
         });
-        let can_merge = !self.sealed && kind != Kind::Other;
+        let can_merge = kind == Kind::Compose || (!self.sealed && kind != Kind::Other);
         let merged = can_merge
             && self
                 .undo
@@ -681,7 +684,6 @@ impl Model {
         });
         self.apply_raw(&raw, true);
         self.place(sels, primary);
-        self.redo.clear();
         let after = (self.selections.clone(), self.primary);
         if merged {
             self.undo.back_mut().unwrap().after = after;
@@ -703,12 +705,19 @@ impl Model {
             }
         }
         self.sealed = kind == Kind::Other;
+        if kind != Kind::Compose {
+            self.record_edit();
+        }
+        self.reveal_carets();
+        true
+    }
+
+    fn record_edit(&mut self) {
+        self.redo.clear();
         let mut held: usize = self.undo.iter().map(|s| s.bytes).sum();
         while held > UNDO_BYTES && self.undo.len() > 1 {
             held -= self.undo.pop_front().map_or(0, |s| s.bytes);
         }
-        self.reveal_carets();
-        true
     }
 
     fn time_travel(&mut self, back: bool) -> bool {
@@ -718,7 +727,16 @@ impl Model {
             self.redo.pop()
         };
         let Some(step) = step else { return false };
-        self.marks.clear();
+        self.replay(&step, back);
+        if back {
+            self.redo.push(step);
+        } else {
+            self.undo.push_back(step);
+        }
+        true
+    }
+
+    fn replay(&mut self, step: &Step, back: bool) {
         let (one, n) = (step.batches.len() == 1, step.batches.len());
         for i in 0..n {
             let batch = &step.batches[if back { n - 1 - i } else { i }];
@@ -734,19 +752,13 @@ impl Model {
             }
             self.apply_raw(&raw, one);
         }
-        if !one {
+        if n > 1 {
             self.reindex();
         }
         let (sels, p) = if back { &step.before } else { &step.after };
         self.place(sels.clone(), *p);
         self.sealed = true;
-        if back {
-            self.redo.push(step);
-        } else {
-            self.undo.push_back(step);
-        }
         self.reveal_carets();
-        true
     }
 
     pub fn fold_range(&self, line: usize) -> Option<Range<usize>> {
@@ -763,7 +775,7 @@ impl Model {
         if let Ok(pos) = self.folds.binary_search(&at) {
             self.folds.remove(pos);
         } else if let Some(r) = self.fold_range(line) {
-            self.marks.clear();
+            self.commit();
             self.folds.push(at);
             let (end, hid) = (self.line_range(line).end, self.line_span(r));
             let clamp = |p| {
