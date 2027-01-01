@@ -18,7 +18,8 @@ REGISTRY = "https://raw.githubusercontent.com/iris-plugins/.github/main/registry
 BASELINE = Path(__file__).resolve().parents[2] / "examples/registry.json"
 REGISTRY_LIMIT = 512 << 10
 SUMS_LIMIT = 64 << 10
-validate_plugin_id = runpy.run_path(str(legacy_snapshot.ROOT / "scripts/iris-plugin.py"))["validate_plugin_id"]
+author = runpy.run_path(str(legacy_snapshot.ROOT / "scripts/iris-plugin.py"))
+validate_plugin_id = author["validate_plugin_id"]
 # The local catalog rejects unknown fields. A new trust decision or an
 # incomplete discovery snapshot must not be silently treated as schema 2.
 REGISTRY_FIELDS = {"schema_version", "updated_at", "entries"}
@@ -41,14 +42,25 @@ def fetch(url, limit):
 
 
 def version(value):
-    if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", value):
+    parts = author["_strict_version"](value)
+    if parts is None:
         raise ValueError(f"Invalid version {value!r}")
-    return tuple(map(int, value.split(".")))
+    return parts
 
 
 def same_json(left, right):
     # Preserve JSON types in nested contracts. Python compares True, 1 and 1.0 as equal.
     return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+
+
+def repository(repo):
+    # Same unpinned owner/repository syntax as iris-plugin-host's local catalog.
+    owner, _, name = repo.partition("/") if isinstance(repo, str) else ("", "", "")
+    if (not re.fullmatch(r"[A-Za-z0-9-]{1,39}", owner) or "--" in owner or owner.startswith("-")
+            or owner.endswith("-") or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name)
+            or name in (".", "..") or name.lower().endswith(".git")):
+        raise ValueError("Invalid GitHub repository")
+    return repo
 
 
 def source(entry):
@@ -57,13 +69,59 @@ def source(entry):
     except (KeyError, TypeError) as error:
         raise ValueError("Registry entry is missing required id/github_spec") from error
     validate_plugin_id(pid)
-    # Same unpinned owner/repository syntax as iris-plugin-host's local catalog.
-    owner, _, name = repo.partition("/") if isinstance(repo, str) else ("", "", "")
-    if (not re.fullmatch(r"[A-Za-z0-9-]{1,39}", owner) or "--" in owner or owner.startswith("-")
-            or owner.endswith("-") or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name)
-            or name in (".", "..") or name.lower().endswith(".git")):
-        raise ValueError(f"{pid}: invalid GitHub repository")
-    return pid, repo
+    return pid, repository(repo)
+
+
+def checked_manifest(data, *, official=False):
+    """Use the author's bounded archive reader, never the package's own code."""
+    if len(data) > author["PACKAGE_LIMIT"]:
+        raise ValueError("Archive exceeds package limit")
+    with tempfile.TemporaryDirectory() as tmp:
+        archive = Path(tmp) / "sample.irisplugin"
+        archive.write_bytes(data)
+        parts = author["extract_archive_safely"](archive, Path(tmp) / "contents")
+    manifest = parse_evidence_json(parts["plugin.json"])
+    if not isinstance(manifest, dict) or not author["compatible_api"](manifest.get("api_version")):
+        raise ValueError("incompatible plugin API")
+    author["validate_manifest"](manifest, allow_official=official)
+    if bool(manifest.get("entry")) != ("plugin.wasm" in parts):
+        raise InvalidEntry("Unexpected archive entry point")
+    return manifest
+
+
+class InvalidEntry(ValueError):
+    pass
+
+
+def revocations(*records):
+    """Merge independently authenticated denials in the host Revocations shape."""
+    result = dict(publishers=[], repositories=[], versions={})
+    for record in records:
+        if (not isinstance(record, dict) or record.keys() != result.keys()
+                or not isinstance(record["versions"], dict)):
+            raise ValueError("Invalid revocation record")
+        for key in ("publishers", "repositories"):
+            if not isinstance(record[key], list):
+                raise ValueError("Invalid revocation scope")
+            for item in record[key]:
+                if (not isinstance(item, str) or not item.strip() or item != item.strip()
+                        or len(item.encode()) > 512 or author["_has_disallowed_single_line_char"](item)
+                        or (key == "repositories" and item.lower() != item)):
+                    raise ValueError("Invalid revocation identity")
+            result[key] = sorted(set(result[key]).union(record[key]))
+        for pid, versions in record["versions"].items():
+            validate_plugin_id(pid, allow_official=True)
+            if pid.lower() != pid or not isinstance(versions, list) or not versions:
+                raise ValueError("Invalid revoked package")
+            for item in versions:
+                version(item)
+            result["versions"][pid] = sorted(set(result["versions"].get(pid, [])).union(versions))
+    return result
+
+
+def revoked(denials, pid, release, repo, publisher):
+    return (publisher in denials["publishers"] or repo.lower() in denials["repositories"]
+            or release in denials["versions"].get(pid.lower(), ()))
 
 
 def release_asset(pid, sums, *, frozen=None):

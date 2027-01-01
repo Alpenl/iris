@@ -1,20 +1,23 @@
 """Offline history and partial delivery exercises. No writer or registry client."""
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from hashlib import sha256
+import io
 import json
 from pathlib import Path
 import re
 import runpy
 import sys
+import tempfile
 import tomllib
 import unittest
+import zipfile
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import iris_tasks
 import legacy_snapshot
-from release import community_plugins as community, plugin_sdk
+from release import community_plugins as community, community_recovery as recovery, plugin_sdk
 
 history = runpy.run_path(str(ROOT / "tests/probes/community/replay.py"))
 
@@ -193,7 +196,6 @@ class CommunityRecoveryTests(unittest.TestCase):
         # revocations intact and refuses restoring untrusted, incompatible or revoked versions.
         self.enterContext(patch.object(plugin_sdk.urllib.request, "urlopen", side_effect=AssertionError("offline")))
         reference = runpy.run_path(str(ROOT / "tools/cli/sdk_reference.py"))
-        tools = runpy.run_path(str(ROOT / "scripts/iris-plugin.py"))
         version = reference["CURRENT"]
         prior = reference["LEGACY"]
         api, sdk_crate = plugin_sdk.CRATES
@@ -220,46 +222,85 @@ class CommunityRecoveryTests(unittest.TestCase):
         # Persisted yank records remain unchanged after the failed rollback check.
         self.assertTrue(records[api][0]["yanked"] and records[sdk_crate][0]["yanked"])
 
-        # 2. Plugin rollback gate refuses untrusted, incompatible and revoked prior packages.
-        revoked_versions = {("community.rollback", "0.0.1")}
-        trusted_pins = {
-            ("community.rollback", "0.0.1"): sha256(b"revoked-v1").hexdigest(),
-            ("community.rollback", "0.0.2"): sha256(b"incompatible-v2").hexdigest(),
-            ("community.rollback", "0.0.3"): sha256(b"valid-v3").hexdigest(),
-        }
+    def test_rollback_checks_archive_identity_permission_scope_and_denials_independently_of_the_index(self):
+        def archive(version, api="0.0.9", **changes):
+            manifest = dict(id="community.rollback", name="Rollback", version=version,
+                            api_version=api, protocol=2, abi=2, entry=None, preset={"name": "Safe"}) | changes
+            stream = io.BytesIO()
+            with zipfile.ZipFile(stream, "w") as zf:
+                zf.writestr("plugin.json", json.dumps(manifest))
+            return stream.getvalue()
 
-        def attempt_rollback(plugin_id: str, target_version: str, raw_bytes: bytes, manifest: dict) -> None:
-            key = (plugin_id, target_version)
-            if key in revoked_versions:
-                raise ValueError("revoked prior version cannot be restored")
-            expected_sha = trusted_pins.get(key)
-            if expected_sha is None or sha256(raw_bytes).hexdigest() != expected_sha:
-                raise ValueError("untrusted prior version cannot be restored")
-            if not tools["compatible_api"](manifest.get("api_version", "")):
-                raise ValueError("incompatible prior API version cannot be restored")
-            tools["validate_manifest"](manifest)
+        source = dict(id="community.rollback", repository="owner/reader", publisher="a" * 64,
+                      host_version="0.0.67", data_format="notes-1")
+        selection = dict(source, version="0.0.8", sha256="b" * 64, pinned=False, enabled=False, grants=[])
+        denials = dict(versions={"community.rollback": ["0.0.1"]}, publishers=[], repositories=[])
+        saved = json.dumps([selection, denials], sort_keys=True)
+        valid = archive("0.0.3")
 
-        base_manifest = dict(
-            id="community.rollback", name="Rollback", version="0.0.3",
-            api_version="0.0.9", protocol=2, abi=2, entry=None,
-            preset={"name": "Safe"},
-        )
-        # Revoked prior version refused (even with matching digest and valid manifest).
+        def review(data=valid, version="0.0.3", **changes):
+            rollback = dict(source, version=version, sha256=sha256(data).hexdigest(), dependencies=[],
+                            approved_at=10, valid_until=100, min_iris_version="0.0.63") | changes
+            return recovery.review_restore(dict(schema=1, installation=selection, rollback=rollback), data, denials, 20)
+
         with self.assertRaisesRegex(ValueError, "revoked"):
-            attempt_rollback("community.rollback", "0.0.1", b"revoked-v1", base_manifest | {"version": "0.0.1"})
-        # Untrusted prior version (tampered bytes or unpinned version) refused.
-        with self.assertRaisesRegex(ValueError, "untrusted"):
-            attempt_rollback("community.rollback", "0.0.3", b"tampered-v3", base_manifest)
-        with self.assertRaisesRegex(ValueError, "untrusted"):
-            attempt_rollback("community.rollback", "0.0.0", b"unknown-v0", base_manifest | {"version": "0.0.0"})
-        # Incompatible prior API floor refused even with matching pin.
+            review(archive("0.0.1"), version="0.0.1")
         with self.assertRaisesRegex(ValueError, "incompatible"):
-            attempt_rollback("community.rollback", "0.0.2", b"incompatible-v2",
-                             base_manifest | {"version": "0.0.2", "api_version": "0.0.2"})
-        # Persisted revocations remain intact after all rejected rollback attempts.
-        self.assertIn(("community.rollback", "0.0.1"), revoked_versions)
-        # Only a trusted, non-revoked, compatible release is accepted.
-        attempt_rollback("community.rollback", "0.0.3", b"valid-v3", base_manifest)
+            review(archive("0.0.2", "0.0.2"), version="0.0.2")
+        with self.assertRaisesRegex(ValueError, "untrusted_archive"):
+            review(valid + b"tamper", sha256=sha256(valid).hexdigest())
+        with self.assertRaisesRegex(ValueError, "wrong_identity"):
+            review(archive("0.0.0"))
+        with self.assertRaisesRegex(ValueError, "replaced_version"):
+            review(archive("0.0.8"), version="0.0.8")
+        with self.assertRaisesRegex(ValueError, "unretained_distribution"):
+            review(archive("0.1.0"), version="0.1.0")
+        for key, item in [("publishers", source["publisher"]), ("repositories", source["repository"])]:
+            with self.subTest(scope=key), patch.dict(denials, {key: [item]}), self.assertRaisesRegex(ValueError, "revoked"):
+                review()
+        for change, why in [({"repository": "another/reader"}, "source_changed"),
+                            ({"publisher": "b" * 64}, "source_changed"),
+                            ({"valid_until": 20}, "unverified_time"),
+                            ({"approved_at": 21}, "unverified_time"),
+                            ({"approved_at": True}, "unverified_time"),
+                            ({"data_format": "notes-2"}, "incompatible"),
+                            ({"min_iris_version": "0.0.68"}, "incompatible"),
+                            ({"dependencies": [dict(id="new")]}, "dependencies_changed")]:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, why):
+                review(**change)
+        with self.assertRaisesRegex(ValueError, "permission_review"):
+            review(archive("0.0.3", permissions=["read_state"]))
+        with patch.dict(selection, pinned=True), self.assertRaisesRegex(ValueError, "pinned"):
+            review()
+        with patch.dict(selection, version="0.0.3", sha256=sha256(valid).hexdigest(), pinned=True):
+            self.assertTrue(review()["pinned"])
+        self.assertEqual(review()["status"], "reviewed")
+        self.assertFalse(review()["selection_changed"] or review()["grants_added"])
+        self.assertEqual(json.dumps([selection, denials], sort_keys=True), saved)
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        approved = dict(source, version="0.0.3", sha256=sha256(valid).hexdigest(), dependencies=[],
+                        approved_at=10, valid_until=100, min_iris_version="0.0.63")
+        plan = json.dumps(dict(schema=1, installation=selection, rollback=approved)).encode()
+        (root / "plan").write_bytes(plan)
+        (root / "archive").write_bytes(valid)
+        (root / "denials").write_bytes(json.dumps(denials).encode())
+        argv = ["community_recovery.py", "--plan", str(root / "plan"), "--archive", str(root / "archive"),
+                "--revocations", str(root / "denials"), "--plan-sha256", sha256(plan).hexdigest()]
+        with patch.object(sys, "argv", argv), patch.object(recovery.time, "time", return_value=20):
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(recovery.main(), 0)
+                self.assertEqual(json.loads(output.getvalue()), review())
+            for file, changed in (("plan", plan + b" "), ("archive", valid + b"tampered"),
+                                  ("denials", b'{"publishers":[],"versions":{},"versions":{},"repositories":[]}')):
+                path = root / file
+                before = path.read_bytes()
+                path.write_bytes(changed)
+                with self.subTest(file=file), redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(recovery.main(), 1)
+                    self.assertEqual(json.loads(output.getvalue())["status"], "blocked")
+                    self.assertEqual(path.read_bytes(), changed)
+                path.write_bytes(before)
 
 
 if __name__ == "__main__":
