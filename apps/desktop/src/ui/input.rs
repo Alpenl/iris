@@ -161,8 +161,8 @@ impl Purpose {
                         "Enter moves to the list. Esc clears the search or returns to the list.",
                     ),
                     InlineField::Settings => (
-                        "回车打开首条结果，Esc 清空搜索",
-                        "Enter opens the first result. Esc clears the search.",
+                        "回车打开首条结果，Esc 清空搜索，F6 切换区域",
+                        "Enter opens the first result. Esc clears the search. F6 switches regions.",
                     ),
                     InlineField::Shortcuts => (
                         "按名称或按键筛选，Esc 清空搜索",

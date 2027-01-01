@@ -20,7 +20,7 @@ pub(super) fn handle_recorder_key(
         return false;
     };
     // Never hijack typing or IME composition inside a focused text input.
-    if view.any_input_focused(window, cx) || view.any_input_composing(cx) {
+    if view.focused_input(window, cx).is_some() {
         view.recording_shortcut = None;
         cx.notify();
         return false;

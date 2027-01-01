@@ -88,8 +88,11 @@ fn focusable_role_base(
         .aria_label(aria_label)
         .aria_toggled(checked.into())
         .when(enabled, |d| {
-            d.when_some(focus, |d, h| d.track_focus(h))
-                .focus_visible(move |s| s.border_color(ring))
+            let d = match focus {
+                Some(h) => d.track_focus(h),
+                None => d.tab_index(0),
+            };
+            d.focus_visible(move |s| s.border_color(ring))
         })
 }
 
@@ -279,6 +282,7 @@ pub fn segmented<V: 'static, T: Copy + PartialEq + 'static>(
         let (weak_click, weak_ax) = (weak.clone(), weak.clone());
         let el = div()
             .id((id, i))
+            .tab_index(0)
             .accessibility_id(SharedString::from(format!("{id}-{i}")))
             .role(Role::Button)
             .aria_label(label)

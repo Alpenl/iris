@@ -6,6 +6,7 @@
 
 mod about;
 pub(in crate::ui) mod catalog;
+mod navigation;
 mod plugins;
 mod preview;
 mod shortcuts;
@@ -42,6 +43,7 @@ use iris_data::{
     backup::BackupSections,
     config::{Change, Preferences},
 };
+use navigation::Region;
 use std::{sync::Arc, time::Duration};
 
 const CHEVRON_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg>"#;
@@ -172,6 +174,11 @@ pub(in crate::ui) struct SettingsWindow {
     nav: JumpState,
     /// Where keys go while no control has the focus.
     focus: FocusHandle,
+    categories_focus: FocusHandle,
+    page_focus: FocusHandle,
+    row_focus: Vec<FocusHandle>,
+    last_focus: Option<gpui::WeakFocusHandle>,
+    focus_after_jump: Option<usize>,
     search: Entity<SingleLine>,
     _search_watch: Subscription,
     query: String,
@@ -238,6 +245,7 @@ impl SettingsWindow {
         .map(|(field, init)| cx.new(|cx| font_line_entity(field, english, &init, cx)));
 
         let focus = cx.focus_handle();
+        cx.on_focus_lost(window, Self::restore_focus).detach();
         window.focus(&focus, cx);
 
         let preview_scene = preview::build_preview_scene();
@@ -247,6 +255,11 @@ impl SettingsWindow {
             appearance,
             nav: JumpState::default(),
             focus,
+            categories_focus: cx.focus_handle(),
+            page_focus: cx.focus_handle(),
+            row_focus: Vec::new(),
+            last_focus: None,
+            focus_after_jump: None,
             search,
             _search_watch: search_watch,
             query: String::new(),
@@ -348,16 +361,11 @@ impl SettingsWindow {
         ]
     }
 
-    pub(super) fn any_input_composing(&self, cx: &App) -> bool {
+    fn focused_input<'a>(&self, window: &Window, cx: &'a App) -> Option<&'a SingleLine> {
         self.text_inputs()
             .into_iter()
-            .any(|field| field.read(cx).draft.mark.is_some())
-    }
-
-    pub(super) fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
-        self.text_inputs()
-            .into_iter()
-            .any(|field| field.read(cx).focus.is_focused(window))
+            .map(|field| field.read(cx))
+            .find(|field| field.focus.is_focused(window))
     }
 
     pub(in crate::ui) fn select_category(&mut self, category: Category, cx: &mut Context<Self>) {
@@ -483,13 +491,15 @@ impl SettingsWindow {
         {
             return;
         }
-        let leave_sidebar_search = search.focus.is_focused(window);
         self.clear_search(window, cx);
+        let mut focus_slot = 0;
         match &hit.target {
             SearchTarget::Local(action) => {
+                window.focus(&self.search.read(cx).focus.clone(), cx);
                 if let Some(command) = action.command(&self.state) {
                     self.emit(command, window, cx);
                 }
+                return;
             }
             SearchTarget::Category(category) => {
                 self.select_category(*category, cx);
@@ -499,7 +509,7 @@ impl SettingsWindow {
                 if self.has_notice() {
                     slot += 1;
                 }
-                self.scroll.scroll_to_item(slot);
+                focus_slot = slot;
                 cx.notify();
             }
             SearchTarget::Subpage { category, subpage } => {
@@ -525,7 +535,7 @@ impl SettingsWindow {
                 if self.has_notice() {
                     slot += 1;
                 }
-                self.scroll.scroll_to_item(slot);
+                focus_slot = slot;
                 self._highlight_task = Some(cx.spawn(async move |weak, cx| {
                     cx.background_executor().timer(HIGHLIGHT_DURATION).await;
                     let _ = weak.update(cx, |this, cx| {
@@ -537,9 +547,9 @@ impl SettingsWindow {
                 cx.notify();
             }
         }
-        if leave_sidebar_search {
-            window.focus(&self.focus, cx);
-        }
+        self.scroll.scroll_to_item(focus_slot);
+        self.focus_after_jump = Some(focus_slot);
+        window.focus(&self.page_focus, cx);
     }
 
     fn handle_search_key(
@@ -593,17 +603,28 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.any_input_composing(cx) {
+        if self.navigate(event, window, cx) {
             return;
         }
         if shortcuts::handle_recorder_key(self, event, window, cx) {
             return;
         }
         let stroke = &event.keystroke;
-        if stroke.key == "escape" && !event.is_held && self.confirm_key.take().is_some() {
+        if stroke.key == "escape" && !event.is_held && !stroke.modifiers.modified() {
+            if self.confirm_key.take().is_some() {
+                cx.notify();
+            } else if !self.query.is_empty() {
+                self.clear_search(window, cx);
+                window.focus(&self.search.read(cx).focus.clone(), cx);
+            } else if let Some(subpage) = &self.nav.subpage {
+                self.select_category(subpage.parent(), cx);
+                self.focus_after_jump = Some(0);
+                window.focus(&self.page_focus, cx);
+            } else {
+                return;
+            }
             window.prevent_default();
             cx.stop_propagation();
-            cx.notify();
             return;
         }
         if stroke.key == "w"
@@ -755,6 +776,12 @@ impl SettingsWindow {
             .child(search_box)
             .child(
                 div()
+                    .id("settings-categories")
+                    .role(Role::Group)
+                    .aria_label(tr(english, "设置分类", "Settings categories"))
+                    .tab_index(Region::Categories.index(searching))
+                    .tab_group()
+                    .track_focus(&self.categories_focus)
                     .px(px(8.))
                     .flex()
                     .flex_col()
@@ -1816,7 +1843,7 @@ pub(super) fn a11y_button(
         .role(Role::Button)
         .aria_label(label.into())
         .cursor_pointer()
-        .focus_visible(move |s| s.border_color(t.accent))
+        .focus_visible(move |s| s.border_color(t.accent).bg(t.hover))
 }
 
 /// Bind both pointer click and accessibility Click to one handler.
@@ -1825,7 +1852,8 @@ pub(super) fn on_activate(
     f: impl Fn(&mut Window, &mut App) + Clone + 'static,
 ) -> Stateful<Div> {
     let f_ax = f.clone();
-    el.on_click(move |_, window, cx| f(window, cx))
+    el.tab_index(0)
+        .on_click(move |_, window, cx| f(window, cx))
         .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
             f_ax(window, cx)
         })
@@ -2059,6 +2087,8 @@ impl Render for SettingsWindow {
         let english = self.appearance.english();
         let sidebar = self.render_sidebar(t, english, window, cx);
         let items = self.build_page_items(t, english, window, cx);
+        let items = self.focus_rows(items, window, cx);
+        let searching = !self.query.trim().is_empty();
         let weak = cx.weak_entity();
         let titlebar = plain_titlebar(
             self.appearance.label("设置", "Settings"),
@@ -2073,6 +2103,7 @@ impl Render for SettingsWindow {
 
         div()
             .id("settings-window")
+            .tab_group()
             .size_full()
             .overflow_hidden()
             .flex()
@@ -2103,6 +2134,15 @@ impl Render for SettingsWindow {
                             .child(
                                 div()
                                     .id("settings-page")
+                                    .role(Role::Group)
+                                    .aria_label(if searching {
+                                        tr(english, "设置搜索结果", "Settings search results")
+                                    } else {
+                                        self.nav.category.label(english)
+                                    })
+                                    .tab_index(Region::Page.index(searching))
+                                    .tab_group()
+                                    .track_focus(&self.page_focus)
                                     .size_full()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.scroll)

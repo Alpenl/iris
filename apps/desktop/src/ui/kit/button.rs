@@ -443,9 +443,14 @@ impl Button {
         face: Face,
         t: ThemeTokens,
     ) -> Self {
+        let id = id.into();
+        let accessibility_id = match &id {
+            ElementId::Name(name) => Some(name.clone()),
+            _ => None,
+        };
         Self {
-            id: id.into(),
-            accessibility_id: None,
+            id,
+            accessibility_id,
             aria_label: aria_label.into(),
             aria_description: None,
             aria_toggled: None,
@@ -673,9 +678,11 @@ impl Button {
             base = base.aria_toggled(toggled.into());
         }
         if enabled {
-            if let Some(handle) = &self.focus {
-                base = base.track_focus(handle);
-            }
+            base = match &self.focus {
+                Some(handle) => base.track_focus(handle),
+                // Stateful elements retain their GPUI focus handle by id.
+                None => base.tab_index(0),
+            };
         } else {
             base = base.a11y_synthetic_children(move |tree| {
                 tree.parent_node().set_disabled();
@@ -848,6 +855,22 @@ mod tests {
     use super::super::icons::Glyph;
     use super::super::tokens::ThemeTokens;
     use super::{Button, ButtonSize, ButtonStyle, ButtonVariant, style_button, style_icon_button};
+
+    #[test]
+    fn named_buttons_keep_a_stable_accessibility_id_when_labels_are_translated() {
+        let t = ThemeTokens::default();
+        for label in ["打开", "Open"] {
+            let button = Button::secondary("open", label, t);
+            assert_eq!(button.accessibility_id.as_deref(), Some("open"));
+            assert_eq!(
+                button
+                    .accessibility_id("open-file")
+                    .accessibility_id
+                    .as_deref(),
+                Some("open-file")
+            );
+        }
+    }
 
     #[test]
     fn disabled_and_busy_buttons_drop_callbacks_and_keep_selected_fill() {

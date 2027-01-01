@@ -385,7 +385,7 @@ fn swatch_card(
                 d.text_color(t.text_dim)
                     .hover(move |s| s.text_color(t.text))
             })
-            .focus_visible(move |s| s.border_color(t.accent)),
+            .focus_visible(move |s| s.bg(t.hover).text_color(t.accent)),
         on_select,
     )
     .child(
