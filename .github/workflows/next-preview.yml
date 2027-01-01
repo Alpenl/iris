@@ -121,3 +121,13 @@ jobs:
           path: ${{ runner.temp }}/guests/
           if-no-files-found: error
           retention-days: 14
+      - name: Exercise native isolation, image regions and fixed slide conversion
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B scripts/test_component_probe.py -v
+          python -B scripts/probe_photo_tiles.py -v
+          export CARGO_TARGET_DIR="$(python -B -c 'from pathlib import Path; print(Path("target").resolve())')"
+          cargo test --locked --offline -p iris-plugin-host --lib --message-format=json-render-diagnostics -- \
+            runner::tests::changing_the_bytes_after_review_does_not_execute_a_same_version_archive \
+            | python -B tests/probes/component/slides.py -v

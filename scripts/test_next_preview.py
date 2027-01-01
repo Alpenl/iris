@@ -171,6 +171,18 @@ class NextPreviewTests(fixtures._Fixture):
                           "publish_release", "actions/cache", "environment:"):
             self.assertNotIn(forbidden, workflow)
 
+    def test_native_isolation_checks_are_independent_of_guest_assembly(self):
+        workflow = (preview.ROOT / ".github/workflows/next-preview.yml").read_text(encoding="utf-8")
+        steps = [step for step in workflow.split("\n      - ") if "tests/probes/component/slides.py" in step]
+        self.assertEqual(len(steps), 1)
+        step, = steps
+        for token in ("set -euo pipefail", "scripts/test_component_probe.py",
+                      "scripts/probe_photo_tiles.py", "cargo test --locked --offline",
+                      "--message-format=json-render-diagnostics"):
+            self.assertIn(token, step)
+        for skip in ("if:", "continue-on-error", "|| true"):
+            self.assertNotIn(skip, step)
+
 
 if __name__ == "__main__":
     unittest.main()

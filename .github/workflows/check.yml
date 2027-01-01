@@ -344,6 +344,9 @@ jobs:
           if grep -Eiq 'libmpv|libwayland|libX11|libvulkan' "$RUNNER_TEMP/iris-pdf-worker-ldd.txt"; then exit 1; fi
           sha256sum target/debug/iris-pdf-worker | awk '{print $1}' > target/debug/iris-pdf-worker.sha256
           target/debug/iris --check-startup
+          python3 -B scripts/probe_profile_maintenance.py --ordinary-bin target/debug/iris
+          python3 -B tests/probes/legacy_profile/verify_import.py --ordinary-bin target/debug/iris
+          python3 -B scripts/probe_update_preference.py --ordinary-bin target/debug/iris
           IRIS_REQUIRE_PDF_WORKER=1 cargo test --locked -p iris-pdf-worker
           cargo test --locked -p iris -p iris-media -p iris-mpv
           IRIS_REQUIRE_PDF_WORKER=1 cargo test --locked -p iris -- platform::pdf ui::document ui::sources::session::tests::m0_6c ui::media_keys
@@ -616,7 +619,13 @@ jobs:
         run: python3 -B scripts/dev.py test playback --workspace
       - name: Check Next desktop startup
         if: steps.workspace_tests.outcome == 'success'
-        run: cargo run --locked -p iris -- --check-startup
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked -p iris -- --check-startup
+          python3 -B scripts/probe_profile_maintenance.py --ordinary-bin target/debug/iris
+          python3 -B tests/probes/legacy_profile/verify_import.py --ordinary-bin target/debug/iris
+          python3 -B scripts/probe_update_preference.py --ordinary-bin target/debug/iris
       - name: Verify development-only probes and control gallery
         if: steps.workspace_tests.outcome == 'success'
         run: cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
@@ -839,7 +848,13 @@ jobs:
         run: python -B scripts/dev.py test playback --workspace
       - name: Check Next desktop startup
         if: steps.workspace_tests.outcome == 'success'
-        run: cargo run --locked -p iris -- --check-startup
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked -p iris -- --check-startup
+          python -B scripts/probe_profile_maintenance.py --ordinary-bin target/debug/iris.exe
+          python -B tests/probes/legacy_profile/verify_import.py --ordinary-bin target/debug/iris.exe
+          python -B scripts/probe_update_preference.py --ordinary-bin target/debug/iris.exe
       - name: Verify development-only probes and control gallery
         if: steps.workspace_tests.outcome == 'success'
         run: cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
