@@ -1,0 +1,55 @@
+"""Headless checks only. Application focus, WebGL and assistive technology require real hardware."""
+import base64
+from hashlib import sha256
+import json
+from pathlib import Path
+import subprocess
+import unittest
+from unittest.mock import patch
+
+import run
+
+
+class WebViewTest(unittest.TestCase):
+    def test_page_only_allows_its_own_script_and_embedded_model(self):
+        html = run.page()
+        self.assertEqual(html.count(b"<script>"), 1)
+        code = html.split(b"<script>")[1].split(b"</script>")[0]
+        self.assertIn(b"script-src 'sha256-" + base64.b64encode(sha256(code).digest()) + b"'", html)
+        self.assertIn(base64.b64encode(run.glb()), code)
+        self.assertIn(b"default-src 'none'", html)
+        for forbidden in b"file:", b"http:", b"https:", b"unsafe-inline", b"unsafe-eval":
+            self.assertNotIn(forbidden, html)
+        subprocess.run(["node", "--check", "-"], input=code, check=True, timeout=10)
+
+    def test_actual_glb_decoder_under_node_without_dom(self):
+        report = run.probe("offline")
+        self.assertEqual((report["vertices"], report["rejected"]), (12, 23))
+        self.assertFalse(report["acceptance"])
+        self.assertEqual(report["state"], "decoder_only")
+
+    def test_missing_and_unsupported_platforms_do_not_create_any_process_or_read_a_page(self):
+        with patch.object(run.subprocess, "run", side_effect=AssertionError), \
+             patch.object(run, "page", side_effect=AssertionError), \
+             patch.object(run, "compile_mac", side_effect=AssertionError):
+            self.assertEqual(run.probe("missing")["reason"], "simulated_missing_backend")
+            with patch.object(run.sys, "platform", "unsupported"):
+                report = run.probe("native")
+                self.assertEqual(report["state"], "disabled")
+                self.assertFalse(report["player_enabled"] or report["acceptance"])
+
+    def test_failed_or_incomplete_receipts_cannot_report_native_success(self):
+        observed = dict(webgl_pixel_changes=3, synthetic_keyboard_returns=3, blocked_links=3,
+                        late_messages_denied=["navigate", "revoke", "close"])
+        for raw, code in [(b"", 0), (b"manual-closed", 0), (b"failure pixels", 1),
+                          (json.dumps(observed).encode(), 1),
+                          (json.dumps({**observed, "blocked_links": 2}).encode(), 0),
+                          (json.dumps({**observed, "late_messages_denied": ["navigate", "close"]}).encode(), 0)]:
+            with self.subTest(raw=raw, code=code), \
+                 patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess([], code, raw)), \
+                 self.assertRaises(RuntimeError):
+                run.launch("fixture", Path("."), False)
+
+
+if __name__ == "__main__":
+    unittest.main()

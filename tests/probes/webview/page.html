@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-@SCRIPT_HASH@'; base-uri 'none'; form-action 'none'; object-src 'none'; connect-src 'none'; img-src 'none'; frame-src 'none'; worker-src 'none'">
+<title>离线三维模型预览</title>
+</head>
+<body>
+<h1>三棱锥</h1>
+<p id="help">按左右方向键旋转，按 Esc 返回播放器。</p>
+<canvas width="384" height="240" tabindex="0" role="img"
+    aria-label="彩色三棱锥，顶点偏向右前方" aria-describedby="help"></canvas>
+<p><button id="left">向左旋转</button> <button id="right">向右旋转</button> <button id="leave">返回播放器</button></p>
+<output id="status"></output>
+<script>@SCRIPT@</script>
+</body>
+</html>
