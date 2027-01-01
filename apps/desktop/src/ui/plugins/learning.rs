@@ -718,7 +718,7 @@ impl Desktop {
                             .plugin_center
                             .update(cx, |c, _| c.finish_script_command(profile, &lease, ready))
                             .map(|effects| {
-                                view.apply_script_effects(&effects, cx);
+                                view.apply_script_commands(&effects, cx);
                                 let mut lines = effects.toasts;
                                 lines.extend(
                                     effects

@@ -996,6 +996,8 @@ impl Desktop {
             cx.stop_propagation();
         } else if self.gallery_menu_open() {
             self.gallery_menu_key(key, window, cx);
+        } else if self.tools_menu_open() {
+            self.tools_menu_key(key, window, cx);
         } else if self.speed.menu.is_some() {
             self.speed_menu_key(key, window, cx);
         } else if self.subtitles.is_open() {

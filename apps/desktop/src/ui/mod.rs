@@ -53,6 +53,7 @@ mod speed;
 mod study;
 mod subtitles;
 mod titlebar;
+mod tools;
 mod video;
 mod window_drag;
 mod window_placement;
@@ -188,7 +189,7 @@ pub(crate) struct Desktop {
     script_window_id: u64,
     script_load_gen: u64,
     script_panel_generation: u64,
-    script_panel: Option<plugins::ScriptPanel>,
+    script_panels: Vec<plugins::ScriptPanel>,
     script_bookmarks: Vec<std::time::Duration>,
     study: study::Study,
     notes: notes::Capture,
@@ -200,7 +201,7 @@ pub(crate) struct Desktop {
     palette: Option<palette::Palette>,
     menu_focus: FocusHandle,
     settings_focus: FocusHandle,
-    notes_focus: FocusHandle,
+    tools: tools::Tools,
     pin_focus: FocusHandle,
     keymap: iris_app::shortcuts::Keymap,
     shortcut_keys: shortcuts::WindowKeys,
@@ -358,7 +359,7 @@ impl Desktop {
             script_window_id,
             script_load_gen: 1,
             script_panel_generation: 0,
-            script_panel: None,
+            script_panels: Vec::new(),
             script_bookmarks: Vec::new(),
             study: Default::default(),
             notes: Default::default(),
@@ -369,8 +370,8 @@ impl Desktop {
             viewer_bookmark: None,
             palette: None,
             menu_focus: tab(12),
-            settings_focus: tab(24),
-            notes_focus: tab(23),
+            settings_focus: tab(23),
+            tools: tools::Tools::new(24, cx),
             pin_focus: tab(25),
             keymap,
             shortcut_keys: Default::default(),
@@ -602,6 +603,7 @@ impl Desktop {
             || self.audio_output.is_open()
             || self.more.is_open()
             || self.gallery_menu_open()
+            || self.tools_menu_open()
             || self.stage_menu.is_some()
             || self.preset_menu_open
     }
@@ -678,7 +680,7 @@ impl Desktop {
         self.remote_queue.clear();
         self.palette = None;
         self.release_workspace(cx);
-        self.release_script_panel(cx);
+        self.release_script_panels(cx);
         let script_window = self.script_window_id;
         self.plugin_center
             .update(cx, |center, _| center.close_window(script_window));
@@ -702,7 +704,7 @@ impl Desktop {
         input::forget_window_appearance(window, cx);
         self.revoke_culling(window, cx);
         self.revoke_study(window, cx);
-        self.close_script_panel(window, cx);
+        self.release_script_panels(cx);
         self.close_document(window, cx);
         self.gallery.preview_visibility(false, window, cx);
         self.close_placement(window, cx);
@@ -787,7 +789,7 @@ impl Desktop {
         self.plugin_center.update(cx, |center, _| {
             center.advance_media_load(script_window, script_load)
         });
-        self.check_script_panel(window, cx);
+        self.check_script_panels(cx);
         if !self.gallery.slideshow_loaded(request.id()) {
             self.stop_slideshow(window, cx);
         }
@@ -839,7 +841,7 @@ impl Desktop {
 
     fn can_reset_stage_focus(&self, window: &Window, cx: &gpui::App) -> bool {
         !self.modal_open()
-            && !self.notes_focused(window, cx)
+            && !self.tools_focused(window, cx)
             && !self.gallery.any_focused(window, cx)
             && !self.gallery.slideshow_focused(window)
     }
@@ -1999,15 +2001,15 @@ impl Render for Desktop {
                                 .h_full()
                                 .map(|v| self.gallery_stage(v, stage, dock, window, cx))
                                 .children(floating_header)
-                                .children(self.workspace_bar(window, cx, controls::time_label))
-                                .children(self.script_panel_overlay(window, cx)),
+                                .children(self.workspace_bar(window, cx, controls::time_label)),
                         ),
                     )
-                    .children(self.notes_drag_layer(cx)),
+                    .children(self.tools_drag_layer(cx)),
             )
             .children(self.speed_overlay(window, cx))
             .children(self.more_overlay(window, cx))
             .children(self.gallery_menu_overlay(window, cx))
+            .children(self.tools_menu_overlay(window, cx))
             .children(self.stage_menu_overlay(window, cx))
             .children(self.titlebar_preset_overlay(t, window, cx))
             .children(self.audio_overlay(window, cx))

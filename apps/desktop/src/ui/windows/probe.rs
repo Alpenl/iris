@@ -220,7 +220,8 @@ async fn run(
     let (painted, next_frame) = oneshot::channel();
     cx.update(|cx| {
         // Reverse traversal starts with the pin where the title bar has one,
-        // then settings, the notes (when eligible) and the gallery.
+        // then settings and the gallery. A probe window has no profile, so its
+        // title bar has no switch for the other side unless notes are eligible.
         press(second, "shift-tab", cx)?;
         let (reached, pin, notes_eligible) = second
             .update(cx, |view, window, _| {

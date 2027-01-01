@@ -128,13 +128,13 @@ pub(super) struct Gallery {
     pub(super) over_picture: bool,
     /// The controls lie on the picture, alone or together with the title bar.
     floating_dock: bool,
-    /// What the notes in this window ask for.
+    /// What the area for notes and plugin panels asks for.
     tools: Option<Side>,
     /// Drawn until the window has the size that goes with its panels.
     held: Option<(Seats, gpui::Pixels)>,
     /// The panel opened last.
     newest: usize,
-    /// Files stand on the right, and notes on the left instead.
+    /// Files stand on the right, and the other panels on the left instead.
     pub(super) right: bool,
     pub(super) trigger: FocusHandle,
     panel: Option<Panel>,
@@ -500,6 +500,20 @@ impl Gallery {
         (panel == TOOLS) != self.right
     }
 
+    /// The name of a side, shared by its switch and its panel.
+    pub(super) fn side_name(&self, panel: usize, a: kit::Appearance) -> &'static str {
+        if self.on_right(panel) {
+            a.label("右侧面板", "Right panel")
+        } else {
+            a.label("左侧面板", "Left panel")
+        }
+    }
+
+    /// Tab passes the left switch before settings and the right one after them.
+    pub(super) fn switch_order(&self, panel: usize) -> isize {
+        if self.on_right(panel) { 24 } else { 13 }
+    }
+
     /// Whether files are drawn at a side of the window, up to its top.
     pub(super) fn beside(&self, window: &Window) -> bool {
         self.seat(window).is_some()
@@ -644,10 +658,11 @@ impl Desktop {
         let over_picture = self.chrome_over_picture(window);
         self.gallery.over_picture = over_picture;
         self.gallery.floating_dock = self.dock_floats(window);
-        self.gallery.tools = self.notes.side();
+        self.sync_tools(cx);
+        self.gallery.tools = self.tools.side();
         // A panel that waits for room cannot keep the keyboard.
         if (self.gallery.waits(FILES, window) && self.gallery.any_focused(window, cx))
-            || (self.gallery.waits(TOOLS, window) && self.notes_focused(window, cx))
+            || (self.gallery.waits(TOOLS, window) && self.tools_focused(window, cx))
         {
             window.focus(&self.focus, cx);
         }
@@ -661,7 +676,7 @@ impl Desktop {
             self.hide_gallery(Hide::Close, window, cx);
         }
         if over(TOOLS) {
-            self.close_notes(cx);
+            self.close_tools(window, cx);
         }
     }
 
@@ -918,7 +933,9 @@ impl Desktop {
         if alone && matches!(reason, Hide::Close) && !panel.preview {
             // Storing takes a moment. They must not show up in the meantime.
             self.gallery.hold(was, window);
-            self.close_notes(cx);
+            if !self.put_tools_away(cx) {
+                self.settle_tools(window, cx);
+            }
         }
         if self.gallery.unmount(reason, window) {
             self.inputs.stop();

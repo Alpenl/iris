@@ -37,7 +37,7 @@ def position(value, total=60):
 
 def samples():
     register = [
-        position(1.5, 10), button("gallery", "图库侧栏"),
+        position(1.5, 10), button("gallery", "左侧面板"),
         "rows gallery-list 图库项目 focus=0 ids=gallery-option-1 names=当前目标，影音，anchor.y4m",
         "same paused clip", button("gallery-more", "更多"),
         button("gallery-add", "添加目录到资料库"), "folder owned verified",

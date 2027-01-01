@@ -19,9 +19,9 @@ transport ControlType.Button 播放 focus=True
 """
 NAV = """\
 open-palette ControlType.Button 命令面板 focus=True
-gallery ControlType.Button 图库侧栏 focus=True
-notes ControlType.Button 笔记 focus=True
+gallery ControlType.Button 左侧面板 focus=True
 settings ControlType.Button 设置 focus=True
+tools ControlType.Button 右侧面板 focus=True
 open-palette ControlType.Button 命令面板 focus=True
 """
 SETTINGS = """\
@@ -66,7 +66,7 @@ ROWS = {
             + "position ControlType.Slider 播放进度 0/15/40\nnodes removed\n",
     "private": PAUSE + "clock 0.5 40 1.1\nlaunch-mode ControlType.StatusBar 隐私窗口（实验） observed\n"
                + "position ControlType.Slider 播放进度 0/25/40\n"
-               + NAV.replace("notes ControlType.Button 笔记 focus=True\n", "") + PLUGINS + PRIVATE
+               + NAV.replace("tools ControlType.Button 右侧面板 focus=True\n", "") + PLUGINS + PRIVATE
                + "plugins-close ControlType.Button 关闭插件中心 focus=True\n"
                + "plugins-refresh ControlType.Button 刷新插件状态 focus=True\n" + PRIVATE
                + "plugins-refresh ControlType.Button 刷新插件状态 focus=True\n" + CLOSE

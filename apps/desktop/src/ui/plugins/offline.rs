@@ -154,7 +154,7 @@ impl Desktop {
     fn recheck_plugin_surfaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.check_workspace(window, cx);
         self.check_contributions(window, cx);
-        self.check_script_panel(window, cx);
+        self.check_script_panels(cx);
     }
 
     pub(super) fn offline_action(
@@ -338,6 +338,7 @@ impl Desktop {
                 return Err(STALE);
             }
             self.recheck_plugin_surfaces(window, cx);
+            // The old page and every other open confirmation are now stale.
             self.offline_list("正在保存选择…", window, cx);
         }
         let failed = if revoking { REVOKE_FAILED } else { UNAVAILABLE };

@@ -8,6 +8,7 @@ use crate::{
         Desktop, kit,
         notes::{NotesEvent, NotesView, NotesWindow, Piece, Place, Spot},
         sides::TOOLS,
+        tools::Tab,
     },
 };
 use gpui::{
@@ -34,10 +35,6 @@ impl Seat {
             Self::Alone(h) => _ = h.update(cx, |_, w, cx| f(w, cx)),
             Self::Beside(h) => _ = h.update(cx, |_, w, cx| f(w, cx)),
         }
-    }
-
-    fn raise(self, cx: &mut App) {
-        self.with_window(cx, |w, _| raise(w));
     }
 }
 
@@ -216,10 +213,6 @@ impl Windows {
                 }
             }
             NotesEvent::Dock => Self::dock_notes(cx),
-            NotesEvent::PopOut => {
-                Self::vacate_notes(cx);
-                Self::open_notes_window(cx);
-            }
             NotesEvent::Fix => {
                 let Some(host) = &mut cx.global_mut::<Self>().notes else {
                     return;
@@ -256,7 +249,8 @@ impl Windows {
             }
             Seat::Beside(h) if h == from && excerpt.is_none() => return Self::close_notes(cx),
             Seat::Beside(h) => {
-                _ = h.update(cx, |_, w, cx| {
+                _ = h.update(cx, |v, w, cx| {
+                    v.open_tab(&Tab::Notes, w, cx);
                     raise(w);
                     view.update(cx, |v, cx| v.show(true, w, cx));
                 });
@@ -307,35 +301,47 @@ impl Windows {
         }
     }
 
-    /// The followed player came to the front, was minimized or came back. The
-    /// notes go along right behind it and never take the keyboard from it.
+    /// The player came to the front, was minimized or came back. Notes that
+    /// follow it and its panels go along right behind it and never take the
+    /// keyboard from it.
     fn stack_notes(player: WindowHandle<Desktop>, cx: &mut App) {
-        let Some(host) = cx.global::<Self>().notes.as_ref() else {
-            return;
-        };
-        let (Seat::Alone(notes), tucked) = (host.seat, host.tucked) else {
-            return;
-        };
-        if host.player != Some(player) {
-            return;
+        let host = cx.global::<Self>().notes.as_ref();
+        if let Some(host) = host.filter(|host| host.player == Some(player))
+            && let Seat::Alone(notes) = host.seat
+            && let Some(away) = Self::stack_behind(player, notes, host.tucked, cx)
+            && let Some(host) = &mut cx.global_mut::<Self>().notes
+        {
+            host.tucked = away;
         }
+        let panels = player.read_with(cx, |view, _| view.tools.apart_windows());
+        for (tab, panel, tucked) in panels.unwrap_or_default() {
+            if let Some(away) = Self::stack_behind(player, panel, tucked, cx) {
+                _ = player.update(cx, |view, _, _| view.tools.tuck(&tab, away));
+            }
+        }
+    }
+
+    /// `Some` when the window moved: whether it is put away now.
+    fn stack_behind<V: 'static>(
+        player: WindowHandle<Desktop>,
+        window: WindowHandle<V>,
+        tucked: bool,
+        cx: &mut App,
+    ) -> Option<bool> {
         let front = player.update(cx, |_, window, _| {
             // Ordering behind a full screen player would pull the notes into its space.
             let active = window.is_window_active() && !window.is_fullscreen();
             native::Stacked::of(window).map(|own| (own, active))
         });
-        let back = notes.update(cx, |_, window, _| {
+        let back = window.update(cx, |_, window, _| {
             native::Stacked::of(window).filter(|_| !window.is_fullscreen())
         });
         let (Ok(Some((front, active))), Ok(Some(back))) = (front, back) else {
-            return;
+            return None;
         };
         let away = front.minimized();
         if back.minimized() || (away && tucked) || (!away && !tucked && !active) {
-            return;
-        }
-        if let Some(host) = &mut cx.global_mut::<Self>().notes {
-            host.tucked = away;
+            return None;
         }
         // Ordering windows can call back into GPUI at once.
         cx.spawn(async move |_| {
@@ -346,6 +352,7 @@ impl Windows {
             }
         })
         .detach();
+        Some(away)
     }
 
     fn hand_to_notes(piece: Piece, cx: &mut App) {
@@ -357,6 +364,12 @@ impl Windows {
             Seat::Away => {}
             seat => {
                 let view = host.view.clone();
+                if let Seat::Beside(h) = seat {
+                    _ = h.update(cx, |v, _, cx| {
+                        v.tools.tell(&Tab::Notes);
+                        cx.notify();
+                    });
+                }
                 seat.with_window(cx, |_, cx| {
                     view.update(cx, |v, cx| v.apply_piece(piece, cx))
                 });
@@ -433,6 +446,13 @@ impl Windows {
         let Some(player) = Self::notes_neighbor(cx) else {
             return Self::report_notes("先打开一个播放窗口", "Open a player window first", cx);
         };
+        Self::dock_notes_at(player, cx);
+    }
+
+    fn dock_notes_at(player: WindowHandle<Desktop>, cx: &mut App) {
+        if cx.global::<Self>().quitting || Self::notes_view(cx).is_none() {
+            return;
+        }
         if Self::notes_seat(cx) == Seat::Beside(player) {
             return;
         }
@@ -442,8 +462,8 @@ impl Windows {
                 Self::seat_notes(player, cx);
             }
             Ok(false) => Self::report_notes(
-                "先在播放窗口里打开文件",
-                "Open a file in the player first",
+                "播放窗口里开着文档，先把它关掉",
+                "Close the document in the player first",
                 cx,
             ),
             Err(_) => {}
@@ -500,7 +520,7 @@ impl Windows {
         view.update(cx, |v, cx| v.set_appearance(look, cx));
         let beside = Self::notes_neighbor(cx).and_then(|player| {
             player
-                .update(cx, |v, w, cx| v.beside_picture(w, cx))
+                .update(cx, |v, w, cx| v.beside_picture(620., w, cx))
                 .ok()
                 .flatten()
         });
@@ -641,8 +661,11 @@ impl Windows {
                 _ => None,
             };
             if !stored {
-                if let Some(p) = beside {
-                    _ = p.update(cx, |v, _, cx| v.show_kept_sides(cx));
+                if let Some(player) = beside {
+                    _ = player.update(cx, |v, w, cx| {
+                        v.show_kept_sides(cx);
+                        v.open_tab(&Tab::Notes, w, cx);
+                    });
                 }
                 Self::report_notes(
                     "有文字没能保存，笔记先不关",
@@ -650,8 +673,12 @@ impl Windows {
                     cx,
                 );
             } else if Self::notes_seat(cx) == seat {
-                if let Some(p) = beside {
-                    _ = p.update(cx, Desktop::hide_waiting_gallery);
+                // What waited for room goes too, or it would take the place.
+                if let Some(player) = beside {
+                    _ = player.update(cx, |v, w, cx| {
+                        v.hide_waiting_gallery(w, cx);
+                        v.tools.fold();
+                    });
                 }
                 Self::vacate_notes(cx);
             }
@@ -678,7 +705,12 @@ impl Windows {
             match host.seat {
                 Seat::Away => Self::open_notes_window(cx),
                 Seat::Alone(handle) => Self::raise_notes(handle, cx),
-                seat => seat.raise(cx),
+                Seat::Beside(player) => {
+                    _ = player.update(cx, |v, w, cx| {
+                        v.open_tab(&Tab::Notes, w, cx);
+                        raise(w);
+                    });
+                }
             }
             Self::report_notes(
                 "有文字没能保存。再关一次会放弃这些文字",
@@ -769,19 +801,41 @@ impl Desktop {
     pub(in crate::ui) fn show_notes(
         &mut self,
         excerpt: Option<String>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.gallery.waits(TOOLS, window) && !self.notes_covered() {
-            self.gallery.bring_forward(TOOLS);
-            cx.notify();
-            if excerpt.is_none() {
-                return self.focus_notes(cx);
-            }
+        let in_view = self.gallery.seats(window)[TOOLS].is_some() && self.tools.shows(&Tab::Notes);
+        if self.notes.docked() && !in_view && !self.notes_covered() && excerpt.is_none() {
+            return self.bring_notes(window, cx);
         }
         if let Some(handle) = window.window_handle().downcast::<Self>() {
             cx.defer(move |cx| Windows::open_notes(handle, excerpt, cx));
         }
+    }
+
+    /// The notes come to this window, from wherever they are.
+    pub(in crate::ui) fn bring_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.takes_notes(cx) {
+            return;
+        }
+        if self.notes.docked() {
+            self.open_tab(&Tab::Notes, window, cx);
+            self.focus_notes(cx);
+        } else if let Some(handle) = window.window_handle().downcast::<Self>() {
+            cx.defer(move |cx| Windows::dock_notes_at(handle, cx));
+        }
+    }
+
+    pub(in crate::ui) fn pop_out_notes(cx: &mut Context<Self>) {
+        cx.defer(|cx| {
+            Windows::vacate_notes(cx);
+            Windows::open_notes_window(cx);
+        });
+    }
+
+    pub(in crate::ui) fn tools_on_right(cx: &App) -> bool {
+        cx.try_global::<Windows>()
+            .is_none_or(|windows| windows.preferences.sidebar_side != "right")
     }
 
     fn focus_notes(&self, cx: &mut Context<Self>) {
@@ -801,10 +855,11 @@ impl Desktop {
         }
     }
 
-    pub(in crate::ui) fn notes_window_shows(cx: &App) -> bool {
+    /// The notes are in a window of their own, or about to be.
+    pub(in crate::ui) fn notes_apart(cx: &App) -> bool {
         cx.try_global::<Windows>()
-            .and_then(|w| w.notes.as_ref())
-            .is_some_and(|h| matches!(h.seat, Seat::Alone(_)) && !h.tucked)
+            .and_then(|windows| windows.notes.as_ref())
+            .is_some_and(|host| matches!(host.seat, Seat::Alone(_)) || host.open_gate.opening)
     }
 
     pub(in crate::ui) fn lead_notes(&self, window: &Window, cx: &mut Context<Self>) {

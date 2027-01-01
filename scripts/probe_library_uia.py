@@ -577,7 +577,7 @@ OBSERVE = r"""
     $clock = Wait-Iris 'position' { Find-IrisNode 'position' }
     Test-IrisRange 'position' 1.5 $true
     $position = $clock.GetCurrentPattern($range).Current.Value
-    $trigger = Get-IrisFocus 'gallery' '图库侧栏' $true
+    $trigger = Get-IrisFocus 'gallery' '左侧面板' $true
     $expand = $trigger.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
     if ($expand.Current.ExpandCollapseState.ToString() -cne 'Collapsed') { throw 'unexpected panel' }
     Assert-IrisOwner $trigger
@@ -919,7 +919,7 @@ def expected(stage, records):
     anchor = rows("gallery-list", "图库项目", 0, ("gallery-option-1",), ("当前目标，影音，anchor.y4m",))
     paused = "same paused clip"
     begin = [button("transport", "暂停"), button("transport", "播放"),
-             "position ControlType.Slider 播放进度 0/1.5/10", button("gallery", "图库侧栏"), anchor, paused]
+             "position ControlType.Slider 播放进度 0/1.5/10", button("gallery", "左侧面板"), anchor, paused]
     more = button("gallery-more", "更多")
     add = [more, button("gallery-add", "添加目录到资料库"), "folder owned verified", album(0), "retired add rejected"]
     show = [more, button("gallery-library", "资料库")]

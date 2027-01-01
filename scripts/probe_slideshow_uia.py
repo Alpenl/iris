@@ -192,7 +192,7 @@ SLIDESHOW = r"""
         $item = Find-IrisNode 'input-status'
         $item -and $item.Current.ControlType -eq $types::StatusBar -and $item.Current.Name -ceq $red
     }
-    $trigger = Get-IrisFocus 'gallery' '图库侧栏' $true
+    $trigger = Get-IrisFocus 'gallery' '左侧面板' $true
     Test-NoSlideshow
     $null = Get-Slide $red 'R'
     # The gallery trigger exposes ExpandCollapse, not Invoke.
@@ -257,7 +257,7 @@ SLIDESHOW = r"""
     $clock = [Diagnostics.Stopwatch]::StartNew()
     Send-IrisKey 13
     Test-IrisStatus 'slides-status' $one
-    $trigger = Get-IrisFocus 'gallery' '图库侧栏' $true
+    $trigger = Get-IrisFocus 'gallery' '左侧面板' $true
     $disclosure = Get-SlidePattern 'gallery' $trigger $expand
     $disclosure.Collapse()
     $null = Wait-Iris 'gallery-hidden' { !(Find-IrisNode 'gallery-list') }
@@ -418,11 +418,11 @@ def validate(pid, nonce, output):
     def interval(seconds):
         button("slides-interval", f"更改每张照片的停留秒数 · {seconds}")
 
-    button("gallery", "图库侧栏")
+    button("gallery", "左侧面板")
     picture(1, "R")
-    expect("gallery ControlType.Button 图库侧栏 state=Collapsed")
+    expect("gallery ControlType.Button 左侧面板 state=Collapsed")
     button("gallery-more", "更多")
-    expect("gallery ControlType.Button 图库侧栏 state=Expanded")
+    expect("gallery ControlType.Button 左侧面板 state=Expanded")
     button("gallery-rows", "列表")
     button("gallery-more", "更多")
     interval(5)
@@ -435,8 +435,8 @@ def validate(pid, nonce, output):
     expect("slides-range ControlType.StatusBar 轮播选区 1–4 observed")
     button("slides-start", "按队列顺序轮播照片")
     expect("slides-status ControlType.StatusBar 1/3 · 轮播 observed")
-    button("gallery", "图库侧栏")
-    expect("gallery ControlType.Button 图库侧栏 state=Collapsed")
+    button("gallery", "左侧面板")
+    expect("gallery ControlType.Button 左侧面板 state=Collapsed")
     expect("retired setup rejected")
     picture(1, "R")
     button("slides-pause", "暂停轮播")

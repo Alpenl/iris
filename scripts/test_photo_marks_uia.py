@@ -18,7 +18,7 @@ def report(rows, pid=77):
 INDEX = """transport ControlType.Button 暂停 focus=True
 transport ControlType.Button 播放 focus=True
 position ControlType.Slider 播放进度 0/1.5/10
-gallery ControlType.Button 图库侧栏 focus=True
+gallery ControlType.Button 左侧面板 focus=True
 rows gallery-list 图库项目 focus=0 ids=gallery-option-1 names=当前目标，影音，anchor.y4m
 same paused clip
 gallery-more ControlType.Button 更多 focus=True

@@ -2,11 +2,7 @@
 use super::{Insert, Kind, Media, NotesView, Place, Spot};
 use crate::{
     startup::{Mode, Selection},
-    ui::{
-        Desktop,
-        kit::Appearance,
-        sides::{Seats, Side, TOOLS, Width},
-    },
+    ui::{Desktop, kit::Appearance, tools::Tab},
 };
 use gpui::{Context, Entity, Subscription, Task, Window};
 use iris_app::{Action, LoadId, Phase, Receipt, resume::MediaKey};
@@ -38,9 +34,9 @@ struct Link {
 }
 
 /// Held by each player window.
+#[derive(Default)]
 pub(in crate::ui) struct Capture {
     panel: Option<panel::Panel>,
-    width: Width,
     typing: bool,
     link: Option<Link>,
     look: Option<Appearance>,
@@ -49,25 +45,7 @@ pub(in crate::ui) struct Capture {
     enrolling: Vec<enroll::Enrolling>,
 }
 
-impl Default for Capture {
-    fn default() -> Self {
-        Self {
-            panel: None,
-            width: Width::tools(),
-            typing: false,
-            link: None,
-            look: None,
-            jump: Default::default(),
-            flash: None,
-            enrolling: Vec::new(),
-        }
-    }
-}
-
 impl Capture {
-    pub(in crate::ui) fn side(&self) -> Option<Side> {
-        self.panel.as_ref().map(|_| self.width.side(false))
-    }
     pub(in crate::ui) fn docked(&self) -> bool {
         self.panel.is_some()
     }
@@ -166,7 +144,7 @@ impl Desktop {
             .map(|p| (p.profile_id(), p.session_id()))
     }
 
-    fn takes_notes(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(in crate::ui) fn takes_notes(&mut self, cx: &mut Context<Self>) -> bool {
         if self.player.phase() == Phase::Closed {
             return false;
         }
@@ -181,10 +159,9 @@ impl Desktop {
         true
     }
 
-    /// A reason to sit beside this player: something is showing, and no
-    /// document covers the place where the panel would stand.
+    /// No document covers the place where the panel would stand.
     pub(in crate::ui) fn notes_fit(&self) -> bool {
-        self.takes_media() && self.document.is_none()
+        self.player.phase() != Phase::Closed && self.document.is_none()
     }
 
     fn takes_media(&self) -> bool {
@@ -200,34 +177,20 @@ impl Desktop {
         self.document.is_some()
     }
 
-    fn resync_notes_seat(&mut self, was: Seats, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_sides(window, cx);
-        self.fit_sides(TOOLS, was, window, cx);
-        cx.notify();
-    }
-
     pub(in crate::ui) fn seat_notes(
         &mut self,
         view: Entity<NotesView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let was = self.gallery.seats(window);
         (self.notes.panel, self.notes.look) = (Some(panel::Panel::new(view, cx)), None);
-        self.gallery.bring_forward(TOOLS);
-        self.resync_notes_seat(was, window, cx);
+        self.open_tab(&Tab::Notes, window, cx);
     }
 
+    /// The area stays for the panels that are left, see `Tools::fold`.
     pub(in crate::ui) fn unseat_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.notes_focused(window, cx);
-        self.gallery.release();
-        let was = self.gallery.seats(window);
         self.notes.panel = None;
-        self.notes.width.cancel();
-        if focused {
-            window.focus(&self.focus, cx);
-        }
-        self.resync_notes_seat(was, window, cx);
+        self.settle_tools(window, cx);
     }
 
     pub(in crate::ui) fn link_notes(&mut self, view: Entity<NotesView>, cx: &mut Context<Self>) {

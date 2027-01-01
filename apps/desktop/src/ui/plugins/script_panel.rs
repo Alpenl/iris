@@ -7,16 +7,17 @@ use super::{
 use crate::ui::{
     kit::{
         BadgeTone, BannerTone, Glyph, badge, command_button, ellipsis_text, hstack, status_banner,
-        style_icon_button, vstack,
+        style_icon_button, tooltip_view, vstack,
     },
     semantic_control::{
         ControlError, ControlKind, SemanticControlDescriptor, SemanticControlSet,
         render_semantic_button, render_semantic_text,
     },
+    tools::Tab,
 };
 use gpui::{
-    Context, FocusHandle, FontWeight, MouseButton, Role, SharedString, Subscription, Task, Window,
-    div, prelude::*, px,
+    AnyElement, AnyWindowHandle, Context, FocusHandle, Role, SharedString, Subscription, Task,
+    Window, div, prelude::*, px,
 };
 use iris_app::{Action as PlaybackAction, Phase};
 use iris_base::rt::CancelToken;
@@ -250,20 +251,12 @@ impl ScriptPanelProjection {
             .find(|c| c.normal_desc.is_interactive() && !c.normal_desc.disabled)
             .and_then(|c| c.focus.as_ref())
     }
-
-    fn any_focused(&self, window: &Window) -> bool {
-        self.focused_id(window).is_some()
-    }
-
-    fn focused_id(&self, window: &Window) -> Option<SharedString> {
-        self.controls
-            .iter()
-            .find(|c| c.focus.as_ref().is_some_and(|f| f.is_focused(window)))
-            .map(|c| c.id.clone())
-    }
 }
 
 pub(in crate::ui) struct ScriptPanel {
+    key: SharedString,
+    /// The player. Callbacks return here, wherever the panel is drawn.
+    home: AnyWindowHandle,
     window_id: u64,
     load_gen: u64,
     mount_generation: u64,
@@ -361,7 +354,7 @@ impl Desktop {
         true
     }
 
-    pub(in crate::ui::plugins) fn apply_script_effects(
+    pub(in crate::ui::plugins) fn apply_script_commands(
         &mut self,
         effects: &ScriptEffects,
         cx: &mut Context<Self>,
@@ -369,14 +362,37 @@ impl Desktop {
         for command in &effects.commands {
             let _ = self.apply_script_command(command, cx);
         }
-        if let Some(panel) = self.script_panel.as_mut() {
-            if let Some(toast) = effects.toasts.last() {
-                panel.last_toast = Some(toast.clone());
-            }
-            if let Some(cmd) = effects.commands.last() {
-                panel.last_command = Some(cmd.clone());
-            }
+    }
+
+    /// The effects of a panel's own callback or render. A command can end the
+    /// panel, which then has no place any more.
+    fn apply_panel_effects(
+        &mut self,
+        expected_gen: u64,
+        effects: &ScriptEffects,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.apply_script_commands(effects, cx);
+        let at = self.panel_at(expected_gen)?;
+        let panel = &mut self.script_panels[at];
+        if let Some(toast) = effects.toasts.last() {
+            panel.last_toast = Some(toast.clone());
         }
+        if let Some(cmd) = effects.commands.last() {
+            panel.last_command = Some(cmd.clone());
+        }
+        Some(at)
+    }
+
+    pub(in crate::ui) fn script_tabs(&self) -> Vec<Tab> {
+        let panels = self.script_panels.iter();
+        panels.map(|panel| Tab::Script(panel.key.clone())).collect()
+    }
+
+    pub(in crate::ui) fn script_title(&self, key: &SharedString) -> SharedString {
+        let mut panels = self.script_panels.iter();
+        let panel = panels.find(|panel| panel.key == *key);
+        panel.map_or_else(|| key.clone(), |panel| panel.title.clone().into())
     }
 
     fn script_mount_allowed(&self, profile: (u64, u64), lease: &Lease, cx: &Context<Self>) -> bool {
@@ -418,11 +434,11 @@ impl Desktop {
             primary_capability,
             render,
         } = mount;
-        self.close_script_panel(window, cx);
         if !self.script_mount_allowed(profile, &lease, cx) || !render.session_token.is_live() {
             self.reject_script_mount(&lease, &render.session_token, cx);
             return Err("脚本面板授权已失效，未挂载面板。");
         }
+        let key = SharedString::from(format!("{}/{panel_id}", lease.owner.id()));
         let (window_id, load_gen) = (self.script_window_id, self.script_load_gen);
         let mount_generation = self.script_panel_generation.saturating_add(1).max(1);
         self.script_panel_generation = mount_generation;
@@ -440,22 +456,24 @@ impl Desktop {
 
         let close_focus = cx.focus_handle().tab_index(69).tab_stop(true);
         let title = sanitize_panel_title(render.output.title.as_deref(), &panel_id);
-        let watch = cx.observe_in(&self.plugin_center, window, |view, _, window, cx| {
-            view.check_script_panel(window, cx);
+        let watch = cx.observe(&self.plugin_center, |view, _, cx| {
+            view.check_script_panels(cx)
         });
         let alarm = cx
             .background_executor()
             .timer(lease.expires.saturating_duration_since(Instant::now()));
-        let expiry = cx.spawn_in(window, async move |view, cx| {
+        let expiry = cx.spawn(async move |view, cx| {
             alarm.await;
-            let _ = view.update_in(cx, |view, window, cx| view.check_script_panel(window, cx));
+            let _ = view.update(cx, |view, cx| view.check_script_panels(cx));
         });
         let focus_target = projection
             .first_enabled_focus()
             .cloned()
             .unwrap_or_else(|| close_focus.clone());
 
-        self.script_panel = Some(ScriptPanel {
+        let panel = ScriptPanel {
+            key: key.clone(),
+            home: window.window_handle(),
             window_id,
             load_gen,
             mount_generation,
@@ -473,10 +491,22 @@ impl Desktop {
             cancel: CancelToken::new(),
             _watch: watch,
             _expiry: expiry,
-        });
-        self.apply_script_effects(&render.effects, cx);
-        if !self.modal_open() && !self.choosing {
-            window.focus(&focus_target, cx);
+        };
+        // Mounting a panel again replaces it where it stands.
+        match self.script_panels.iter().position(|p| p.key == key) {
+            Some(at) => {
+                self.release_panel(at, cx);
+                self.script_panels.insert(at, panel);
+            }
+            None => self.script_panels.push(panel),
+        }
+        let kept = self.apply_panel_effects(mount_generation, &render.effects, cx);
+        let tab = Tab::Script(key);
+        if kept.is_some() && !self.tools.is_apart(&tab) {
+            self.open_tab(&tab, window, cx);
+            if !self.modal_open() && !self.choosing {
+                window.focus(&focus_target, cx);
+            }
         }
         cx.notify();
         Ok(())
@@ -490,42 +520,45 @@ impl Desktop {
             && self.script_mount_allowed(panel.profile, &panel.lease, cx)
     }
 
-    pub(in crate::ui) fn check_script_panel(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self
-            .script_panel
-            .as_ref()
-            .is_some_and(|panel| !self.script_panel_current(panel, cx))
+    pub(in crate::ui) fn check_script_panels(&mut self, cx: &mut Context<Self>) {
+        while let Some(at) = self
+            .script_panels
+            .iter()
+            .position(|panel| !self.script_panel_current(panel, cx))
         {
-            self.close_script_panel(window, cx);
+            self.close_panel(at, cx);
         }
     }
 
-    pub(in crate::ui) fn release_script_panel(&mut self, cx: &mut Context<Self>) {
-        if let Some(mut panel) = self.script_panel.take() {
-            panel.projection.control_set.close_window();
-            panel.cancel.cancel();
-            self.reject_script_mount(&panel.lease, &panel.token, cx);
+    fn release_panel(&mut self, at: usize, cx: &mut Context<Self>) {
+        let mut panel = self.script_panels.remove(at);
+        panel.projection.control_set.close_window();
+        panel.cancel.cancel();
+        self.reject_script_mount(&panel.lease, &panel.token, cx);
+    }
+
+    /// Every panel goes with the player.
+    pub(in crate::ui) fn release_script_panels(&mut self, cx: &mut Context<Self>) {
+        while !self.script_panels.is_empty() {
+            self.release_panel(0, cx);
         }
     }
 
-    pub(in crate::ui) fn close_script_panel(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let focused = self
-            .script_panel
-            .as_ref()
-            .is_some_and(|p| p.close_focus.is_focused(window) || p.projection.any_focused(window));
-        self.release_script_panel(cx);
-        if focused && !self.modal_open() {
-            window.focus(&self.focus, cx);
-        }
+    fn close_panel(&mut self, at: usize, cx: &mut Context<Self>) {
+        let home = self.script_panels[at].home;
+        self.release_panel(at, cx);
         cx.notify();
+        let view = cx.weak_entity();
+        cx.defer(move |cx| {
+            _ = home.update(cx, |_, window, cx| {
+                _ = view.update(cx, |view, cx| view.settle_tools(window, cx));
+            });
+        });
+    }
+
+    fn panel_at(&self, expected_gen: u64) -> Option<usize> {
+        let mut panels = self.script_panels.iter();
+        panels.position(|panel| panel.mount_generation == expected_gen)
     }
 
     fn script_panel_matches(
@@ -534,43 +567,14 @@ impl Desktop {
         expected_gen: u64,
         cancel: &CancelToken,
         cx: &Context<Self>,
-    ) -> Option<(u64, u64)> {
-        self.script_panel
-            .as_ref()
-            .filter(|p| {
-                p.window_id == expected_window
-                    && p.mount_generation == expected_gen
-                    && p.cancel.same_token(cancel)
-                    && !cancel.is_cancelled()
-                    && self.script_panel_current(p, cx)
-            })
-            .map(|p| p.profile)
-    }
-
-    fn spawn_panel_future<R: 'static>(
-        &mut self,
-        (expected_window, expected_gen): (u64, u64),
-        cancel: CancelToken,
-        fut: impl std::future::Future<Output = R> + 'static,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        done: impl FnOnce(&mut Self, (u64, u64), &CancelToken, R, &mut Window, &mut Context<Self>)
-        + 'static,
-    ) {
-        cx.spawn_in(window, async move |view, cx| {
-            let result = fut.await;
-            if !cancel.is_cancelled() {
-                let _ = view.update_in(cx, |view, window, cx| {
-                    let Some(profile) =
-                        view.script_panel_matches(expected_window, expected_gen, &cancel, cx)
-                    else {
-                        return view.check_script_panel(window, cx);
-                    };
-                    done(view, profile, &cancel, result, window, cx);
-                });
-            }
+    ) -> Option<usize> {
+        self.panel_at(expected_gen).filter(|at| {
+            let panel = &self.script_panels[*at];
+            panel.window_id == expected_window
+                && panel.cancel.same_token(cancel)
+                && !cancel.is_cancelled()
+                && self.script_panel_current(panel, cx)
         })
-        .detach();
     }
 
     fn script_panel_activate(
@@ -578,17 +582,18 @@ impl Desktop {
         expected_window: u64,
         expected_gen: u64,
         control_id: &str,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;
         }
-        let Some(panel) = self.script_panel.as_ref() else {
+        let Some(at) = self.panel_at(expected_gen) else {
             return;
         };
+        let panel = &self.script_panels[at];
         if panel.busy || !self.script_panel_current(panel, cx) {
-            return self.check_script_panel(window, cx);
+            self.check_script_panels(cx);
+            return;
         }
         let granted = self
             .plugin_center
@@ -602,12 +607,14 @@ impl Desktop {
         ) {
             Ok(_) => {}
             Err(ControlError::PermissionDenied) => {
-                if let Some(p) = self.script_panel.as_mut() {
-                    p.last_toast = Some("权限不足，已拒绝执行该操作。".to_owned());
-                }
-                return cx.notify();
+                self.script_panels[at].last_toast = Some("权限不足，已拒绝执行该操作。".to_owned());
+                cx.notify();
+                return;
             }
-            Err(ControlError::StaleWindow) => return self.check_script_panel(window, cx),
+            Err(ControlError::StaleWindow) => {
+                self.check_script_panels(cx);
+                return;
+            }
             Err(_) => return,
         }
         let Some(action) = panel.projection.action_for(control_id).cloned() else {
@@ -617,9 +624,9 @@ impl Desktop {
             ControlAction::None => {}
             ControlAction::Command(cmd) => {
                 if self.apply_script_command(&cmd, cx)
-                    && let Some(p) = self.script_panel.as_mut()
+                    && let Some(at) = self.panel_at(expected_gen)
                 {
-                    p.last_command = Some(cmd);
+                    self.script_panels[at].last_command = Some(cmd);
                     cx.notify();
                 }
             }
@@ -627,7 +634,7 @@ impl Desktop {
                 let (profile, token, cancel) =
                     (panel.profile, panel.token.clone(), panel.cancel.clone());
                 let pending = self.plugin_center.update(cx, |center, _| {
-                    let lease = &self.script_panel.as_ref().expect("panel checked").lease;
+                    let lease = &self.script_panels[at].lease;
                     center.submit_script_callback(
                         profile,
                         lease,
@@ -638,105 +645,121 @@ impl Desktop {
                 });
                 match pending {
                     Ok(pending) => {
-                        if let Some(p) = self.script_panel.as_mut() {
-                            p.busy = true;
-                        }
+                        self.script_panels[at].busy = true;
                         cx.notify();
-                        self.spawn_panel_future(
-                            (expected_window, expected_gen),
-                            cancel,
-                            async move { pending.recv().await },
-                            window,
-                            cx,
-                            move |view, profile, cancel, result, window, cx| {
-                                let finished = result.and_then(|ready| {
-                                    view.plugin_center.update(cx, |center, _| {
-                                        let lease =
-                                            &view.script_panel.as_ref().expect("checked").lease;
-                                        center.finish_script_callback(profile, lease, ready)
-                                    })
-                                });
-                                match finished {
-                                    Ok(effects) => {
-                                        view.apply_script_effects(&effects, cx);
-                                        view.rerender_script_panel(
-                                            expected_window,
-                                            expected_gen,
-                                            cancel.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                    Err(err) => view.handle_script_panel_error(err, window, cx),
-                                }
-                            },
-                        );
+                        cx.spawn(async move |view, cx| {
+                            let result = pending.recv().await;
+                            if cancel.is_cancelled() {
+                                return;
+                            }
+                            let _ = view.update(cx, |view, cx| {
+                                view.finish_script_callback_step(
+                                    expected_window,
+                                    expected_gen,
+                                    &cancel,
+                                    result,
+                                    cx,
+                                );
+                            });
+                        })
+                        .detach();
                     }
-                    Err(err) => self.handle_script_panel_error(err, window, cx),
+                    Err(err) => self.handle_script_panel_error(at, err, cx),
                 }
             }
         }
     }
 
-    fn rerender_script_panel(
+    fn finish_script_callback_step(
         &mut self,
         expected_window: u64,
         expected_gen: u64,
-        cancel: CancelToken,
-        window: &mut Window,
+        cancel: &CancelToken,
+        result: Result<iris_plugin_host::runner::ScriptReady<ScriptEffects>, ScriptRuntimeError>,
         cx: &mut Context<Self>,
     ) {
-        let Some(panel) = self.script_panel.as_ref() else {
+        let Some(at) = self.script_panel_matches(expected_window, expected_gen, cancel, cx) else {
+            self.check_script_panels(cx);
             return;
         };
-        let (profile, panel_id) = (panel.profile, panel.panel_id.clone());
+        let profile = self.script_panels[at].profile;
+        let finished = result.and_then(|ready| {
+            self.plugin_center.update(cx, |center, _| {
+                let lease = &self.script_panels[at].lease;
+                center.finish_script_callback(profile, lease, ready)
+            })
+        });
+        match finished {
+            Ok(effects) => {
+                if let Some(at) = self.apply_panel_effects(expected_gen, &effects, cx) {
+                    self.rerender_script_panel(at, cancel.clone(), cx);
+                }
+            }
+            Err(err) => self.handle_script_panel_error(at, err, cx),
+        }
+    }
+
+    fn rerender_script_panel(&mut self, at: usize, cancel: CancelToken, cx: &mut Context<Self>) {
+        let panel = &self.script_panels[at];
+        let (expected_window, expected_gen) = (panel.window_id, panel.mount_generation);
+        let profile = panel.profile;
+        let panel_id = panel.panel_id.clone();
         let pending = self.plugin_center.update(cx, |center, _| {
-            let lease = &self.script_panel.as_ref().expect("panel checked").lease;
+            let lease = &self.script_panels[at].lease;
             center.submit_script_panel_rerender(profile, lease, &panel_id, Limits::default())
         });
         match pending {
-            Ok(pending) => self.spawn_panel_future(
-                (expected_window, expected_gen),
-                cancel,
-                async move { pending.recv().await },
-                window,
-                cx,
-                |view, profile, _, result, window, cx| {
-                    let rendered = result.and_then(|ready| {
-                        view.plugin_center.update(cx, |center, _| {
-                            let lease = &view.script_panel.as_ref().expect("checked").lease;
-                            center.finish_script_panel(profile, lease, ready)
-                        })
-                    });
-                    match rendered {
-                        Ok(render) => view.swap_script_panel_render(render, window, cx),
-                        Err(err) => view.handle_script_panel_error(err, window, cx),
+            Ok(pending) => {
+                cx.spawn(async move |view, cx| {
+                    let result = pending.recv().await;
+                    if cancel.is_cancelled() {
+                        return;
                     }
-                },
-            ),
-            Err(err) => self.handle_script_panel_error(err, window, cx),
+                    let _ = view.update(cx, |view, cx| {
+                        let Some(at) =
+                            view.script_panel_matches(expected_window, expected_gen, &cancel, cx)
+                        else {
+                            view.check_script_panels(cx);
+                            return;
+                        };
+                        let rendered = result.and_then(|ready| {
+                            view.plugin_center.update(cx, |center, _| {
+                                let lease = &view.script_panels[at].lease;
+                                center.finish_script_panel(profile, lease, ready)
+                            })
+                        });
+                        match rendered {
+                            Ok(render) => view.swap_script_panel_render(at, render, cx),
+                            Err(err) => view.handle_script_panel_error(at, err, cx),
+                        }
+                    });
+                })
+                .detach();
+            }
+            Err(err) => self.handle_script_panel_error(at, err, cx),
         }
     }
 
     fn swap_script_panel_render(
         &mut self,
+        at: usize,
         render: ScriptPanelRender,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !render.session_token.is_live() {
-            return self.close_script_panel(window, cx);
+            self.close_panel(at, cx);
+            return;
         }
         let candidate_gen = self.script_panel_generation.saturating_add(1).max(1);
-        let prior_focused = self
-            .script_panel
-            .as_ref()
-            .and_then(|p| p.projection.focused_id(window));
+        let prior_focus: Vec<_> = self.script_panels[at]
+            .projection
+            .controls
+            .iter()
+            .filter_map(|c| Some((c.id.clone(), c.focus.clone()?)))
+            .collect();
         let reconciled = {
             let mut mk = focus_factory(cx);
-            let Some(panel) = self.script_panel.as_mut() else {
-                return;
-            };
+            let panel = &mut self.script_panels[at];
             panel.projection.reconcile(
                 candidate_gen,
                 panel.primary_capability,
@@ -745,51 +768,80 @@ impl Desktop {
             )
         };
         let Ok(remounted) = reconciled else {
-            self.close_script_panel(window, cx);
+            self.close_panel(at, cx);
             self.message = Some("脚本面板刷新校验失败，已关闭面板。");
             return cx.notify();
         };
         if remounted {
             self.script_panel_generation = candidate_gen;
         }
-        let focus_target = self.script_panel.as_mut().and_then(|panel| {
-            if remounted {
-                panel.mount_generation = candidate_gen;
-            }
-            panel.token = render.session_token;
-            panel.title = sanitize_panel_title(render.output.title.as_deref(), &panel.panel_id);
-            panel.busy = false;
-            prior_focused.map(|id| {
-                panel
-                    .projection
-                    .focus_for(&id)
-                    .or_else(|| panel.projection.first_enabled_focus())
-                    .cloned()
-                    .unwrap_or_else(|| panel.close_focus.clone())
-            })
-        });
-        self.apply_script_effects(&render.effects, cx);
-        if let Some(target) = focus_target
-            && !self.modal_open()
-            && !self.choosing
-        {
-            window.focus(&target, cx);
+        let panel = &mut self.script_panels[at];
+        if remounted {
+            panel.mount_generation = candidate_gen;
         }
+        panel.token = render.session_token;
+        panel.title = sanitize_panel_title(render.output.title.as_deref(), &panel.panel_id);
+        panel.busy = false;
+        let panel_gen = panel.mount_generation;
+        let home = panel.home;
+        let tab = Tab::Script(panel.key.clone());
+        let host_window = self
+            .tools
+            .apart_windows()
+            .into_iter()
+            .find(|(t, _, _)| *t == tab)
+            .map(|(_, handle, _)| handle.into())
+            .unwrap_or(home);
+        if remounted && !prior_focus.is_empty() {
+            let restore = move |view: &mut Self, window: &mut Window, cx: &mut gpui::App| {
+                let Some((focused_id, _)) = prior_focus
+                    .iter()
+                    .find(|(_, handle)| handle.is_focused(window))
+                else {
+                    return;
+                };
+                if view.modal_open() || view.choosing {
+                    return;
+                }
+                if let Some(at) = view.panel_at(panel_gen) {
+                    let panel = &view.script_panels[at];
+                    let target = panel
+                        .projection
+                        .focus_for(focused_id)
+                        .or_else(|| panel.projection.first_enabled_focus())
+                        .unwrap_or(&panel.close_focus);
+                    window.focus(target, cx);
+                }
+            };
+            let view = cx.weak_entity();
+            cx.defer(move |cx| {
+                if let Some(player) = host_window.downcast::<Self>() {
+                    _ = player.update(cx, |view, window, cx| restore(view, window, cx));
+                } else {
+                    _ = host_window.update(cx, |_, window, cx| {
+                        _ = view.update(cx, |view, cx| restore(view, window, cx));
+                    });
+                }
+            });
+        }
+        self.apply_panel_effects(panel_gen, &render.effects, cx);
+        self.tools.tell(&tab);
         cx.notify();
     }
 
     fn handle_script_panel_error(
         &mut self,
+        at: usize,
         err: ScriptRuntimeError,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if err.is_sandbox_trap() {
-            self.close_script_panel(window, cx);
+            self.close_panel(at, cx);
             self.message = Some("脚本插件触发沙箱限制，已安全停止。");
         } else if err.is_rejected_late() {
-            return self.close_script_panel(window, cx);
-        } else if let Some(panel) = self.script_panel.as_mut() {
+            self.close_panel(at, cx);
+        } else {
+            let panel = &mut self.script_panels[at];
             panel.busy = false;
             panel.last_toast = Some(
                 if err.is_permission_denied() {
@@ -803,31 +855,28 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(in crate::ui) fn script_panel_overlay(
+    /// What the panel draws, in the area or in a window of its own.
+    pub(in crate::ui) fn script_panel_body(
         &self,
-        window: &Window,
+        key: &SharedString,
         cx: &Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        let panel = self.script_panel.as_ref()?;
+    ) -> Option<AnyElement> {
+        let panel = self.script_panels.iter().find(|panel| panel.key == *key)?;
         let live = self.script_panel_current(panel, cx);
         let appearance = self.workspace_appearance(cx);
         let (colors, t) = (appearance.colors(), appearance.tokens());
-        let [left, right] = self.gallery.insets(window);
-        let width =
-            (f32::from(window.viewport_size().width) - left - right - 24.).clamp(196., 304.);
         let (expected_window, expected_gen) = (panel.window_id, panel.mount_generation);
 
+        let label = appearance.label("关闭面板", "Close panel");
         let close_button = style_icon_button(
             command_button(
                 "script-panel-close",
-                appearance.label("关闭脚本面板", "Close script panel"),
+                label,
                 &panel.close_focus,
                 cx,
-                move |view, window, cx| {
-                    if view.script_panel.as_ref().is_some_and(|a| {
-                        a.window_id == expected_window && a.mount_generation == expected_gen
-                    }) {
-                        view.close_script_panel(window, cx);
+                move |view, _, cx| {
+                    if let Some(at) = view.panel_at(expected_gen) {
+                        view.close_panel(at, cx);
                     }
                 },
             ),
@@ -836,21 +885,23 @@ impl Desktop {
             false,
             false,
             t,
-        );
+        )
+        .tooltip(tooltip_view(t, label, None));
 
-        let dot = div()
+        let header = hstack(6.)
+            .w_full()
             .flex_none()
-            .size(px(6.))
-            .bg(if live { t.accent } else { t.danger });
-        let left_row = hstack(6.).flex_1().min_w_0().child(dot).child(
-            ellipsis_text(panel.title.clone())
-                .flex_1()
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(t.text_sm)
-                .text_color(t.text),
-        );
-        let right_row = hstack(4.)
-            .flex_none()
+            .h(px(38. * t.ui_scale.max(1.)))
+            .pl(px(12.))
+            .pr(px(8.))
+            .border_b_1()
+            .border_color(t.line)
+            .child(
+                ellipsis_text(panel.lease.owner.id().to_owned())
+                    .flex_1()
+                    .text_size(t.text_sm)
+                    .text_color(t.text_dim),
+            )
             .when(panel.busy && live, |row| {
                 row.child(badge(
                     appearance.label("运行中", "Busy"),
@@ -858,58 +909,37 @@ impl Desktop {
                     t,
                 ))
             })
-            .child(
-                badge(panel.lease.owner.id().to_owned(), BadgeTone::Muted, t)
-                    .max_w(px(96.))
-                    .overflow_hidden(),
-            )
             .child(close_button);
-        let header = hstack(6.)
-            .w_full()
-            .flex_none()
-            .px(px(10.))
-            .py(px(6.))
-            .bg(t.bg)
-            .border_b_1()
-            .border_color(t.line)
-            .justify_between()
-            .child(left_row)
-            .child(right_row);
 
-        let container = vstack(0.)
-            .id(&panel.close_focus)
+        let container = div()
+            .id(SharedString::from(format!("script-panel-{key}")))
             .role(Role::Group)
             .accessibility_id("script-panel")
             .aria_label(format!("{} · {}", panel.title, panel.lease.owner.id()))
-            .absolute()
-            .occlude()
-            .bottom(px(68.))
-            .left(px(left + 10.))
-            .w(px(width))
-            .rounded(t.r_lg)
-            .border_1()
-            .border_color(if live { t.line_strong } else { t.danger })
-            .bg(t.overlay)
-            .shadow(t.elevation_shadow())
-            .overflow_hidden()
+            .size_full()
+            .flex()
+            .flex_col()
             .font_family(t.font_ui)
             .text_color(t.text)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(header);
+        let content = div()
+            .id(SharedString::from(format!("script-content-{key}")))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll();
+        let mut body = vstack(8.).w_full().p(px(12.));
 
-        let mut body = vstack(8.).w_full().p(px(10.));
         if !live {
             let notice = appearance.label(
                 "脚本权限、安装或媒体已变化，请关闭面板。",
                 "Script permission, installation, or media changed.",
             );
-            return Some(container.child(body.child(status_banner(
-                "script-panel-stale",
-                notice,
-                BannerTone::Danger,
-                t,
-            ))));
+            let banner = status_banner("script-panel-stale", notice, BannerTone::Danger, t);
+            return Some(
+                container
+                    .child(content.child(body.child(banner)))
+                    .into_any_element(),
+            );
         }
         if let Some(toast) = panel.last_toast.as_ref() {
             let tone = if toast.contains("拒绝") || toast.contains("未完成") {
@@ -938,19 +968,17 @@ impl Desktop {
                     focus,
                     colors,
                     cx,
-                    move |view, window, cx| {
-                        view.script_panel_activate(
-                            expected_window,
-                            expected_gen,
-                            &dispatch_id,
-                            window,
-                            cx,
-                        );
+                    move |view, _, cx| {
+                        view.script_panel_activate(expected_window, expected_gen, &dispatch_id, cx);
                     },
                 ));
             }
         }
-        Some(container.child(body.child(controls_col)))
+        Some(
+            container
+                .child(content.child(body.child(controls_col)))
+                .into_any_element(),
+        )
     }
 }
 

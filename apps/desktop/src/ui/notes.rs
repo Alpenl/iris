@@ -58,7 +58,6 @@ pub(in crate::ui) enum NotesEvent {
     Insert(Insert),
     Begin,
     Dock,
-    PopOut,
     /// Stay with the followed player, or go along with the one in front again.
     Fix,
     Close,

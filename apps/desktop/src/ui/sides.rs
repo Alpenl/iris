@@ -4,7 +4,7 @@
 
 /// Files and lists.
 pub const FILES: usize = 0;
-/// Notes.
+/// Notes and plugin panels.
 pub const TOOLS: usize = 1;
 
 /// A narrower picture keeps the whole window and gets the panel on top.

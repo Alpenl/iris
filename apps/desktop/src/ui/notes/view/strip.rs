@@ -1,5 +1,4 @@
 //! The row of open notes and the buttons beside it.
-use super::super::NotesEvent;
 use super::{NotesView, popup::Popup, tabs::Tab};
 use crate::ui::{
     kit::{self, Button, Glyph, ThemeTokens},
@@ -274,25 +273,23 @@ impl NotesView {
         );
         let end = hrow().flex_none().px(t.sp_1).gap(px(2.));
         let end = if self.docked {
-            let has_outline = self.active().is_some_and(|t| !t.reading.outline.is_empty());
-            let outline = has_outline.then(|| {
-                btn(
-                    "notes-outline",
-                    Glyph::AlignLeft,
-                    ("大纲", "Outline"),
-                    |v, _, cx| {
-                        v.popup = Some(Popup::Outline {
-                            selected: v.section(cx).unwrap_or(0),
-                        });
-                        cx.notify();
-                    },
-                )
-            });
-            let pop_lbl = ("在独立窗口中打开", "Open in its own window");
-            let pop = btn("notes-pop-out", Glyph::Expand, pop_lbl, |_, _, cx| {
-                cx.emit(NotesEvent::PopOut)
-            });
-            end.children(outline).child(pop)
+            let outline = self
+                .active()
+                .is_some_and(|t| !t.reading.outline.is_empty())
+                .then(|| {
+                    btn(
+                        "notes-outline",
+                        Glyph::AlignLeft,
+                        ("大纲", "Outline"),
+                        |v, _, cx| {
+                            v.popup = Some(Popup::Outline {
+                                selected: v.section(cx).unwrap_or(0),
+                            });
+                            cx.notify();
+                        },
+                    )
+                });
+            end.children(outline)
         } else {
             let more = self.icon(
                 "notes-more",
