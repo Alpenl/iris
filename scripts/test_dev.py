@@ -222,7 +222,7 @@ class Commands(unittest.TestCase):
                    "worker::transport::tests::missing_paused_pts_requires_new_format_and_timeout_revokes_the_read",
                    "worker::transport::tests::paused_switch_needs_a_clock_after_a_later_resume",
                    "worker::transport::tests::resumed_clock_rechecks_after_a_seek_and_keeps_control_receipts",
-                   "worker::transport::tests::resumed_clock_does_not_penalize_pausing_eof_or_removed_tracks",
+                   "worker::transport::tests::resumed_clock_survives_pausing_and_eof_but_rejects_removed_or_changed_tracks",
                    "preview::tests::real_preview_decodes_a_different_frame_without_moving_the_paused_player",
                    "worker::audio_output::captured::locked_engine_accepts_effect_specs_on_the_null_sink",
                    "worker::audio_output::null_playback::stale_settings_are_rejected_and_the_same_null_sink_playback_keeps_moving",
