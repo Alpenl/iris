@@ -6,6 +6,7 @@ mod script;
 mod viewer;
 pub use script::{
     ScriptCallbackRequest, ScriptCommandRequest, ScriptPanelRequest, ScriptPending, ScriptReady,
+    ScriptSourceRequest,
 };
 pub use viewer::ViewerRequest;
 #[cfg(test)]
@@ -291,6 +292,7 @@ enum ReplySlot {
     ScriptCommand(async_channel::Sender<script::ScriptReceipt<ScriptEffects>>),
     ScriptPanel(async_channel::Sender<script::ScriptReceipt<ScriptPanelRender>>),
     ScriptViewer(async_channel::Sender<script::ScriptReceipt<ScriptViewerResult>>),
+    ScriptSource(async_channel::Sender<script::ScriptReceipt<crate::webdav::SourceOutput>>),
 }
 
 impl ReplySlot {
@@ -306,6 +308,9 @@ impl ReplySlot {
                 let _ = send.try_send(Err(error));
             }
             Self::ScriptViewer(send) => {
+                let _ = send.try_send(Err(error));
+            }
+            Self::ScriptSource(send) => {
                 let _ = send.try_send(Err(error));
             }
         }
@@ -402,7 +407,9 @@ impl Job {
             Self::Wasm(job) => !matches!(job.action, Action::Command(Mode::PreviewNotifications)),
             Self::Script(job) => matches!(
                 job.action,
-                script::ScriptAction::Command { .. } | script::ScriptAction::Viewer { .. }
+                script::ScriptAction::Command { .. }
+                    | script::ScriptAction::Viewer { .. }
+                    | script::ScriptAction::Source(_)
             ),
         }
     }

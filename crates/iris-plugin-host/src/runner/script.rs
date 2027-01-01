@@ -22,6 +22,7 @@ use crate::{
         ScriptViewerReader, ScriptViewerResult,
     },
     session::{Call, Session, SessionId},
+    webdav::{SourceInput, SourceOutput, declares_provider},
 };
 use iris_api::v2::ErrorCode;
 use iris_base::rt::{CancelToken, Deadline};
@@ -54,6 +55,17 @@ pub struct ScriptPanelRequest<'a> {
     pub limits: Limits,
 }
 
+/// Only opaque directory metadata reaches the guest. Network and account
+/// permissions stay with the host's independently reviewed transport.
+pub struct ScriptSourceRequest<'a> {
+    pub owner: &'a Registration,
+    pub command_id: &'a str,
+    pub scope: Scope,
+    pub primary: (Access, &'a Binding),
+    pub deadline: Instant,
+    pub input: SourceInput,
+}
+
 /// Request to invoke a live callback registered by a previously rendered script panel.
 pub struct ScriptCallbackRequest<'a> {
     pub owner: &'a Registration,
@@ -67,6 +79,7 @@ pub struct ScriptCallbackRequest<'a> {
 }
 
 pub(super) enum ScriptAction {
+    Source(SourceInput),
     Command {
         entry: Option<EntryExport>,
     },
@@ -461,6 +474,45 @@ impl Runner {
                 entry: request.entry,
             },
             ReplySlot::ScriptCommand,
+        )
+    }
+
+    pub fn submit_script_source(
+        &mut self,
+        index: &ManifestIndex,
+        session: &mut Session,
+        installation: Installation,
+        request: ScriptSourceRequest<'_>,
+    ) -> Result<ScriptPending<SourceOutput>, ScriptRuntimeError> {
+        session.expire();
+        let access = request.primary.0;
+        if !is_normal_window_scope(request.scope)
+            || !matches!(request.scope, Scope::Normal { media: 0, .. })
+            || access.source().is_none_or(|(source, _)| source == 0)
+            || access.revision() == 0
+            || access.resource() == 0
+        {
+            return Err(ErrorCode::Denied.into());
+        }
+        self.submit_script_action(
+            (index, session, installation),
+            ScriptCallArgs {
+                owner: request.owner,
+                scope: request.scope,
+                primary: request.primary,
+                extra_grants: &[],
+                deadline: request.deadline,
+                limits: Limits::default(),
+            },
+            (|cap| cap == Capability::MediaSource, false),
+            |m| {
+                declares_provider(m)
+                    && m.source_provider
+                        .as_ref()
+                        .is_some_and(|p| p.add_command_id == request.command_id)
+            },
+            ScriptAction::Source(request.input),
+            ReplySlot::ScriptSource,
         )
     }
 

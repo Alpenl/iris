@@ -13,7 +13,7 @@ use roxmltree::{Document, Node, ParsingOptions};
 use std::collections::HashSet;
 use url::Url;
 
-const MAX_ITEMS: usize = 10_000;
+pub(super) const MAX_ITEMS: usize = 10_000;
 const MAX_NAME: usize = 1024;
 const MAX_STORED: usize = 8 << 20;
 
@@ -143,7 +143,11 @@ fn ok(status: &str) -> bool {
     matches!(words.next(), Some("HTTP/1.0" | "HTTP/1.1" | "HTTP/2")) && words.next() == Some("200")
 }
 
-pub(super) fn parse(folder: &Folder, body: &[u8]) -> Result<Vec<Entry>, Error> {
+pub(super) fn parse_response(
+    folder: &Folder,
+    body: &[u8],
+    display_names: bool,
+) -> Result<Vec<Entry>, Error> {
     if body.len() > MAX_XML_BYTES {
         return Err(Error::Limit);
     }
@@ -201,8 +205,9 @@ pub(super) fn parse(folder: &Folder, body: &[u8]) -> Result<Vec<Entry>, Error> {
         }
         let collection = unique(&props, "resourcetype")?
             .is_some_and(|ty| ty.children().any(|c| tag(c, "collection")));
-        let display = scalar(&props, "displayname")?
-            .filter(|s| *s != name && s.len() <= MAX_NAME && clean(s) && !s.contains('/'));
+        let display = scalar(&props, "displayname")?.filter(|s| {
+            display_names && *s != name && s.len() <= MAX_NAME && clean(s) && !s.contains('/')
+        });
         // A long display name must not hide the selected object's real name.
         let label = display.map_or_else(|| name.clone(), |s| format!("{name} · {s}"));
         let tag = scalar(&props, "getetag")?.filter(|s| s.len() <= MAX_NAME && clean(s));

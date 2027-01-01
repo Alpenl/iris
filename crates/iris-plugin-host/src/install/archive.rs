@@ -150,10 +150,7 @@ pub(super) fn inspect_files(mut files: Files) -> Result<Inspected, InstallError>
             .filter(|m| !m.entry_exports().is_empty())
             .ok_or(Archive)?;
         if compiled.has_entry(EntryExport::Browse) != manifest.source_provider.is_some()
-            || (manifest.source_provider.is_some()
-                && ![crate::Capability::MediaSource, crate::Capability::NetHttp]
-                    .iter()
-                    .all(|cap| manifest.permissions.contains(cap)))
+            || (manifest.source_provider.is_some() && !crate::webdav::declares_provider(&manifest))
         {
             return Err(Archive);
         }

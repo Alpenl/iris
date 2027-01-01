@@ -37,7 +37,12 @@ pub fn declares_panel(manifest: &Manifest, id: &str) -> bool {
 }
 
 pub fn declares_script_command(manifest: &Manifest, id: &str) -> bool {
-    is_non_settings_script(manifest, id) && manifest.commands.iter().any(|c| c.id == id)
+    is_non_settings_script(manifest, id)
+        && manifest
+            .source_provider
+            .as_ref()
+            .is_none_or(|p| p.add_command_id != id)
+        && manifest.commands.iter().any(|c| c.id == id)
 }
 
 pub fn declares_script_panel(manifest: &Manifest, id: &str) -> bool {

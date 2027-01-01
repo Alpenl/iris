@@ -13,6 +13,7 @@ use crate::{
     },
     manifest::{ManifestIndex, PackageEntry, Registration, SCRIPT_ENTRY, supports_viewer},
     session::{Session, SessionId},
+    webdav::{SourceInput, SourceOutput},
 };
 use iris_api::v2::{
     CHUNK_LIMIT, Capability, ErrorCode, HostCommand, VIEWER_MAX_BYTES, VIEWER_MAX_READS, ViewerSpec,
@@ -1348,6 +1349,29 @@ impl ScriptExecutor {
             .map_err(ScriptRuntimeError::from);
         self.maybe_fault(res)?;
         Ok(Self::finish_exec(package, ctx, bridge, |effects| effects))
+    }
+
+    pub(crate) fn browse<T: ReleaseVerifier + Clone + Send + 'static>(
+        &mut self,
+        package: &InstalledPackage,
+        store: InstallStore,
+        trust: T,
+        ctx: &ScriptCallContext<'_>,
+        input: SourceInput,
+    ) -> Result<ScriptExecution<SourceOutput>, ScriptRuntimeError> {
+        self.close_cached_only();
+        let mut bridge = Self::build_bridge(ctx, store, ctx.selected.clone(), trust, None);
+        let limits = effective_limits(ctx.limits, ctx.deadline);
+        let module = resolve_compiled_script(package, &limits)?;
+        let mut instance = ScriptInstance::new(&module, limits, &mut bridge)?;
+        let result = input.run(|request| {
+            instance
+                .browse(&request, &mut bridge)
+                .map_err(|error| ScriptRuntimeError::from(error).error_code())
+        });
+        instance.close();
+        let output = result?;
+        Ok(Self::finish_exec(package, ctx, bridge, |_| output))
     }
 
     pub(crate) fn open_viewer<T: ReleaseVerifier + Clone + Send + 'static>(

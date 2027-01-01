@@ -2249,3 +2249,115 @@ export function panel(ui, ctx) {
     assert_eq!(render2.output.controls[0].label, "clean:1");
     runner.shutdown().unwrap();
 }
+
+#[test]
+fn signed_source_provider_proposes_queries_and_cannot_replay_revoked_entries() {
+    use iris_plugin_host::{
+        runner::ScriptSourceRequest,
+        webdav::{Entry, Folder, SourceInput, SourceOutput, Target, declares_provider},
+    };
+    let mut manifest: Value =
+        serde_json::from_str(include_str!("../../../plugins/bundled/webdav/plugin.json")).unwrap();
+    // Third-party identity, unchanged source code, no reserved namespace.
+    manifest["id"] = json!("demo.directory");
+    let script = include_str!("../../../plugins/bundled/webdav/plugin.js");
+    let fx = SignedScriptFixture::install("demo.directory", "0.0.14", manifest.clone(), script);
+    assert!(declares_provider(fx.index.get(&fx.owner).unwrap()));
+    let mut runner = Runner::default();
+    let scope = Scope::normal(1, 2, 3, 0);
+    let mut session = Session::enabled(fx.owner.clone(), scope);
+    let access = Access::local(Capability::MediaSource, Requester::User, 7, 1).with_source(44, 0);
+    assert!(session.bind(&fx.index, access).is_err());
+    session
+        .grant(&fx.index, Requester::User, access, later())
+        .unwrap();
+    let binding = session.bind(&fx.index, access).unwrap();
+    let mut submit = |session: &mut Session, input| {
+        runner.submit_script_source(
+            &fx.index,
+            session,
+            fx.installation(),
+            ScriptSourceRequest {
+                owner: &fx.owner,
+                command_id: "add_server",
+                scope,
+                primary: (access, &binding),
+                deadline: later(),
+                input,
+            },
+        )
+    };
+    let query = submit(&mut session, SourceInput::Request)
+        .unwrap()
+        .recv_blocking()
+        .unwrap()
+        .finish(&fx.index, &mut session, &fx.selected, scope)
+        .unwrap();
+    assert!(matches!(query, SourceOutput::Request(_)));
+    let folder = Folder::review(ProfileMode::Normal, "https://fixture.invalid/folder").unwrap();
+    let entries = vec![
+        Entry {
+            name: "opaque".into(),
+            target: Target::File {
+                url: folder.url().join("opaque").unwrap(),
+                size: Some(15),
+                etag: Some("\"opaque-v1\"".into()),
+            },
+        },
+        Entry {
+            name: "directory".into(),
+            target: Target::Folder(folder),
+        },
+    ];
+    let sorted = submit(&mut session, SourceInput::Entries(entries))
+        .unwrap()
+        .recv_blocking()
+        .unwrap()
+        .finish(&fx.index, &mut session, &fx.selected, scope)
+        .unwrap();
+    let SourceOutput::Entries(sorted) = sorted else {
+        panic!("missing page")
+    };
+    assert_eq!(
+        sorted.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        ["directory", "opaque"]
+    );
+    let ready = submit(&mut session, SourceInput::Entries(sorted))
+        .unwrap()
+        .recv_blocking()
+        .unwrap();
+    session.revoke(Capability::MediaSource);
+    assert!(
+        ready
+            .finish(&fx.index, &mut session, &fx.selected, scope)
+            .is_err()
+    );
+    assert!(submit(&mut session, SourceInput::Request).is_err());
+    runner.shutdown().unwrap();
+
+    for (decl, code) in [
+        (manifest.clone(), "export function run() {}"),
+        (
+            {
+                let mut m = manifest.clone();
+                m["permissions"] = json!(["media_source"]);
+                m
+            },
+            script,
+        ),
+        (
+            {
+                let mut m = manifest;
+                m["source_provider"] = Value::Null;
+                m
+            },
+            script,
+        ),
+    ] {
+        let zip = build_zip(&[
+            ("plugin.json", decl.to_string().as_bytes()),
+            ("plugin.js", code.as_bytes()),
+        ]);
+        assert!(inspect_archive(&zip).is_err());
+    }
+}

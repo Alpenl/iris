@@ -1,5 +1,9 @@
 use super::*;
 
+const QUERY: Query = Query {
+    display_names: true,
+};
+
 fn folder() -> Folder {
     Folder::review(ProfileMode::Normal, "https://fixture.invalid/dav").unwrap()
 }
@@ -11,9 +15,10 @@ fn row(href: &str, props: &str) -> String {
 }
 
 fn parse(dir: &Folder, rows: &str) -> Result<Vec<Entry>, Error> {
-    listing::parse(
+    listing::parse_response(
         dir,
         format!(r#"<multistatus xmlns="DAV:">{rows}</multistatus>"#).as_bytes(),
+        true,
     )
 }
 
@@ -52,13 +57,20 @@ fn review_is_anonymous_and_does_not_grant_another_collection() {
     let token = HttpCancel::new();
     let other = NetworkScope::new(root.url().join("other/").unwrap());
     assert!(matches!(
-        root.list(&other, &token, expiry),
+        root.list_with_query(QUERY, &other, &WebDavAuth::Anonymous, false, &token, expiry),
         Err(Error::Denied)
     ));
     token.cancel();
     let scoped = NetworkScope::new(root.url().clone());
     assert!(matches!(
-        root.list(&scoped, &token, expiry),
+        root.list_with_query(
+            QUERY,
+            &scoped,
+            &WebDavAuth::Anonymous,
+            false,
+            &token,
+            expiry
+        ),
         Err(Error::Cancelled)
     ));
 }
@@ -181,7 +193,7 @@ fn malformed_or_over_budget_responses_are_not_partial_successes() {
         "<multistatus/>",
     ] {
         assert!(matches!(
-            listing::parse(&dir, xml.as_bytes()),
+            listing::parse_response(&dir, xml.as_bytes(), true),
             Err(Error::Response)
         ));
     }
@@ -308,7 +320,7 @@ fn webdav_plaintext_public_auth_denied_and_anonymous_401_requires_auth() {
     ] {
         assert_eq!(
             public_http
-                .list_authenticated(&public_scope, &auth, false, &cancel, expiry)
+                .list_with_query(QUERY, &public_scope, &auth, false, &cancel, expiry)
                 .err(),
             Some(Error::Denied)
         );
@@ -319,7 +331,16 @@ fn webdav_plaintext_public_auth_denied_and_anonymous_401_requires_auth() {
     let addr = listener.local_addr().unwrap();
     let (dir, scope) = loopback_folder_and_scope(addr);
     let res = std::thread::scope(|s| {
-        let task = s.spawn(|| dir.list(&scope, &cancel, expiry));
+        let task = s.spawn(|| {
+            dir.list_with_query(
+                QUERY,
+                &scope,
+                &WebDavAuth::Anonymous,
+                false,
+                &cancel,
+                expiry,
+            )
+        });
         let (mut sock, head) = accept_propfind(&listener, expiry, &|| task.is_finished());
         assert!(head.starts_with("PROPFIND /dav/ HTTP/1.1\r\n"));
         assert!(req_header(&head, "Authorization").is_none());
@@ -367,7 +388,7 @@ fn webdav_basic_lists_unknown_extensions_and_rejects_bad_creds_without_retry() {
     );
     let basic = WebDavAuth::basic("alice", "s3cr3t").unwrap();
     let entries = std::thread::scope(|s| {
-        let task = s.spawn(|| dir.list_authenticated(&scope, &basic, true, &cancel, expiry));
+        let task = s.spawn(|| dir.list_with_query(QUERY, &scope, &basic, true, &cancel, expiry));
         let (mut sock, head) = accept_propfind(&listener, expiry, &|| task.is_finished());
         assert!(head.starts_with("PROPFIND /dav/ HTTP/1.1\r\n"));
         assert_eq!(req_header(&head, "Depth"), Some("1"));
@@ -386,7 +407,7 @@ fn webdav_basic_lists_unknown_extensions_and_rejects_bad_creds_without_retry() {
     // Bad Basic credentials return AuthRequired in 1 request (no duplicate Basic retry).
     let wrong = WebDavAuth::basic("alice", "wrong").unwrap();
     let err = std::thread::scope(|s| {
-        let task = s.spawn(|| dir.list_authenticated(&scope, &wrong, true, &cancel, expiry));
+        let task = s.spawn(|| dir.list_with_query(QUERY, &scope, &wrong, true, &cancel, expiry));
         let (mut sock, _) = accept_propfind(&listener, expiry, &|| task.is_finished());
         sock.write_all(
             b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"NAS\"\r\nContent-Length: 0\r\n\r\n",
@@ -423,7 +444,7 @@ fn webdav_digest_sha256_md5_auto_and_bad_credentials() {
     // 1. Auto prefers Digest SHA-256 over Basic/MD5 and independently verifies SHA-256 response hash.
     let auto = WebDavAuth::auto("alice", "s3cr3t").unwrap();
     let entries = std::thread::scope(|s| {
-        let task = s.spawn(|| dir.list_authenticated(&scope, &auto, true, &cancel, expiry));
+        let task = s.spawn(|| dir.list_with_query(QUERY, &scope, &auto, true, &cancel, expiry));
         let (mut s1, h1) = accept_propfind(&listener, expiry, &|| task.is_finished());
         assert!(req_header(&h1, "Authorization").is_none());
         s1.write_all(
@@ -458,7 +479,7 @@ fn webdav_digest_sha256_md5_auto_and_bad_credentials() {
     // 2. Digest MD5 fallback succeeds when server advertises MD5-only.
     let digest = WebDavAuth::digest("alice", "s3cr3t").unwrap();
     let entries_md5 = std::thread::scope(|s| {
-        let task = s.spawn(|| dir.list_authenticated(&scope, &digest, true, &cancel, expiry));
+        let task = s.spawn(|| dir.list_with_query(QUERY, &scope, &digest, true, &cancel, expiry));
         let (mut s1, h1) = accept_propfind(&listener, expiry, &|| task.is_finished());
         assert!(req_header(&h1, "Authorization").is_none());
         s1.write_all(
@@ -482,7 +503,7 @@ fn webdav_digest_sha256_md5_auto_and_bad_credentials() {
     // 3. Repeated 401 stops after single retry and returns AuthRequired.
     let bad = WebDavAuth::digest("alice", "wrong").unwrap();
     let err = std::thread::scope(|s| {
-        let task = s.spawn(|| dir.list_authenticated(&scope, &bad, true, &cancel, expiry));
+        let task = s.spawn(|| dir.list_with_query(QUERY, &scope, &bad, true, &cancel, expiry));
         for _ in 0..2 {
             let (mut sock, _) = accept_propfind(&listener, expiry, &|| task.is_finished());
             sock.write_all(
@@ -517,7 +538,7 @@ fn webdav_redirect_is_denied_and_never_forwards_credentials() {
     );
     let basic = WebDavAuth::basic("alice", "s3cr3t").unwrap();
     let err = std::thread::scope(|s| {
-        let task = s.spawn(|| dir.list_authenticated(&scope, &basic, true, &cancel, expiry));
+        let task = s.spawn(|| dir.list_with_query(QUERY, &scope, &basic, true, &cancel, expiry));
         let (mut sock, head) = accept_propfind(&listener, expiry, &|| task.is_finished());
         assert_eq!(
             req_header(&head, "Authorization"),
@@ -545,7 +566,16 @@ fn webdav_cancellation_during_body_read_returns_cancelled_not_response() {
 
     let err = std::thread::scope(|s| {
         let cancel_client = cancel.clone();
-        let task = s.spawn(move || dir.list(&scope, &cancel_client, expiry));
+        let task = s.spawn(move || {
+            dir.list_with_query(
+                QUERY,
+                &scope,
+                &WebDavAuth::Anonymous,
+                false,
+                &cancel_client,
+                expiry,
+            )
+        });
         let (mut sock, _) = accept_propfind(&listener, expiry, &|| task.is_finished());
         // Send 207 headers and a partial body, then trigger cancellation before completing body.
         sock.write_all(

@@ -531,6 +531,18 @@ impl Clock {
             initial_media,
         };
         match std::mem::replace(&mut job.action, ScriptAction::RenderPanel) {
+            ScriptAction::Source(input) => self.finish_script(
+                &job,
+                package,
+                (None, None),
+                script.browse(package, store, trust, &ctx, input),
+                false,
+                |s, r| {
+                    if let ReplySlot::ScriptSource(tx) = s {
+                        let _ = tx.try_send(r);
+                    }
+                },
+            ),
             ScriptAction::Command { entry } => self.finish_script(
                 &job,
                 package,

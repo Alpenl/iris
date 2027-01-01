@@ -2,6 +2,8 @@
 //! connection scope from desktop assembly. No plugin receives that scope,
 //! credentials or a way to choose a request method or arbitrary child URL.
 mod listing;
+mod provider;
+pub use provider::{Query, SourceInput, SourceOutput, declares_provider};
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +22,8 @@ use url::Url;
 
 const PROPERTIES: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:"><d:prop><d:displayname/><d:resourcetype/><d:getcontentlength/><d:getetag/></d:prop></d:propfind>"#;
+const REQUIRED_PROPERTIES: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getetag/></d:prop></d:propfind>"#;
 const MAX_XML_BYTES: usize = 32 << 20;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -102,22 +106,13 @@ impl Folder {
         })
     }
 
-    /// Worker only. Anonymous Depth 1 exchange; delegates to [`Self::list_authenticated`].
-    pub fn list(
-        &self,
-        scope: &NetworkScope,
-        cancel: &HttpCancel,
-        expires: Instant,
-    ) -> Result<Vec<Entry>, Error> {
-        self.list_authenticated(scope, &WebDavAuth::Anonymous, false, cancel, expires)
-    }
-
     /// Worker only. A single Depth 1 exchange (plus at most one RFC 7616 Digest
     /// or Basic `401` challenge-response retry on the exact same approved scope).
     /// No fallback to a broader collection, no redirect, cookies, credential
     /// discovery, suffix filtering, or partial page.
-    pub fn list_authenticated(
+    pub fn list_with_query(
         &self,
+        query: Query,
         scope: &NetworkScope,
         auth: &WebDavAuth,
         allow_local_http_auth: bool,
@@ -166,7 +161,11 @@ impl Folder {
                     method: "PROPFIND",
                     url: self.url.clone(),
                     headers,
-                    body: Some(PROPERTIES),
+                    body: Some(if query.display_names {
+                        PROPERTIES
+                    } else {
+                        REQUIRED_PROPERTIES
+                    }),
                     range: None,
                 },
                 scope,
@@ -214,7 +213,7 @@ impl Folder {
         let body = read_bounded(&mut stream, MAX_XML_BYTES + 1, true, cancel, deadline)
             .map_err(|err| map_http_err(err.downcast_ref(), Error::Response))?;
         live()?;
-        let entries = listing::parse(self, &body)?;
+        let entries = listing::parse_response(self, &body, query.display_names)?;
         live()?;
         Ok(entries)
     }
