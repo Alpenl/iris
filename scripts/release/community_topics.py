@@ -115,6 +115,11 @@ class Listing:
     license_digest: str
     entry: dict
 
+    def satisfies_dependency(self, dependency):
+        return (self.entry["id"] == dependency["id"]
+                and self.entry["github_spec"].lower() == dependency.get("github_spec", "").lower()
+                and community.version(self.version) >= community.version(dependency["min_version"]))
+
     def archive(self):
         return ArchiveIdentity(self.repository_id, self.entry["github_spec"], self.entry["id"], self.version,
                                self.digest, self.publisher, self.license_digest,
@@ -471,8 +476,7 @@ class TopicIndex:
                 for dep in row.entry["dependencies"]:
                     key = dep["id"].lower()
                     provider = rows.get(key)
-                    if (provider is None or provider.entry["github_spec"].lower() != dep.get("github_spec", "").lower()
-                            or community.version(provider.version) < community.version(dep["min_version"])):
+                    if provider is None or not provider.satisfies_dependency(dep):
                         findings.append((row.repository_id, "dependency_license_unverified"))
                     elif key in self._known and provider.license_digest != self._known[key].license_sha256:
                         changes.append((row.repository_id, "dependency_license_changed"))

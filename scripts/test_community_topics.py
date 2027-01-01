@@ -464,6 +464,44 @@ class StaticCatalogTests(unittest.TestCase):
         with self.assertRaisesRegex(topics.Incomplete, "invalid_binding"):
             catalog.policy_file(self.policy_path)
 
+    def test_manual_audit_checks_package_and_listed_dependencies_against_the_same_eligible_provider(self):
+        dep = dict(id="other.provider", min_version="0.0.2", github_spec="author/reader-2", feature="Playback")
+        consumer = self.author.capture(dependencies=[dep])
+        provider = self.author.capture(2, pid=dep["id"], version="0.0.2")
+        self.policy["licenses"][sha256(APACHE).hexdigest()] = "Apache-2.0"
+
+        def replay(at, sample, *, listed=True, previous=None, alias=None):
+            provider_id = alias or dep["id"]
+            declaration = dict(id=PID, github_spec="author/reader-1", dependencies=[dep] if listed else [])
+            entries = [declaration, dict(id=provider_id, github_spec=dep["github_spec"])]
+            raw = topics.encode(dict(schema_version=2, entries=entries))
+            self.record(at, {1: consumer, 2: sample})
+            for rid in (1, 2):
+                repo = repository(rid, topics=[])
+                if rid == 2 and sample.license_text == APACHE:
+                    repo["license"]["spdx_id"] = "Apache-2.0"
+                (self.capture / f"releases/{rid}/repository.json").write_bytes(topics.encode(repo))
+            return audit.audit(raw, previous=previous, capture=self.capture, policy=self.policy,
+                               openssl=self.openssl, now=2010)
+
+        def issues(report):
+            return {n["reason"] for n in report["notices"].values() if n["id"] == PID}
+
+        for listed in (True, False):
+            with self.subTest(listed=listed):
+                earlier = self.author.capture(2, pid=dep["id"])
+                self.assertIn("dependency_license_unverified", issues(replay(2000, earlier, listed=listed)))
+        valid = replay(2001, provider)
+        self.assertNotIn("dependency_license_unverified", issues(valid))
+        changed = replay(2002, replace(provider, license_text=APACHE), previous=valid, listed=False)
+        self.assertIn("dependency_license_changed", issues(changed))
+        repack = self.author.capture(2, pid=dep["id"], version="0.0.2", name="Different archive")
+        self.assertIn("dependency_license_unverified", issues(replay(2003, repack, previous=valid)))
+        alias = dep["id"].upper()
+        renamed = replay(2004, self.author.capture(2, pid=alias, version="0.0.2"), previous=valid, alias=alias)
+        self.assertNotIn(alias, renamed["last_observed"])
+        self.assertTrue(any(n["reason"] == "handoff_required" for n in renamed["notices"].values()))
+
     def test_incremental_windows_must_touch_previous_coverage_on_either_side(self):
         self.record(2000, {}, first=10, stop=20)
         self.stage()

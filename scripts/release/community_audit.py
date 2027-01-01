@@ -168,7 +168,11 @@ def audit(raw, *, previous=None, trials=None, responses=None, policy=None, captu
     for key in conflicts:
         note(current[key]["id"], "changed", "team_identity_conflict", current[key]["github_spec"])
 
-    for entry in [*current.values(), *trials.values()]:
+    for pid in before:
+        catalog.require(ids.setdefault(pid.lower(), pid) == pid, "ambiguous_retained_identity")
+    declarations = [*current.values(), *trials.values()]
+    inspected, providers = [], {}
+    for entry in declarations:
         pid, repo = community.source(entry)
         if pid.lower() in conflicts:
             continue
@@ -196,8 +200,10 @@ def audit(raw, *, previous=None, trials=None, responses=None, policy=None, captu
             continue
         identity = row.archive()._asdict()
         observations[pid] = identity
-        prior = before.get(pid)
-        same_source = pid not in supported or supported[pid]["repository"].lower() == repo.lower()
+        inspected.append(row.entry)
+        canonical = ids.get(pid.lower(), pid)
+        prior = before.get(canonical)
+        same_source = pid == canonical and (pid not in supported or supported[pid]["repository"].lower() == repo.lower())
         if prior:
             same_source = (same_source and prior["repository"].lower() == repo.lower()
                            and prior["repository_id"] == row.repository_id and prior["publisher_sha256"] == row.publisher)
@@ -217,6 +223,8 @@ def audit(raw, *, previous=None, trials=None, responses=None, policy=None, captu
             note(pid, "changed", "older_release_replayed", row.version)
         else:
             history[pid] = identity
+            if pid.lower() not in trials:
+                providers[pid] = row
         if any(key[:3] == (pid, repo.lower(), row.version) and key[3:] != (row.digest, row.publisher)
                for key in reviewed):
             note(pid, "changed", "reviewed_identity_changed", [row.digest, row.publisher])
@@ -224,14 +232,16 @@ def audit(raw, *, previous=None, trials=None, responses=None, policy=None, captu
             if not community.same_json(entry.get(field, []), row.entry[field]):
                 note(pid, "changed", "declaration_mismatch", field)
 
-    for entry in current.values():
+    # An outdated directory can omit a dependency added by an actual release.
+    # Check both declarations and never use a repack or handoff as evidence.
+    for entry in declarations + inspected:
         pid = entry["id"]
         for dep in entry.get("dependencies", []):
-            provider = observations.get(dep["id"])
-            if not provider or provider["repository"].lower() != dep.get("github_spec", "").lower():
-                note(pid, "unverified", "dependency_license_unverified", dep["id"])
-            elif dep["id"] in before and before[dep["id"]]["license_sha256"] != provider["license_sha256"]:
-                note(pid, "changed", "dependency_license_changed", [dep["id"], provider["license_sha256"]])
+            provider = providers.get(dep["id"])
+            if not provider or not provider.satisfies_dependency(dep):
+                note(pid, "unverified", "dependency_license_unverified", dep)
+            elif dep["id"] in before and before[dep["id"]]["license_sha256"] != provider.license_digest:
+                note(pid, "changed", "dependency_license_changed", [dep["id"], provider.license_digest])
     seen = set(previous.get("seen_notices", []))
     return dict(schema=1, supported=supported, official=official, observed_at=at, revocations=denials,
                 observations=observations, last_observed=history, notices=notices,
@@ -266,7 +276,7 @@ def main(argv=None):
             trials = entries(catalog.read(args.team_trial, community.REGISTRY_LIMIT)) if args.team_trial else {}
             result = audit(catalog.read(args.candidate, community.REGISTRY_LIMIT), previous=previous, trials=trials,
                            responses=read_json(args.responses) if args.responses else {},
-                           reviews=read_json(args.reviews) if args.reviews else [],
+                           reviews=catalog.read_reviews(args.reviews),
                            policy=catalog.policy_file(args.policy) if args.policy else None, capture=args.capture, cli=cli)
     except catalog.INVALID:
         print(json.dumps(dict(status="unverified", reason="invalid_audit_input")))
