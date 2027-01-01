@@ -346,6 +346,61 @@ class Redelivery(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "digest"):
             tool.verify_staged(**args)
 
+    def test_staged_zip_still_requires_the_offline_runtime_after_signing(self):
+        controls = self._staged()
+        root = self.root / "staged"
+
+        def rewrite(path, omit=None):
+            out = io.BytesIO()
+            with zipfile.ZipFile(path) as src, zipfile.ZipFile(out, "w") as dst:
+                for entry in src.infolist():
+                    if entry.filename != omit:
+                        dst.writestr(entry, src.read(entry))
+                if "macos-" in path.name and omit is None:
+                    # This extra file tests packaging layout only. It grants no trust.
+                    seal = zipfile.ZipInfo("Iris Next.app/Contents/_CodeSignature/CodeResources")
+                    seal.external_attr = 0o100644 << 16
+                    dst.writestr(seal, b"inert layout fixture")
+            return out.getvalue()
+
+        mac = root / self.packages["macos-arm64-zip"]
+        windows = root / self.zip
+        mac.write_bytes(rewrite(mac))
+        tool._staged_programs(root, self.delivery)
+        for path, member in (
+            (windows, "Iris Next/libmpv-2.dll"),
+            (windows, "Iris Next/iris-pdf-worker.sha256"),
+            (mac, "Iris Next.app/Contents/MacOS/iris-pdf-worker"),
+            (mac, "Iris Next.app/Contents/Resources/iris-pdf-worker.sha256"),
+            (mac, "Iris Next.app/Contents/Info.plist"),
+        ):
+            original = path.read_bytes()
+            changed_bytes = rewrite(path, member)
+            with zipfile.ZipFile(path) as src, zipfile.ZipFile(io.BytesIO(changed_bytes)) as changed:
+                self.assertIn(member, src.namelist())
+                self.assertNotIn(member, changed.namelist())
+            path.write_bytes(changed_bytes)
+            with self.subTest(member=member), self.assertRaises(ValueError):
+                tool._staged_programs(root, self.delivery)
+            path.write_bytes(original)
+
+        # Even when every independently compared outer digest and the test
+        # feed have been updated, a missing worker must block the draft.
+        mac.write_bytes((self.readback / "en" / mac.name).read_bytes())
+        body = rewrite(windows, "Iris Next/iris-pdf-worker.exe")
+        windows.write_bytes(body)
+        self.receipt["packages"]["windows-x64-zip"] = digest(body)
+        self.files[self.zip].update(size=len(body), sha256=digest(body))
+        asset = next(row for row in self.feed["assets"] if row["name"] == self.zip)
+        asset.update(size=len(body), sha256=digest(body))
+        self.resign(self.feed)
+        for name in ("next-feed", "next-feed.sig"):
+            (root / name).write_bytes((self.readback / "en" / name).read_bytes())
+        paths = {key: self.root / controls[key] for key in ("files", "support", "next_keys", "runs", "jobs")}
+        with self.assertRaisesRegex(ValueError, "staged programs"):
+            tool.verify_staged(**paths, artifact=self.root / "inventory", record=dict(self.receipt, task="M5-1e"),
+                               version="0.0.68", build=23, next_keys_sha256=digest(self.keys))
+
     def invoke(self, args=None):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):

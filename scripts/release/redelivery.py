@@ -54,6 +54,7 @@ import stat
 import struct
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 from urllib.parse import urlsplit
 import zipfile
@@ -643,6 +644,25 @@ def _controls(root, stamps, approved, artifact, support, next_keys, next_keys_sh
     return identity, inventory, supported["official"], scope, keys, openssl
 
 
+def _staged_runtime(archive, prefix, item, files):
+    # Native signing changes executable bytes and adds _CodeSignature on macOS.
+    # Recheck the runtime against the delivered hashes, not the unsigned input.
+    player = item["executable"]
+    require(player in files and files[player]["executable"], "missing staged player")
+    binaries = {player, install.pdf_paths(item)[0]}
+    if item["platform"] == "windows":
+        binaries.update(name for name in files if "/" not in name and name.lower().endswith(".dll"))
+    with TemporaryDirectory() as temp:
+        payload = Path(temp).resolve()
+        for name in binaries & files.keys():
+            install._check_name(name)
+            target = payload / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(prefix + name) as source, target.open("xb") as output:
+                shutil.copyfileobj(source, output, 1 << 20)
+        install._check_player(payload, item, files)
+
+
 def _staged_programs(root, delivery):
     """Check signed-stage identities without assuming unsigned program bytes survived signing."""
     for role, name in _packages(delivery["version"], delivery["build"]).items():
@@ -667,11 +687,9 @@ def _staged_programs(root, delivery):
                 metadata = dict(schema=1, identity=item, version=delivery["version"],
                                 build=delivery["build"], commit=delivery["revision"])
                 generated, _ = install.generated(metadata, policy["input_sha256"], install._small)
-                require(files[binding] == install.record(*generated[binding]), "staged ZIP has a different identity")
-                player = item["executable"]
-                require(player in files and files[player]["executable"], "missing staged player")
-                with archive.open(prefix + player) as binary:
-                    install._native(binary.read(65536), item)
+                require(all(files.get(name) == install.record(*data) for name, data in generated.items()),
+                        "staged ZIP has a different identity")
+                _staged_runtime(archive, prefix, item, files)
 
 
 def verify_staged(*, record, artifact, support, files, runs, jobs, next_keys, next_keys_sha256, version, build,
