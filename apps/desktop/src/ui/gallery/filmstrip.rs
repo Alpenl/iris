@@ -59,11 +59,14 @@ impl Desktop {
         self.gallery.strip.is_some()
     }
 
-    pub(in crate::ui) fn gallery_photo_cache_key(&self) -> (usize, Option<usize>, usize, bool) {
+    pub(in crate::ui) fn gallery_photo_cache_key(
+        &self,
+    ) -> (u64, u64, Option<usize>, Option<u64>, bool) {
         (
-            self.gallery.mount.ptr_id(),
+            self.gallery.mount.id(),
+            self.gallery.rows.revision(),
             self.gallery.rows.target(),
-            self.gallery.rows.len(),
+            self.gallery.album.as_ref().map(|a| a.id()),
             self.gallery_stale(),
         )
     }

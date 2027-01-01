@@ -65,19 +65,23 @@ impl Field {
         criteria
     }
 
-    fn id(self) -> &'static str {
+    fn meta(self, a: Appearance) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::Rating => "gallery-rating-filter",
-            Self::Color => "gallery-color-filter",
-            Self::Rejection => "gallery-rejection-filter",
-        }
-    }
-
-    fn label(self, a: Appearance) -> &'static str {
-        match self {
-            Self::Rating => a.label("评分", "Rating"),
-            Self::Color => a.label("色标", "Color"),
-            Self::Rejection => a.label("淘汰状态", "Rejection status"),
+            Self::Rating => (
+                "gallery-rating-filter",
+                a.label("评分", "Rating"),
+                a.label("按评分", "Rating"),
+            ),
+            Self::Color => (
+                "gallery-color-filter",
+                a.label("色标", "Color"),
+                a.label("按色标", "Color"),
+            ),
+            Self::Rejection => (
+                "gallery-rejection-filter",
+                a.label("淘汰状态", "Rejection status"),
+                a.label("淘汰状态", "Status"),
+            ),
         }
     }
 
@@ -125,7 +129,7 @@ impl Desktop {
                 let next = field.next(current);
                 let value = field.value(current, a);
                 let active = value.is_some();
-                let label = field.label(a);
+                let (id, label, caption) = field.meta(a);
                 let any = a.label("不限", "Any");
                 let chosen = value.as_deref().unwrap_or(any);
                 let next_val = field.value(next, a).unwrap_or_else(|| any.into());
@@ -148,11 +152,6 @@ impl Desktop {
                 } else {
                     format!("共 {count} 项。下个条件 · {next_val}。选择“图片”清除筛选。")
                 };
-                let caption = match field {
-                    Field::Rating => a.label("按评分", "Rating"),
-                    Field::Color => a.label("按色标", "Color"),
-                    Field::Rejection => a.label("淘汰状态", "Status"),
-                };
                 let (mount, identity) = (self.gallery.mount.clone(), focus.clone());
                 let swatch = match (field, current.color) {
                     (Field::Color, Color::Label(c)) => Some(color_swatch_hex(c)),
@@ -164,16 +163,14 @@ impl Desktop {
                     (Field::Rejection, Some(false)) => Some(Glyph::Check),
                     _ => None,
                 };
-                let rejected_active =
-                    matches!(field, Field::Rejection) && current.rejected == Some(true);
                 let (bg, border, fg, icon_fg) = if !active {
                     (t.surface, t.line, t.text_dim, t.text_faint)
-                } else if rejected_active {
+                } else if matches!(field, Field::Rejection) && current.rejected == Some(true) {
                     (t.danger_tint, t.danger, t.danger, t.danger)
                 } else {
                     (t.accent_tint, t.accent, t.accent, t.accent)
                 };
-                command_button(field.id(), spoken, focus, cx, move |view, window, cx| {
+                command_button(id, spoken, focus, cx, move |view, window, cx| {
                     if view.gallery_live(&mount)
                         && view.gallery.marks.criteria == current
                         && view.mark_filters_available()

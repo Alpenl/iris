@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     startup::Scope,
     ui::sources::session::tests::{
-        exchange_bytes, listener, partial_wire,
+        exchange_bytes, listener, open_full_grant, partial_wire,
         save::{local, select_at},
     },
 };
@@ -28,11 +28,7 @@ pub(super) fn scratch() -> (Scope, Scratch) {
 fn selected(size: u64) -> (TcpListener, Session, ReadSource, ReadHandle) {
     let (server, review) = listener();
     let (mut session, _) = select_at(&server, review, 7, size, "v1");
-    let file = session.open(0).unwrap();
-    let grant = file
-        .source
-        .grant(ReadPurpose::Open, 0..size, file.expires)
-        .unwrap();
+    let (file, grant) = open_full_grant(&mut session, 0);
     assert!(!grant.cacheable());
     (server, session, file.source, grant)
 }
@@ -201,12 +197,6 @@ fn failed_playback_retries_only_the_current_selection_and_retires_a_changed_vers
             || prepare(root.clone(), grant),
         )
     };
-    let retry = |session: &mut Session| {
-        let file = session.open(0).unwrap();
-        file.source
-            .grant(ReadPurpose::Open, 0..file.size, file.expires)
-            .unwrap()
-    };
     let failed = play(
         first,
         b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n",
@@ -214,12 +204,12 @@ fn failed_playback_retries_only_the_current_selection_and_retires_a_changed_vers
     assert_eq!(failed.err(), Some(Failure::Read(ReadError::Transport)));
     assert_eq!(count(), initial);
     assert!(selection.current(Some(&session), row));
-    let input = play(retry(&mut session), &wire).unwrap();
+    let input = play(open_full_grant(&mut session, 0).1, &wire).unwrap();
     assert_eq!(fs::read(&input.path).unwrap(), bytes);
     drop(input);
     assert_eq!(count(), initial);
     let changed = play(
-        retry(&mut session),
+        open_full_grant(&mut session, 0).1,
         b"HTTP/1.1 412 Changed\r\nContent-Length: 0\r\n\r\n",
     );
     assert_eq!(changed.err(), Some(Failure::Read(ReadError::Changed)));

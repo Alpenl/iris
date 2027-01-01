@@ -62,10 +62,13 @@ impl Desktop {
             }
             let action = self.player.state().jump(&field.draft.text);
             let Some(action) = action.filter(|_| field.draft.error.is_none()) else {
+                let err = self
+                    .workspace_appearance(cx)
+                    .label("请输入范围内的有效时间", "Enter a valid time in range");
                 let focus = field.focus.clone();
                 window.focus(&focus, cx);
                 jump.field.update(cx, |field, cx| {
-                    field.draft.error.get_or_insert("请输入范围内的有效时间");
+                    field.draft.error.get_or_insert(err);
                     cx.notify();
                 });
                 return;

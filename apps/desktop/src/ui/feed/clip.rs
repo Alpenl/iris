@@ -50,11 +50,7 @@ impl Trip {
             Phase::Ended => return appearance.label("重播附件", "Replay audio").into(),
             _ => return appearance.label("正在准备附件…", "Preparing audio…").into(),
         };
-        let name = if self.selected.attachment.object.is_multiple_of(2) {
-            "A"
-        } else {
-            "B"
-        };
+        let name = signal::pulse_name(self.selected.attachment.object);
         format!(
             "{label} #{} {name} · {time} {}",
             self.occurrence(),

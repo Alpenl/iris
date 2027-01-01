@@ -21,6 +21,10 @@ fn write_wav_header(out: &mut [u8]) {
     out[40..44].copy_from_slice(&SIZE.to_le_bytes());
 }
 
+pub(super) fn pulse_name(object: u64) -> &'static str {
+    if object.is_multiple_of(2) { "A" } else { "B" }
+}
+
 pub(super) fn wave(object: u64) -> Vec<u8> {
     let mut out = vec![0u8; 44 + SIZE as usize];
     write_wav_header(&mut out);

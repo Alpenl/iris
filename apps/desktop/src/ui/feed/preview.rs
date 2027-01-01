@@ -31,12 +31,10 @@ impl Preview {
         {
             return None;
         }
-        let name = if self.target.attachment.object.is_multiple_of(2) {
-            "A"
-        } else {
-            "B"
-        };
-        Some((self.image.clone()?, name))
+        Some((
+            self.image.clone()?,
+            signal::pulse_name(self.target.attachment.object),
+        ))
     }
 }
 

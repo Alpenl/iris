@@ -286,10 +286,15 @@ fn keyboard_pages_beyond_the_virtual_window_and_does_not_wrap() {
 #[test]
 fn stale_controls_cannot_rebind_after_refilter_or_remount() {
     let mut ticket = Mount::default();
+    let id1 = ticket.id();
     let old = ticket.clone();
-    assert!(ticket.same(&old));
+    assert!(ticket.same(&old) && old.id() == id1);
+    drop(old);
     ticket = Mount::default();
-    assert!(!ticket.same(&old));
+    let id2 = ticket.id();
+    ticket = Mount::default();
+    let id3 = ticket.id();
+    assert!(id1 < id2 && id2 < id3);
 }
 
 #[test]
@@ -435,6 +440,10 @@ fn unicode_case_insensitive_search_active_filter_and_sparse_photo_retention() {
         ("ωμέγα_raw.dng", "ΩΜΈΓΑ", true),
         ("МОСКВА_01.PNG", "москва", true),
         ("İstanbul_01.JPG", "i", true),
+        ("İstanbul_01.JPG", "İstanbul_01.JPG", true),
+        ("İstanbul_01.JPG", "İSTANBUL_01.JPG", true),
+        ("Ⱥ_raw.dng", "ⱥ_RAW.DNG", true),
+        ("IMG_0420.JPG", "İstanbul", false),
         ("Temp_300K.JPG", "300k", true),
         ("IMG_0420.JPG", "", true),
         ("ab", "abcd", false),
@@ -446,9 +455,14 @@ fn unicode_case_insensitive_search_active_filter_and_sparse_photo_retention() {
     }
 
     let mut rows = directory();
+    let r0 = rows.revision();
     assert!(!rows.has_active_filter());
     rows.filter_query_by(0., |row| row.slot < 10);
-    assert!(rows.has_active_filter() && rows.len() == 10);
+    let r1 = rows.revision();
+    assert!(rows.has_active_filter() && rows.len() == 10 && r1 > r0);
+    rows.filter_query_by(0., |row| (10..20).contains(&row.slot));
+    assert!(rows.len() == 10 && rows.revision() > r1);
+    rows.filter_query_by(0., |row| row.slot < 10);
     let mut dense_order = vec![12, 8, 4, 2, 0, 99];
     rows.retain_visible_photos(&mut dense_order);
     assert_eq!(dense_order, vec![8, 4, 2, 0]);

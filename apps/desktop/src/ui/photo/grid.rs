@@ -20,7 +20,7 @@ const GRID_PAD: f32 = 16.;
 const THUMB_H: f32 = 100.;
 const ROW_H: f32 = 150.;
 
-type GridCacheKey = (usize, Option<usize>, usize, bool);
+type GridCacheKey = (u64, u64, Option<usize>, Option<u64>, bool);
 
 pub(super) struct Grid {
     pub focus: FocusHandle,
@@ -536,7 +536,7 @@ mod tests {
             .filter_map(|(i, p)| mk_entry(i, p))
             .collect::<Vec<_>>()
             .into();
-        let saved_key: GridCacheKey = (1, Some(400), N, false);
+        let saved_key: GridCacheKey = (1, 1, Some(400), None, false);
         let cache_cell = RefCell::new(Some((saved_key, cached)));
         let mut after_spans = 0usize;
         for step in 0..60usize {

@@ -8,11 +8,24 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-#[derive(Default)]
+static NEXT_MOUNT_ID: AtomicU64 = AtomicU64::new(1);
+
 struct Rendered {
+    id: u64,
     bounds: Cell<(usize, usize)>,
     deferred: Cell<bool>,
     nodes: RefCell<HashMap<usize, u64>>,
+}
+
+impl Default for Rendered {
+    fn default() -> Self {
+        Self {
+            id: NEXT_MOUNT_ID.fetch_add(1, Ordering::Relaxed),
+            bounds: Cell::new((0, 0)),
+            deferred: Cell::new(false),
+            nodes: RefCell::new(HashMap::new()),
+        }
+    }
 }
 
 /// A mount survives ordinary redraws, never a remount or a projection change.
@@ -24,8 +37,8 @@ impl Mount {
         Rc::ptr_eq(&self.0, &other.0)
     }
 
-    pub fn ptr_id(&self) -> usize {
-        Rc::as_ptr(&self.0) as usize
+    pub fn id(&self) -> u64 {
+        self.0.id
     }
 
     /// AccessKit resolves even an old action against the *current* tree by
@@ -182,10 +195,10 @@ pub fn contains_case_insensitive(
         return true;
     }
     let h = haystack.as_bytes();
-    if n.len() > h.len() {
-        return false;
-    }
     if needle_lower.is_ascii() {
+        if n.len() > h.len() {
+            return false;
+        }
         if n.len() == 1 {
             let lo = n[0];
             let hi = lo.to_ascii_uppercase();
@@ -217,6 +230,8 @@ pub fn contains_case_insensitive(
         if haystack.is_ascii() || (!h.contains(&0xC4) && !h.contains(&0xE2)) {
             return false;
         }
+    } else if haystack.is_ascii() {
+        return false;
     }
     lower_buf.clear();
     lower_buf.extend(haystack.chars().flat_map(char::to_lowercase));
@@ -225,6 +240,7 @@ pub fn contains_case_insensitive(
 
 #[derive(Default)]
 pub struct Rows {
+    revision: u64,
     source: Vec<Row>,
     id_index: HashMap<u64, usize>,
     slots_sorted: bool,
@@ -271,6 +287,10 @@ pub fn destination(
 }
 
 impl Rows {
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn len(&self) -> usize {
         self.visible.len()
     }
@@ -468,6 +488,7 @@ impl Rows {
     }
 
     fn project(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         self.visible.clear();
         let (mut photo_count, mut has_covers, mut target_row) = (0usize, false, None);
         let (filter, target) = (self.filter, self.target);

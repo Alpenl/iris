@@ -45,20 +45,15 @@ pub(super) fn report(
     captions: Captions,
 ) -> String {
     let video = state.can_step_frames || layout.is_some();
-    let kind = if state.still_image {
-        "图片"
-    } else if video {
-        "视频"
-    } else if state.audio.is_some() {
-        "音频"
-    } else {
-        "音视频"
+    let kind = match (state.still_image, video, state.audio.is_some()) {
+        (true, _, _) => "图片",
+        (_, true, _) => "视频",
+        (_, _, true) => "音频",
+        _ => "音视频",
     };
     let mut text = format!("Iris\n类型\t{kind}\n");
     if (state.still_image || video)
-        && let Some((width, height)) = pixels
-        && width > 0
-        && height > 0
+        && let Some((w, h)) = pixels.filter(|&(w, h)| w > 0 && h > 0)
     {
         // These are the pixels delivered to the window. They may already
         // have been scaled by the decoder and are not source dimensions.
@@ -67,30 +62,29 @@ pub(super) fn report(
         } else {
             "画面尺寸"
         };
-        text.push_str(&format!("{label}\t{width} × {height} px\n"));
+        text.push_str(&format!("{label}\t{w} × {h} px\n"));
     }
     if state.still_image {
         return text;
     }
-    let position = clock(state.position);
-    let duration = state.duration.map(clock).unwrap_or_else(|| "未知".into());
-    let status = if state.ended {
-        "已结束"
-    } else if state.paused {
-        "已暂停"
-    } else {
-        "播放中"
+    let (position, duration) = (
+        clock(state.position),
+        state.duration.map_or_else(|| "未知".into(), clock),
+    );
+    let status = match (state.ended, state.paused) {
+        (true, _) => "已结束",
+        (_, true) => "已暂停",
+        _ => "播放中",
     };
     let speed = f64::from(state.speed_percent) / 100.;
     text.push_str(&format!(
         "状态\t{status}\n位置\t{position}\n时长\t{duration}\n速度\t{speed:.2}×\n"
     ));
-    if let Some(chapter) = state.chapter {
-        let count = chapter.count;
-        if chapter.ordinal == 0 {
-            text.push_str(&format!("章节\t共 {count} 章\n"));
+    if let Some(ch) = state.chapter {
+        if ch.ordinal == 0 {
+            text.push_str(&format!("章节\t共 {} 章\n", ch.count));
         } else {
-            text.push_str(&format!("章节\t{} / {count}\n", chapter.ordinal));
+            text.push_str(&format!("章节\t{} / {}\n", ch.ordinal, ch.count));
         }
     }
     if let Some(layout) = layout {

@@ -442,32 +442,24 @@ impl Plan {
     ) -> Result<Publication, &'static str> {
         self.check(&profile, photos, filter, &job).await?;
         let result = self.batch.publish(|| job.check().is_ok());
-        let done = self.batch.completed;
-        let receipt = self.batch.receipt();
-        if let Err(error) = result {
-            if let Some(status) = self
-                .batch
-                .retry_status(error.kind(), || job.check().is_ok())
-            {
-                return Ok(Publication {
-                    status,
-                    receipt,
-                    retry: Some(Retry(self)),
-                });
-            }
-            let stopped = &self.batch.files[done].name;
-            return Ok(Publication {
-                receipt,
-                status: format!(
-                    "已复制 {done} 张。在「{stopped}」处停止，请核对原件和目标文件夹后重新确认。"
+        let (done, receipt) = (self.batch.completed, self.batch.receipt());
+        let (status, retry) = match result {
+            Ok(()) => (format!("已复制 {done} 张照片，原图保持不变。"), None),
+            Err(e) => match self.batch.retry_status(e.kind(), || job.check().is_ok()) {
+                Some(status) => (status, Some(Retry(self))),
+                None => (
+                    format!(
+                        "已复制 {done} 张。在「{}」处停止，请核对原件和目标文件夹后重新确认。",
+                        self.batch.files[done].name
+                    ),
+                    None,
                 ),
-                retry: None,
-            });
-        }
+            },
+        };
         Ok(Publication {
+            status,
+            retry,
             receipt,
-            status: format!("已复制 {done} 张照片，原图保持不变。"),
-            retry: None,
         })
     }
 }

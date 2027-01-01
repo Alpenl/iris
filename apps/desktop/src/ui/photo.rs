@@ -345,27 +345,22 @@ impl Desktop {
             }))
             .child(pixels)
             .children(self.note_points(g, a));
-        for (action, available, pan) in [
-            (AccessibleAction::ScrollUp, y < px(0.), [0., 64.]),
-            (
-                AccessibleAction::ScrollDown,
-                y + height > stage_height,
-                [0., -64.],
-            ),
-            (AccessibleAction::ScrollLeft, x < px(0.), [64., 0.]),
-            (
-                AccessibleAction::ScrollRight,
-                x + width > stage_width,
-                [-64., 0.],
-            ),
-        ] {
-            if available {
-                let weak = cx.weak_entity();
-                area = area.on_a11y_action(action, move |_, window, cx| {
-                    let _ = weak.update(cx, |view, cx| {
-                        view.change_photo(id, Change::Pan(pan), window, cx)
+        {
+            use AccessibleAction::*;
+            for (action, available, pan) in [
+                (ScrollUp, y < px(0.), [0., 64.]),
+                (ScrollDown, y + height > stage_height, [0., -64.]),
+                (ScrollLeft, x < px(0.), [64., 0.]),
+                (ScrollRight, x + width > stage_width, [-64., 0.]),
+            ] {
+                if available {
+                    let weak = cx.weak_entity();
+                    area = area.on_a11y_action(action, move |_, window, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.change_photo(id, Change::Pan(pan), window, cx)
+                        });
                     });
-                });
+                }
             }
         }
         stage
@@ -389,22 +384,23 @@ impl Desktop {
             return None;
         }
         let view = self.photo.view;
+        let l = |zh, en| a.label(zh, en);
         let entries = [
             (
                 "photo-zoom-fit",
-                a.label("适应窗口", "Fit to window"),
+                l("适应窗口", "Fit to window"),
                 view.fits(),
                 Change::Fit,
             ),
             (
                 "photo-zoom-actual",
-                a.label("1:1 原始大小", "1:1 Actual size"),
+                l("1:1 原始大小", "1:1 Actual size"),
                 view.actual(g),
                 Change::Actual(None),
             ),
             (
                 "photo-zoom-width",
-                a.label("适应宽度", "Fit width"),
+                l("适应宽度", "Fit width"),
                 view.fits_width(),
                 Change::Width,
             ),
@@ -442,6 +438,12 @@ impl Desktop {
                     .gap(px(2.))
                     .children(entries.into_iter().map(|(item_id, label, active, change)| {
                         let weak_ax = cx.weak_entity();
+                        let pick =
+                            move |view: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+                                view.photo.zoom_menu = false;
+                                view.change_photo(id, change, w, cx);
+                                cx.notify();
+                            };
                         div()
                             .id(item_id)
                             .role(Role::MenuItem)
@@ -453,17 +455,9 @@ impl Desktop {
                             .cursor_pointer()
                             .bg(if active { t.selected } else { gpui::rgba(0) })
                             .hover(move |s| s.bg(t.hover))
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.photo.zoom_menu = false;
-                                view.change_photo(id, change, window, cx);
-                                cx.notify();
-                            }))
-                            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                                let _ = weak_ax.update(cx, |view, cx| {
-                                    view.photo.zoom_menu = false;
-                                    view.change_photo(id, change, window, cx);
-                                    cx.notify();
-                                });
+                            .on_click(cx.listener(move |view, _, w, cx| pick(view, w, cx)))
+                            .on_a11y_action(AccessibleAction::Click, move |_, w, cx| {
+                                let _ = weak_ax.update(cx, |view, cx| pick(view, w, cx));
                             })
                             .flex()
                             .items_center()
