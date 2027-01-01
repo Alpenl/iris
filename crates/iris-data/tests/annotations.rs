@@ -571,6 +571,132 @@ fn revoked_minutes_cannot_publish_a_detached_copy_or_change_a_saved_note() {
     assert_eq!(db.revision().unwrap(), before);
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     assert!(db.recoverable_originals().unwrap().is_empty());
+
+    let original_path = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+    // The durable file now exists when the final grant is withdrawn.
+    let result = db.append_note(target, Addition::Minutes("最终撤销".into()), || {
+        (count_works(&root, "md") == 1)
+            .then_some(())
+            .ok_or(DbError::Stale)
+    });
+    assert_eq!(result, Err(DbError::Stale));
+    assert_eq!(db.revision().unwrap(), before);
+    assert_eq!(fs::read_to_string(&original_path).unwrap(), "本地原文");
+    assert!(db.recoverable_originals().unwrap().is_empty());
+    assert_eq!(count_works(&root, "md"), 1);
+
+    // A foreign edit of the same pathname is no longer ours to retract.
+    let result = db.append_note(
+        target,
+        Addition::Minutes("未获准的变更".into()),
+        || {
+            let other = fs::read_dir(&root)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| *p != original_path && p.extension().is_some_and(|v| v == "md"));
+            if let Some(path) = other {
+                fs::write(path, "外部写入").unwrap();
+                return Err(DbError::Stale);
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(result, Err(DbError::Stale));
+    let originals = db.recoverable_originals().unwrap();
+    assert_eq!(originals.len(), 1);
+    assert_eq!(fs::read_to_string(&originals[0]).unwrap(), "外部写入");
+    assert_eq!(db.note(original.id()).unwrap().markdown(), "本地原文");
+    assert_eq!(db.revision().unwrap(), before);
+}
+
+fn count_works(root: &std::path::Path, ext: &str) -> usize {
+    fs::read_dir(root)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|v| v == ext)
+        })
+        .count()
+}
+
+#[test]
+fn a_final_refusal_retracts_new_files_only_and_keeps_existing_frames() {
+    use iris_core::{annotations::Addition, history::TimeLink};
+    let (_tmp, profile) = temp_profile();
+    let mut db = Database::open(&profile).unwrap();
+    let target = NoteTarget::Media(media(&db));
+    let mut draft = new_draft(&db, target, "未提交原稿");
+    draft.checkpoint(&mut db).unwrap();
+    let selected = draft.append_target(&db).unwrap();
+    let root = profile.works_dir().unwrap();
+    let before = db.revision().unwrap();
+    let frame = || Addition::Frame {
+        at: TimeLink {
+            position_ms: 77,
+            media: Some(sha(b"synthetic")),
+        },
+        jpeg: sample_jpeg().0,
+    };
+    let no_jpeg = || {
+        (count_works(&root, "jpg") == 0)
+            .then_some(())
+            .ok_or(DbError::Stale)
+    };
+    assert_eq!(
+        db.append_note(selected, frame(), no_jpeg),
+        Err(DbError::Stale)
+    );
+    assert_eq!(count_works(&root, "jpg"), 0);
+    let no_md = || {
+        (count_works(&root, "md") == 0)
+            .then_some(())
+            .ok_or(DbError::Stale)
+    };
+    assert_eq!(
+        draft.save_checked(&mut db, no_md).err(),
+        Some(DbError::Stale)
+    );
+    assert_eq!(db.revision().unwrap(), before);
+    assert_eq!(count_works(&root, "md"), 0);
+    assert!(draft.append_target(&db) == Ok(selected));
+
+    let saved = draft.save(&mut db).unwrap();
+    let selected = saved.append_target().unwrap();
+    let reject_second_md = || {
+        (count_works(&root, "md") == 1)
+            .then_some(())
+            .ok_or(DbError::Stale)
+    };
+    assert_eq!(
+        db.append_note(selected, frame(), reject_second_md),
+        Err(DbError::Stale)
+    );
+    assert_eq!(
+        (count_works(&root, "md"), count_works(&root, "jpg")),
+        (1, 0)
+    );
+    db.append_note(selected, frame(), || Ok(())).unwrap();
+    let saved = db.note(saved.id()).unwrap();
+    let reject_third_md = || {
+        (count_works(&root, "md") == 2)
+            .then_some(())
+            .ok_or(DbError::Stale)
+    };
+    assert_eq!(
+        db.append_note(saved.append_target().unwrap(), frame(), reject_third_md),
+        Err(DbError::Stale)
+    );
+    assert_eq!(
+        (count_works(&root, "md"), count_works(&root, "jpg")),
+        (2, 1)
+    );
+    assert_eq!(
+        saved.frame(&db, &sha(&sample_jpeg().0)).unwrap(),
+        Some(sample_jpeg().0)
+    );
 }
 
 #[cfg(unix)]

@@ -78,14 +78,14 @@ fn publish_doc(
     db: &Database<'_>,
     card: Card,
     markdown: &str,
-    check: &dyn Fn() -> Result<()>,
+    publication: &mut Publication<'_>,
 ) -> Result<(Document, Vec<u8>)> {
     let doc = Document {
         card,
         digest: sha(markdown.as_bytes()),
     };
     let index = encode(&doc)?;
-    publish_immutable(db, &doc.file_name(), markdown.as_bytes(), None, check)?;
+    publish_immutable(db, &doc.file_name(), markdown.as_bytes(), None, publication)?;
     Ok((doc, index))
 }
 
@@ -933,7 +933,12 @@ impl Draft {
         preflight: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         check_session(db, self.session)?;
-        let (doc, index) = publish_doc(db, self.card.clone(), &self.markdown, &|| Ok(()))?;
+        let (doc, index) = publish_doc(
+            db,
+            self.card.clone(),
+            &self.markdown,
+            &mut Publication::default(),
+        )?;
         let root = db.profile().works_dir()?;
         let mut files = Vec::new();
         for digest in frames {
@@ -1031,11 +1036,11 @@ impl Draft {
     /// Explicit recovery even if the original has disappeared, changed
     /// outside the app, or uses a newer index format. No old row is replaced.
     pub fn save_as_copy(&mut self, db: &mut Database<'_>) -> Result<Note> {
-        self.save_inner(db, true, &|| Ok(()))
+        self.save_inner(db, true, &mut Publication::default())
     }
 
     pub fn save(&mut self, db: &mut Database<'_>) -> Result<Note> {
-        self.save_checked(db, || Ok(()))
+        self.save_inner(db, false, &mut Publication::default())
     }
 
     pub fn save_checked(
@@ -1043,22 +1048,22 @@ impl Draft {
         db: &mut Database<'_>,
         check: impl Fn() -> Result<()>,
     ) -> Result<Note> {
-        self.save_inner(db, false, &check)
+        Publication::guarded(db, &check, |db, files| self.save_inner(db, false, files))
     }
 
     fn save_inner(
         &mut self,
         db: &mut Database<'_>,
         copy: bool,
-        check: &dyn Fn() -> Result<()>,
+        files: &mut Publication<'_>,
     ) -> Result<Note> {
         check_session(db, self.session)?;
-        check()?;
+        files.check()?;
         // Persist the unsaved text first. Crashing after publishing a file
         // but before committing its index leaves both recoverable. A new,
         // empty document has no text to recover if its grant expires.
         if !self.markdown.is_empty() || self.base.is_some() || self.checkpoint_revision.is_some() {
-            self.checkpoint_checked(db, check)?;
+            self.checkpoint_checked(db, || files.check())?;
         }
         let mut card = self.card.clone();
         let key = card.id.key();
@@ -1077,7 +1082,7 @@ impl Draft {
             card.id = NoteId::fresh()?;
             expected = None;
         }
-        let (doc, index) = publish_doc(db, card, &self.markdown, check)?;
+        let (doc, index) = publish_doc(db, card, &self.markdown, files)?;
         let receipt = encode(&Checkpoint::Saved(doc.card.id))?;
         if let Some(old) = &previous {
             old.contents(db)?;
@@ -1093,7 +1098,7 @@ impl Draft {
                 &receipt,
             ),
         ];
-        let revision = db.commit_checked(self.session, &ops, check)?;
+        let revision = db.commit_checked(self.session, &ops, || files.check())?;
         self.card = doc.card.clone();
         (self.base, self.checkpoint_revision) = (Some(revision), Some(revision));
         Ok(Note {
@@ -1120,7 +1125,7 @@ impl Draft {
             &self.card.frame_name(digest),
             bytes,
             Some(self.card.assets),
-            &|| Ok(()),
+            &mut Publication::default(),
         )
     }
 
@@ -1399,7 +1404,7 @@ fn persist_new(
     staged: NamedTempFile,
     target: &Path,
     verify: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+) -> Result<fs::File> {
     staged.as_file().sync_all()?;
     let stamp = fs_util::FileStamp::from_file(staged.as_file(), &staged.as_file().metadata()?)?;
     verify()?;
@@ -1407,7 +1412,57 @@ fn persist_new(
     staged
         .persist_noclobber(target)
         .map_err(|err| DbError::from(err.error))
-        .map(drop)
+}
+
+/// A guarded study operation can publish a frame and a new immutable text
+/// before its final SQLite check. Only those exact new files can be retracted
+/// on revocation. Ordinary I/O failures leave originals available for recovery.
+#[derive(Default)]
+struct Publication<'a> {
+    authorize: Option<&'a dyn Fn() -> Result<()>>,
+    denied: bool,
+    created: Vec<(PathBuf, fs_util::FileStamp, u64)>,
+}
+
+impl Publication<'_> {
+    fn check(&mut self) -> Result<()> {
+        if let Some(authorize) = self.authorize {
+            let result = authorize();
+            self.denied |= result.is_err();
+            result
+        } else {
+            Ok(())
+        }
+    }
+
+    fn guarded<T>(
+        db: &mut Database<'_>,
+        authorize: &dyn Fn() -> Result<()>,
+        write: impl FnOnce(&mut Database<'_>, &mut Publication<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut files = Publication {
+            authorize: Some(authorize),
+            ..Default::default()
+        };
+        let result = write(db, &mut files);
+        if files.denied && !files.created.is_empty() {
+            // SQLite has rolled back and released the publisher guard. Never
+            // remove a file adopted by a later commit or replaced externally.
+            let _guard = db.profile().publish_guard()?;
+            let revision = db.revision()?;
+            let root = db.profile().validated_works_dir()?.ok_or(DbError::Stale)?;
+            for (path, stamp, at) in files.created.into_iter().rev() {
+                if revision == at
+                    && path.parent() == Some(root.as_path())
+                    && crate::profile::single_file(&path).is_ok_and(|m| m.is_some())
+                    && fs_util::FileStamp::verify(&path, Some(&stamp)).is_ok()
+                {
+                    fs::remove_file(path)?;
+                }
+            }
+        }
+        result
+    }
 }
 
 fn publish_immutable(
@@ -1415,9 +1470,9 @@ fn publish_immutable(
     name: &str,
     bytes: &[u8],
     frames: Option<NoteId>,
-    check: &dyn Fn() -> Result<()>,
+    publication: &mut Publication<'_>,
 ) -> Result<()> {
-    check()?;
+    publication.check()?;
     let _guard = db.profile().publish_guard()?;
     db.writable_stamp()?;
     let root = db.profile().works_dir()?;
@@ -1457,13 +1512,21 @@ fn publish_immutable(
     }
     let mut staged = NamedTempFile::new_in(&root)?;
     staged.write_all(bytes)?;
-    persist_new(staged, &destination, || {
+    let revision = db.revision()?;
+    let file = persist_new(staged, &destination, || {
         if db.profile().works_dir()? != root {
             return Err(DbError::Stale);
         }
-        db.revision()?;
-        check()
-    })
+        if db.revision()? != revision {
+            return Err(DbError::Stale);
+        }
+        publication.check()
+    })?;
+    if publication.authorize.is_some() {
+        let stamp = fs_util::FileStamp::published(&destination, file)?;
+        publication.created.push((destination, stamp, revision));
+    }
+    Ok(())
 }
 
 fn decode_frame(expected: &str, bytes: &[u8]) -> Result<image::DynamicImage> {
@@ -1662,7 +1725,7 @@ impl Card {
         mut body: String,
         target: AppendTarget,
         item: Addition,
-        check: &dyn Fn() -> Result<()>,
+        publication: &mut Publication<'_>,
     ) -> Result<String> {
         let attachment = match &item {
             Addition::Frame { jpeg, .. } if jpeg.len() > IMAGE_LIMIT => return Err(DbError::Limit),
@@ -1694,7 +1757,7 @@ impl Card {
                 &self.frame_name(&digest),
                 &jpeg,
                 Some(self.assets),
-                check,
+                publication,
             )?;
         }
         Ok(body)
@@ -1739,7 +1802,7 @@ impl Draft {
         if self.insertion_target(db, caret)? != target {
             return Err(DbError::Conflict);
         }
-        let (rev, body) = db.apply_addition(target, item, &|| Ok(()))?;
+        let (rev, body) = db.apply_addition(target, item, &mut Publication::default())?;
         (self.markdown, self.checkpoint_revision) = (body, Some(rev));
         Ok(rev)
     }
@@ -1760,17 +1823,19 @@ impl Database<'_> {
             .is_none()
             .then_some(())
             .ok_or(DbError::Invalid)?;
-        self.apply_addition(target, item, &check)
-            .map(|(rev, _)| rev)
+        Publication::guarded(self, &check, |db, files| {
+            db.apply_addition(target, item, files)
+        })
+        .map(|(rev, _)| rev)
     }
 
     fn apply_addition(
         &mut self,
         target: AppendTarget,
         item: Addition,
-        check: &dyn Fn() -> Result<()>,
+        publication: &mut Publication<'_>,
     ) -> Result<(u64, String)> {
-        check()?;
+        publication.check()?;
         check_session(self, target.session)?;
         if target.profile.0 != self.profile_id() {
             return Err(DbError::Stale);
@@ -1795,7 +1860,7 @@ impl Database<'_> {
             if let Some(row) = prior {
                 verify_note_card(self, &note_key, &card, &row)?;
             }
-            let text = card.appended(self, text, target, item, check)?;
+            let text = card.appended(self, text, target, item, publication)?;
             let encoded = encode(&Checkpoint::Open {
                 id: checkpoint,
                 card,
@@ -1816,11 +1881,11 @@ impl Database<'_> {
                 }
                 Ok(())
             })?;
-            let body = note
-                .doc
-                .card
-                .appended(self, note.markdown.clone(), target, item, check)?;
-            let (doc, value) = publish_doc(self, note.doc.card.clone(), &body, check)?;
+            let body =
+                note.doc
+                    .card
+                    .appended(self, note.markdown.clone(), target, item, publication)?;
+            let (doc, value) = publish_doc(self, note.doc.card.clone(), &body, publication)?;
             note.verify(self)?;
             doc.contents(self)?;
             (Collection::Notes, id.key(), value, body)
@@ -1828,7 +1893,7 @@ impl Database<'_> {
         let rev = self.commit_checked(
             target.session,
             &[change(collection, &key, Some(target.revision), &value)],
-            check,
+            || publication.check(),
         )?;
         Ok((rev, body))
     }
