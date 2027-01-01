@@ -138,7 +138,7 @@ def verified_signature(openssl, key, message, signature):
         return verified.returncode == 0
 
 
-def inspect_release(rid, repo, sample, key, licenses, host, openssl):
+def inspect_release(rid, repo, sample, key, licenses, host, openssl, *, frozen=None):
     """Static preview only. Verify the host's detached signature over raw SHA256SUMS."""
     pid, name = community.source({"id": sample.plugin_id, "github_spec": repo["full_name"]})
     if len(sample.license_text) > 128 << 10:
@@ -167,7 +167,11 @@ def inspect_release(rid, repo, sample, key, licenses, host, openssl):
         raise Quarantine("release_identity")
     if community.version(sample.min_iris_version) > community.version(host):
         raise Quarantine("minimum_host")
-    if community.version(version)[:2] != (0, 0):
+    if frozen and frozen["tag"] == f"v{version}":
+        if (digest != frozen["sha256"] or sha256(sample.sums).hexdigest() != frozen["sums_sha256"]
+                or len(sample.archive) != frozen["size"]):
+            raise Quarantine("replaced_version")
+    elif community.version(version)[:2] != (0, 0):
         raise Quarantine("unsupported_release_series")
     if not verified_signature(openssl, key, sample.sums, sample.signature):
         raise Quarantine("signature")

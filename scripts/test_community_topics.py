@@ -15,7 +15,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
-from release import community_catalog as catalog, community_topics as topics
+from release import community_audit as audit, community_catalog as catalog, community_topics as topics
 from test_package import _openssl_with_ed25519_rawin
 
 PID = "sample.reader"
@@ -89,12 +89,14 @@ class SignedCaptures:
         (self.work / "message").write_bytes(message)
         return self.crypto("pkeyutl", "-sign", "-rawin", "-inkey", "fixture.pem", "-in", "message")
 
-    def capture(self, rid=1, version="0.0.1", *, pid=PID, extra=None, **changes):
-        manifest = json.loads((ROOT / "examples/plugins/slate-minimal/plugin.json").read_bytes())
+    def capture(self, rid=1, version="0.0.1", *, pid=PID, extra=None, guest=None, **changes):
+        manifest = json.loads(guest or (ROOT / "examples/plugins/slate-minimal/plugin.json").read_bytes())
         manifest.update(id=pid, version=version, **changes)
         stream = io.BytesIO()
         with zipfile.ZipFile(stream, "w") as archive:
             archive.writestr(zipfile.ZipInfo("plugin.json"), topics.encode(manifest))
+            if guest and manifest.get("entry") == "plugin.wasm":
+                archive.writestr(zipfile.ZipInfo("plugin.wasm"), b"\0asm\1\0\0\0")
             if extra:
                 archive.writestr(zipfile.ZipInfo(extra), b"unexecuted")
         raw = stream.getvalue()
@@ -351,6 +353,51 @@ class StaticCatalogTests(unittest.TestCase):
         self.assertEqual(offline["status"], "unverified")
         self.assertEqual(offline["entries"], refreshed["entries"])
         self.assertEqual(offline["observed_at"], 2000)
+
+    def test_manual_audit_rechecks_signatures_without_topic_and_keeps_team_trial_unregistered(self):
+        pid = "studio.document-viewer"
+        guest = (ROOT / "tests/fixtures/learning/document-viewer/plugin.json").read_bytes()
+        team = self.author.capture(2, pid=pid, guest=guest)
+        self.record(2000, {1: self.first, 2: team})
+        for rid in (1, 2):
+            target = self.capture / f"releases/{rid}/repository.json"
+            target.write_bytes(topics.encode(repository(rid, topics=[])))
+        entry = dict(id=PID, github_spec="author/reader-1", api_version="0.0.9", permissions_hint=["ui_theme"],
+                     min_iris_version="0.0.43")
+        proposed = dict(entry, id=pid, github_spec="author/reader-2", api_version="0.0.10",
+                        permissions_hint=["read_selected_resource"])
+        raw = topics.encode(dict(schema_version=2, entries=[entry]))
+        review = dict(id=PID, repository=entry["github_spec"], version="0.0.1", sha256="0" * 64,
+                      publisher=sha256(self.author.public).hexdigest(), featured=True)
+
+        def inspect(previous=None, now=2010):
+            return audit.audit(raw, trials={pid: proposed}, capture=self.capture, policy=self.policy,
+                               reviews=[review], previous=previous, openssl=self.openssl, now=now)
+
+        checked = inspect()
+        self.assertEqual(set(checked["observations"]), {pid, PID})
+        self.assertNotIn(pid, checked["supported"])
+        self.assertNotIn(PID, checked["supported"])
+        trial, = [row for row in checked["official"] if row.get("candidate_id") == pid]
+        self.assertIsNone(trial["id"])
+        self.assertEqual(trial["proposed"]["repository"], proposed["github_spec"])
+        self.assertEqual(trial["signature"], "not_verified")
+        self.assertIn("reviewed_identity_changed", {n["reason"] for n in checked["notices"].values()})
+        self.assertFalse(inspect(checked)["new_notices"])
+        stale = inspect(checked, now=2300)
+        self.assertEqual(stale["observations"], {})
+        self.assertEqual(stale["last_observed"], checked["last_observed"])
+        self.record(2002, {1: self.author.capture(name="Repacked"), 2: self.author.capture(2, pid=pid)})
+        altered = inspect(stale)
+        self.assertEqual(altered["last_observed"], checked["last_observed"])
+        self.assertTrue({"candidate_manifest_mismatch", "replaced_version"} <=
+                        {n["reason"] for n in altered["notices"].values()})
+        self.policy["revocations"]["versions"][PID] = ["0.0.1"]
+        revoked = inspect(altered)
+        self.policy["revocations"]["versions"].clear()
+        after = inspect(revoked)
+        self.assertNotIn(PID, after["observations"])
+        self.assertTrue(any(row["category"] == "revoked" for row in after["notices"].values()))
 
     def test_incremental_failure_preserves_prior_release_and_requires_full_recheck_if_policy_changes(self):
         self.stage()

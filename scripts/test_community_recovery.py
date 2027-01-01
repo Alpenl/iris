@@ -17,12 +17,70 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import iris_tasks
 import legacy_snapshot
-from release import community_plugins as community, community_recovery as recovery, plugin_sdk
+from release import community_audit as audit, community_plugins as community, community_recovery as recovery, plugin_sdk
 
 history = runpy.run_path(str(ROOT / "tests/probes/community/replay.py"))
 
 
 class CommunityRecoveryTests(unittest.TestCase):
+    def test_audit_retains_all_source_commitments_even_if_two_live_directories_lose_one(self):
+        raw = community.BASELINE.read_bytes()
+        report = audit.audit(raw)
+        _, pins = legacy_snapshot.inputs()
+        self.assertEqual(report["supported"].keys(), pins["community"].keys())
+        for pid, pin in pins["community"].items():
+            retained = report["supported"][pid]
+            self.assertEqual(retained["sha256"], pin["sha256"])
+            self.assertTrue(retained["source"].endswith("/" + pin["commit"]))
+            self.assertTrue(retained["release"].endswith("/" + pin["tag"]))
+            self.assertTrue(retained["feedback"].endswith("/issues"))
+        bundled = [r for r in report["official"] if r["responsibility"] == "player_repository"]
+        on_demand = [r for r in report["official"] if r["responsibility"] == "on_demand_team"]
+        self.assertEqual([r["id"] for r in bundled], ["iris.guides", "iris.webdav"])
+        self.assertEqual(len(on_demand), 4)
+        for row in on_demand:
+            self.assertIsNone(row["id"])
+            self.assertIsNone(row["proposed"])
+        author, = [key for key, row in report["supported"].items() if row["responsibility"] == "independent_author"]
+        report["supported"]["additional.reader"] = dict(
+            report["supported"][author], repository="another/reader", version="0.0.2")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        prior = root / "previous.json"
+        prior.write_bytes(json.dumps(report).encode())
+        argv = ["--previous", str(prior), "--previous-sha256", sha256(prior.read_bytes()).hexdigest()]
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(audit.main(argv), 1)
+        repeated = json.loads(output.getvalue())
+        self.assertEqual(repeated["supported"].keys(), report["supported"].keys())
+        self.assertEqual([repeated["notices"][key]["reason"] for key in repeated["new_notices"]], ["not_listed"])
+        before = prior.read_bytes() + b" "
+        prior.write_bytes(before)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(audit.main(argv), 2)
+        self.assertEqual(prior.read_bytes(), before)
+
+    def test_audit_refuses_a_transfer_even_if_the_author_responded_and_the_display_name_matches(self):
+        raw = community.BASELINE.read_bytes()
+        original = json.loads(raw)
+        entry = original["entries"][-1]
+        pid = entry["id"]
+        changed = dict(entry, github_spec="unconfirmed/replacement")
+        added = dict(entry, id="new.theme")
+        retained = audit.audit(raw)
+        for answer in ("declined", "unreachable", "responded"):
+            data = json.dumps(dict(original, entries=[*original["entries"][:-1], changed, added])).encode()
+            result = audit.audit(data, responses={pid: answer}, previous=retained)
+            with self.subTest(answer=answer):
+                self.assertFalse(result["handoff_authorized"] or result["publication_authorized"])
+                self.assertEqual(result["supported"], retained["supported"])
+                codes = {event["reason"] for event in result["notices"].values()}
+                self.assertIn("handoff_required", codes)
+                self.assertIn("uncommitted_source", codes)
+                if answer != "responded":
+                    self.assertIn("author_" + answer, codes)
+                self.assertFalse(audit.audit(data, responses={pid: answer}, previous=result)["new_notices"])
+        self.assertEqual(community.BASELINE.read_bytes(), raw)
+
     def test_current_workflows_keep_community_discovery_and_writing_separate(self):
         # Check the known repository and CLI routes. Remote workflows,
         # permissions and actor identities require separate evidence.
