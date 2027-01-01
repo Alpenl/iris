@@ -23,7 +23,11 @@ fn retained_entity(cx: &mut App) -> Result<()> {
     // legitimately create entities on the very next turn of the event loop.
     let before = cx.leak_detector_snapshot();
     cx.assert_no_new_leaks(&before);
-    let handle = cx.new(|_| SEED);
+    // GPUI 0.3 App::new keeps a second strong handle in EntityCreated
+    // until the enclosing update is flushed. Reserve and insert the probe
+    // directly so the retained clone is the only owner under test.
+    let slot = cx.reserve_entity();
+    let handle = cx.insert_entity(slot, |_| SEED);
     let weak = handle.downgrade();
     let retained = handle.clone();
     drop(handle);
