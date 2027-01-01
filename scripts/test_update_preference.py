@@ -95,7 +95,9 @@ class PreferenceTests(unittest.TestCase):
         case = self.player.case
         for committed in (False, True):
             source = case / ("committed" if committed else "uncommitted")
-            _, fields, works = probe.recovery_fixture(source, committed=committed)
+            scope, fields, works = probe.recovery_fixture(source, committed=committed)
+            for folder in ["programs", "staging"]:
+                self.assertEqual((scope[1].parent / folder).is_dir(), not committed)
             self.assertEqual(fields["selected"], 8 if committed else 4)
             self.assertEqual(fields["withdrawn"], "true" if committed else "false")
             self.assertEqual(fields["files"], 3 if committed else 1)

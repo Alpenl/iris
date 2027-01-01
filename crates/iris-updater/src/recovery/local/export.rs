@@ -50,7 +50,7 @@ impl WorkExport {
         checked_root(destination)?;
         let storage = control.ancestors().nth(3).ok_or(Failure::InvalidRecord)?;
         checked_root(storage)?;
-        let mut local = LocalLauncher::open(storage, &target)?;
+        let mut local = LocalLauncher::open_work(storage, &target)?;
         if control != local.control
             || destination.starts_with(storage)
             || storage.starts_with(destination)

@@ -95,7 +95,11 @@ def recovery_fixture(root, *, committed):
     owner = root / "installations" / install
     control = owner / "control"
     revoked = root / "security/revocations"
-    for folder in (control, owner / "programs", owner / "staging", revoked):
+    # A withdrawn program and its staging tree may already be gone.
+    folders = [control, revoked]
+    if not committed:
+        folders.extend([owner / "programs", owner / "staging"])
+    for folder in folders:
         folder.mkdir(mode=0o700, parents=True)
 
     def encode(value):

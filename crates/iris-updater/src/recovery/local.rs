@@ -377,6 +377,15 @@ impl LocalLauncher {
     /// Reopening is read-only. All subsequent decisions recheck withdrawals
     /// on disk. Repair-source consent is intentionally never persisted.
     pub fn open(root: &Path, target: &Target) -> Result<Self> {
+        let launcher = Self::open_work(root, target)?;
+        checked_root(&launcher.programs)?;
+        checked_root(&launcher.staging)?;
+        Ok(launcher)
+    }
+
+    // A removed program or abandoned installation must not prevent offline
+    // rescue. This partial view is private and cannot authorize execution.
+    fn open_work(root: &Path, target: &Target) -> Result<Self> {
         target.check(Mode::Offline)?;
         // Same storage layout as next_install_layout.locations. Generations
         // and withdrawals stay outside replaceable installation files.
@@ -385,9 +394,8 @@ impl LocalLauncher {
         let programs = installation.join("programs");
         let staging = installation.join("staging");
         let profiles = root.join("profiles");
-        for dir in [&control, &programs, &staging, &profiles] {
-            checked_root(dir)?;
-        }
+        checked_root(&control)?;
+        checked_root(&profiles)?;
         Ok(Self {
             root: root.to_path_buf(),
             control,
@@ -778,7 +786,7 @@ impl Launcher for LocalLauncher {
         let next_gen = self.next_profile_generation(source.profile)?;
         let guard = StagingGuard::create(&self.staging, &format!("profile-{}", source.profile))?;
         let staged = guard.path().join(format!("g{next_gen}"));
-        fs::create_dir(&staged)?;
+        private_directory(&staged)?;
 
         // Copy only user work into the fresh generation; explicitly exclude
         // cache, models, media, and authority/grant snapshots.
@@ -1543,6 +1551,45 @@ mod tests {
         assert_eq!(review.export(), Err(Failure::Replay));
         assert_eq!(fs::read(concurrent.join("notes.md")).unwrap(), b"other");
         assert_eq!(fs::read(source).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn work_export_survives_missing_installation_files_without_restoring_them() {
+        let (_tmp, root, mut local, coord, active) = setup_env(
+            1,
+            &[("iris", b"binary")],
+            1,
+            &[("nested/notes.md", b"my only copy")],
+        );
+        drop(coord);
+        local.revoke_program(active.program.tree).unwrap();
+        fs::rename(&local.programs, root.join("damaged-programs")).unwrap();
+        fs::rename(&local.staging, root.join("damaged-staging")).unwrap();
+        let t = host_target();
+        assert!(LocalLauncher::open(&root, &t).is_err());
+        let output = TempDir::new().unwrap();
+        let destination = output.path().canonicalize().unwrap();
+        let review = || {
+            WorkExport::review(
+                &local.control_dir(),
+                &t.channel,
+                &t.install_type,
+                &t.repository,
+                Mode::Offline,
+                &destination,
+            )
+        };
+        let ledger = root.join("security/revocations/programs.json");
+        fs::rename(&ledger, root.join("saved-ledger")).unwrap();
+        assert!(review().is_err());
+        fs::rename(root.join("saved-ledger"), ledger).unwrap();
+        let export = review().unwrap();
+        assert!(export.withdrawn());
+        export.export().unwrap();
+        let note = destination.join("Iris-recovered-work/nested/notes.md");
+        assert_eq!(fs::read(note).unwrap(), b"my only copy");
+        assert_eq!(read_work(&local, 1, 1, "nested/notes.md"), b"my only copy");
+        assert!(!local.programs.exists() && !local.staging.exists());
     }
 
     #[test]
