@@ -146,13 +146,6 @@ impl Windows {
         }
     }
 
-    fn find_desktop(cx: &App, pred: impl Fn(&Desktop) -> bool) -> Option<WindowHandle<Desktop>> {
-        cx.windows()
-            .into_iter()
-            .filter_map(|h| h.downcast::<Desktop>())
-            .find(|h| h.read(cx).is_ok_and(&pred))
-    }
-
     /// The view of the current profile, made on first use.
     fn notes_view(cx: &mut App) -> Option<Entity<NotesView>> {
         let windows = cx.global::<Self>();
@@ -186,6 +179,15 @@ impl Windows {
             .notes
             .as_ref()
             .map_or(Seat::Away, |h| h.seat)
+    }
+
+    /// A deferred column command belongs to the Desktop that issued it.
+    fn docked_for(owner: gpui::EntityId, cx: &App) -> Option<WindowHandle<Desktop>> {
+        let Seat::Beside(player) = Self::notes_seat(cx) else {
+            return None;
+        };
+        let desktop = cx.global::<Self>().owners.get(&player.window_id())?;
+        (desktop.entity_id() == owner).then_some(player)
     }
 
     fn notes_event(source: Entity<NotesView>, event: &NotesEvent, cx: &mut App) {
@@ -264,8 +266,7 @@ impl Windows {
                 Self::raise_notes(handle, cx);
             }
             Seat::Beside(h) if h.read(cx).is_ok_and(Desktop::notes_covered) => {
-                Self::vacate_notes(cx);
-                Self::open_notes_window(cx);
+                Self::undock_notes(h, cx)
             }
             Seat::Beside(h) if h == from && excerpt.is_none() => return Self::close_notes(cx),
             Seat::Beside(h) => {
@@ -417,20 +418,26 @@ impl Windows {
         Self::with_notes_view(cx, |v, cx| v.warn_l(zh, en, cx));
     }
 
-    /// The followed player, or any ordinary window that shows something.
+    /// A fixed player keeps the notes even when it stops showing a file.
+    /// Otherwise prefer the last active player over the OS enumeration order.
     fn notes_player(cx: &App) -> Option<WindowHandle<Desktop>> {
         let host = cx.global::<Self>().notes.as_ref()?;
         if let Seat::Beside(handle) = host.seat {
             return Some(handle);
         }
+        if host.fixed {
+            return host
+                .player
+                .filter(|h| h.read(cx).is_ok_and(Desktop::notes_available));
+        }
         host.player
             .filter(|h| h.read(cx).is_ok_and(Desktop::notes_showing))
-            .or_else(|| Self::find_desktop(cx, Desktop::notes_showing))
+            .or_else(|| Self::preferred_desktop(cx, Desktop::notes_showing))
     }
 
     /// An ordinary player window, playing or not.
     fn notes_neighbor(cx: &App) -> Option<WindowHandle<Desktop>> {
-        Self::notes_player(cx).or_else(|| Self::find_desktop(cx, Desktop::notes_available))
+        Self::notes_player(cx).or_else(|| Self::preferred_desktop(cx, Desktop::notes_available))
     }
 
     /// Follow this player if it is the one last used, or the only one.
@@ -478,7 +485,9 @@ impl Windows {
         }
         match player.update(cx, |v, _, _| v.notes_fit()) {
             Ok(true) => {
-                Self::vacate_notes(cx);
+                if Self::notes_seat(cx) != Seat::Away {
+                    Self::vacate_notes(cx);
+                }
                 Self::seat_notes(player, cx);
             }
             Ok(false) => Self::report_notes(
@@ -505,6 +514,22 @@ impl Windows {
         Self::offer_notes(player, cx);
     }
 
+    /// Moving the editor does not change the followed file, its clock or
+    /// pending inserts. In particular a second player cannot take over just
+    /// because the newly opened notes window has taken keyboard focus.
+    fn undock_notes(player: WindowHandle<Desktop>, cx: &mut App) {
+        let windows = cx.global_mut::<Self>();
+        let Some(host) = windows.notes.as_mut() else {
+            return;
+        };
+        if windows.quitting || host.seat != Seat::Beside(player) {
+            return;
+        }
+        host.seat = Seat::Away;
+        _ = player.update(cx, Desktop::unseat_notes);
+        Self::open_notes_window(cx);
+    }
+
     /// Take the view off the screen. It keeps its tabs and unsaved text.
     fn vacate_notes(cx: &mut App) {
         let Some(host) = cx.global_mut::<Self>().notes.as_mut() else {
@@ -522,7 +547,12 @@ impl Windows {
         }
         match seat {
             Seat::Away => {}
-            Seat::Alone(h) => _ = h.update(cx, |_, w, _| w.remove_window()),
+            Seat::Alone(h) => {
+                _ = h.update(cx, |_, w, cx| {
+                    window_placement::remember_notes(w, cx);
+                    w.remove_window();
+                })
+            }
             Seat::Beside(h) => _ = h.update(cx, |v, w, cx| v.unseat_notes(w, cx)),
         }
         detach_notes(player, Some(view), cx);
@@ -550,8 +580,13 @@ impl Windows {
         }
         let content = view.clone();
         let task = cx.open_window(options, move |window, cx| {
-            window.on_window_should_close(cx, |_, cx| {
-                cx.defer(Self::close_notes);
+            window.on_window_should_close(cx, |window, cx| {
+                let closed = window.window_handle().window_id();
+                cx.defer(move |cx| {
+                    if matches!(Self::notes_seat(cx), Seat::Alone(h) if h.window_id() == closed) {
+                        Self::close_notes(cx);
+                    }
+                });
                 false
             });
             cx.new(|cx| NotesWindow::new(content, window, cx))
@@ -569,33 +604,41 @@ impl Windows {
         generation: u64,
         cx: &mut App,
     ) {
+        let handle = handle.filter(|h| h.read(cx).is_ok());
         let windows = cx.global_mut::<Self>();
-        if !windows.quitting
-            && let Some(host) = windows.notes.as_mut()
-            && host.view == view
-            && host.open_gate.finish(generation)
-            && let Some(handle) = handle
-        {
-            host.seat = Seat::Alone(handle);
-            let waiting = std::mem::take(&mut host.waiting);
-            _ = handle.update(cx, |_, w, cx| {
-                Self::show_with_waiting(&view, false, waiting, w, cx)
-            });
-            if let Some(player) = Self::notes_player(cx) {
-                Self::offer_notes(player, cx);
+        let Some(host) = windows.notes.as_mut().and_then(|h| {
+            (!windows.quitting && h.view == view && h.open_gate.finish(generation)).then_some(h)
+        }) else {
+            if let Some(h) = handle {
+                _ = h.update(cx, |_, w, _| w.remove_window());
+            }
+            return Self::quit_if_idle(cx);
+        };
+        let Some(handle) = handle else {
+            // Window creation failed. Keep queued inserts and return the same
+            // view to its player when the document does not cover the column.
+            if let Some(player) = Self::notes_neighbor(cx)
+                && player.read(cx).is_ok_and(Desktop::notes_fit)
+            {
+                Self::seat_notes(player, cx);
+                Self::report_notes(
+                    "无法单独打开，笔记已放回右栏",
+                    "Could not open a separate window. Notes are back in the column.",
+                    cx,
+                );
+            } else {
+                Self::quit_if_idle(cx);
             }
             return;
+        };
+        host.seat = Seat::Alone(handle);
+        let waiting = std::mem::take(&mut host.waiting);
+        _ = handle.update(cx, |_, w, cx| {
+            Self::show_with_waiting(&view, false, waiting, w, cx)
+        });
+        if let Some(player) = Self::notes_player(cx) {
+            Self::offer_notes(player, cx);
         }
-        if let Some(h) = windows.notes.as_mut()
-            && h.view == view
-            && !h.open_gate.opening
-        {
-            h.waiting.clear();
-        }
-        if let Some(h) = handle {
-            _ = h.update(cx, |_, w, _| w.remove_window());
-        }
-        Self::quit_if_idle(cx);
     }
 
     fn jump_from_notes(place: Place, spot: Spot, cx: &mut App) {
@@ -674,8 +717,19 @@ impl Windows {
         if cx.global::<Self>().idle() {
             return Self::quit_if_idle(cx);
         }
-        let seat = Self::notes_seat(cx);
+        let Some(host) = cx.global::<Self>().notes.as_ref() else {
+            return;
+        };
+        let (seat, original, generation) =
+            (host.seat, host.view.entity_id(), host.open_gate.generation);
         Self::after_store(cx, move |stored, cx| {
+            if cx.global::<Self>().notes.as_ref().is_none_or(|host| {
+                host.view.entity_id() != original
+                    || host.seat != seat
+                    || host.open_gate.generation != generation
+            }) {
+                return;
+            }
             let beside = match seat {
                 Seat::Beside(h) => Some(h),
                 _ => None,
@@ -691,7 +745,7 @@ impl Windows {
                     "Some text could not be saved, so notes stay open",
                     cx,
                 );
-            } else if Self::notes_seat(cx) == seat {
+            } else {
                 if let Some(player) = beside {
                     _ = player.update(cx, |v, w, _| v.tools.fold(w));
                 }
@@ -737,7 +791,7 @@ impl Windows {
     }
 
     pub(super) fn quit_any(cx: &mut App) {
-        match Self::find_desktop(cx, |_| true) {
+        match Self::preferred_desktop(cx, |_| true) {
             Some(player) => _ = player.update(cx, Desktop::request_quit),
             None => Self::quit_if_idle(cx),
         }
@@ -842,16 +896,24 @@ impl Desktop {
     }
 
     pub(in crate::ui) fn pop_out_notes(cx: &mut Context<Self>) {
-        cx.defer(|cx| {
-            Windows::vacate_notes(cx);
-            Windows::open_notes_window(cx);
+        let owner = cx.entity_id();
+        cx.defer(move |cx| {
+            if let Some(player) = Windows::docked_for(owner, cx)
+                && player
+                    .read(cx)
+                    .is_ok_and(|view| view.notes_available() && view.tools.shows(&Tab::Notes))
+            {
+                Windows::undock_notes(player, cx);
+            }
         });
     }
 
     fn focus_notes(&self, cx: &mut Context<Self>) {
-        cx.defer(|cx| {
-            if let Some(host) = cx.global::<Windows>().notes.as_ref()
-                && let Seat::Beside(handle) = host.seat
+        let owner = cx.entity_id();
+        cx.defer(move |cx| {
+            if let Some(handle) = Windows::docked_for(owner, cx)
+                && let Some(host) = cx.global::<Windows>().notes.as_ref()
+                && handle.read(cx).is_ok_and(|v| v.tools.shows(&Tab::Notes))
             {
                 let view = host.view.clone();
                 _ = handle.update(cx, |_, w, cx| view.update(cx, |v, cx| v.show(true, w, cx)));
@@ -861,7 +923,12 @@ impl Desktop {
 
     pub(in crate::ui) fn close_notes(&self, cx: &mut Context<Self>) {
         if self.notes.docked() {
-            cx.defer(Windows::close_notes);
+            let owner = cx.entity_id();
+            cx.defer(move |cx| {
+                if Windows::docked_for(owner, cx).is_some() {
+                    Windows::close_notes(cx);
+                }
+            });
         }
     }
 
@@ -971,7 +1038,9 @@ impl Desktop {
             return false;
         };
         let waits = Windows::leave_notes(cx, move |cx| {
-            Windows::vacate_notes(cx);
+            if Windows::notes_seat(cx) == Seat::Beside(handle) {
+                Windows::vacate_notes(cx);
+            }
             _ = handle.update(cx, Self::request_close);
         });
         if !waits {
@@ -985,6 +1054,26 @@ impl Desktop {
 mod tests {
     use super::*;
     use gpui::{point, px, size};
+
+    #[test]
+    fn the_last_player_remains_preferred_while_the_notes_have_focus() {
+        let first = WindowId::from(1u64);
+        let second = WindowId::from(2u64);
+        let notes = WindowId::from(3u64);
+        let select = super::super::select_preferred_window_id;
+        for candidates in [
+            [(first, true), (second, true)],
+            [(second, true), (first, true)],
+        ] {
+            assert_eq!(select(Some(notes), Some(second), &candidates), Some(second));
+            assert_eq!(select(Some(first), Some(second), &candidates), Some(first));
+        }
+        assert_eq!(
+            select(Some(notes), Some(second), &[(first, true)]),
+            Some(first)
+        );
+        assert_eq!(select(Some(notes), Some(second), &[]), None);
+    }
 
     #[test]
     fn quitting_waits_for_text_and_gives_it_up_only_when_asked_twice() {
