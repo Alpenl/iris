@@ -738,6 +738,27 @@ class NextInstallTests(_Fixture):
         self.assertEqual(claimed.read_bytes(), b"another owner's file")
         self.assertFalse((self.out / "assembly.json").exists())
 
+    def test_late_empty_directory_is_not_replaced_by_the_preview_handoff(self):
+        claimed = self.out / "artifacts"
+        owner = []
+        exists = os.path.lexists
+
+        def claim(path):
+            result = exists(path)
+            if path == claimed and not result:
+                claimed.mkdir()
+                owner.append(install._directory_id(claimed))
+            return result
+
+        with patch.object(os.path, "lexists", claim), self.assertRaises(FileExistsError):
+            with install._prepare(self.out, "dev-build.json") as work:
+                (work / "artifacts").mkdir()
+                (work / "artifacts/program.zip").write_bytes(b"test package")
+                (work / "dev-build.json").write_bytes(b"build complete")
+        self.assertEqual(owner, [install._directory_id(claimed)])
+        self.assertEqual(list(claimed.iterdir()), [])
+        self.assertFalse((self.out / "dev-build.json").exists())
+
     def test_fresh_install_on_a_volume_without_hard_links(self):
         manifest = self.source(form="windows-zip")
         unsupported = errno.EPERM if os.name == "nt" else errno.ENOTSUP
@@ -874,7 +895,7 @@ class DevPackageTests(_Fixture):
         argv = ["package.py", "--next-dev", "--version", self.version, "--commit", self.commit,
                 "--build", "7", "--target", self.target, "--output", str(self.out), *map(str, extra)]
         platform = {"windows": "win32", "macos": "darwin", "linux": "linux"}[self.target.split("-")[0]]
-        with (patch.object(sys, "argv", argv), patch.object(package.sys, "platform", platform),
+        with (patch.object(sys, "argv", argv), patch.object(package, "sys", SimpleNamespace(platform=platform)),
               redirect_stdout(io.StringIO()) as stdout):
             package.main()
         receipt = json.loads(stdout.getvalue())
@@ -932,6 +953,8 @@ class DevPackageTests(_Fixture):
             return f"cargo {self.toolchain} (fixture)"
         if command[:2] == ["cargo", "build"]:
             self.assertEqual(env["IRIS_NEXT_DEV_PACKAGE"], f"7:{self.commit}")
+            self.assertEqual(env["CARGO_PROFILE_RELEASE_LTO"], "off")
+            self.assertEqual(env["CARGO_PROFILE_RELEASE_DEBUG"], "0")
             self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
             self.assertIn("--locked", command)
             self.assertIn("--offline", command)

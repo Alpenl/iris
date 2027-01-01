@@ -467,10 +467,21 @@ def _publish(source, target):
     """Move an entry out of private staging without replacing a late file."""
     if os.path.lexists(target):
         raise FileExistsError("destination already in use")
-    if os.name == "nt" or source.is_dir():
-        # Windows rename never replaces. A POSIX directory rename cannot
-        # replace a file, link or populated directory.
+    if os.name == "nt":
+        # Windows rename refuses every existing destination.
         source.rename(target)
+        return
+    if source.is_dir():
+        # POSIX rename can replace a directory created after the existence
+        # check when it is still empty. Reserve every directory exclusively.
+        source = _directory(source)
+        target.mkdir(mode=stat.S_IMODE(source.stat().st_mode))
+        owner = _directory_id(_directory(target))
+        for entry in source.iterdir():
+            require(_directory_id(_directory(target)) == owner, "replaced output directory")
+            _publish(entry, target / entry.name)
+        require(_directory_id(_directory(target)) == owner, "replaced output directory")
+        source.rmdir()
         return
     # POSIX rename would overwrite an intervening file. Link from the same
     # filesystem, or copy exclusively on volumes without hard link support.

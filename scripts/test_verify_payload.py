@@ -418,6 +418,8 @@ class RebuildTests(unittest.TestCase):
                 self.assertIn(flag, command)
             self.assertNotIn("--target", command)
             self.assertEqual(kwargs["env"]["IRIS_NEXT_DEV_PACKAGE"], "3:" + "c" * 40)
+            self.assertEqual(kwargs["env"]["CARGO_PROFILE_RELEASE_LTO"], "off")
+            self.assertEqual(kwargs["env"]["CARGO_PROFILE_RELEASE_DEBUG"], "0")
             folder = self.out / "target/release"
             folder.mkdir()
             for name, data in binaries.items():

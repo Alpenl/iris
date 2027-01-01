@@ -1356,7 +1356,9 @@ def release_build_command(target, prefix, env, *, native=False, next_dev=None):
         env.pop("PKG_CONFIG_PATH", None)
     env.pop("IRIS_NEXT_DEV_PACKAGE", None)
     if next_dev is not None:
-        env["IRIS_NEXT_DEV_PACKAGE"] = next_dev
+        # The preview runners disable ThinLTO and line tables. Cold builds
+        # start without CI environment variables and must use the same profile.
+        env.update(IRIS_NEXT_DEV_PACKAGE=next_dev, CARGO_PROFILE_RELEASE_LTO="off", CARGO_PROFILE_RELEASE_DEBUG="0")
     cmd = ["cargo", "build", "--locked", "--release"]
     if not native:
         cmd += ["--target", target]
