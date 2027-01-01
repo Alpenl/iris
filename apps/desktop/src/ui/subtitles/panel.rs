@@ -297,7 +297,7 @@ impl Desktop {
             Item::Embedded(id) => {
                 self.cancel_subtitle_read();
                 self.subtitles.visible = true;
-                SubtitleAction::Embedded(Some(id))
+                self.subtitles.snapshot.select_embedded(Some(id))
             }
             Item::Select(Primary, None) => {
                 self.cancel_subtitle_read();

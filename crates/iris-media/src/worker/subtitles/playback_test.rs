@@ -257,7 +257,7 @@ fn embedded_line_seeks_follow_the_paused_primary_across_a_gap_and_reject_stale_i
             u.state.paused
         });
     }
-    let select = |id| Action::Subtitle(SubtitleAction::Embedded(id));
+    let select = |id| Action::Subtitle(initial.subtitles.select_embedded(id));
     let on = select(Some(initial.subtitles.embedded[0].id));
     let start = [
         send(on),
@@ -388,6 +388,7 @@ fn a_rejected_track_change_keeps_the_local_movie_and_previous_cue() {
         wait(Some(Receipt::Applied(remove))).subtitles,
         SubtitleSnapshot {
             embedded: current.subtitles.embedded,
+            embedded_revision: current.subtitles.embedded_revision,
             ..SubtitleSnapshot::default()
         }
     );

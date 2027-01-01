@@ -902,7 +902,7 @@ mod tests {
         let client = super::super::open(0.into()).unwrap();
         let mut receipts = Receipts::default();
         for change in [
-            SubtitleAction::Embedded(Some(3)),
+            before.select_embedded(Some(3)),
             SubtitleAction::DelayByMs(200),
         ] {
             let cmd = command(change);
@@ -920,7 +920,7 @@ mod tests {
         }
         // The native write was accepted, but the menu has been replaced.
         // A second, distinct write must disable the unverified new sid.
-        let cmd = command(SubtitleAction::Embedded(Some(3)));
+        let cmd = command(before.select_embedded(Some(3)));
         receipts.active = Some(cmd);
         assert_eq!(receipts.submit(&client, cmd, &mut current), None);
         let old = receipts.last;

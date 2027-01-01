@@ -361,13 +361,35 @@ fn delayed_external_line_requests_recheck_the_selection_and_resolve_the_latest_n
 }
 
 #[test]
+fn queued_embedded_choices_are_bound_to_the_menu_before_dispatch() {
+    for restored in [false, true] {
+        let (session, mut deck) = active_deck(false);
+        deck.embedded_tracks(&[sub_track(1, "eng")]);
+        let old = command(
+            &session,
+            deck.snapshot(Duration::ZERO).select_embedded(Some(1)),
+        );
+        deck.embedded_tracks(&[sub_track(1, "eng")]);
+        assert!(deck.prepare(old).is_some());
+        deck.embedded_tracks(&[sub_track(1, "ja")]);
+        if restored {
+            deck.embedded_tracks(&[sub_track(1, "eng")]);
+        }
+        assert!(deck.prepare(old).is_none());
+    }
+}
+
+#[test]
 fn an_in_flight_embedded_choice_cannot_replace_the_external_pair_after_track_reuse() {
     for change in [0, 1, 2] {
         let (session, mut deck) = active_deck(false);
         deck.embedded_tracks(&[sub_track(1, "eng")]);
         assert!(attach(&mut deck, &session, Primary, SRT, "srt"));
         assert!(attach(&mut deck, &session, Secondary, VTT, "vtt"));
-        let select = command(&session, SubtitleAction::Embedded(Some(1)));
+        let select = command(
+            &session,
+            deck.snapshot(Duration::ZERO).select_embedded(Some(1)),
+        );
         let edit = deck.prepare(select).unwrap();
         if change == 0 {
             deck.embedded_tracks(&[]);
@@ -411,10 +433,12 @@ fn reused_embedded_ids_cannot_show_text_from_the_previous_track() {
 #[test]
 fn an_embedded_track_and_a_primary_file_replace_each_other() {
     let (session, mut deck) = active_deck(false);
-    let action = |id| command(&session, SubtitleAction::Embedded(id));
+    let choose = |menu: &SubtitleSnapshot, id| command(&session, menu.select_embedded(id));
     let write = |name: &str, value: &str| Some(["set", name, value].map(str::to_owned));
-    assert!(!deck.apply(action(Some(1))));
+    assert!(!deck.apply(choose(&deck.snapshot(Duration::ZERO), Some(1))));
     deck.embedded_tracks(&[sub_track(1, "jpn")]);
+    let menu = deck.snapshot(Duration::ZERO);
+    let action = |id| choose(&menu, id);
     assert!(deck.take_embedded_change() && !deck.take_embedded_change());
     assert!(attach(&mut deck, &session, Primary, SRT, "srt"));
     assert!(attach(&mut deck, &session, Secondary, VTT, "vtt"));

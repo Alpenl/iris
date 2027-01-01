@@ -247,7 +247,10 @@ pub enum SubtitleAction {
     DelayByMs(i32),
     ResetDelay,
     /// A subtitle track inside the file. Replaces the primary external one.
-    Embedded(Option<u32>),
+    Embedded {
+        id: Option<u32>,
+        revision: u64,
+    },
     /// Resolve the adjacent line when the preceding motion has settled.
     SeekLine {
         revision: u64,

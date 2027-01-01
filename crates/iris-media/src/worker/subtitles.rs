@@ -23,6 +23,7 @@ const MAX_DELAY_MS: i32 = 60_000;
 pub struct SubtitleSnapshot {
     pub tracks: Vec<u32>,
     pub embedded: Arc<[TrackName]>,
+    pub embedded_revision: u64,
     pub embedded_selected: Option<u32>,
     pub embedded_text: Option<Arc<str>>,
     pub selected: [Option<u32>; 2],
@@ -37,6 +38,13 @@ pub struct SubtitleSnapshot {
 }
 
 impl SubtitleSnapshot {
+    pub fn select_embedded(&self, id: Option<u32>) -> SubtitleAction {
+        SubtitleAction::Embedded {
+            id,
+            revision: self.embedded_revision,
+        }
+    }
+
     /// The native decoder owns the cue list for an embedded primary.
     /// An external secondary may still be visible alongside it.
     pub fn seek_line(&self, forward: bool, duration: Option<Duration>) -> Option<SubtitleAction> {
@@ -57,6 +65,8 @@ impl fmt::Debug for SubtitleSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SubtitleSnapshot")
             .field("tracks", &self.tracks)
+            .field("embedded_revision", &self.embedded_revision)
+            .field("line_revision", &self.line_revision)
             .field("embedded_selected", &self.embedded_selected)
             .field("selected", &self.selected)
             .field("delay_ms", &self.delay_ms)
@@ -128,7 +138,7 @@ struct CachedSnapshot {
 pub(super) enum Edit {
     Select([Option<u32>; 2]),
     Attach(SubtitleSlot, SubtitleTrack),
-    Embedded(Option<u32>, Arc<[TrackName]>),
+    Embedded(Option<u32>, u64),
     DisableRevokedTrack,
     Remove(u32),
     Delay(i32),
@@ -154,6 +164,7 @@ pub(super) struct Subtitles {
     tracks: Vec<(u32, SubtitleTrack)>,
     last_id: u32,
     embedded: Arc<[TrackName]>,
+    embedded_revision: u64,
     showing: Option<u32>,
     saying: Option<Arc<str>>,
     embedded_changed: bool,
@@ -236,11 +247,14 @@ impl Subtitles {
                 )
             }
             SubtitleAction::ResetDelay => Edit::Delay(0),
-            SubtitleAction::Embedded(id) => {
-                if id.is_some_and(|id| !self.embedded.iter().any(|t| t.id == id)) {
+            SubtitleAction::Embedded { id, revision } => {
+                if revision == u64::MAX
+                    || revision != self.embedded_revision
+                    || id.is_some_and(|id| !self.embedded.iter().any(|t| t.id == id))
+                {
                     return None;
                 }
-                Edit::Embedded(id, Arc::clone(&self.embedded))
+                Edit::Embedded(id, revision)
             }
         })
     }
@@ -265,9 +279,7 @@ impl Subtitles {
     }
 
     pub(super) fn revoked(&self, edit: &Edit) -> bool {
-        // Track numbers are local to one menu. Holding that immutable menu
-        // also distinguishes A -> B -> A from an unchanged observation.
-        matches!(edit, Edit::Embedded(Some(_), tracks) if !Arc::ptr_eq(tracks, &self.embedded))
+        matches!(edit, Edit::Embedded(Some(_), revision) if *revision != self.embedded_revision)
     }
 
     pub(super) fn confirmed(&self, edit: &Edit) -> bool {
@@ -319,6 +331,9 @@ impl Subtitles {
             self.embedded = tracks;
             self.embedded_changed = true;
             self.selection_changed();
+            // Keep this list's generation through selection changes. A
+            // queued off/on pair still belongs to this same menu.
+            self.embedded_revision = self.line_revision;
         }
         if self.tracks.is_empty() && self.embedded.is_empty() && self.delay_ms != 0 {
             self.delay_ms = 0;
@@ -435,6 +450,7 @@ impl Subtitles {
             let snapshot = SubtitleSnapshot {
                 tracks,
                 embedded: Arc::clone(&self.embedded),
+                embedded_revision: self.embedded_revision,
                 embedded_selected,
                 embedded_text: embedded_selected.and(self.saying.clone()),
                 line_revision: embedded_selected.map_or(0, |_| self.line_revision),
@@ -513,6 +529,7 @@ impl Subtitles {
         let snapshot = SubtitleSnapshot {
             tracks,
             embedded: Arc::clone(&self.embedded),
+            embedded_revision: self.embedded_revision,
             embedded_selected,
             embedded_text: embedded_selected.and(self.saying.clone()),
             selected: self.selected,

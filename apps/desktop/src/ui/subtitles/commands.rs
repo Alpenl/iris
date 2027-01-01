@@ -57,14 +57,14 @@ impl Desktop {
                 let choices: Vec<_> = snapshot
                     .embedded
                     .iter()
-                    .map(|track| SubtitleAction::Embedded(Some(track.id)))
+                    .map(|track| snapshot.select_embedded(Some(track.id)))
                     .chain(
                         (snapshot.tracks.iter())
                             .map(|&id| SubtitleAction::Select(Primary, Some(id))),
                     )
                     .collect();
                 let current = match snapshot.embedded_selected {
-                    Some(id) => SubtitleAction::Embedded(Some(id)),
+                    Some(id) => snapshot.select_embedded(Some(id)),
                     None => SubtitleAction::Select(Primary, snapshot.selected[0]),
                 };
                 let next = choices.iter().position(|&choice| choice == current);
@@ -107,7 +107,7 @@ impl Desktop {
         };
         if let Some(id) = embedded {
             self.subtitles.visible = id.is_some() || !external;
-            self.perform(Action::Subtitle(SubtitleAction::Embedded(id)), cx);
+            self.perform(Action::Subtitle(snapshot.select_embedded(id)), cx);
         } else {
             self.subtitles.visible = !self.subtitles.visible;
         }
@@ -117,7 +117,7 @@ impl Desktop {
     /// Only one kind of primary subtitle is ever on.
     pub(super) fn no_primary_subtitle(&self) -> SubtitleAction {
         if self.subtitles.snapshot.embedded_selected.is_some() {
-            SubtitleAction::Embedded(None)
+            self.subtitles.snapshot.select_embedded(None)
         } else {
             SubtitleAction::Select(Primary, None)
         }

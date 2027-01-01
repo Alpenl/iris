@@ -133,9 +133,11 @@ impl Desktop {
         if self.subtitle_owner() != Some(id) {
             return;
         }
-        if self.subtitles.snapshot.tracks != snapshot.tracks
-            || self.subtitles.snapshot.embedded != snapshot.embedded
-        {
+        let new_menu = self.subtitles.snapshot.embedded_revision != snapshot.embedded_revision;
+        if new_menu {
+            self.subtitles.rested = None;
+        }
+        if self.subtitles.snapshot.tracks != snapshot.tracks || new_menu {
             self.dismiss_subtitles(window, cx);
         }
         if self.subtitles.snapshot.selected != snapshot.selected
