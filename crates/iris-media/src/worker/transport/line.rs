@@ -12,6 +12,12 @@ const CACHE: &str = "demuxer-seekable-cache";
 const IDLE: &str = "demuxer-cache-idle";
 
 enum Phase {
+    // With sid just reselected the paused demuxer can be empty, or
+    // halfway through a refresh. Seeking before enabling the cache
+    // starts it reading and keeps mpv from joining a partial range
+    // that drops the next sparse packet (demux.c: attempt_range_joining).
+    Prime(Motion),
+    Refresh { retry_at: Option<Instant> },
     // Switching sid starts a refresh that can discard old keyframes.
     // Use the same seek preroll as a paused audio-track switch.
     Preroll,
@@ -34,6 +40,7 @@ pub(super) struct Preparation {
 
 #[derive(Debug, PartialEq)]
 enum Next {
+    Preroll,
     Enable,
     Wait,
     Seek(Duration),
@@ -51,15 +58,19 @@ impl Preparation {
     }
 
     pub(super) fn awaiting_cache_read(&self) -> bool {
-        matches!(self.phase, Phase::Filling { retry_at: Some(_) })
+        matches!(
+            self.phase,
+            Phase::Refresh { retry_at: Some(_) } | Phase::Filling { retry_at: Some(_) }
+        )
     }
 
     fn new(request: SubtitleAction, frame: Duration, now: Instant) -> Self {
+        let motion = Motion::begin(Action::Seek(frame), frame, now).unwrap();
         Self {
             request,
             frame,
-            deadline: now + Duration::from_secs(3),
-            phase: Phase::Preroll,
+            deadline: motion.deadline,
+            phase: Phase::Prime(motion),
             reply: None,
         }
     }
@@ -71,7 +82,7 @@ impl Preparation {
         event: &Event,
         now: Instant,
     ) {
-        if let Phase::Filling { retry_at } = &mut self.phase {
+        if let Phase::Refresh { retry_at } | Phase::Filling { retry_at } = &mut self.phase {
             if let Event::GetPropertyReply {
                 id,
                 name,
@@ -98,8 +109,10 @@ impl Preparation {
         {
             self.reply = Some(*error == 0);
         }
-        if let Phase::Buffer(motion) | Phase::Decode(motion) | Phase::Recover(motion) =
-            &mut self.phase
+        if let Phase::Prime(motion)
+        | Phase::Buffer(motion)
+        | Phase::Decode(motion)
+        | Phase::Recover(motion) = &mut self.phase
         {
             motion.observe(event);
             motion.read_clock(event, current, now);
@@ -167,7 +180,8 @@ impl Preparation {
             if now >= motion.deadline || self.reply == Some(false) {
                 return Err(Error::Decoder);
             }
-        } else if let Phase::Buffer(motion) | Phase::Decode(motion) = &self.phase
+        } else if let Phase::Prime(motion) | Phase::Buffer(motion) | Phase::Decode(motion) =
+            &self.phase
             && self.reply != Some(false)
         {
             // An accepted seek can still be queued while seeking=false.
@@ -182,16 +196,21 @@ impl Preparation {
         // mpv's handle_update_cache can stop scheduling MP_EVENT_CACHE_UPDATE
         // on a paused frame while its last observed idle value is still false.
         // Only request a fresh sample after the prior read returned busy.
-        if let Phase::Filling { retry_at: Some(at) } = self.phase
-            && now >= at
+        if let Phase::Refresh { retry_at } | Phase::Filling { retry_at } = &mut self.phase
+            && retry_at.is_some_and(|at| now >= at)
         {
-            self.phase = Phase::Filling { retry_at: None };
+            *retry_at = None;
             return Ok(Next::ReadIdle);
         }
         if self.reply.is_none() {
             return Ok(Next::Wait);
         }
         match &mut self.phase {
+            Phase::Refresh { .. } => {
+                self.phase = Phase::Preroll;
+                self.reply = None;
+                Ok(Next::Preroll)
+            }
             Phase::Preroll => {
                 self.phase = Phase::Enabling;
                 self.reply = None;
@@ -212,7 +231,10 @@ impl Preparation {
                 self.reply = None;
                 Ok(Next::Seek(self.frame))
             }
-            Phase::Buffer(motion) | Phase::Decode(motion) | Phase::Recover(motion) => {
+            Phase::Prime(motion)
+            | Phase::Buffer(motion)
+            | Phase::Decode(motion)
+            | Phase::Recover(motion) => {
                 match motion.waiting {
                     Waiting::Rejected => {
                         return if matches!(self.phase, Phase::Recover(_)) {
@@ -235,7 +257,13 @@ impl Preparation {
                         Err(Error::Decoder)
                     };
                 }
-                Ok(self.restore(valid && current.state.position == self.frame, now))
+                let proceed = valid && current.state.position == self.frame;
+                if matches!(self.phase, Phase::Prime(_)) && proceed {
+                    self.phase = Phase::Refresh { retry_at: None };
+                    self.reply = None;
+                    return Ok(Next::ReadIdle);
+                }
+                Ok(self.restore(proceed, now))
             }
             Phase::Restore { .. } | Phase::RestorePreroll { .. } => unreachable!(),
         }
@@ -254,7 +282,7 @@ impl Receipts {
         frame: Duration,
     ) -> Option<Action> {
         let serial = self.next_id();
-        if Request::EnablePreroll.send(client, serial).is_err() {
+        if Request::Resync(frame).send(client, serial).is_err() {
             return Some(Action::Subtitle(request));
         }
         self.last = serial;
@@ -291,15 +319,13 @@ impl Receipts {
         };
         let action = Action::Subtitle(line.request);
         let result = match next {
+            Next::Preroll => Request::EnablePreroll.send(client, serial),
             Next::Enable => client.command_with_reply(serial, &["set", CACHE, "yes"]),
             Next::Wait => {
                 self.line = Some(line);
                 return Ok(None);
             }
-            Next::Seek(frame) => client.command_with_reply(
-                serial,
-                &["seek", &frame.as_secs_f64().to_string(), "absolute+exact"],
-            ),
+            Next::Seek(frame) => Request::Resync(frame).send(client, serial),
             Next::ReadClock => client.get_property_async(serial, "time-pos", Format::Double),
             Next::ReadIdle => client.get_property_async(serial, IDLE, Format::Flag),
             Next::Restore => client.command_with_reply(serial, &["set", CACHE, "auto"]),
@@ -464,42 +490,52 @@ mod tests {
     }
 
     #[test]
-    fn both_frame_restarts_cache_read_and_restoration_are_fenced() {
+    fn refresh_must_finish_before_the_buffered_and_decoded_frame_checks() {
         let now = Instant::now();
         let (mut line, mut current) = paused(now);
-        line.observe(1, &mut current, &idle(0, true), now);
-        assert_eq!(line.poll(&current, 2, now), Ok(Next::Wait));
-        line.observe(1, &mut current, &reply(1), now);
-        assert_eq!(line.poll(&current, 2, now), Ok(Next::Enable));
-        line.observe(2, &mut current, &reply(2), now);
-        assert_eq!(line.poll(&current, 3, now), Ok(Next::Seek(line.frame)));
-        frame(&mut line, &mut current, 3, now);
-        assert_eq!(line.poll(&current, 5, now), Ok(Next::RestorePreroll));
+        frame(&mut line, &mut current, 1, now);
+        assert_eq!(line.poll(&current, 3, now), Ok(Next::ReadIdle));
+        line.observe(3, &mut current, &idle(3, false), now);
+        assert_eq!(line.poll(&current, 4, now), Ok(Next::Wait));
+        let now = now + BUSY_WAIT;
+        assert_eq!(line.poll(&current, 4, now), Ok(Next::ReadIdle));
+        line.observe(4, &mut current, &idle(3, true), now);
+        assert_eq!(line.poll(&current, 5, now), Ok(Next::Wait));
+        line.observe(4, &mut current, &idle(4, true), now);
+        assert_eq!(line.poll(&current, 5, now), Ok(Next::Preroll));
+        line.observe(5, &mut current, &idle(4, true), now);
+        assert_eq!(line.poll(&current, 6, now), Ok(Next::Wait));
         line.observe(5, &mut current, &reply(5), now);
-        assert_eq!(line.poll(&current, 6, now), Ok(Next::ReadIdle));
+        assert_eq!(line.poll(&current, 6, now), Ok(Next::Enable));
+        line.observe(6, &mut current, &reply(6), now);
+        assert_eq!(line.poll(&current, 7, now), Ok(Next::Seek(line.frame)));
+        frame(&mut line, &mut current, 7, now);
+        assert_eq!(line.poll(&current, 9, now), Ok(Next::RestorePreroll));
+        line.observe(9, &mut current, &reply(9), now);
+        assert_eq!(line.poll(&current, 10, now), Ok(Next::ReadIdle));
         for event in [
-            idle(5, true),
+            idle(9, true),
             Event::PropertyChange {
-                id: 6,
+                id: 10,
                 name: IDLE.into(),
                 value: Value::Flag(true),
             },
             Event::PlaybackRestart,
         ] {
-            line.observe(6, &mut current, &event, now);
-            assert_eq!(line.poll(&current, 7, now), Ok(Next::Wait));
+            line.observe(10, &mut current, &event, now);
+            assert_eq!(line.poll(&current, 11, now), Ok(Next::Wait));
         }
-        line.observe(6, &mut current, &idle(6, true), now);
-        assert_eq!(line.poll(&current, 7, now), Ok(Next::Seek(line.frame)));
-        frame(&mut line, &mut current, 7, now);
-        assert_eq!(line.poll(&current, 9, now), Ok(Next::Restore));
-        line.observe(9, &mut current, &reply(6), now);
-        assert_eq!(line.poll(&current, 10, now), Ok(Next::Wait));
-        line.observe(9, &mut current, &reply(9), now);
-        assert_eq!(line.poll(&current, 10, now), Ok(Next::Submit));
+        line.observe(10, &mut current, &idle(10, true), now);
+        assert_eq!(line.poll(&current, 11, now), Ok(Next::Seek(line.frame)));
+        frame(&mut line, &mut current, 11, now);
+        assert_eq!(line.poll(&current, 13, now), Ok(Next::Restore));
+        line.observe(13, &mut current, &reply(10), now);
+        assert_eq!(line.poll(&current, 14, now), Ok(Next::Wait));
+        line.observe(13, &mut current, &reply(13), now);
+        assert_eq!(line.poll(&current, 14, now), Ok(Next::Submit));
         current.subtitles.embedded_selected(None);
         current.subtitles.embedded_selected(Some(1));
-        assert_eq!(line.poll(&current, 10, now), Ok(Next::Reject));
+        assert_eq!(line.poll(&current, 14, now), Ok(Next::Reject));
     }
 
     #[test]
@@ -511,6 +547,7 @@ mod tests {
             Some(reply(2)),
         ] {
             let (mut line, mut current) = paused(now);
+            line.phase = Phase::Preroll;
             line.observe(1, &mut current, &reply(1), now);
             assert_eq!(line.poll(&current, 2, now), Ok(Next::Enable));
             let at = match event {
@@ -539,7 +576,7 @@ mod tests {
     #[test]
     fn an_unconfirmed_private_seek_retires_the_client_on_timeout() {
         let now = Instant::now();
-        for phase in [Phase::Buffer, Phase::Decode] {
+        for phase in [Phase::Prime, Phase::Buffer, Phase::Decode] {
             let (mut line, mut current) = paused(now);
             line.phase = phase(Motion::begin(Action::Seek(line.frame), line.frame, now).unwrap());
             line.observe(6, &mut current, &reply(6), now);

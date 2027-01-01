@@ -517,6 +517,35 @@ fn embedded_line_seeks(
     });
     assert!(previous.state.paused);
     assert_eq!(previous.state.position, Duration::from_millis(4400));
+    // Check each landing after a fresh sid selection as well as the
+    // uninterrupted three-command burst above.
+    let reselect = [
+        Receipt::Applied(send(select(None))),
+        Receipt::Applied(send(Action::Seek(Duration::from_millis(1400)))),
+        Receipt::Applied(send(on)),
+    ];
+    let reselected = wait(&reselect, |u| u.subtitles.embedded_selected.is_some());
+    assert_eq!(reselected.state.position, Duration::from_millis(1400));
+    let step = Action::Subtitle(
+        reselected
+            .subtitles
+            .seek_line(true, reselected.state.duration)
+            .unwrap(),
+    );
+    let forward = |target, ready| {
+        let moved = wait(&[Receipt::Applied(send(step))], ready);
+        assert_eq!(moved.state.position, Duration::from_millis(target));
+        assert!(moved.state.paused);
+    };
+    forward(3400, |u| {
+        u.subtitles.embedded_text.as_deref() == Some("TAG-3")
+    });
+    forward(4400, |u| {
+        u.subtitles.embedded_text.as_deref() == Some("TAG-4")
+    });
+    forward(5400, |u| {
+        u.subtitles.embedded_text.as_deref() == Some("TAG-5")
+    });
     let reset = [
         send(select(None)),
         send(Action::Seek(Duration::from_millis(150))),
