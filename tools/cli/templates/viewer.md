@@ -40,4 +40,4 @@ iris-cli check candidate/example.viewer-v0.0.1.irisplugin
 2. 把 `src/tests.rs` 中的样本、预期文字和失败输入一起更新。先验证错误首部、坏编码、过大输入和无效定位，再验证前后翻页。示例只接受完整且不超过 256 字节的输入。更大的资源可以按 `reference/0.0.10/zh-Hans.md` 请求下一段。授权由用户决定，插件拿不到路径或账号。
 3. 保留 `reference/`、`vendor/` 和依赖锁，在干净的工程副本中重跑检查。独立校验器可用 `cargo run --offline --locked -p iris-plugin-sdk --example validate-manifest --target-dir "$PWD/build" -- --dir .` 检查当前目录。
 
-`lint` 只检查声明。`check` 和 `pack` 仅检查 Wasm 版本头，缺少入口时会拒绝。测试使用 SDK 模拟宿主，归档始终标为 `UNVERIFIED`，不授予资源权限，不安装或发布。真实宿主、来源和独立作者验收另行进行。
+`lint` 只检查声明。`check` 和 `pack` 静态检查 Wasm 段、导入与必需导出。使用上面的 `cargo test` 在 SDK 模拟宿主中回放样本，`iris-cli dev` 和 `iris-cli test` 不执行 Wasm。归档始终标为 `UNVERIFIED`，不授予资源权限，不安装或发布。真实宿主、来源和独立作者验收另行进行。

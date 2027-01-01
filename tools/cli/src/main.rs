@@ -16,6 +16,7 @@ mod screen;
 mod session;
 mod starter;
 mod verify;
+mod viewer;
 mod wasm;
 
 use input::{InputError, Mode};
@@ -26,8 +27,8 @@ use std::{ffi::OsString, io::Write, process::ExitCode};
 
 const MANIFEST: &str = "plugin.json";
 const SCRIPT: &str = "script.js";
-const USAGE: &str = "iris-cli create [--template ts|tsx|jsx|js|counter|config] [--] TARGET\niris-cli <check|lint> [--deno ABSOLUTE_PATH] [--] INPUT\niris-cli fmt [--check|--write] --deno ABSOLUTE_PATH [--] INPUT\niris-cli check --sdk-reference DIRECTORY\niris-cli build --out NEW_DIRECTORY [--deno ABSOLUTE_PATH] [--] INPUT\niris-cli pack --out NEW_DIRECTORY [--deno ABSOLUTE_PATH] [--wasm FILE --wasm-sha256 HEX] [--] INPUT\niris-cli check [--sha256 HEX] [--] FILE.irisplugin\niris-cli check --against OLD.irisplugin --against-sha256 HEX --sha256 HEX [--] NEW.irisplugin\niris-cli test [--deno ABSOLUTE_PATH] [--sha256 HEX] [--] SCRIPT_OR_ARCHIVE\niris-cli test --expect-position SECONDS [--sha256 HEX] [--sdk-reference DIRECTORY] [--] CONFIG_INPUT\niris-cli preview [--plain] --sha256 HEX [--sdk-reference DIRECTORY] [--invoke TARGET]... [--grant CAP | --no-grants] [--] FILE.irisplugin\niris-cli dev [--plain] [--watch SECONDS [--stop-file PATH]] [--deno ABSOLUTE_PATH] [--sdk-reference DIRECTORY] [--invoke TARGET]... [--grant CAP | --no-grants] [--] INPUT";
-const HELP: &str = "create makes a new project (default ts), a counter script package (or single counter.js), a config directory, or a single .js file. check and lint are strictly read-only with runtime_executed=false. config, js, counter, and packed .irisplugin archives need zero external tools. TS, JSX and TSX authoring and all formatting require explicit --deno with a pinned local executable. fmt checks by default; only fmt --write replaces a validated source. build emits an unpacked V2 package directory and SHA256SUMS. pack writes a reproducible local V2 Stored ZIP and SHA256SUMS for config, Wasm, js, counter, or --deno-transpiled ts/jsx/tsx projects (runtime_executed=false). dev (alias preview) runs scripts in the iris-script sandbox (runtime_executed=true) with interactive --invoke callbacks, explicit permission enforcement (--grant/--no-grants), and --watch hot reload (keeping the last valid live instance on syntax errors or privilege expansion). Declarative configs preview with runtime_executed=false. test executes real sandboxed dual-window media-state, late-callback, permission-refusal, and fuel/OOM/global isolation checks on scripts and script archives (runtime_executed=true), or verifies seek presets with --expect-position. Local archives remain UNVERIFIED for release. Exit 0 for success, 1 for rejection or formatting differences, 2 for usage.";
+const USAGE: &str = "iris-cli create [--template ts|tsx|jsx|js|counter|viewer|config] [--] TARGET\niris-cli <check|lint> [--deno ABSOLUTE_PATH] [--] INPUT\niris-cli fmt [--check|--write] --deno ABSOLUTE_PATH [--] INPUT\niris-cli check --sdk-reference DIRECTORY\niris-cli build --out NEW_DIRECTORY [--deno ABSOLUTE_PATH] [--] INPUT\niris-cli pack --out NEW_DIRECTORY [--deno ABSOLUTE_PATH] [--wasm FILE --wasm-sha256 HEX] [--] INPUT\niris-cli check [--sha256 HEX] [--] FILE.irisplugin\niris-cli check --against OLD.irisplugin --against-sha256 HEX --sha256 HEX [--] NEW.irisplugin\niris-cli test [--sample-file FILE] [--deno ABSOLUTE_PATH] [--sha256 HEX] [--] SCRIPT_OR_ARCHIVE\niris-cli test --expect-position SECONDS [--sha256 HEX] [--sdk-reference DIRECTORY] [--] CONFIG_INPUT\niris-cli preview [--plain] [--sample-file FILE] --sha256 HEX [--sdk-reference DIRECTORY] [--invoke TARGET]... [--grant CAP | --no-grants] [--] FILE.irisplugin\niris-cli dev [--plain] [--sample-file FILE] [--watch SECONDS [--stop-file PATH]] [--deno ABSOLUTE_PATH] [--sdk-reference DIRECTORY] [--invoke TARGET]... [--grant CAP | --no-grants] [--] INPUT";
+const HELP: &str = "create makes a new project (default ts), a counter script package (or single counter.js), a config directory, or a single .js file (js or viewer). For a script viewer use dev, preview or test --sample-file FILE to select an offline text sample up to 4 MiB. Wasm viewers use cargo test with the SDK mock host. check and lint are strictly read-only with runtime_executed=false. config, js, viewer, counter, and packed .irisplugin archives need zero external tools. TS, JSX and TSX authoring and all formatting require explicit --deno with a pinned local executable. fmt checks by default; only fmt --write replaces a validated source. build emits an unpacked V2 package directory and SHA256SUMS. pack writes a reproducible local V2 Stored ZIP and SHA256SUMS for config, Wasm, js, viewer, counter, or --deno-transpiled ts/jsx/tsx projects (runtime_executed=false). dev (alias preview) runs scripts in the iris-script sandbox (runtime_executed=true) with interactive --invoke callbacks, explicit permission enforcement (--grant/--no-grants), and --watch hot reload (keeping the last valid live instance on syntax errors or privilege expansion). Declarative configs preview with runtime_executed=false. test executes real sandboxed dual-window media-state, late-callback, permission-refusal, and fuel/OOM/global isolation checks on scripts and script archives (runtime_executed=true), or verifies seek presets with --expect-position. Local archives remain UNVERIFIED for release. Exit 0 for success, 1 for rejection or formatting differences, 2 for usage.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct Position {
@@ -37,13 +38,15 @@ struct Position {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct Diagnostic {
-    file: String,
+    file: Box<str>,
     field: String,
     code: &'static str,
     reason: &'static str,
     hint: &'static str,
     #[serde(flatten)]
     position: Option<Position>,
+    #[serde(skip)]
+    runtime_executed: bool,
 }
 
 impl Diagnostic {
@@ -61,7 +64,13 @@ impl Diagnostic {
             reason,
             hint,
             position: None,
+            runtime_executed: false,
         }
+    }
+
+    fn during_execution(mut self) -> Self {
+        self.runtime_executed = true;
+        self
     }
 
     fn input(file: &str, field: &str, error: InputError) -> Self {

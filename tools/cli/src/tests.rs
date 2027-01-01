@@ -202,13 +202,13 @@ fn missing_references_name_the_failing_file_and_field_without_exposing_local_pat
     };
     cfg.as_object_mut().unwrap().remove("locales");
     let error = reject(&cfg);
-    assert_eq!(error.file, "assets/main.json");
+    assert_eq!(error.file.as_ref(), "assets/main.json");
     assert_eq!(error.code, "missing_locale_key");
     assert!(error.field.starts_with("root.children[0]"), "{error:?}");
     cfg["workbench"]["view"] = json!("assets/absent.json");
     let error = reject(&cfg);
     assert_eq!(error.code, "IRIS-PLUGIN-004");
-    assert_eq!(error.file, "assets/absent.json");
+    assert_eq!(error.file.as_ref(), "assets/absent.json");
     assert_eq!(error.field, "view");
     cfg["workbench"]["view"] = json!("../outside.json");
     let error = reject(&cfg);
@@ -222,7 +222,7 @@ fn views_must_meet_their_own_declared_minimum_and_keep_controls_distinct() {
     let cfg = include_str!("../tests/fixtures/board/plugin.json");
     let previous = cfg.replace("0.0.9", "0.1.2");
     let error = package::inspect(&board, previous.as_bytes(), Mode::Check).unwrap_err();
-    assert_eq!(error.file, "assets/main.json");
+    assert_eq!(error.file.as_ref(), "assets/main.json");
     assert_eq!(error.code, "playback_api_version");
     let supported = cfg.replace("0.0.9", "0.1.3");
     assert!(package::inspect(&board, supported.as_bytes(), Mode::Check).is_ok());
@@ -233,7 +233,7 @@ fn views_must_meet_their_own_declared_minimum_and_keep_controls_distinct() {
     let error =
         package::inspect(fixtures(), &serde_json::to_vec(&cfg).unwrap(), Mode::Lint).unwrap_err();
     assert_eq!(error.code, "duplicate_id");
-    assert_eq!(error.file, "assets/duplicate.json");
+    assert_eq!(error.file.as_ref(), "assets/duplicate.json");
     assert!(error.field.starts_with("root.children[1]"));
 }
 
@@ -243,7 +243,7 @@ fn only_check_requires_the_declared_binary_to_have_been_built() {
     let input = MINIMAL.replace(r#""entry":null"#, r#""entry":"plugin.wasm""#);
     assert!(package::inspect(&root, input.as_bytes(), Mode::Lint).is_ok());
     let error = package::inspect(&root, input.as_bytes(), Mode::Check).unwrap_err();
-    assert_eq!(error.file, "plugin.wasm");
+    assert_eq!(error.file.as_ref(), "plugin.wasm");
     assert_eq!(error.field, "entry");
     assert_eq!(error.code, "IRIS-PLUGIN-004");
 }
@@ -307,15 +307,15 @@ fn hardening_regressions_cover_optional_headers_viewer_outputs_media_keys_and_ic
         "api_version": "0.0.10", "entry": "plugin.js", "permissions": ["read_selected_resource"],
         "viewer": { "experiment": 1, "extensions": ["srt"] }
     });
-    let viewer_ok = r#"export function open() { return { title: "SRT", blocks: [{ kind: "text", text: "line 1\nline 2" }], controls: [] }; }"#;
+    let viewer_ok = r#"export function open(view) { view.resource.readText(); return { title: "SRT", blocks: [{ kind: "text", text: "line 1\nline 2" }], controls: [] }; }"#;
     assert_eq!(
-        sandbox::run_script_tests("plugin.js", &viewer_manifest, viewer_ok, None).unwrap()["ok"],
+        sandbox::run_script_tests("plugin.js", &viewer_manifest, viewer_ok, None, None).unwrap()["ok"],
         true
     );
     let mut no_perm_viewer = viewer_manifest.clone();
     no_perm_viewer["permissions"] = json!([]);
     assert_eq!(
-        sandbox::run_script_tests("plugin.js", &no_perm_viewer, viewer_ok, None)
+        sandbox::run_script_tests("plugin.js", &no_perm_viewer, viewer_ok, None, None)
             .unwrap_err()
             .field,
         "permissions"
@@ -323,12 +323,13 @@ fn hardening_regressions_cover_optional_headers_viewer_outputs_media_keys_and_ic
 
     // 3. Viewer blocks reject Bidi RLO (\u{202E}) and NUL (\0); panel rejects Bidi title & dup layout.
     for bad_viewer in [
-        r#"export function open() { return { title: "Ok", blocks: [{ kind: "text", text: "a\u202Eb" }], controls: [] }; }"#,
-        r#"export function open() { return { title: "Ok", blocks: [{ kind: "text", text: "a\u0000b" }], controls: [] }; }"#,
-        r#"export function open() { return { title: "Bad\u202E", blocks: [{ kind: "text", text: "ok" }], controls: [] }; }"#,
+        r#"export function open(view) { view.resource.readText(); return { title: "Ok", blocks: [{ kind: "text", text: "a\u202Eb" }], controls: [] }; }"#,
+        r#"export function open(view) { view.resource.readText(); return { title: "Ok", blocks: [{ kind: "text", text: "a\u0000b" }], controls: [] }; }"#,
+        r#"export function open(view) { view.resource.readText(); return { title: "Bad\u202E", blocks: [{ kind: "text", text: "ok" }], controls: [] }; }"#,
     ] {
         assert!(
-            sandbox::run_script_tests("plugin.js", &viewer_manifest, bad_viewer, None).is_err()
+            sandbox::run_script_tests("plugin.js", &viewer_manifest, bad_viewer, None, None)
+                .is_err()
         );
     }
     let panel_manifest = json!({
@@ -339,7 +340,9 @@ fn hardening_regressions_cover_optional_headers_viewer_outputs_media_keys_and_ic
         r#"export function panel() { return { title: "Bad\u202E", controls: [{ id: "ok", role: "button", label: "Ok" }] }; }"#,
         r#"export function panel() { return { layout: ["ok", "ok"], controls: [{ id: "ok", role: "button", label: "Ok" }] }; }"#,
     ] {
-        assert!(sandbox::run_script_tests("plugin.js", &panel_manifest, bad_panel, None).is_err());
+        assert!(
+            sandbox::run_script_tests("plugin.js", &panel_manifest, bad_panel, None, None).is_err()
+        );
     }
 
     // 4. CliHostBridge rejects control/bidi media keys consistently instead of silent mismatch.
@@ -349,7 +352,7 @@ fn hardening_regressions_cover_optional_headers_viewer_outputs_media_keys_and_ic
     });
     let bad_key = r#"export function run(iris) { iris.state.media.set("bad\nkey", 1); }"#;
     assert_eq!(
-        sandbox::run_script_tests("plugin.js", &state_manifest, bad_key, None)
+        sandbox::run_script_tests("plugin.js", &state_manifest, bad_key, None, None)
             .unwrap_err()
             .field,
         "runtime"
@@ -423,7 +426,7 @@ fn cli_comment_permission_inference_toast_parity_and_utf8_diff_columns() {
         r#"export function run(iris) { iris.ui.toast("spoof\u202Etxt"); }"#,
     ] {
         assert_eq!(
-            sandbox::run_script_tests("plugin.js", &toast_manifest, bad_toast, None)
+            sandbox::run_script_tests("plugin.js", &toast_manifest, bad_toast, None, None)
                 .unwrap_err()
                 .field,
             "runtime"
@@ -503,9 +506,14 @@ fn perf_bench_iris_cli() {
     let counter_js = input::Template::Counter.source().1;
     let t3 = Instant::now();
     for _ in 0..50 {
-        let report =
-            sandbox::run_script_tests(package::SCRIPT_ENTRY, &counter_manifest, counter_js, None)
-                .unwrap();
+        let report = sandbox::run_script_tests(
+            package::SCRIPT_ENTRY,
+            &counter_manifest,
+            counter_js,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(report["ok"], true);
     }
     let sandbox_ms = t3.elapsed().as_secs_f64() * 1000.0;

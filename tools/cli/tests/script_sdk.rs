@@ -124,6 +124,300 @@ fn read_archive_entry(archive_path: &Path, entry_name: &str) -> String {
 }
 
 #[test]
+fn viewer_requires_a_real_read_and_a_host_displayable_page() {
+    let ws = Workspace::new();
+    let header = r#"// @iris {"id":"demo.viewer","contributes":{"viewers":[{"id":"page","extensions":["srt"],"intents":["view"]}]}}"#;
+    for body in [
+        "return 'ignored the resource';",
+        "view.resource.readText({maxBytes:0}); return 'invalid read';",
+        "view.resource.readText(); return ' ';",
+        "view.resource.readText(); return 'x'.repeat(32769);",
+        "view.resource.readText(); return {title:'x'.repeat(129),body:'ok'};",
+    ] {
+        ws.save(
+            "viewer.js",
+            format!("{header}\nexport function open(view) {{ {body} }}"),
+        );
+        assert_eq!(
+            ws.run(&["check", "viewer.js"], 0)["runtime_executed"],
+            false
+        );
+        for cmd in ["dev", "test"] {
+            let rejected = ws.run(&[cmd, "viewer.js"], 1);
+            assert_eq!(rejected["runtime_executed"], true, "{body} {rejected}");
+            assert!(!rejected.to_string().contains("ignored the resource"));
+        }
+    }
+}
+
+#[test]
+fn viewer_custom_samples_round_trip_without_tools_or_paths_and_reset_on_each_open() {
+    let ws = Workspace::new();
+    ws.run(&["create", "--template", "viewer", "pages.js"], 0);
+    let ready = ws.run(&["dev", "pages.js"], 0);
+    assert_eq!(ready["grants"], json!(["read_selected_resource"]));
+    assert!(
+        ready["runtime"]["viewer_blocks"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("First caption")
+    );
+    ws.save("local.SRT", "1\r\nfirst line\r\n\r\n2\r\nnext line\r\n");
+    let plain = ws
+        .cli(&[
+            "preview",
+            "--plain",
+            "--sample-file",
+            "local.SRT",
+            "pages.js",
+        ])
+        .output()
+        .unwrap();
+    assert!(plain.status.success(), "{plain:?}");
+    let page = String::from_utf8(plain.stdout).unwrap();
+    assert!(page.contains("1\nfirst line") && page.contains("2\nnext line"));
+
+    let script = r#"// @iris {"id":"demo.notes","name":"Notes","contributes":{"viewers":[{"id":"page","extensions":["notes"],"magic_hex":"424f4f4b23","intents":["view"]}]}}
+export function open(view) {
+  const head = view.resource.readText({maxBytes: 6});
+  const rest = view.resource.readText({maxBytes: 16});
+  return {title: "Page", body: head + "/" + rest + "/" + view.resource.readText()};
+}"#;
+    ws.save("pages.js", script);
+    ws.save("private-sample", "BOOK#初页");
+    let checked = ws.run(&["check", "pages.js"], 0);
+    assert_eq!(checked["viewer"]["magic_hex"], "424f4f4b23");
+    assert_eq!(checked["runtime_executed"], false);
+    let built = ws.run(&["build", "--out", "built", "pages.js"], 0);
+    let packed = ws.run(&["pack", "--out", "dist", "pages.js"], 0);
+    assert_eq!(packed["viewer"], checked["viewer"]);
+    assert_eq!(built["viewer"], checked["viewer"]);
+    let hash = packed["sha256"].as_str().unwrap();
+    let archive = format!("dist/{}", packed["archive"].as_str().unwrap());
+    for args in [
+        vec!["pages.js"],
+        vec!["built"],
+        vec!["--sha256", hash, &archive],
+    ] {
+        for cmd in ["dev", "preview", "test"] {
+            let mut command = vec![cmd, "--sample-file", "private-sample"];
+            if cmd != "test" {
+                command.extend(["--invoke", "open"]);
+            }
+            command.extend(args.iter().copied());
+            let report = ws.run(&command, 0);
+            assert_eq!(report["runtime_executed"], true);
+            let execution = if cmd == "test" {
+                assert_eq!(
+                    report["checks"]["dual_window_viewer"]["window2_reopened"],
+                    true
+                );
+                assert_eq!(
+                    report["checks"]["permission_refusal_before_grant"]["denied_without_grant"],
+                    true
+                );
+                &report["checks"]["semantic_controls_and_execution"]
+            } else {
+                assert_eq!(report["runtime"]["instance_open"], false);
+                &report["runtime"]
+            };
+            assert_eq!(execution["viewer_blocks"][0]["text"], "BOOK#/初页/");
+            assert!(!report.to_string().contains("private-sample"));
+        }
+    }
+    ws.save("wrong.notes", "private-content");
+    for cmd in ["dev", "preview", "test"] {
+        let issue = ws.run(&[cmd, "--sample-file", "wrong.notes", "built"], 1);
+        assert_eq!(issue["diagnostics"][0]["field"], "sample_file");
+        assert!(!issue.to_string().contains("private-content"));
+        assert!(!issue.to_string().contains("wrong.notes"));
+        ws.run(&[cmd, "pages.js"], 1);
+        ws.run(
+            &[
+                cmd,
+                "--sample-file",
+                "private-sample",
+                "--sha256",
+                &"0".repeat(64),
+                &archive,
+            ],
+            1,
+        );
+    }
+}
+
+#[test]
+fn viewer_watch_pins_the_selected_bytes_and_retains_the_last_deliverable_page() {
+    let ws = Workspace::new();
+    ws.run(&["create", "--template", "viewer", "pages.js"], 0);
+    let script = fs::read_to_string(ws.0.join("pages.js")).unwrap();
+    ws.save("chosen.srt", "Original");
+    let mut proc = ws
+        .cli(&[
+            "dev",
+            "--watch",
+            "15",
+            "--stop-file",
+            "stop",
+            "--sample-file",
+            "chosen.srt",
+            "pages.js",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(proc.stdout.take().unwrap()).lines();
+    let mut event = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+    let first = event();
+    assert_eq!(first["state"], "ready");
+    ws.save("chosen.srt", "replacement-not-authorized");
+    ws.save("pages.js", script.replace(r#""srt""#, r#""other""#));
+    let rejected = event();
+    assert_eq!(rejected["state"], "rejected");
+    assert_eq!(rejected["revision"], 1);
+    assert_eq!(rejected["runtime"], first["runtime"]);
+    ws.save(
+        "pages.js",
+        script.replace("view.ui.text(block)", "view.ui.text('Next: ' + block)"),
+    );
+    let next = event();
+    assert_eq!(next["state"], "reloaded");
+    assert_eq!(
+        next["runtime"]["viewer_blocks"][0]["text"],
+        "Next: Original"
+    );
+    assert!(!next.to_string().contains("replacement-not-authorized"));
+    ws.save("stop", "");
+    assert_eq!(event()["state"], "stopped");
+    assert!(proc.wait().unwrap().success());
+}
+
+#[test]
+fn viewer_sample_rejects_unsafe_inputs_mismatches_and_read_budget_overruns() {
+    let ws = Workspace::new();
+    let header = r#"// @iris {"id":"demo.viewer","contributes":{"viewers":[{"id":"page","extensions":["srt"],"intents":["view"]}]}}"#;
+    let source =
+        format!("{header}\nexport function open(view) {{ return view.resource.readText(); }}");
+    ws.save("viewer.js", &source);
+    ws.save("private.srt", "chosen sample");
+    ws.save("bad.srt", [0xff, 0xfe]);
+    ws.save("empty.srt", "");
+    ws.save("mismatch.bin", "chosen sample");
+    fs::File::create(ws.0.join("large.srt"))
+        .unwrap()
+        .set_len(4 * 1024 * 1024 + 1)
+        .unwrap();
+    ws.run(&["create", "--template", "counter", "counter"], 0);
+    ws.run(&["create", "--template", "config", "preset"], 0);
+    for cmd in ["dev", "test"] {
+        for file in [
+            "bad.srt",
+            "empty.srt",
+            "mismatch.bin",
+            "large.srt",
+            "absent.srt",
+            "counter",
+        ] {
+            let report = ws.run(&[cmd, "--sample-file", file, "viewer.js"], 1);
+            assert!(!report.to_string().contains("chosen sample"));
+        }
+        for bad in [
+            "https://example.invalid/sample.srt",
+            "//host/share/sample.srt",
+            "--watch",
+        ] {
+            ws.run(&[cmd, "--sample-file", bad, "viewer.js"], 2);
+        }
+        ws.run(
+            &[
+                cmd,
+                "--sample-file",
+                "private.srt",
+                "--sample-file",
+                "private.srt",
+                "viewer.js",
+            ],
+            2,
+        );
+        for other in ["counter", "preset"] {
+            ws.run(&[cmd, "--sample-file", "private.srt", other], 1);
+        }
+    }
+    let denied = ws.run(
+        &[
+            "dev",
+            "--no-grants",
+            "--sample-file",
+            "absent.srt",
+            "viewer.js",
+        ],
+        1,
+    );
+    assert_eq!(denied["diagnostics"][0]["field"], "permissions");
+    ws.run(
+        &[
+            "test",
+            "--expect-position",
+            "5",
+            "--sample-file",
+            "private.srt",
+            "preset",
+        ],
+        2,
+    );
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("private.srt", ws.0.join("link.srt")).unwrap();
+        ws.run(&["dev", "--sample-file", "link.srt", "viewer.js"], 1);
+    }
+    ws.save("viewer.js", format!(
+        "{header}\nexport function open(view) {{ for (let i=0; i<9; i++) view.resource.readText({{maxBytes:1}}); return 'ok'; }}"
+    ));
+    for cmd in ["dev", "test"] {
+        let issue = ws.run(&[cmd, "--sample-file", "private.srt", "viewer.js"], 1);
+        assert_eq!(issue["diagnostics"][0]["field"], "sandbox");
+    }
+}
+
+#[test]
+fn viewer_header_check_and_pack_agree_on_selectors_and_permissions() {
+    let ws = Workspace::new();
+    let valid = r#"// @iris {"id":"demo.viewer","permissions":["read_selected_resource"],"contributes":{"viewers":[{"id":"page","magic_hex":"4162","intents":["view"]}]}}
+export function open(view) { return view.resource.readText(); }"#;
+    ws.save("viewer.js", valid);
+    ws.save("no-extension", "Abc");
+    ws.run(&["test", "--sample-file", "no-extension", "viewer.js"], 0);
+    ws.run(&["create", "--template", "counter", "unbound"], 0);
+    ws.save(
+        "unbound/plugin.js",
+        "export function open(view){ return view.resource.readText(); }",
+    );
+    for cmd in ["check", "lint", "dev", "test"] {
+        let report = ws.run(&[cmd, "unbound"], 1);
+        assert_eq!(report["runtime_executed"], false);
+        assert_eq!(report["diagnostics"][0]["field"], "entry");
+    }
+    for bad in [
+        "// @iris {\"id\":\"demo.command\"}\nexport function activate() {} export function open(view) { return view.resource.readText(); }".into(),
+        valid.replace("4162", "4"),
+        valid.replace("4162", "FF"),
+        valid.replace(r#""read_selected_resource""#, ""),
+        valid.replace(r#""magic_hex":"4162","#, ""),
+        valid.replace(
+            r#""view"]}"#,
+            r#""view"]},{"id":"extra","extensions":["srt"],"intents":["view"]}"#,
+        ),
+    ] {
+        ws.save("viewer.js", bad);
+        for cmd in ["check", "lint"] {
+            assert_eq!(ws.run(&[cmd, "viewer.js"], 1)["runtime_executed"], false);
+        }
+        ws.run(&["pack", "--out", "rejected", "viewer.js"], 1);
+        assert!(!ws.0.join("rejected").exists());
+    }
+}
+
+#[test]
 fn zero_tool_counter_and_js_create_check_build_pack_and_archive_roundtrip() {
     let ws = Workspace::new();
 

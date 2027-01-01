@@ -6,6 +6,8 @@ use crate::{
     input::Deadline,
     samples::{self, capability_name},
     screen::{self, sanitize_text},
+    session::Options,
+    viewer::{self, Cursor, SampleFile},
 };
 use iris_api::{v2::Capability, validate_single_line};
 use iris_script::{
@@ -22,9 +24,8 @@ use std::{
     },
 };
 
-const SAMPLE_VIEWER_TEXT: &str = "1\n00:00:01,000 --> 00:00:02,000\nFirst caption\n\n2\n00:00:03,000 --> 00:00:04,000\nSecond caption\n";
-const MAX_MEDIA_KEYS: usize = 256;
-const MAX_MEDIA_VALUE_BYTES: usize = 64 * 1024;
+const MAX_MEDIA_KEYS: usize = 64;
+const MAX_MEDIA_VALUE_BYTES: usize = 16 * 1024;
 const MAX_RECORDED_ITEMS: usize = 256;
 const MAX_TOAST_BYTES: usize = 1024;
 
@@ -100,7 +101,7 @@ struct CliHostBridge {
     media_state: BTreeMap<String, Value>,
     commands: Vec<String>,
     toasts: Vec<String>,
-    resource_text: &'static str,
+    resource: Option<Cursor>,
     deadline: Option<Deadline>,
     host_calls: AtomicUsize,
 }
@@ -115,7 +116,7 @@ impl CliHostBridge {
             media_state: BTreeMap::new(),
             commands: Vec::new(),
             toasts: Vec::new(),
-            resource_text: SAMPLE_VIEWER_TEXT,
+            resource: None,
             deadline,
             host_calls: AtomicUsize::new(0),
         }
@@ -220,11 +221,10 @@ impl HostBridge for CliHostBridge {
     fn read_text(&mut self, max_bytes: usize) -> Result<String, HostError> {
         self.host_calls.fetch_add(1, Ordering::SeqCst);
         self.require(Capability::ReadSelectedResource, "resource.readText")?;
-        let mut end = max_bytes.min(self.resource_text.len());
-        while end > 0 && !self.resource_text.is_char_boundary(end) {
-            end -= 1;
-        }
-        Ok(self.resource_text[..end].to_owned())
+        self.resource
+            .as_mut()
+            .ok_or_else(|| HostError::PermissionDenied("no selected resource".into()))?
+            .read_text(max_bytes)
     }
 
     fn check_cancelled(&self) -> Result<(), HostError> {
@@ -262,6 +262,7 @@ fn runtime_diagnostic(file: &str, err: &ScriptError) -> Diagnostic {
         | ScriptError::CollectionLimitExceeded { .. }
         | ScriptError::CommandLimitExceeded { .. }
         | ScriptError::CallbackLimitExceeded { .. }
+        | ScriptError::Host(HostError::LimitExceeded(_))
         | ScriptError::Timeout { .. } => (
             "sandbox",
             "IRIS-PLUGIN-004",
@@ -288,9 +289,9 @@ fn runtime_diagnostic(file: &str, err: &ScriptError) -> Diagnostic {
             "script threw an uncaught runtime error",
             "Fix the runtime exception in the script and retry.",
         ),
-        _ => return samples::compile_error(file, err),
+        _ => return samples::compile_error(file, err).during_execution(),
     };
-    Diagnostic::new(file, field, code, reason, hint)
+    Diagnostic::new(file, field, code, reason, hint).during_execution()
 }
 
 fn perm_err(file: &str, reason: &'static str, hint: &'static str) -> Diagnostic {
@@ -358,8 +359,7 @@ impl LiveScript {
         manifest: &Value,
         js_source: &str,
         grants: BTreeSet<Capability>,
-        invocations: &[String],
-        deadline: Option<Deadline>,
+        options: &Options,
     ) -> Result<Self, Diagnostic> {
         let limits = Limits::default();
         let module = CompiledModule::compile(js_source, &limits)
@@ -374,7 +374,43 @@ impl LiveScript {
             .flatten()
             .filter_map(|c| c["id"].as_str().map(str::to_owned))
             .collect();
-        let mut host = CliHostBridge::new(1, grants, deadline);
+        let invocations = &options.invocations;
+        let mut host = CliHostBridge::new(1, grants, Some(options.deadline.clone()));
+        if manifest.get("viewer").is_some() {
+            if invocations.iter().any(|target| target != "open") {
+                return Err(Diagnostic::new(
+                    file,
+                    "invoke",
+                    "IRIS-PLUGIN-003",
+                    "a read-only viewer only supports open",
+                    "Use --invoke open to repeat a fresh, isolated opening.",
+                ));
+            }
+            let cursor = select_viewer(file, manifest, &host.grants, options.sample_file.as_ref())?;
+            let mut open = || open_checked_viewer(file, manifest, &module, &mut host, &cursor);
+            let mut opened = open()?;
+            for _ in invocations {
+                opened = open()?;
+            }
+            return Ok(Self {
+                instance: opened.0,
+                host,
+                entries,
+                command_ids,
+                panel: None,
+                viewer: Some(opened.1),
+                invocations: invocations
+                    .iter()
+                    .map(|target| InvocationRecord {
+                        target: target.clone(),
+                        kind: "open",
+                    })
+                    .collect(),
+            });
+        }
+        if options.sample_file.is_some() {
+            return Err(viewer::wrong_target());
+        }
         let instance = new_inst(file, &module, limits, &mut host)?;
         let mut live = Self {
             instance,
@@ -387,8 +423,6 @@ impl LiveScript {
         };
         if live.has_entry(EntryExport::Panel) {
             live.render_panel(file)?;
-        } else if live.has_entry(EntryExport::Open) {
-            live.open_viewer(file)?;
         } else if invocations.is_empty() {
             if live.has_entry(EntryExport::Run) {
                 live.invoke(file, "run")?;
@@ -397,7 +431,8 @@ impl LiveScript {
             }
         }
         for target in invocations {
-            live.invoke(file, target)?;
+            live.invoke(file, target)
+                .map_err(Diagnostic::during_execution)?;
         }
         Ok(live)
     }
@@ -415,25 +450,11 @@ impl LiveScript {
         Ok(())
     }
 
-    fn open_viewer(&mut self, file: &str) -> Result<(), Diagnostic> {
-        self.viewer = Some(open_checked_viewer(
-            file,
-            &mut self.instance,
-            &mut self.host,
-        )?);
-        Ok(())
-    }
-
-    pub(crate) fn invoke(&mut self, file: &str, target: &str) -> Result<(), Diagnostic> {
+    fn invoke(&mut self, file: &str, target: &str) -> Result<(), Diagnostic> {
         let control_action = self
             .panel
             .as_ref()
             .and_then(|p| p.controls.iter().find(|c| c.id == target))
-            .or_else(|| {
-                self.viewer
-                    .as_ref()
-                    .and_then(|v| v.controls.iter().find(|c| c.id == target))
-            })
             .map(|c| (c.disabled, c.action.clone()));
         let map_err = |e| runtime_diagnostic(file, &e);
         let kind = if let Some((disabled, action)) = control_action {
@@ -477,20 +498,13 @@ impl LiveScript {
             } else if (target == "activate" || is_cmd) && self.has_entry(EntryExport::Activate) {
                 self.instance.activate(&mut self.host).map_err(map_err)?;
                 "activate"
-            } else if target == "open" && self.has_entry(EntryExport::Open) {
-                self.open_viewer(file)?;
-                self.invocations.push(InvocationRecord {
-                    target: target.to_owned(),
-                    kind: "open",
-                });
-                return Ok(());
             } else {
                 return Err(Diagnostic::new(
                     file,
                     "invoke",
                     "IRIS-PLUGIN-003",
                     "unknown control or script entry target",
-                    "Pass a rendered control id, declared command id, or entry name (activate, run, open).",
+                    "Pass a rendered control id, declared command id, or entry name (activate or run).",
                 ));
             }
         };
@@ -545,32 +559,69 @@ fn render_checked_panel(
             file,
             "permission denied: panel rendering requires a granted UI surface capability",
             "Declare and grant a UI surface capability such as ui_sidebar.",
-        ));
+        )
+        .during_execution());
     }
     let output = inst
         .render_panel_output(host)
         .map_err(|err| runtime_diagnostic(file, &err))?;
-    screen::validate_panel_output(file, &output)?;
+    screen::validate_panel_output(file, &output).map_err(Diagnostic::during_execution)?;
     Ok(output)
 }
 
-fn open_checked_viewer(
+fn select_viewer(
     file: &str,
-    inst: &mut ScriptInstance,
-    host: &mut CliHostBridge,
-) -> Result<ViewerOutput, Diagnostic> {
-    if !host.grants.contains(&Capability::ReadSelectedResource) {
+    manifest: &Value,
+    grants: &BTreeSet<Capability>,
+    sample: Option<&SampleFile>,
+) -> Result<Cursor, Diagnostic> {
+    if !grants.contains(&Capability::ReadSelectedResource) {
         return Err(perm_err(
             file,
             "permission denied: viewer requires read_selected_resource",
             "Declare and grant read_selected_resource for viewer scripts.",
         ));
     }
-    let output = inst
-        .open_viewer(host)
-        .map_err(|err| runtime_diagnostic(file, &err))?;
-    screen::validate_viewer_output(file, &output)?;
-    Ok(output)
+    Cursor::select(manifest, sample)
+}
+
+fn open_checked_viewer(
+    file: &str,
+    manifest: &Value,
+    module: &CompiledModule,
+    host: &mut CliHostBridge,
+    cursor: &Cursor,
+) -> Result<(ScriptInstance, ViewerOutput), Diagnostic> {
+    // Runner::submit_viewer grants only this invocation, even for a package
+    // that separately declares commands/panels. Never lend those capabilities.
+    host.grants
+        .retain(|cap| *cap == Capability::ReadSelectedResource);
+    let mut inst = new_inst(file, module, Limits::default(), host)?;
+    host.resource = Some(cursor.clone());
+    let result = inst.open_viewer(host);
+    inst.close();
+    let read = host.resource.take().is_some_and(|cursor| cursor.was_read());
+    let output = result.map_err(|err| match err {
+        ScriptError::Host(HostError::InvalidArgument(_)) => Diagnostic::new(
+            "sample", "sample_file", "IRIS-PLUGIN-003",
+            "invalid text range in viewer sample",
+            "Use UTF-8, a positive maxBytes, and include the entire magic prefix in the first read.",
+        ).during_execution(),
+        _ => runtime_diagnostic(file, &err),
+    })?;
+    if !read {
+        return Err(Diagnostic::new(
+            file,
+            "viewer.blocks",
+            "IRIS-PLUGIN-003",
+            "viewer returned without reading the selected resource",
+            "Call view.resource.readText() in open(view) before returning a page.",
+        )
+        .during_execution());
+    }
+    viewer::validate_page(file, manifest["name"].as_str().unwrap_or_default(), &output)
+        .map_err(Diagnostic::during_execution)?;
+    Ok((inst, output))
 }
 
 fn run_control_actions(
@@ -611,9 +662,6 @@ fn execute_primary(
         let panel = render_checked_panel(file, inst, host)?;
         run_control_actions(&panel.controls, inst, host, |r| r.map_err(map_err))?;
         return Ok(render_checked_panel(file, inst, host)?.controls);
-    }
-    if module.has_entry(EntryExport::Open) {
-        return Ok(open_checked_viewer(file, inst, host)?.controls);
     }
     if module.has_entry(EntryExport::Run) {
         inst.run(host).map_err(map_err)?;
@@ -662,10 +710,6 @@ fn check_permission_refusal(
                 check_denied(file, r, &mut denied).map(drop)
             })?;
         }
-    }
-    if module.has_entry(EntryExport::Open) {
-        denied |= declared.contains(&Capability::ReadSelectedResource);
-        check_denied(file, inst.open_viewer(&mut host), &mut denied)?;
     }
     inst.close();
     if host.side_effects() != 0 {
@@ -768,20 +812,91 @@ fn check_sandbox_isolation(file: &str) -> Result<Value, Diagnostic> {
     }))
 }
 
+fn test_viewer(
+    file: &str,
+    module: &CompiledModule,
+    manifest: &Value,
+    archive_report: Option<&Value>,
+    sample: Option<&SampleFile>,
+) -> Result<Value, Diagnostic> {
+    let declared = declared_capabilities(manifest);
+    let cursor = select_viewer(file, manifest, &declared, sample)?;
+    // Exercise the bridge without binding the sample to the ungranted VM.
+    let mut denied = CliHostBridge::new(1, BTreeSet::new(), None);
+    let mut inst = new_inst(file, module, Limits::default(), &mut denied)?;
+    let rejected = inst.open_viewer(&mut denied);
+    inst.close();
+    if !matches!(
+        rejected,
+        Err(ScriptError::Host(HostError::PermissionDenied(_)))
+    ) || denied.side_effects() != 0
+    {
+        return Err(perm_err(
+            file,
+            "ungranted viewer access was not refused",
+            "Verify that readText requires a one-shot read_selected_resource grant.",
+        )
+        .during_execution());
+    }
+
+    let mut first = CliHostBridge::new(1, declared.clone(), None);
+    let (mut closed, page) = open_checked_viewer(file, manifest, module, &mut first, &cursor)?;
+    let mut second = CliHostBridge::new(2, declared, None);
+    open_checked_viewer(file, manifest, module, &mut second, &cursor)?;
+    let before = first.host_calls.load(Ordering::SeqCst);
+    if closed.open_viewer(&mut first) != Err(ScriptError::Closed)
+        || closed.invoke_callback(CallbackId(1), &mut first) != Err(ScriptError::Closed)
+        || first.host_calls.load(Ordering::SeqCst) != before
+    {
+        return Err(Diagnostic::new(
+            file,
+            "lifecycle",
+            "IRIS-PLUGIN-004",
+            "viewer remained callable after close",
+            "Ensure each opening owns one short-lived viewer instance.",
+        )
+        .during_execution());
+    }
+    open_checked_viewer(file, manifest, module, &mut second, &cursor)?;
+
+    Ok(json!({
+        "ok": true, "scope": "script_sandbox_test", "api_version": PLUGIN_API_VERSION,
+        "runtime_executed": true, "id": manifest["id"], "version": manifest["version"],
+        "grants": first.grant_names(),
+        "checks": {
+            "permission_refusal_before_grant": { "passed": true, "denied_without_grant": true, "side_effects": 0 },
+            "semantic_controls_and_execution": { "passed": true, "controls": page.controls, "viewer_blocks": page.blocks },
+            "dual_window_viewer": { "passed": true, "window1_closed": true, "window2_reopened": true },
+            "late_callback_after_close": { "passed": true, "error": "Closed", "side_effects": 0, "window2_unaffected": true },
+            "sandbox_isolation": check_sandbox_isolation(file)?,
+        },
+        "archive": archive_report, "diagnostics": [],
+    }))
+}
+
 pub(crate) fn run_script_tests(
     file: &str,
     manifest: &Value,
     js_source: &str,
     archive_report: Option<&Value>,
+    sample: Option<&SampleFile>,
 ) -> Result<Value, Diagnostic> {
+    screen::preview_permissions(manifest)?;
     let limits = Limits::default();
     let module = CompiledModule::compile(js_source, &limits)
         .map_err(|e| samples::compile_error(file, &e))?;
     if module.entry_exports().is_empty() {
         return Err(missing_entry_diag(file));
     }
+    if manifest.get("viewer").is_some() {
+        return test_viewer(file, &module, manifest, archive_report, sample);
+    }
+    if sample.is_some() {
+        return Err(viewer::wrong_target());
+    }
     let declared = declared_capabilities(manifest);
-    let perm_check = check_permission_refusal(file, &module, &declared, limits)?;
+    let perm_check = check_permission_refusal(file, &module, &declared, limits)
+        .map_err(Diagnostic::during_execution)?;
 
     let mut exec_host = CliHostBridge::new(1, declared.clone(), None);
     let mut exec_inst = new_inst(file, &module, limits, &mut exec_host)?;
@@ -821,7 +936,7 @@ pub(crate) fn run_script_tests(
                 "IRIS-PLUGIN-003",
                 "dual-window media counter invariant failed",
                 "Each window must start at 1, increment across seek on the same load, stay isolated from other windows, and reset to 1 on reopen.",
-            ));
+            ).during_execution());
         }
     }
 
@@ -847,10 +962,8 @@ pub(crate) fn run_script_tests(
         win1_inst.render_panel(&mut win1_host).map(drop)
     } else if module.has_entry(EntryExport::Run) {
         win1_inst.run(&mut win1_host)
-    } else if module.has_entry(EntryExport::Activate) {
-        win1_inst.activate(&mut win1_host)
     } else {
-        win1_inst.open_viewer(&mut win1_host).map(drop)
+        win1_inst.activate(&mut win1_host)
     };
     if win1_inst.invoke_callback(late_cb, &mut win1_host) != Err(ScriptError::Closed)
         || late_entry != Err(ScriptError::Closed)
@@ -862,7 +975,8 @@ pub(crate) fn run_script_tests(
             "IRIS-PLUGIN-004",
             "late callback after window close was not rejected cleanly",
             "Closed script instances must return ScriptError::Closed with zero host side effects.",
-        ));
+        )
+        .during_execution());
     }
 
     let _ = execute_primary(file, &module, &mut win2_inst, &mut win2_host, false)?;

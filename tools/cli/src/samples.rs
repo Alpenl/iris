@@ -3,7 +3,7 @@
 use super::{Diagnostic, MANIFEST, Position, SCRIPT, input, json};
 use iris_api::{
     ApiVersion, PLUGIN_API_VERSION, is_reserved_official_id, is_valid_id,
-    v2::{Capability, Manifest},
+    v2::{Capability, Manifest, ViewerSpec},
     validate_single_line,
 };
 use iris_script::{CompiledModule, EntryExport, Limits, ScriptError};
@@ -97,15 +97,32 @@ pub(crate) struct ScriptHeader {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Contribution {
     Commands(Vec<String>),
-    Viewers(Vec<Viewer>),
+    Viewers([Viewer; 1]),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Viewer {
     pub id: String,
+    #[serde(default)]
     pub extensions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magic_hex: Option<String>,
     pub intents: Vec<String>,
+}
+
+impl Viewer {
+    fn spec(&self) -> ViewerSpec {
+        ViewerSpec {
+            experiment: 1,
+            extensions: self
+                .extensions
+                .iter()
+                .map(|ext| ext.to_ascii_lowercase())
+                .collect(),
+            magic_hex: self.magic_hex.clone(),
+        }
+    }
 }
 
 /// Capabilities permitted in single-file script headers and offline sandboxed sessions.
@@ -324,23 +341,13 @@ fn parse_and_validate_header(file: &str, raw: &str) -> Result<ScriptHeader, Diag
                 "invalid or duplicate command",
                 "Declare distinct command IDs.",
             )?,
-            Contribution::Viewers(list) => ensure(
-                !list.is_empty()
-                    && list.iter().all(|v| {
-                        let mut exts = BTreeSet::new();
-                        is_valid_id(&v.id)
-                            && ids.insert(&v.id)
-                            && v.intents.as_slice() == ["view"]
-                            && !v.extensions.is_empty()
-                            && v.extensions.iter().all(|ext| {
-                                !ext.is_empty()
-                                    && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-                                    && exts.insert(ext.to_ascii_lowercase())
-                            })
-                    }),
+            Contribution::Viewers([viewer]) => ensure(
+                is_valid_id(&viewer.id)
+                    && viewer.intents.as_slice() == ["view"]
+                    && viewer.spec().validate().is_ok(),
                 "contributes.viewers",
-                "invalid or duplicate viewer declaration",
-                "Use distinct viewer IDs, local extensions and the view intent.",
+                "invalid viewer declaration",
+                "Use one viewer with intent view and extensions or a lowercase magic_hex prefix (1-32 bytes).",
             )?,
         }
     }
@@ -475,6 +482,27 @@ pub(crate) fn validate_extended_script(manifest: &Manifest) -> Result<(), &'stat
     }
 }
 
+pub(crate) fn validate_script_entries(
+    file: &str,
+    manifest: &Manifest,
+    module: &CompiledModule,
+) -> Result<(), Diagnostic> {
+    let invalid = |reason, hint| Diagnostic::new(file, "entry", "IRIS-PLUGIN-001", reason, hint);
+    if module.entry_exports().is_empty() {
+        return Err(invalid(
+            "script module exports no recognized Iris entry",
+            "Export at least one of activate, run, panel or open from plugin.js.",
+        ));
+    }
+    if manifest.viewer.is_some() != module.has_entry(EntryExport::Open) {
+        return Err(invalid(
+            "viewer declaration and open(view) export disagree",
+            "Declare a viewer with read_selected_resource and export open(view) together.",
+        ));
+    }
+    Ok(())
+}
+
 /// Synthesize a canonical V2 `plugin.json` value (`entry: "plugin.js"`, `api_version: "0.0.10"`,
 /// `0.0.x` version cap, explicit permissions & commands) accepted by `iris-plugin-host`.
 pub(crate) fn synthesize_manifest(
@@ -503,18 +531,14 @@ pub(crate) fn synthesize_manifest(
                 commands.push(json_val!({ "id": cmd_id, "title": title }));
             }
         }
-        Some(Contribution::Viewers(list)) => {
-            if let Some(first) = list.first() {
-                let exts: Vec<String> = first
-                    .extensions
-                    .iter()
-                    .map(|e| e.to_ascii_lowercase())
-                    .collect();
-                viewer_value = Some(json_val!({
-                    "experiment": 1,
-                    "extensions": exts,
-                }));
+        Some(Contribution::Viewers([viewer])) => {
+            let spec = viewer.spec();
+            let mut selector =
+                json_val!({"experiment": spec.experiment, "extensions": spec.extensions});
+            if let Some(magic) = spec.magic_hex {
+                selector["magic_hex"] = Value::String(magic);
             }
+            viewer_value = Some(selector);
         }
         None => {
             if module.has_entry(EntryExport::Activate) || module.has_entry(EntryExport::Run) {
@@ -559,5 +583,6 @@ pub(crate) fn synthesize_manifest(
             "Ensure permissions, viewer selectors and commands satisfy V2 manifest rules.",
         )
     })?;
+    validate_script_entries(file, &parsed, module)?;
     Ok(wire)
 }

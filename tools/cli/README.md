@@ -16,17 +16,40 @@ iris-cli lint review
 iris-cli check review/plugin.json
 ```
 
-`create` 要求父目录已存在且目标尚未占用。已有文件、同名空目录和符号链接都会使创建失败。`js` 单文件目标必须以 `.js` 结尾；`counter` 传入 `.js` 路径时生成单文件 `counter.js`，传入目录名时生成包含 `plugin.json`（`"entry": "plugin.js"`）与 `plugin.js` 的独立 V2 脚本工程。以短横线开头的路径放在 `--` 后。
+`create` 要求父目录已存在且目标尚未占用。已有文件、同名空目录和符号链接都会使创建失败。`js` 和 `viewer` 单文件目标必须以 `.js` 结尾；`counter` 传入 `.js` 路径时生成单文件 `counter.js`，传入目录名时生成包含 `plugin.json`（`"entry": "plugin.js"`）与 `plugin.js` 的独立 V2 脚本工程。以短横线开头的路径放在 `--` 后。
 
 | 模板 | 输出 | 外部工具 | 可改动的内容 |
 | --- | --- | --- | --- |
 | `js` | 一个 JS 文件（`mark.js`） | 无 | 修改首行 `// @iris` 声明及 `activate` 导出。 |
+| `viewer` | 一个 JS 文件（`pages.js`） | 无 | 修改文件选择规则与 `open(view)`，把选定样本排成只读文本块。 |
 | `counter` | 目录（`plugin.json` + `plugin.js`）或单文件 `.js` | 无 | 每窗独立媒体计数（从 1 开始、跳转保留、重开重置）、交互按钮 `onClick` 回调与无障碍标签。 |
 | `config` | 目录中的 `plugin.json` | 无 | 修改 V2 工作区预设名称或 `preset.playback.seek_step`。初始步长为 5 秒。 |
 | `ts`，默认 | `main.ts` 和锁定文件 | `--deno` | 使用类型标注编写命令，离线转译为干净 ES JS。 |
 | `jsx`、`tsx` | `panel.jsx` 或 `panel.tsx` 和锁定文件 | `--deno` | 使用轻量 JSX（`createElement` / `Fragment`，零 React/DOM）编写语义面板与交互回调。 |
 
 `lint` 和 `check` 严格保持 `runtime_executed: false`：只做静态清单、资源、Wasm 段结构以及 `iris-script` 语法与沙箱 AST 编译校验（`CompiledModule::compile`），绝不执行提交的脚本。已打包的 `.irisplugin` 脚本归档在 `check`、`dev` 和 `test` 阶段同样无需 Deno。
+
+## 用自己的样本预览脚本查看器
+
+在空目录中生成一个查看器。下面的命令只使用合成文本。成功的预览与测试会输出页面正文，请勿使用私人资料。
+
+```sh
+iris-cli create --template viewer pages.js
+iris-cli check pages.js
+iris-cli dev pages.js
+printf '1\nFirst line\n\n2\nSecond line\n' > sample.srt
+iris-cli preview --plain --sample-file sample.srt pages.js
+iris-cli test --sample-file sample.srt pages.js
+iris-cli build --out built pages.js
+iris-cli dev --sample-file sample.srt --invoke open built
+iris-cli pack --out candidate pages.js
+```
+
+首行的 `contributes.viewers` 只接受一个查看器。保留 `read_selected_resource` 和 `intents: ["view"]`。把 `"extensions":["srt"]` 换成 `"magic_hex":"424f4f4b23"` 后，可用 `printf 'BOOK#First page' > sample` 和 `iris-cli dev --sample-file sample pages.js` 预览无扩展名的文本。声明文件头后必须匹配它，即使扩展名吻合也不能跳过。省略样本时只提供内置的双段 SRT，格式不符会在执行前拒绝。
+
+`dev`、`preview` 和 `test` 可给单文件、构建目录和已核对摘要的脚本归档指定一个非空、非链接的本地样本，最多 4 MiB。`--watch` 固定本次打开的内容，更换样本需重启命令。`dev --no-grants` 在读取样本前拒绝。脚本只收到本次 `open(view)` 的顺序文本读取能力，拿不到路径。每次重开从头读取，返回后关闭实例。
+
+`view.resource.readText({maxBytes: 16384})` 按 UTF-8 字节限额取下一段，末尾返回空串。首次读取要容纳完整文件头。一次打开累计最多 8 块，每块最多 1 MiB，总计 4 MiB。必须实际读取资源，并返回非空纯文本、`{title: "Page", body: text}` 或模板中的文本列表。页面正文含块间空行最多 32 KiB，编码后的整条回复最多 64 KiB。交互控件请放在面板中。
 
 ## 离线检查、构建与转译脚本工程
 
@@ -43,7 +66,7 @@ iris-cli build --out built --deno /opt/bin/deno controls
 iris-cli pack --out dist --deno /opt/bin/deno controls
 ```
 
-- `config`、`js`、`counter` 与已构建的 `plugin.js` 工程全程无需 `--deno`。`check` 与 `lint` 直接通过内建 `iris-script` 静态校验语法、导出入口与禁用全局（`Deno`、`fetch`、`__proto__` 等），`runtime_executed` 始终为 `false`。
+- `config`、`js`、`viewer`、`counter` 与已构建的 `plugin.js` 工程全程无需 `--deno`。`check` 与 `lint` 直接通过内建 `iris-script` 静态校验语法、导出入口与禁用全局（`Deno`、`fetch`、`__proto__` 等），`runtime_executed` 始终为 `false`。
 - 提供 `--deno` 后，`ts`、`jsx`、`tsx` 的 `lint` 使用 Deno 解析器和工具内置规则；`check`、`build`、`pack` 额外对 TS、TSX 做离线类型检查，并利用 Deno 内建发射器在隔离临时目录转为干净 ES JS（`createElement` / `Fragment`，零自研 TS 编译器、宿主运行时零 Deno 依赖），随后交给 `iris-script::CompiledModule::compile` 静态复核。
 - 这些模板不含第三方依赖。TS、JSX 和 TSX 工程必须保留生成的 `.deno-version`、`deno.json` 和 `deno.lock`。缺少锁、修改了工具配置或版本不符时，请先在新目标生成同版模板，再人工比较。检查器不会补锁、联网、读取用户缓存或加载项目插件。
 - `fmt` 默认为只读检查，只处理选中的源文件或主清单。显式 `--write` 才会在校验新旧内容后替换原件。锁定文件和其它资源保持原样。
@@ -64,11 +87,11 @@ iris-cli dev --plain --watch 60 --stop-file stop-preview review
 
 `preview` 与 `dev` 等价。默认运行一次：
 
-- **脚本工程与脚本归档（`js`、`counter`、`plugin.js` 包、带 `--deno` 的 `ts`/`jsx`/`tsx` 以及带 `--sha256` 的脚本 `.irisplugin`）**：在真实的 `iris-script::ScriptInstance` 沙箱内运行，输出 `runtime_executed: true`。执行 `activate` / `run` / `render_panel` / `open`，核验每个控件的非空无障碍名称与语义角色，并通过 `--invoke <control_id|entry>` 触发真实交互回调或宿主命令。默认仅授予声明的本地沙箱权限；可通过 `--grant <cap>` 精确收窄或通过 `--no-grants` 验证未授权拒绝（`field: "permissions"`，零宿主副作用）。`js` 和 `counter` 的 `--watch` 无需 Deno。
+- **脚本工程与脚本归档（`js`、`viewer`、`counter`、`plugin.js` 包、带 `--deno` 的 `ts`/`jsx`/`tsx` 以及带 `--sha256` 的脚本 `.irisplugin`）**：在真实的 `iris-script::ScriptInstance` 沙箱内运行，输出 `runtime_executed: true`。执行 `activate` / `run` / `render_panel` / `open`，核验每个控件的非空无障碍名称与语义角色，并通过 `--invoke <control_id|entry>` 触发真实交互回调或宿主命令。默认仅授予声明的本地沙箱权限；可通过 `--grant <cap>` 精确收窄或通过 `--no-grants` 验证未授权拒绝（`field: "permissions"`，零宿主副作用）。`js`、`viewer` 和 `counter` 的 `--watch` 无需 Deno。
 - **纯配置工程（`entry: null`）**：保持声明式离线预览（`runtime_executed: false`、`grants: []`），不启动外部工具。
 - **`--watch` 热重载**：接受 1 到 120 的整秒，每轮间隔约 250 毫秒；在另一终端创建 `--stop-file` 即可干净停止。
   - 合法编辑重新编译并实例化新的 `ScriptInstance`，发出 `reloaded` 并递增 `revision`，按相同控件 ID 与角色保留焦点。
-  - 语法错误、类型错误、转译失败、缺失无障碍名称、插件 ID 变更或**权限扩张**（新增会话初始未批准的权限）均会发出 `rejected`，同时**保持上一版合法的活跃实例继续存活**。恢复原内容后发出 `restored`。
+  - 语法错误、类型错误、转译失败、缺失无障碍名称、插件 ID 变更或**权限扩张**（新增会话初始未批准的权限）均会发出 `rejected`，同时**保留上一次通过检查的页面或交互实例**。恢复原内容后发出 `restored`。
 
 ## 运行沙箱行为测试与作者 CI 检查
 
@@ -88,6 +111,8 @@ iris-cli test --sha256 "$REVIEWED_SHA256" dist/demo.counter-v0.0.1.irisplugin
 3. **双窗独立媒体计数（`dual_window_media_state`）**：窗口 1 与窗口 2 各自从 1 开始独立递增，同次加载内跳转保留计数，重开后重置为 1 且互不干扰。
 4. **关窗后迟到回调拒绝（`late_callback_after_close`）**：关闭窗口 1 实例后触发旧回调必须返回 `ScriptError::Closed`，零宿主调用且不影响窗口 2。
 5. **沙箱隔离探针（`sandbox_isolation`）**：验证死循环燃料中断（`StepLimitExceeded`）、堆/内存上限中断（`HeapLimitExceeded`）以及禁用全局与原型逃逸拦截（`Deno`、`fetch`、`__proto__`）。
+
+脚本查看器在第 2 项校验实际读取与页面输出，在第 3 项执行 `dual_window_viewer`，检查两窗独立打开、关闭与重新读取。需要网络或密钥的插件请在受控宿主验证，终端预览与测试不会授予这些权限。
 
 ### 声明式定位预期与 SDK 参考回放
 
@@ -169,7 +194,7 @@ python3 -B tools/cli/tests/legacy_pack.py --cli /opt/bin/iris-cli \
 
 ## 在主仓外创建查看器
 
-查看器实验使用[独立 Rust 起步工程](templates/viewer.md)。请从可信的 SDK 提供方取得已导出的 `viewer-starter` 目录、匹配的 `iris-cli` 和离线依赖。复制整个工程，在副本中编辑 `plugin.json`、`src/lib.rs` 和 `src/tests.rs`。工程自带公开 API、SDK 源码、依赖锁和三版参考，无需检出主仓。
+查看器实验使用[独立 Rust 起步工程](templates/viewer.md)。请从可信的 SDK 提供方取得已导出的 `viewer-starter` 目录、匹配的 `iris-cli` 和离线依赖。复制整个工程，在副本中编辑 `plugin.json`、`src/lib.rs` 和 `src/tests.rs`。工程自带公开 API、SDK 源码、依赖锁和三版参考，无需检出主仓。使用 `cargo test --offline --locked --lib --tests` 和 SDK 的 `MockHost` 回放 Wasm 查看器。脚本查看器使用上文的 `--sample-file`，用 `iris-cli check` 核对脚本声明。SDK 里的 Rust 清单校验示例要求查看器入口为 `plugin.wasm`。
 
 ## 在主仓外构建媒体笔记和高能片段
 
@@ -194,7 +219,7 @@ cargo test --locked -p iris-cli
 python3 -B tools/cli/tests/offline.py --cli /opt/bin/iris-cli --deno /opt/bin/deno
 ```
 
-第一条覆盖静态校验、打包回读、零工具 `config`/`js`/`counter` 工作流、真实沙箱 `dev` 交互回调与权限拦截、零 Deno `--watch` 热重载（合法重载、语法错误回滚、权限扩张拒绝）、真实沙箱 `test`（双窗独立计数、关窗迟到回调拒绝、燃料/OOM/全局隔离）以及在检测到本机 Deno 2.9.9 时自动运行的 TS/JSX/TSX 离线转译与打包回放。第二条在隔离目录端到端验证六种模板、格式化、打包、沙箱测试与 TSX 热重载恢复。
+第一条覆盖静态校验、打包回读、零工具 `config`/`js`/`counter`/`viewer` 工作流、真实沙箱 `dev` 交互回调与权限拦截、零 Deno `--watch` 热重载（合法重载、语法错误回滚、权限扩张拒绝）、真实沙箱 `test`（双窗独立计数、关窗迟到回调拒绝、燃料/OOM/全局隔离）以及在检测到本机 Deno 2.9.9 时自动运行的 TS/JSX/TSX 离线转译与打包回放。第二条在隔离目录端到端验证七种模板、格式化、打包、沙箱测试与 TSX 热重载恢复。
 
 ## 版本参考与兼容检查
 

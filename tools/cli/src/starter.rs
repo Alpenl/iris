@@ -22,6 +22,7 @@ impl Template {
     pub fn source(self) -> (&'static str, &'static str) {
         match self {
             Self::Js => ("mark.js", include_str!("../templates/mark.js")),
+            Self::Viewer => ("viewer.js", include_str!("../templates/viewer.js")),
             Self::Counter => ("plugin.js", include_str!("../templates/counter.js")),
             Self::Config => ("plugin.json", include_str!("../templates/plugin.json")),
             Self::Ts => ("main.ts", include_str!("../templates/main.ts")),
@@ -74,7 +75,7 @@ pub fn create(template: Template, path: &Path) -> io::Result<()> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let (name, contents) = template.source();
-    if template == Template::Js {
+    if matches!(template, Template::Js | Template::Viewer) {
         if path.extension().is_none_or(|ext| ext != "js") {
             return Err(io::ErrorKind::InvalidInput.into());
         }

@@ -181,14 +181,7 @@ fn build_script_frame(
         }
         None => declared,
     };
-    let live = LiveScript::start(
-        file,
-        wire,
-        &js_source,
-        grants,
-        &ctx.options.invocations,
-        Some(ctx.options.deadline.clone()),
-    )?;
+    let live = LiveScript::start(file, wire, &js_source, grants, ctx.options)?;
     let mut screen = Screen::from_script(wire, perms, live.panel(), live.viewer(), ctx.sample);
     if let Some(prev) = ctx.last {
         screen.inherit(&prev.screen)?;
@@ -257,6 +250,9 @@ fn prepare(
                 Some(checked.report),
             );
         }
+        if options.sample_file.is_some() {
+            return Err(crate::viewer::wrong_target());
+        }
         let screen = Screen::build(Template::Config, &checked.wire, &display, sample)?;
         expect_position(&screen, options.expected_position, MANIFEST)?;
         return Ok(declarative_frame(
@@ -284,6 +280,9 @@ fn prepare(
                 None,
             )?
         } else {
+            if options.sample_file.is_some() {
+                return Err(crate::viewer::wrong_target());
+            }
             let mut screen = Screen::build(source.kind, &wire, &display, sample)?;
             expect_position(&screen, options.expected_position, source.name())?;
             if let Some(prev) = last {
@@ -357,22 +356,6 @@ fn verify_stable_inputs(
     Ok(())
 }
 
-fn is_runtime_error_field(field: &str) -> bool {
-    matches!(
-        field,
-        "runtime"
-            | "sandbox"
-            | "invoke"
-            | "lifecycle"
-            | "media_state"
-            | "controls.layout"
-            | "controls.description"
-            | "viewer.blocks"
-            | "panel.title"
-            | "viewer.title"
-    )
-}
-
 type Live = Session<Frame, Diagnostic>;
 
 fn publish(
@@ -383,11 +366,8 @@ fn publish(
     stop: Option<&str>,
 ) -> io::Result<()> {
     let rt = state.current.as_ref().and_then(|f| f.runtime.as_ref());
-    let runtime_executed = rt.is_some()
-        || state.failure.as_ref().is_some_and(|e| {
-            is_runtime_error_field(&e.field)
-                || (e.field == "permissions" && e.reason.starts_with("permission denied"))
-        });
+    let runtime_executed =
+        rt.is_some() || state.failure.as_ref().is_some_and(|e| e.runtime_executed);
     let grants = rt.map(|r| r.grants.clone()).unwrap_or_default();
     if options.plain {
         let label = if runtime_executed {
@@ -497,13 +477,20 @@ fn run_script_test(options: &Options, output: &mut impl Write) -> io::Result<u8>
                 &checked.wire,
                 &js,
                 Some(&checked.report),
+                options.sample_file.as_ref(),
             );
         }
         let source = Source::resolve(&options.path)?;
         let data = input::read(&source.path, MESSAGE_LIMIT)
             .map_err(|e| Diagnostic::input(source.name(), "$", e))?;
         let prepared = prepare_script_source(&source, &data, options)?;
-        sandbox::run_script_tests(source.name(), &prepared.manifest, &prepared.js_source, None)
+        sandbox::run_script_tests(
+            source.name(),
+            &prepared.manifest,
+            &prepared.js_source,
+            None,
+            options.sample_file.as_ref(),
+        )
     })();
     let (code, report) = match result {
         Ok(report) => (0, report),
@@ -511,8 +498,7 @@ fn run_script_test(options: &Options, output: &mut impl Write) -> io::Result<u8>
             1,
             json!({
                 "ok": false, "scope": "script_sandbox_test", "api_version": PLUGIN_API_VERSION,
-                "runtime_executed": is_runtime_error_field(&diag.field)
-                    || matches!(diag.field.as_str(), "permissions" | "button.label" | "controls.id" | "controls.role"),
+                "runtime_executed": diag.runtime_executed,
                 "diagnostics": [diag],
             }),
         ),

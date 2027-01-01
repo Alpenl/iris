@@ -121,11 +121,9 @@ impl Source {
         if self.kind == Template::Config {
             return package::inspect(&self.root, data, mode);
         }
-        if self.kind == Template::Js {
-            samples::javascript_checked(self.name(), data)?;
-            if tool.is_none() {
-                return Ok(("script_declaration", Value::Null));
-            }
+        if self.kind == Template::Js || (self.kind == Template::Ts && mode == Mode::Check) {
+            let prepared = self.prepare_script(data, tool)?;
+            return Ok((prepared.scope, prepared.manifest));
         } else if self.kind == Template::Ts {
             samples::typescript_header(data).map_err(|mut err| {
                 err.file = self.name().into();
@@ -176,7 +174,7 @@ impl Source {
                     js_source,
                 })
             }
-            Template::Js | Template::Counter => {
+            Template::Js | Template::Viewer | Template::Counter => {
                 let (header, module) = samples::javascript_checked(self.name(), data)?;
                 let scope = match tool {
                     Some(t) => verify::script(t, self.name(), self.kind, data, true)?.scope,
@@ -304,7 +302,9 @@ impl Source {
         }
         let (old_first, new_first) = (first_line(data), first_line(formatted));
         let unchanged = match self.kind {
-            Template::Ts | Template::Js | Template::Counter => old_first == new_first,
+            Template::Ts | Template::Js | Template::Viewer | Template::Counter => {
+                old_first == new_first && declaration == &after
+            }
             Template::Config => declaration == &after,
             Template::Jsx | Template::Tsx => {
                 let has_hdr = |l: Option<&str>| l.is_some_and(|s| s.starts_with(input::PREFIX));

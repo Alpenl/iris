@@ -197,7 +197,7 @@ pub(crate) fn script(
     tool.stage(data)?;
     let panel = matches!(kind, Template::Jsx | Template::Tsx);
     let controls = lint(tool.lint()?, file, panel)?;
-    let is_js = matches!(kind, Template::Js | Template::Counter);
+    let is_js = matches!(kind, Template::Js | Template::Viewer | Template::Counter);
     if !full || is_js {
         if is_js {
             samples::compile_static(file, utf8)?;

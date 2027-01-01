@@ -3,6 +3,7 @@
 use crate::{
     input::{self, Deadline},
     samples,
+    viewer::SampleFile,
 };
 use iris_api::v2::Capability;
 use std::{
@@ -18,6 +19,7 @@ pub struct Options {
     pub path: PathBuf,
     pub deno: Option<PathBuf>,
     pub reference: Option<PathBuf>,
+    pub sample_file: Option<SampleFile>,
     pub deadline: Deadline,
     pub plain: bool,
     pub expected_position: Option<f64>,
@@ -52,6 +54,7 @@ pub fn parse(args: Vec<OsString>) -> Option<Options> {
         (None, None, None, None, None);
     let (mut plain, mut no_grants, mut invocations) = (false, false, Vec::new());
     let mut explicit_grants: Option<BTreeSet<Capability>> = None;
+    let mut sample_file = None;
     let path = loop {
         let arg = args.next()?;
         match arg.to_str() {
@@ -68,6 +71,9 @@ pub fn parse(args: Vec<OsString>) -> Option<Options> {
             }
             Some("--sdk-reference") if reference.is_none() => {
                 reference = Some(local_path(args.next()?)?)
+            }
+            Some("--sample-file") if sample_file.is_none() => {
+                sample_file = Some(SampleFile::new(local_path(args.next()?)?));
             }
             Some("--sha256") if sha256.is_none() => {
                 sha256 = Some(input::digest_arg(&args.next()?)?)
@@ -104,6 +110,7 @@ pub fn parse(args: Vec<OsString>) -> Option<Options> {
         path,
         deno,
         reference,
+        sample_file,
         plain,
         expected_position: None,
         sha256,
@@ -125,6 +132,7 @@ pub fn parse_scenario(args: &[OsString]) -> Option<Options> {
             || options.plain
             || options.deadline.until.is_some()
             || options.deno.is_some()
+            || options.sample_file.is_some()
             || !options.invocations.is_empty()
             || options.grants.is_some()
         {

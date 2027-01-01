@@ -75,11 +75,11 @@ def verify(cli: Path, deno: Path, home: Path) -> None:
 
     tool = ("--deno", str(deno))
     for kind, entry in [
-        ("js", "mark.js"), ("counter", "plugin.json"), ("config", "plugin.json"),
+        ("js", "mark.js"), ("viewer", "pages.js"), ("counter", "plugin.json"), ("config", "plugin.json"),
         ("ts", "main.ts"), ("tsx", "panel.tsx"), ("jsx", "panel.jsx"),
     ]:
-        target = entry if kind == "js" else kind
-        source = home / target if kind == "js" else home / target / entry
+        target = entry if kind in ("js", "viewer") else kind
+        source = home / target if kind in ("js", "viewer") else home / target / entry
         run("create", "--template", kind, target)
         original = source.read_bytes()
         run("create", "--template", kind, target, status=1)
@@ -183,7 +183,7 @@ def verify(cli: Path, deno: Path, home: Path) -> None:
         assert not list(home.glob(".iris-author-*"))
     verify_reload(cli, deno, home, env)
     assert not list(home.parent.glob(".iris-author-*"))
-    print("Verified six offline starters, formatting, packaging, sandboxed dev/test, refusal cases and reload recovery.")
+    print("Verified seven offline starters, formatting, packaging, sandboxed dev/test, refusal cases and reload recovery.")
 
 
 def main() -> None:

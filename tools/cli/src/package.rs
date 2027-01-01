@@ -14,7 +14,7 @@ use iris_api::{
     v2::{ABI_VERSION, Capability, Manifest, ViewerSpec},
     validate_package_path, validate_safe_svg, validate_sfnt_font,
 };
-use iris_script::{EntryExport, Limits as ScriptLimits};
+use iris_script::Limits as ScriptLimits;
 use serde_json::Value;
 use std::{
     borrow::Cow,
@@ -41,7 +41,7 @@ pub(super) fn preview_entry() -> Diagnostic {
         "entry",
         "IRIS-PLUGIN-001",
         "preview cannot execute Wasm entries",
-        "Use check to inspect the declared Wasm entry without executing it.",
+        "Use check for the Wasm structure. Run the SDK MockHost tests with cargo test --offline --locked --lib --tests.",
     )
 }
 
@@ -137,7 +137,7 @@ fn validate(manifest: &Manifest) -> Result<(), Diagnostic> {
 }
 
 /// Surface exactly the reviewed selectors, including explicit empty defaults.
-/// A declaration describes a request. The CLI never opens a selected resource.
+/// Static inspection never grants access to a selected resource or a sample.
 pub(super) fn mark_viewer(report: &mut Value, wire: &Value) {
     if let Some(viewer) = wire.get("viewer")
         && let Some(obj) = report.as_object_mut()
@@ -518,20 +518,7 @@ fn inspect_source(
                     )
                 })?;
                 let module = samples::compile_static(SCRIPT_ENTRY, text)?;
-                if module.entry_exports().is_empty() {
-                    return Err(err(
-                        "IRIS-PLUGIN-001",
-                        "script module exports no recognized Iris entry",
-                        "Export at least one of activate, run, panel or open from plugin.js.",
-                    ));
-                }
-                if manifest.viewer.is_some() && !module.has_entry(EntryExport::Open) {
-                    return Err(err(
-                        "IRIS-PLUGIN-001",
-                        "viewer script must export an open(view) function",
-                        "Export open(view) in plugin.js for viewer packages.",
-                    ));
-                }
+                samples::validate_script_entries(SCRIPT_ENTRY, &manifest, &module)?;
                 if let Some(display) = project.display.as_deref_mut() {
                     display.script_source = Some(text.to_owned());
                     display

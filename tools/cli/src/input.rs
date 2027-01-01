@@ -21,6 +21,7 @@ pub(crate) enum Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Template {
     Js,
+    Viewer,
     Counter,
     Config,
     Ts,
@@ -92,6 +93,7 @@ pub(crate) fn parse(args: Vec<OsString>) -> Option<Request> {
             Some("--template") if cmd == "create" && template.is_none() => {
                 template = Some(match args.next()?.to_str()? {
                     "js" => Template::Js,
+                    "viewer" => Template::Viewer,
                     "counter" => Template::Counter,
                     "config" => Template::Config,
                     "ts" => Template::Ts,

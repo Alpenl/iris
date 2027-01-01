@@ -245,32 +245,6 @@ pub(crate) fn validate_panel_output(file: &str, panel: &PanelOutput) -> Result<(
     validate_control_set(file, &panel.controls)
 }
 
-pub(crate) fn validate_viewer_output(file: &str, viewer: &ViewerOutput) -> Result<(), Diagnostic> {
-    validate_optional_title(file, "viewer.title", viewer.title.as_deref())?;
-    for block in &viewer.blocks {
-        ensure_ui(
-            valid_non_empty_line(&block.kind, 64),
-            file,
-            "viewer.blocks",
-            "IRIS-UI-003",
-            "invalid viewer block kind",
-            "Use a non-empty single-line viewer block kind within 64 bytes.",
-        )?;
-        let bad_text = block.text.chars().any(|c| {
-            (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || iris_api::is_bidi_control(c)
-        });
-        ensure_ui(
-            !bad_text,
-            file,
-            "viewer.blocks",
-            "IRIS-UI-002",
-            "disallowed control or bidi character in viewer text",
-            "Remove NUL, control and bidirectional override characters from viewer output.",
-        )?;
-    }
-    validate_control_set(file, &viewer.controls)
-}
-
 pub(crate) fn sanitize_text(value: &str) -> String {
     value
         .chars()
@@ -442,12 +416,16 @@ impl Screen {
             }
         } else if let Some(viewer) = viewer {
             for (idx, block) in viewer.blocks.iter().enumerate() {
-                screen.add(&format!("block-{idx}"), "text", &block.text);
+                // validate_page has already applied the public multiline text rules.
+                screen.controls.push(Control {
+                    id: format!("block-{idx}"),
+                    role: "text".into(),
+                    label: block.text.clone(),
+                    action: None,
+                    description: None,
+                    disabled: false,
+                });
             }
-            viewer
-                .controls
-                .iter()
-                .for_each(|d| screen.add_descriptor(d));
         } else {
             screen.add_manifest_commands(wire);
         }
