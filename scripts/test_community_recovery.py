@@ -137,9 +137,20 @@ class CommunityRecoveryTests(unittest.TestCase):
             return plugin_sdk.pending(version, digests, records.__getitem__)
 
         for name in (api, sdk):
-            records[name].append(dict(name=name, vers=version, yanked=False, cksum=digests[name]))
+            deps = [dict(name=api, req=f"^{version}", kind="normal", optional=False)] if name == sdk else []
+            records[name].append(dict(name=name, vers=version, yanked=False, cksum=digests[name], deps=deps))
             self.assertEqual(pending(), [sdk] if name == api else [])
         plugin_sdk.verify_consumer(consumer, version, digests)
+        dependency, = records[sdk][-1]["deps"]
+        for deps in ([], [dependency, dependency], [dict(dependency, req=">=0.0.1")],
+                     [dict(dependency, package="different")], [dict(dependency, optional=True)],
+                     [dict(dependency, kind="dev")], [dict(dependency, target="cfg(unix)")],
+                     [dict(dependency, registry="https://other.invalid")]):
+            with self.subTest(deps=deps), patch.dict(records[sdk][-1], deps=deps), self.assertRaises(ValueError):
+                pending()
+        with patch.dict(records[sdk][-1], clear=True, name=sdk, vers=version, yanked=False, cksum=digests[sdk]):
+            with self.assertRaises(ValueError):
+                pending()
         # A cached lock can stay valid after withdrawal. Reading it alone
         # would miss both a yank and a same-version replacement.
         for name in (api, sdk):
@@ -156,10 +167,26 @@ class CommunityRecoveryTests(unittest.TestCase):
         self.assertEqual(pending(), [])
         sdk_lock, = [row for row in consumer if row["name"] == sdk]
         for change in ({"source": "registry+https://other.invalid"}, {"dependencies": []},
+                       {"dependencies": "not-iris-api"}, {"dependencies": [api, api]},
                        {"checksum": "0" * 64}, {"version": reference["LEGACY"]}):
             with self.subTest(change=change), patch.dict(sdk_lock, change), self.assertRaises(ValueError):
                 plugin_sdk.verify_consumer(consumer, version, digests)
         plugin_sdk.verify_consumer(consumer, version, digests)
+
+    def test_sdk_and_api_are_checked_at_their_actual_patch_versions(self):
+        api, sdk = plugin_sdk.CRATES
+        digests = {api: "1" * 64, sdk: "2" * 64}
+        rows = {api: [dict(name=api, vers="0.0.9", yanked=False, cksum=digests[api])],
+                sdk: [dict(name=sdk, vers="0.0.11", yanked=False, cksum=digests[sdk],
+                           deps=[dict(name=api, req="^0.0.9", kind="normal", optional=False)])]}
+        consumer = [dict(name=api, version="0.0.9"), dict(name=sdk, version="0.0.11", dependencies=[api])]
+        self.assertEqual(plugin_sdk.pending("0.0.11", digests, rows.__getitem__, api_version="0.0.9"), [])
+        plugin_sdk.verify_consumer(consumer, "0.0.11", api_version="0.0.9")
+        for version in ("0.1.0", "0.0.011", "0.0.11-dev"):
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                plugin_sdk.pending(version, digests, rows.__getitem__, api_version="0.0.9")
+        with self.assertRaises(ValueError):
+            plugin_sdk.pending("0.0.11", digests, rows.__getitem__, api_version="0.0.8")
 
     def test_interrupted_release_and_rollback_preserve_revocations_and_refuse_unsafe_prior_versions(self):
         # M3-3f rollback hardening: partial release interruption keeps persisted

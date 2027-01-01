@@ -3975,7 +3975,8 @@ class ReleaseGateScriptTests(unittest.TestCase):
 
         self.assertEqual(pending(), [api, sdk])
         for name in (api, sdk):
-            rows[name].append(dict(name=name, vers="0.0.9", yanked=False, cksum=expected[name]))
+            deps = [dict(name=api, req="^0.0.9", kind="normal", optional=False)] if name == sdk else []
+            rows[name].append(dict(name=name, vers="0.0.9", yanked=False, cksum=expected[name], deps=deps))
             self.assertEqual(pending(), [sdk] if name == api else [])
         for name in (api, sdk):
             for changes in (dict(yanked=True), dict(cksum="e" * 64), dict(name="another")):

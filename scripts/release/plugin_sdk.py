@@ -2,14 +2,25 @@
 """Validate the plugin SDK consumer and immutable crates.io package identities."""
 import argparse
 import hashlib
-import json
 from pathlib import Path
 import re
+import sys
 import time
 import tomllib
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from run_evidence import parse_evidence_json
+
 CRATES = ("iris-api", "iris-plugin-sdk")
+
+
+def release_versions(sdk, api):
+    pair = {"iris-api": sdk if api is None else api, "iris-plugin-sdk": sdk}
+    if any(not isinstance(value, str) or not re.fullmatch(r"0\.0\.(0|[1-9][0-9]*)", value)
+           for value in pair.values()):
+        raise ValueError("Expected API and SDK releases in the 0.0.x series")
+    return pair
 
 
 def package_version():
@@ -25,8 +36,8 @@ def package_version():
     return versions.pop()
 
 
-def verify_consumer(packages, version, published=None):
-    for name in CRATES:
+def verify_consumer(packages, version, published=None, *, api_version=None):
+    for name, version in release_versions(version, api_version).items():
         rows = [p for p in packages if p["name"] == name]
         if len(rows) != 1 or rows[0]["version"] != version:
             raise ValueError(f"Expected only {name} {version} in the consumer lock")
@@ -37,7 +48,8 @@ def verify_consumer(packages, version, published=None):
         elif (row.get("source") != "registry+https://github.com/rust-lang/crates.io-index"
               or row.get("checksum") != published[name]):
             raise ValueError(f"Published {name} differs from the reviewed package")
-        if name == "iris-plugin-sdk" and "iris-api" not in row["dependencies"]:
+        dependencies = row.get("dependencies")
+        if name == "iris-plugin-sdk" and (not isinstance(dependencies, list) or dependencies.count("iris-api") != 1):
             raise ValueError("SDK did not resolve the candidate API")
 
 
@@ -49,20 +61,41 @@ def read_index(name):
         headers={"User-Agent": "iris-plugin-sdk-publish (github actions)", "Cache-Control": "no-cache"},
     )
     with urllib.request.urlopen(request, timeout=30) as response:
-        return [json.loads(line) for line in response]
+        raw = response.read((4 << 20) + 1)
+        if len(raw) > 4 << 20:
+            raise ValueError("Incomplete SDK index")
+        return [parse_evidence_json(line) for line in raw.splitlines()]
 
 
-def pending(version, digests, fetch=read_index):
+def pending(version, digests, fetch=read_index, *, api_version=None):
+    pair = release_versions(version, api_version)
+    if set(digests) != pair.keys() or any(not re.fullmatch(r"[0-9a-f]{64}", digest)
+                                         for digest in digests.values()):
+        raise ValueError("Expected both independently reviewed package digests")
     missing = []
-    for name in CRATES:
+    for name, version in pair.items():
         entries = fetch(name)
-        if not entries or any(row["name"] != name for row in entries):
+        if (not entries or any(not isinstance(row, dict) or row.get("name") != name
+                               or not isinstance(row.get("vers"), str) for row in entries)):
             raise ValueError(f"Invalid index for {name}")
         rows = [row for row in entries if row["vers"] == version]
         if not rows:
             missing.append(name)
-        elif len(rows) != 1 or rows[0]["yanked"] is not False or rows[0]["cksum"] != digests[name]:
+        elif len(rows) != 1 or rows[0].get("yanked") is not False or rows[0].get("cksum") != digests[name]:
             raise ValueError(f"{name} {version} already exists with conflicting contents or status")
+        elif name == "iris-plugin-sdk":
+            # The checksum binds the archive. Cargo resolves dependencies using
+            # the sparse index, so a correct archive alone is insufficient.
+            deps = rows[0].get("deps")
+            if not isinstance(deps, list) or any(not isinstance(dep, dict) for dep in deps):
+                raise ValueError("SDK registry dependencies missing")
+            api = [d for d in deps if "iris-api" in (d.get("name"), d.get("package"))]
+            required = pair["iris-api"]
+            if (len(api) != 1 or api[0].get("name") != "iris-api" or api[0].get("package") is not None
+                    or api[0].get("req") not in (required, "^" + required, "=" + required)
+                    or api[0].get("kind") != "normal" or api[0].get("optional") is not False
+                    or api[0].get("registry") is not None or api[0].get("target") is not None):
+                raise ValueError("Published SDK does not require the reviewed API")
     if missing == ["iris-api"]:
         raise ValueError("SDK exists without the matching API. Inspect the partial release")
     return missing
