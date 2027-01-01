@@ -89,28 +89,21 @@ impl PageRequest {
         self.reader.size()
     }
 
-    /// Worker-only. Poll before expensive work and between chunks. Check the
-    /// selected file too, even if a decoder is still using its old byte snapshot.
     pub fn check(&self) -> Result<(), DocumentError> {
         self.reader.check()?;
         if self.ticket.strong_count() == 0 {
             return Err(DocumentError::Stale);
         }
-        if let Some(local) = &self.local {
-            local.recheck()?;
-        }
-        Ok(())
+        self.local.as_ref().map_or(Ok(()), LocalPdf::recheck)
     }
 
     pub fn read_at(&self, offset: u64, length: usize) -> Result<Vec<u8>, DocumentError> {
         self.check()?;
         let bytes = self.reader.read_at(offset, length)?;
-        self.check()?;
-        Ok(bytes)
+        self.check().map(|()| bytes)
     }
 
     /// For an explicitly approved complete input to a memory-only decoder.
-    /// Random-access renderers should request only their required ranges.
     pub fn read_all(&self) -> Result<Vec<u8>, DocumentError> {
         self.check()?;
         let size = self.size() as usize;
@@ -119,15 +112,14 @@ impl PageRequest {
             .try_reserve_exact(size)
             .map_err(|_| DocumentError::Size)?;
         while bytes.len() < size {
-            let length = (size - bytes.len()).min(MAX_READ_BYTES);
-            bytes.extend_from_slice(&self.read_at(bytes.len() as u64, length)?);
+            bytes.extend_from_slice(
+                &self.read_at(bytes.len() as u64, (size - bytes.len()).min(MAX_READ_BYTES))?,
+            );
         }
-        self.check()?;
-        Ok(bytes)
+        self.check().map(|()| bytes)
     }
 
-    /// Complete on the worker, including file revision checks. A renderer error
-    /// cannot publish partial pixels or advance the visible page.
+    /// Complete on the worker, including file revision checks.
     pub fn finish(self, rendered: Result<RenderedPage, DocumentError>) -> PageResult {
         let page = self
             .check()

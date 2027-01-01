@@ -137,7 +137,7 @@ impl Row {
 
 fn compare(local: Option<LocalRow>, remote: Option<RemoteRow>) -> Result<Decision, PreviewError> {
     use Decision::*;
-    let decision = match (local, remote) {
+    Ok(match (local, remote) {
         (None, Some(b)) if b.record.value.is_some() => TakeRemote,
         (Some(a), None) if a.record.value.is_some() => {
             if a.base.is_some() {
@@ -154,28 +154,24 @@ fn compare(local: Option<LocalRow>, remote: Option<RemoteRow>) -> Result<Decisio
             if same_base && a.change.is_none() {
                 return Err(PreviewError::InconsistentRecord);
             }
-            let different_sessions = matches!(
+            let diff_sess = matches!(
                 (a.record.value, b.record.value),
-                (Some(Value::Progress { session: left, .. }), Some(Value::Progress { session: right, .. })) if left != right
+                (Some(Value::Progress { session: l, .. }), Some(Value::Progress { session: r, .. })) if l != r
             );
             if same_base {
-                // Includes a deliberate local choice rebased on this exact revision.
                 OfferLocal
             } else if a.base.is_some()
                 && a.change.is_none()
                 && a.record.value.is_some()
-                && !different_sessions
+                && !diff_sess
             {
                 TakeRemote
             } else {
-                // Preserve concurrent viewing sessions and never silently
-                // undo a tombstone when receiving a restored live copy.
                 Conflict
             }
         }
         _ => Equivalent,
-    };
-    Ok(decision)
+    })
 }
 
 fn index<T: Copy + Eq>(
@@ -345,17 +341,15 @@ impl Preview {
         // Recheck at commit time. Another review may have parked an edit
         // since this preview was created. A different value or base requires
         // a new change ID, even for the same paired object.
-        if let Some(pending) = account.outbox.pending.get(&local.space)
-            && self.summary.rows.iter().any(|row| {
-                row.local.is_some_and(|edit| {
-                    edit.change
-                        .is_some_and(|id| pending.get(&id).is_some_and(|old| *old != edit))
-                })
+        (!account.outbox.pending.get(&local.space).is_some_and(|p| {
+            self.summary.rows.iter().any(|r| {
+                r.local
+                    .and_then(|e| Some((e, p.get(&e.change?)?)))
+                    .is_some_and(|(e, old)| *old != e)
             })
-        {
-            return Err(PreviewError::InconsistentRecord);
-        }
-        Ok(())
+        }))
+        .then_some(())
+        .ok_or(PreviewError::InconsistentRecord)
     }
 }
 

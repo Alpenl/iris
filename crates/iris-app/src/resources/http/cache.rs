@@ -83,13 +83,9 @@ impl Cache {
         let weak = Arc::downgrade(&self.0);
         let Ok(cleanup) = owner.register_callback(Arc::new(move || {
             if let Some(shared) = weak.upgrade() {
-                let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                if state
-                    .block
-                    .as_ref()
-                    .is_some_and(|block| block.owner.is_cancelled())
-                {
-                    state.block = None;
+                let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                if s.block.as_ref().is_some_and(|b| b.owner.is_cancelled()) {
+                    s.block = None;
                 }
             }
         })) else {
@@ -114,17 +110,15 @@ mod tests {
     use std::time::Duration;
 
     fn source() -> ReadSource {
-        ReadSource::from_bytes(
-            ResourceId {
-                profile: 1,
-                account: 1,
-                source: 1,
-                object: 1,
-                revision: 1,
-                representation: 1,
-            },
-            Arc::from(&b"abcdefgh"[..]),
-        )
+        let id = ResourceId {
+            profile: 1,
+            account: 1,
+            source: 1,
+            object: 1,
+            revision: 1,
+            representation: 1,
+        };
+        ReadSource::from_bytes(id, Arc::from(&b"abcdefgh"[..]))
     }
 
     #[test]
@@ -132,22 +126,24 @@ mod tests {
         let source = source();
         let expires = Instant::now() + Duration::from_secs(60);
         let create = |purpose, bytes| source.grant(purpose, bytes, expires).unwrap();
-        let a = create(ReadPurpose::Preview, 0..8);
-        let b = create(ReadPurpose::Preview, 0..8);
-        let save = create(ReadPurpose::Download, 0..8);
-        let short = create(ReadPurpose::Preview, 2..5);
+        let (a, b) = (
+            create(ReadPurpose::Preview, 0..8),
+            create(ReadPurpose::Preview, 0..8),
+        );
+        let (save, short) = (
+            create(ReadPurpose::Download, 0..8),
+            create(ReadPurpose::Preview, 2..5),
+        );
         let cache = Cache::default();
         let (ticket, hit) = cache.lookup(&a, &(2..5));
         assert!(hit.is_none());
         cache.remember(&a, &ticket, 2, b"cde", expires);
         assert_eq!(cache.lookup(&b, &(3..5)).1.unwrap(), b"de");
-        assert!(cache.lookup(&save, &(2..5)).1.is_none());
-        assert!(cache.lookup(&short, &(2..5)).1.is_none());
-        assert!(cache.lookup(&a, &(1..5)).1.is_none());
-        assert!(cache.lookup(&a, &(3..6)).1.is_none());
+        for (h, r) in [(&save, 2..5), (&short, 2..5), (&a, 1..5), (&a, 3..6)] {
+            assert!(cache.lookup(h, &r).1.is_none());
+        }
         a.revoke();
-        assert!(cache.0.lock().unwrap().block.is_none());
-        assert!(b.check().is_ok());
+        assert!(cache.0.lock().unwrap().block.is_none() && b.check().is_ok());
         cache.remember(&save, &ticket, 2, b"cde", expires);
         assert!(cache.lookup(&save, &(2..5)).1.is_some());
         let fresh = create(ReadPurpose::Download, 0..8);

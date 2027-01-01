@@ -40,34 +40,28 @@ impl Target {
     }
 
     fn duration(self, player: &Player) -> Option<Duration> {
-        let state = player.state();
-        if !self.active(player) || state.still_image {
-            return None;
-        }
-        state.duration
+        let s = player.state();
+        (self.active(player) && !s.still_image)
+            .then_some(s.duration)
+            .flatten()
     }
 
     /// User annotations have a separate collection and revision from history.
     pub fn marker_key(self, player: &Player) -> Option<String> {
-        self.duration(player)?;
-        Some(TimeMarker::key(self.media))
+        self.duration(player).map(|_| TimeMarker::key(self.media))
     }
 
     /// Revalidate the exact revision on the profile writer before reading
     /// annotations or committing a change. A library path is never a grant.
     pub fn marker_digest(self, entry: &iris_core::library::Entry) -> Option<String> {
-        use iris_core::library::Location;
-        if self.mode != ProfileMode::Normal
-            || self.session == 0
-            || entry.key != self.media
-            || !entry.available
-        {
-            return None;
-        }
-        let Location::Local(file) = &entry.location else {
+        let iris_core::library::Location::Local(file) = &entry.location else {
             return None;
         };
-        Some(iris_base::text::hex_encode(&file.digest))
+        (self.mode == ProfileMode::Normal
+            && self.session != 0
+            && entry.key == self.media
+            && entry.available)
+            .then(|| iris_base::text::hex_encode(&file.digest))
     }
 
     /// Use the confirmed frame time even at EOF, where the visible seek bar
@@ -81,21 +75,16 @@ impl Target {
         label: String,
         color: Option<ColorLabel>,
     ) -> bool {
-        if !self
-            .duration(player)
+        self.duration(player)
             .is_some_and(|d| markers.matches(self.media, digest, d))
-        {
-            return false;
-        }
-        let Ok(position_ms) = u64::try_from(player.state().position.as_millis()) else {
-            return false;
-        };
-        markers.insert(TimeMarker {
-            id,
-            position_ms,
-            label,
-            color,
-        })
+            && u64::try_from(player.state().position.as_millis()).is_ok_and(|position_ms| {
+                markers.insert(TimeMarker {
+                    id,
+                    position_ms,
+                    label,
+                    color,
+                })
+            })
     }
 
     /// None as input means a verified absent key, never a failed read.
@@ -109,27 +98,26 @@ impl Target {
         if count > Markers::LIMIT {
             return None;
         }
+        let mut items = Vec::with_capacity(count);
         for _ in 0..count {
             let position_ms = u64::from_le_bytes(read(&mut data)?);
             let mut text = || {
-                let size = usize::from(u16::from_le_bytes(read(&mut data)?));
-                std::str::from_utf8(data.split_off(..size)?).ok()
+                let n = usize::from(u16::from_le_bytes(read(&mut data)?));
+                std::str::from_utf8(data.split_off(..n)?).ok()
             };
             let (id, label) = (text()?.to_owned(), text()?.to_owned());
             let color = match text()? {
                 "" => None,
                 name => Some(ColorLabel::parse(name)?),
             };
-            if !markers.restore(TimeMarker {
+            items.push(TimeMarker {
                 id,
                 position_ms,
                 label,
                 color,
-            }) {
-                return None;
-            }
+            });
         }
-        data.is_empty().then_some(markers)
+        (data.is_empty() && markers.restore_batch(items)).then_some(markers)
     }
 
     pub fn encode_markers(
@@ -138,10 +126,10 @@ impl Target {
         digest: &str,
         markers: &Markers,
     ) -> Option<Vec<u8>> {
-        if !markers.matches(self.media, digest, self.duration(player)?) {
-            return None;
-        }
-        TimeMarker::encode(digest, markers.items())
+        markers
+            .matches(self.media, digest, self.duration(player)?)
+            .then(|| TimeMarker::encode(digest, markers.items()))
+            .flatten()
     }
 }
 
@@ -283,20 +271,16 @@ impl Clock {
         }
         if state.ended {
             self.awaiting_seek = false;
-            if !looping {
-                return Some(Tick::Ended);
-            }
-            return None;
+            return (!looping).then_some(Tick::Ended);
         }
         if activity == Activity::Settled {
             self.awaiting_seek = false;
             return None;
         }
-        if state.paused || self.awaiting_seek {
-            return None;
-        }
-        if self.opening && self.rule != FolderSkip::default() && !state.can_step_frames {
-            // An audio clock may arrive before the first decoded video frame.
+        if state.paused
+            || self.awaiting_seek
+            || (self.opening && self.rule != FolderSkip::default() && !state.can_step_frames)
+        {
             return None;
         }
         let rule = if state.can_step_frames {
@@ -350,14 +334,11 @@ impl FolderClock {
         request: &OpenRequest,
         rule: FolderSkip,
     ) -> Option<Self> {
-        if mode != ProfileMode::Normal
-            || player.phase() != Phase::Opening
-            || !player.is_current(request.id())
-            || local_parent(request).is_none()
-        {
-            return None;
-        }
-        Some(Self {
+        (mode == ProfileMode::Normal
+            && player.phase() == Phase::Opening
+            && player.is_current(request.id())
+            && local_parent(request).is_some())
+        .then(|| Self {
             load: request.id(),
             saved: None,
             clock: Clock {
@@ -442,45 +423,38 @@ impl Drop for Resume {
 }
 
 impl Resume {
-    /// The adapter supplies a read of Collection::Progress. Do not treat a
-    /// corrupt or unavailable record as a new key.
     pub fn open<E>(
         player: &Player,
         target: Target,
         read: impl FnOnce(&str) -> Result<Option<(u64, Vec<u8>)>, E>,
     ) -> Result<Self, RestoreError<E>> {
         let mut resume = Self::pending(player, target).ok_or(RestoreError::Inactive)?;
-        let record = read(&resume.key).map_err(RestoreError::Read)?;
-        if !resume.restore(record) {
-            return Err(RestoreError::Invalid);
-        }
-        Ok(resume)
+        let rec = read(&resume.key).map_err(RestoreError::Read)?;
+        resume
+            .restore(rec)
+            .then_some(resume)
+            .ok_or(RestoreError::Invalid)
     }
 
     /// Reserve user intent order while another thread reads the profile.
-    /// No control can take effect until restore has accepted the record.
     pub fn pending(player: &Player, target: Target) -> Option<Self> {
-        if !target.active(player) {
-            return None;
-        }
-        // A profile may disable and re-enable history while a load remains
-        // live. Neither outstanding intents nor old save handles may survive.
-        let generation = sequence()?;
-        let media = target.media;
-        let key = progress_key(media);
-        Some(Self {
-            session: target.session,
-            generation,
-            media,
-            key,
-            loaded: false,
-            revision: None,
-            candidates: vec![],
-            dirty: false,
-            owner: None,
-            authority: Arc::new(AtomicU64::new(0)),
-            clock: Clock::default(),
-        })
+        target
+            .active(player)
+            .then(sequence)
+            .flatten()
+            .map(|generation| Self {
+                session: target.session,
+                generation,
+                media: target.media,
+                key: progress_key(target.media),
+                loaded: false,
+                revision: None,
+                candidates: vec![],
+                dirty: false,
+                owner: None,
+                authority: Arc::new(AtomicU64::new(0)),
+                clock: Clock::default(),
+            })
     }
 
     pub fn pending_key(&self) -> Option<&str> {
@@ -628,12 +602,9 @@ impl Resume {
     }
 
     fn record(&mut self, state: State, played_from: Option<Duration>) {
-        let Some(duration) = state.duration else {
+        let Some(duration) = state.duration.filter(|_| self.candidates.len() <= 1) else {
             return;
         };
-        if self.candidates.len() > 1 {
-            return;
-        }
         let previous = self.preferred().filter(|p| p.duration == duration);
         let mut watched = previous.map(|p| p.watched).unwrap_or_default();
         let mut position = state.timeline_position();
@@ -831,10 +802,9 @@ impl Resume {
         let Some(save) = self.prepare_save(player, target, owner) else {
             return Ok(false);
         };
-        let Some(revision) = save.write(commit)? else {
-            return Ok(false);
-        };
-        Ok(self.committed(&save, revision))
+        Ok(save
+            .write(commit)?
+            .is_some_and(|rev| self.committed(&save, rev)))
     }
 }
 

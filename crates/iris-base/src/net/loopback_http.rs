@@ -27,21 +27,18 @@ impl WritableSignal {
             cv: Condvar::new(),
         }
     }
-
     #[inline]
     fn load(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
     }
-
     fn notify(&self) {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.epoch.fetch_add(1, Ordering::Release);
         self.cv.notify_all();
     }
-
     fn wait_change(&self, seen_gen: u64, timeout: Duration) {
         let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if self.epoch.load(Ordering::Acquire) == seen_gen {
+        if self.load() == seen_gen {
             let _ = self.cv.wait_timeout(guard, timeout);
         }
     }
@@ -155,29 +152,30 @@ impl ClientWatch {
         cancel: &HttpCancel,
         timeout: Duration,
     ) -> io::Result<()> {
-        if cancel.is_cancelled() {
-            return Err(cancelled_err());
-        }
-        if let Err(err) = self.hub.registry.reregister(
-            &mut self.stream,
-            Token(self.token),
-            Interest::READABLE | Interest::WRITABLE,
-        ) {
-            return Err(if cancel.is_cancelled() {
-                cancelled_err()
-            } else {
-                err
-            });
-        }
+        let chk = || {
+            (!cancel.is_cancelled())
+                .then_some(())
+                .ok_or_else(cancelled_err)
+        };
+        chk()?;
+        self.hub
+            .registry
+            .reregister(
+                &mut self.stream,
+                Token(self.token),
+                Interest::READABLE | Interest::WRITABLE,
+            )
+            .map_err(|e| {
+                if cancel.is_cancelled() {
+                    cancelled_err()
+                } else {
+                    e
+                }
+            })?;
         self.armed_writable = true;
-        if cancel.is_cancelled() {
-            return Err(cancelled_err());
-        }
+        chk()?;
         self.writable.wait_change(seen_gen, timeout);
-        if cancel.is_cancelled() {
-            return Err(cancelled_err());
-        }
-        Ok(())
+        chk()
     }
 
     pub fn disarm_writable(&mut self) {
@@ -233,25 +231,15 @@ impl HttpRequestError {
             Self::RangeNotSatisfiable => (416, "Range Not Satisfiable"),
         }
     }
-
     pub const fn status_code(self) -> u16 {
         self.status().0
     }
-
     pub const fn reason_phrase(self) -> &'static str {
         self.status().1
     }
 }
 
 /// Strictly parses and validates an HTTP/1.1 `GET`/`HEAD` request targeted at a loopback relay.
-///
-/// Enforces:
-/// - HTTP/1.1 complete header block with no trailing bytes (`400`)
-/// - Single exact `Host == expected_host` and no browser `Origin`/`Sec-Fetch-*` headers (`403`)
-/// - `GET` or `HEAD` method only (`405`)
-/// - No `Transfer-Encoding` and no non-zero/duplicate/invalid `Content-Length` (`400`/`413`)
-///   so unread request body bytes cannot trigger `ClientHub::dispatch_event` self-cancellation
-/// - At most one valid UTF-8 `Range` header (`416`)
 pub fn parse_http_request<'a>(
     raw: &'a [u8],
     expected_host: &str,
@@ -336,7 +324,7 @@ pub fn read_request(
 ) -> io::Result<Vec<u8>> {
     socket.set_nonblocking(false)?;
     let deadline = Deadline::after(timeout);
-    let (mut raw, mut buf) = (Vec::with_capacity(2048), [0u8; 2048]);
+    let (mut raw, mut buf) = (Vec::with_capacity(max_bytes.min(2048)), [0u8; 2048]);
     let timeout_err = || io::Error::new(io::ErrorKind::TimedOut, "relay request timeout");
     loop {
         let left = deadline
@@ -356,7 +344,7 @@ pub fn read_request(
             }
             Err(e) => return Err(e),
         };
-        if n == 0 || raw.len() + n > max_bytes {
+        if n == 0 || n > max_bytes.saturating_sub(raw.len()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid relay request size",
@@ -364,7 +352,7 @@ pub fn read_request(
         }
         let scan = raw.len().saturating_sub(3);
         raw.extend_from_slice(&buf[..n]);
-        if raw[scan..].windows(4).any(|w| w == b"\r\n\r\n") {
+        if memchr::memmem::find(&raw[scan..], b"\r\n\r\n").is_some() {
             return Ok(raw);
         }
     }
@@ -579,79 +567,60 @@ mod tests {
 
     #[test]
     fn parse_http_request_distinguishes_status_codes_and_rejects_bodies() {
-        assert_eq!(
-            parse_http_request(b"GET /a HTTP/1.0\r\nHost: 127.0.0.1:43210\r\n\r\n", HOST),
-            Err(HttpRequestError::BadRequest)
-        );
-        assert_eq!(
-            parse_http_request(b"GET /a HTTP/1.1\r\n\r\n", HOST),
-            Err(HttpRequestError::Forbidden)
-        );
-        assert_eq!(
-            parse_http_request(b"GET /a HTTP/1.1\r\nHost: evil.example\r\n\r\n", HOST),
-            Err(HttpRequestError::Forbidden)
-        );
-        assert_eq!(
-            parse_http_request(
-                b"GET /a HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nOrigin: https://evil.example\r\n\r\n",
-                HOST
+        use HttpRequestError::{
+            BadRequest, Forbidden, MethodNotAllowed, PayloadTooLarge, RangeNotSatisfiable,
+        };
+        for (raw, expected) in [
+            (
+                "GET /a HTTP/1.0\r\nHost: 127.0.0.1:43210\r\n\r\n",
+                BadRequest,
             ),
-            Err(HttpRequestError::Forbidden)
-        );
-        assert_eq!(
-            parse_http_request(
-                b"GET /a HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nSec-Fetch-Site: cross-site\r\n\r\n",
-                HOST
+            ("GET /a HTTP/1.1\r\n\r\n", Forbidden),
+            ("GET /a HTTP/1.1\r\nHost: evil.example\r\n\r\n", Forbidden),
+            (
+                "GET /a HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nOrigin: https://evil.example\r\n\r\n",
+                Forbidden,
             ),
-            Err(HttpRequestError::Forbidden)
-        );
-        assert_eq!(
-            parse_http_request(
-                b"POST /a HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nContent-Length: 5\r\n\r\nhello",
-                HOST
+            (
+                "GET /a HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nSec-Fetch-Site: cross-site\r\n\r\n",
+                Forbidden,
             ),
-            Err(HttpRequestError::MethodNotAllowed)
-        );
-        assert_eq!(
-            parse_http_request(
-                b"GET /a HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nTransfer-Encoding: chunked\r\n\r\n",
-                HOST
+            (
+                "POST /a HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nContent-Length: 5\r\n\r\nhello",
+                MethodNotAllowed,
             ),
-            Err(HttpRequestError::BadRequest)
-        );
-        assert_eq!(
-            parse_http_request(
-                b"GET /a HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nContent-Length: 5\r\n\r\nhello",
-                HOST
+            (
+                "GET /a HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nTransfer-Encoding: chunked\r\n\r\n",
+                BadRequest,
             ),
-            Err(HttpRequestError::PayloadTooLarge)
-        );
-        assert_eq!(
-            parse_http_request(
-                b"GET /a HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
-                HOST
+            (
+                "GET /a HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nContent-Length: 5\r\n\r\nhello",
+                PayloadTooLarge,
             ),
-            Err(HttpRequestError::BadRequest)
-        );
-        assert_eq!(
-            parse_http_request(
-                b"GET /a HTTP/1.1\r\nHost: 127.0.0.1:43210\r\n\r\nextra",
-                HOST
+            (
+                "GET /a HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+                BadRequest,
             ),
-            Err(HttpRequestError::BadRequest)
-        );
-        assert_eq!(
-            parse_http_request(
-                b"GET /a HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nRange: bytes=0-1\r\nRange: bytes=2-3\r\n\r\n",
-                HOST
+            (
+                "GET /a HTTP/1.1\r\nHost: 127.0.0.1:43210\r\n\r\nextra",
+                BadRequest,
             ),
-            Err(HttpRequestError::RangeNotSatisfiable)
-        );
-        assert_eq!(HttpRequestError::BadRequest.status_code(), 400);
-        assert_eq!(HttpRequestError::Forbidden.status_code(), 403);
-        assert_eq!(HttpRequestError::MethodNotAllowed.status_code(), 405);
-        assert_eq!(HttpRequestError::PayloadTooLarge.status_code(), 413);
-        assert_eq!(HttpRequestError::RangeNotSatisfiable.status_code(), 416);
+            (
+                "GET /a HTTP/1.1\r\nHost: 127.0.0.1:43210\r\nRange: bytes=0-1\r\nRange: bytes=2-3\r\n\r\n",
+                RangeNotSatisfiable,
+            ),
+        ] {
+            assert_eq!(parse_http_request(raw.as_bytes(), HOST), Err(expected));
+        }
+        for (err, code) in [
+            (BadRequest, 400),
+            (Forbidden, 403),
+            (MethodNotAllowed, 405),
+            (PayloadTooLarge, 413),
+            (RangeNotSatisfiable, 416),
+        ] {
+            assert_eq!(err.status_code(), code);
+        }
     }
 
     #[test]

@@ -10,6 +10,20 @@ fn verify(bytes: &[u8]) -> Result<()> {
 }
 
 #[test]
+#[ignore]
+fn bench_hls_ts_segment_5k() {
+    let t0 = std::time::Instant::now();
+    for _ in 0..5_000 {
+        std::hint::black_box(verify(std::hint::black_box(ONE))).unwrap();
+    }
+    println!(
+        "BENCH_HLS_TS_SEGMENT_5K: {:?} (bytes/seg={})",
+        t0.elapsed(),
+        ONE.len()
+    );
+}
+
+#[test]
 fn segments_require_program_tables_and_continuous_counters() {
     let mut transport = Transport::default();
     transport.segment(ONE, || Ok(())).unwrap();

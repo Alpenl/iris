@@ -111,11 +111,9 @@ impl Plan {
             &[]
         }
     }
-
     pub fn live_sequence(&self) -> Option<u64> {
-        self.playlist.live.map(|window| window.sequence)
+        self.playlist.live.map(|w| w.sequence)
     }
-
     /// Declared time only. Actual media duration comes from the decoder.
     pub fn duration(&self) -> Duration {
         self.playlist.duration
@@ -271,12 +269,11 @@ impl Segments {
         verified: &mut impl FnMut(u64),
     ) -> Result<Vec<u8>> {
         check()?;
-        let mut bytes = Vec::with_capacity(
-            self.segments[skip..]
-                .iter()
-                .map(|s| s.size() as usize)
-                .sum(),
-        );
+        let cap = self.segments[skip..]
+            .iter()
+            .map(|s| s.size() as usize)
+            .sum();
+        let mut bytes = Vec::with_capacity(cap);
         for (segment, name) in self
             .segments
             .iter()
@@ -284,7 +281,6 @@ impl Segments {
             .skip(skip)
         {
             let start = bytes.len();
-            // Only the already-approved playlist supplies this digest.
             let digest = name.strip_suffix(".ts").ok_or(ReadError::Changed)?;
             related::append_verified(
                 &self.plan.root,
@@ -294,8 +290,7 @@ impl Segments {
                 MAX_VOD_BYTES,
                 &check,
             )?;
-            let data = &bytes[start..];
-            transport.segment(data, &check)?;
+            transport.segment(&bytes[start..], &check)?;
             check()?;
             verified(bytes.len() as u64);
         }
@@ -463,21 +458,20 @@ impl LiveCursor {
     }
 
     pub fn check(&self) -> Result<()> {
-        if self.authority.is_cancelled() {
-            return Err(ReadError::Revoked);
-        }
-        if Instant::now() >= self.expires {
-            return Err(ReadError::Expired);
-        }
-        Ok(())
+        (!self.authority.is_cancelled())
+            .then_some(())
+            .ok_or(ReadError::Revoked)
+            .and_then(|()| {
+                (Instant::now() < self.expires)
+                    .then_some(())
+                    .ok_or(ReadError::Expired)
+            })
     }
 
     pub fn advance(&mut self, group: &Segments) -> Result<Vec<u8>> {
-        let result = self.read_next(group);
-        if result.is_err() {
+        self.read_next(group).inspect_err(|_| {
             self.authority.cancel();
-        }
-        result
+        })
     }
 
     fn read_next(&mut self, group: &Segments) -> Result<Vec<u8>> {

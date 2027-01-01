@@ -1,7 +1,7 @@
 //! An ordered, profile-local document. Edits address occurrences, not media
 //! identities or visible indices. Paths and access grants belong to the library.
 use crate::library::{MediaKey, ProfileId};
-use std::collections::HashSet;
+use std::sync::OnceLock;
 
 pub const MAX_PLAYLIST_ROWS: usize = 10_000;
 pub const MAX_LABEL_BYTES: usize = 256;
@@ -80,14 +80,77 @@ pub struct PlaylistRow {
     pub track: Track,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+const MAX_DENSE_ROW_ID: u64 = 65_535;
+const ABSENT_POS: u16 = u16::MAX;
+
+#[derive(Clone)]
+enum RowIndex {
+    Dense(Vec<u16>),
+    Sparse(Vec<(RowId, u16)>),
+}
+
+impl RowIndex {
+    fn build(last_row: u64, rows: &[PlaylistRow]) -> Result<Self, PlaylistError> {
+        if last_row <= MAX_DENSE_ROW_ID {
+            let mut table = vec![ABSENT_POS; last_row as usize + 1];
+            for (i, r) in rows.iter().enumerate() {
+                let slot = &mut table[r.id.0 as usize];
+                if *slot != ABSENT_POS {
+                    return Err(PlaylistError::Invalid);
+                }
+                *slot = i as u16;
+            }
+            Ok(Self::Dense(table))
+        } else {
+            let mut pairs: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.id, i as u16))
+                .collect();
+            pairs.sort_unstable_by_key(|&(id, _)| id.0);
+            if pairs.windows(2).any(|w| w[0].0 == w[1].0) {
+                return Err(PlaylistError::Invalid);
+            }
+            Ok(Self::Sparse(pairs))
+        }
+    }
+
+    #[inline]
+    fn get(&self, row: RowId) -> Option<usize> {
+        match self {
+            Self::Dense(t) => t
+                .get(usize::try_from(row.0).ok()?)
+                .copied()
+                .filter(|&p| p != ABSENT_POS)
+                .map(usize::from),
+            Self::Sparse(p) => p
+                .binary_search_by_key(&row.0, |&(id, _)| id.0)
+                .ok()
+                .map(|i| usize::from(p[i].1)),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Playlist {
     version: ListVersion,
     name: String,
     // A high-water mark survives deletion of the last row and whole-list clears.
     last_row: u64,
     rows: Vec<PlaylistRow>,
+    index: OnceLock<RowIndex>,
 }
+
+impl PartialEq for Playlist {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.last_row == other.last_row
+            && self.name == other.name
+            && self.rows == other.rows
+    }
+}
+
+impl Eq for Playlist {}
 
 /// Structural constraints shared by the in-memory document and M3U.
 /// Text entering or leaving an adapter must also pass iris-base text policy.
@@ -95,8 +158,9 @@ pub fn valid_label(text: &str) -> bool {
     !text.trim().is_empty()
         && text.len() <= MAX_LABEL_BYTES
         && !text.contains("://")
-        && !text.contains(['\u{2028}', '\u{2029}'])
-        && !text.chars().any(char::is_control)
+        && !text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
 fn valid_track(profile: ProfileId, item: &Track) -> bool {
@@ -128,42 +192,64 @@ impl Playlist {
         if rows.len() > MAX_PLAYLIST_ROWS {
             return Err(PlaylistError::Limit);
         }
-        let mut identities = HashSet::with_capacity(rows.len());
         if version.id.0 == 0
             || version.profile.0 == 0
             || version.revision == 0
             || !valid_label(&name)
-            || rows.iter().any(|row| {
-                row.id.0 == 0
-                    || row.id.0 > last_row
-                    || !identities.insert(row.id)
-                    || !valid_track(version.profile, &row.track)
+            || rows.iter().any(|r| {
+                r.id.0 == 0 || r.id.0 > last_row || !valid_track(version.profile, &r.track)
             })
         {
             return Err(PlaylistError::Invalid);
         }
+        let index = OnceLock::from(RowIndex::build(last_row, &rows)?);
         Ok(Self {
             version,
             name,
             last_row,
             rows,
+            index,
         })
     }
 
     pub fn version(&self) -> ListVersion {
         self.version
     }
-
     pub fn name(&self) -> &str {
         &self.name
     }
-
     pub fn rows(&self) -> &[PlaylistRow] {
         &self.rows
     }
-
     pub fn last_row(&self) -> u64 {
         self.last_row
+    }
+
+    #[inline]
+    fn quick_probe(&self, row: RowId) -> Option<usize> {
+        let len = self.rows.len();
+        if len == 0 {
+            return None;
+        }
+        row.0
+            .checked_sub(1)
+            .and_then(|i| usize::try_from(i).ok())
+            .filter(|&i| self.rows.get(i).is_some_and(|r| r.id == row))
+            .or_else(|| (self.rows[0].id == row).then_some(0))
+            .or_else(|| (self.rows[len - 1].id == row).then_some(len - 1))
+    }
+
+    /// O(1) dense lookup for `row` (lazily built after reorders so edit bursts stay allocation-free).
+    #[inline]
+    pub fn position_of(&self, row: RowId) -> Option<usize> {
+        if let Some(idx) = self.index.get() {
+            return idx.get(row);
+        }
+        self.quick_probe(row).or_else(|| {
+            self.index
+                .get_or_init(|| RowIndex::build(self.last_row, &self.rows).expect("valid rows"))
+                .get(row)
+        })
     }
 
     /// Capture while rendering. A callback must carry this value, never a
@@ -175,30 +261,27 @@ impl Playlist {
         })
     }
 
+    #[inline]
     pub fn get(&self, selected: Selection) -> Result<&Track, PlaylistError> {
         Ok(&self.rows[self.position(selected)?].track)
     }
 
+    #[inline]
     fn check(&self, expected: ListVersion) -> Result<(), PlaylistError> {
         (self.version == expected)
             .then_some(())
             .ok_or(PlaylistError::Stale)
     }
 
+    #[inline]
     fn position(&self, selected: Selection) -> Result<usize, PlaylistError> {
         self.check(selected.version)?;
-        self.rows
-            .iter()
-            .position(|row| row.id == selected.row)
-            .ok_or(PlaylistError::Stale)
+        self.position_of(selected.row).ok_or(PlaylistError::Stale)
     }
 
-    fn insertion(&self, before: Option<RowId>) -> Result<usize, PlaylistError> {
+    fn edit_insertion(&self, before: Option<RowId>) -> Result<usize, PlaylistError> {
         before.map_or(Ok(self.rows.len()), |row| {
-            self.position(Selection {
-                version: self.version,
-                row,
-            })
+            self.position_of(row).ok_or(PlaylistError::Stale)
         })
     }
 
@@ -231,7 +314,7 @@ impl Playlist {
         tracks: Vec<Track>,
     ) -> Result<(), PlaylistError> {
         self.check(expected)?;
-        let position = self.insertion(before)?;
+        let position = self.edit_insertion(before)?;
         if tracks.is_empty() {
             return Ok(());
         }
@@ -249,6 +332,7 @@ impl Playlist {
             .checked_add(tracks.len() as u64)
             .ok_or(PlaylistError::Limit)?;
         self.bump()?;
+        let appending = position == self.rows.len();
         let rows = tracks
             .into_iter()
             .enumerate()
@@ -256,7 +340,23 @@ impl Playlist {
                 id: RowId(previous + i as u64 + 1),
                 track,
             });
-        self.rows.splice(position..position, rows);
+        if appending {
+            let start = self.rows.len();
+            self.rows.extend(rows);
+            if last <= MAX_DENSE_ROW_ID
+                && let Some(RowIndex::Dense(table)) = self.index.get_mut()
+            {
+                table.resize(last as usize + 1, ABSENT_POS);
+                for (offset, r) in self.rows[start..].iter().enumerate() {
+                    table[r.id.0 as usize] = (start + offset) as u16;
+                }
+            } else {
+                self.index.take();
+            }
+        } else {
+            self.rows.splice(position..position, rows);
+            self.index.take();
+        }
         self.last_row = last;
         Ok(())
     }
@@ -267,13 +367,17 @@ impl Playlist {
         before: Option<RowId>,
     ) -> Result<(), PlaylistError> {
         let source = self.position(selected)?;
-        let target = self.insertion(before)?;
+        let target = self.edit_insertion(before)?;
         // Target is an anchor in the pre-edit list. Remove the source first.
         let target = if source < target { target - 1 } else { target };
         if source != target {
             self.bump()?;
-            let row = self.rows.remove(source);
-            self.rows.insert(target, row);
+            if source < target {
+                self.rows[source..=target].rotate_left(1);
+            } else {
+                self.rows[target..=source].rotate_right(1);
+            }
+            self.index.take();
         }
         Ok(())
     }
@@ -282,6 +386,7 @@ impl Playlist {
         let index = self.position(selected)?;
         self.bump()?;
         self.rows.remove(index);
+        self.index.take();
         Ok(())
     }
 
@@ -290,6 +395,7 @@ impl Playlist {
         if !self.rows.is_empty() {
             self.bump()?;
             self.rows.clear();
+            self.index.take();
         }
         Ok(())
     }

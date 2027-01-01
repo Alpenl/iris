@@ -1,24 +1,16 @@
 //! Controlled HTTP Basic (RFC 7617) and Digest (RFC 7616) authentication and
 //! credential redaction helpers shared by `iris-app` and `iris-plugin-host`.
-//!
-//! Security invariants:
-//! - `#![forbid(unsafe_code)]` (enforced via `#[forbid(unsafe_code)]` on module).
-//! - `SecretString` zeroes its backing buffer on `Drop` and prints `"[REDACTED]"`
-//!   in `Debug` (no `Display` or `Serialize`).
-//! - `HttpAuth::Debug` never reveals usernames or passwords.
-//! - Public hosts strictly require `https://`; local `http://` authentication is
-//!   permitted only when explicitly confirmed (`confirmed_local == true`).
-//! - Prefers `SHA-256` / `SHA-256-sess` over `MD5` / `MD5-sess`; rejects `qop=auth-int`,
-//!   CRLF/NUL injection, and oversized challenge headers.
 
 use super::http_client::is_tchar;
-use crate::text::{has_control_or_bidi, hex_encode, zeroize_bytes, zeroize_string};
+use crate::text::{
+    find_ascii_ignore_case_raw, has_control_or_bidi, hex_encode, zeroize_bytes, zeroize_string,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use ring::{
     digest::{Context, SHA256},
     rand::{SecureRandom, SystemRandom},
 };
-use std::{collections::BTreeMap, fmt};
+use std::{borrow::Cow, collections::BTreeMap, fmt};
 use url::Url;
 
 const MAX_USERNAME_BYTES: usize = 256;
@@ -39,15 +31,15 @@ pub enum AuthError {
 
 impl fmt::Display for AuthError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidCredentials => f.write_str("invalid HTTP credentials"),
-            Self::UnsupportedScheme => f.write_str("unsupported HTTP authentication scheme"),
+        f.write_str(match self {
+            Self::InvalidCredentials => "invalid HTTP credentials",
+            Self::UnsupportedScheme => "unsupported HTTP authentication scheme",
             Self::InsecureTransport => {
-                f.write_str("authenticated HTTP requires HTTPS or confirmed local destination")
+                "authenticated HTTP requires HTTPS or confirmed local destination"
             }
-            Self::InvalidChallenge => f.write_str("invalid HTTP authentication challenge"),
-            Self::UnsupportedAlgorithm => f.write_str("unsupported HTTP Digest algorithm"),
-        }
+            Self::InvalidChallenge => "invalid HTTP authentication challenge",
+            Self::UnsupportedAlgorithm => "unsupported HTTP Digest algorithm",
+        })
     }
 }
 
@@ -65,16 +57,13 @@ fn has_ctl_line(s: &str) -> bool {
 impl SecretString {
     pub fn new(raw: impl Into<String>) -> Result<Self, AuthError> {
         let raw = raw.into();
-        if raw.len() > MAX_PASSWORD_BYTES || has_ctl_line(&raw) {
-            return Err(AuthError::InvalidCredentials);
-        }
-        Ok(Self(raw))
+        (raw.len() <= MAX_PASSWORD_BYTES && !has_ctl_line(&raw))
+            .then_some(Self(raw))
+            .ok_or(AuthError::InvalidCredentials)
     }
-
     pub fn expose(&self) -> &str {
         &self.0
     }
-
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -92,16 +81,14 @@ impl Drop for SecretString {
     }
 }
 
-fn validate_username(username: &str) -> Result<(), AuthError> {
-    if username.is_empty()
-        || username.len() > MAX_USERNAME_BYTES
-        || username.contains(':')
-        || has_ctl_line(username)
-        || has_control_or_bidi(username)
-    {
-        return Err(AuthError::InvalidCredentials);
-    }
-    Ok(())
+fn validate_username(u: &str) -> Result<(), AuthError> {
+    (!u.is_empty()
+        && u.len() <= MAX_USERNAME_BYTES
+        && !u.contains(':')
+        && !has_ctl_line(u)
+        && !has_control_or_bidi(u))
+    .then_some(())
+    .ok_or(AuthError::InvalidCredentials)
 }
 
 /// Host-owned HTTP authentication credentials for a single approved scope.
@@ -158,7 +145,6 @@ impl DigestAlgorithm {
             .into_iter()
             .find(|alg| name.eq_ignore_ascii_case(alg.wire_name()))
     }
-
     const fn wire_name(self) -> &'static str {
         match self {
             Self::Sha256 => "SHA-256",
@@ -167,11 +153,9 @@ impl DigestAlgorithm {
             Self::Md5Sess => "MD5-sess",
         }
     }
-
     const fn is_sess(self) -> bool {
         matches!(self, Self::Sha256Sess | Self::Md5Sess)
     }
-
     fn hash_hex(self, data: &[u8]) -> String {
         match self {
             Self::Sha256 | Self::Sha256Sess => {
@@ -200,31 +184,35 @@ impl DigestChallenge {
     }
 }
 
-fn validated_creds(
-    username: impl Into<String>,
-    password: impl Into<String>,
-) -> Result<(String, SecretString), AuthError> {
-    let username = username.into();
-    validate_username(&username)?;
-    Ok((username, SecretString::new(password)?))
-}
-
 impl HttpAuth {
+    fn from_creds(
+        u: impl Into<String>,
+        p: impl Into<String>,
+        make: fn(String, SecretString) -> Self,
+    ) -> Result<Self, AuthError> {
+        let u = u.into();
+        validate_username(&u)?;
+        Ok(make(u, SecretString::new(p)?))
+    }
+
     pub fn basic(u: impl Into<String>, p: impl Into<String>) -> Result<Self, AuthError> {
-        let (username, password) = validated_creds(u, p)?;
-        Ok(Self::Basic { username, password })
+        Self::from_creds(u, p, |u, p| Self::Basic {
+            username: u,
+            password: p,
+        })
     }
-
     pub fn digest(u: impl Into<String>, p: impl Into<String>) -> Result<Self, AuthError> {
-        let (username, password) = validated_creds(u, p)?;
-        Ok(Self::Digest { username, password })
+        Self::from_creds(u, p, |u, p| Self::Digest {
+            username: u,
+            password: p,
+        })
     }
-
     pub fn auto(u: impl Into<String>, p: impl Into<String>) -> Result<Self, AuthError> {
-        let (username, password) = validated_creds(u, p)?;
-        Ok(Self::Auto { username, password })
+        Self::from_creds(u, p, |u, p| Self::Auto {
+            username: u,
+            password: p,
+        })
     }
-
     pub fn is_authenticated(&self) -> bool {
         !matches!(self, Self::Anonymous)
     }
@@ -234,33 +222,26 @@ impl HttpAuth {
     pub fn scheme_allowed(&self, scheme: &str, confirmed_local: bool) -> bool {
         match self {
             Self::Anonymous => matches!(scheme, "http" | "https"),
-            Self::Basic { .. } | Self::Digest { .. } | Self::Auto { .. } => {
-                scheme == "https" || (confirmed_local && scheme == "http")
-            }
+            _ => scheme == "https" || (confirmed_local && scheme == "http"),
         }
     }
 
     /// Preemptive `Authorization` header value, if applicable.
-    /// Returns `Some("Basic ...")` for [`Self::Basic`]; `None` for all others.
     pub fn preemptive_header(&self) -> Result<Option<String>, AuthError> {
         match self {
             Self::Basic { username, password } => {
                 Ok(Some(encode_basic(username, password.expose())))
             }
-            Self::Anonymous | Self::Digest { .. } | Self::Auto { .. } => Ok(None),
+            _ => Ok(None),
         }
     }
 
     /// Parse the strongest supported RFC 7616 `Digest` challenge from `WWW-Authenticate`.
-    pub fn parse_digest_challenge(
-        &self,
-        www_authenticate: &str,
-    ) -> Result<DigestChallenge, AuthError> {
+    pub fn parse_digest_challenge(&self, www_auth: &str) -> Result<DigestChallenge, AuthError> {
         if !matches!(self, Self::Digest { .. } | Self::Auto { .. }) {
             return Err(AuthError::UnsupportedScheme);
         }
-        let parsed = parse_challenges(www_authenticate)?;
-        select_best_digest(&parsed)
+        select_best_digest(&parse_challenges(www_auth)?)
     }
 
     /// Compute an RFC 7616 `Authorization: Digest ...` header value for a previously
@@ -269,15 +250,14 @@ impl HttpAuth {
         &self,
         challenge: &DigestChallenge,
         method: &str,
-        request_uri: &str,
+        uri: &str,
         nc: u32,
     ) -> Result<String, AuthError> {
-        let mut raw_cnonce = [0u8; 16];
+        let mut raw = [0u8; 16];
         SystemRandom::new()
-            .fill(&mut raw_cnonce)
+            .fill(&mut raw)
             .map_err(|_| AuthError::InvalidChallenge)?;
-        let cnonce = hex_encode(&raw_cnonce);
-        self.authorize_digest_with_cnonce(challenge, method, request_uri, nc, &cnonce)
+        self.authorize_digest_with_cnonce(challenge, method, uri, nc, &hex_encode(&raw))
     }
 
     fn authorize_digest_with_cnonce(
@@ -311,50 +291,44 @@ impl HttpAuth {
             ha1 = h;
         }
         let ha2 = alg.hash_hex(format!("{method}:{request_uri}").as_bytes());
-        let (mut digest_input, qop_part) = if challenge.qop_auth {
+        let (mut digest_in, qop_part) = if challenge.qop_auth {
             let nc_hex = format!("{nc:08x}");
             (
                 format!("{ha1}:{}:{nc_hex}:{cnonce}:auth:{ha2}", challenge.nonce),
-                Some(format!(
+                format!(
                     r#", qop=auth, nc={nc_hex}, cnonce="{}""#,
                     escape_quoted(cnonce)
-                )),
+                ),
             )
         } else {
-            (format!("{ha1}:{}:{ha2}", challenge.nonce), None)
+            (format!("{ha1}:{}:{ha2}", challenge.nonce), String::new())
         };
-        let response = alg.hash_hex(digest_input.as_bytes());
-        zeroize_string(&mut digest_input);
+        let resp = alg.hash_hex(digest_in.as_bytes());
+        zeroize_string(&mut digest_in);
         zeroize_string(&mut ha1);
-        let mut header = format!(
-            r#"Digest username="{}", realm="{}", nonce="{}", uri="{}", algorithm={}, response="{}""#,
+        let opaque = challenge.opaque.as_deref().map_or(String::new(), |o| {
+            format!(r#", opaque="{}""#, escape_quoted(o))
+        });
+        Ok(format!(
+            r#"Digest username="{}", realm="{}", nonce="{}", uri="{}", algorithm={}, response="{resp}"{qop_part}{opaque}"#,
             escape_quoted(username),
             escape_quoted(&challenge.realm),
             escape_quoted(&challenge.nonce),
             escape_quoted(request_uri),
             alg.wire_name(),
-            response
-        );
-        if let Some(qop) = qop_part {
-            header.push_str(&qop);
-        }
-        if let Some(opaque) = &challenge.opaque {
-            use std::fmt::Write;
-            let _ = write!(header, r#", opaque="{}""#, escape_quoted(opaque));
-        }
-        Ok(header)
+        ))
     }
 
     /// Respond to a `401 WWW-Authenticate` header according to this auth mode.
     pub fn respond_to_challenge(
         &self,
-        www_authenticate: &str,
+        www_auth: &str,
         method: &str,
-        request_uri: &str,
+        uri: &str,
         nc: u32,
     ) -> Result<String, AuthError> {
-        let parsed = parse_challenges(www_authenticate)?;
-        let try_basic = |u, p: &SecretString| {
+        let parsed = parse_challenges(www_auth)?;
+        let basic = |u, p: &SecretString| {
             parsed
                 .iter()
                 .any(|c| c.scheme.eq_ignore_ascii_case("basic"))
@@ -363,13 +337,13 @@ impl HttpAuth {
         };
         match self {
             Self::Anonymous => Err(AuthError::UnsupportedScheme),
-            Self::Basic { username, password } => try_basic(username, password),
+            Self::Basic { username, password } => basic(username, password),
             Self::Digest { .. } => {
-                self.authorize_digest(&select_best_digest(&parsed)?, method, request_uri, nc)
+                self.authorize_digest(&select_best_digest(&parsed)?, method, uri, nc)
             }
             Self::Auto { username, password } => select_best_digest(&parsed)
-                .and_then(|c| self.authorize_digest(&c, method, request_uri, nc))
-                .or_else(|_| try_basic(username, password)),
+                .and_then(|c| self.authorize_digest(&c, method, uri, nc))
+                .or_else(|_| basic(username, password)),
         }
     }
 
@@ -388,10 +362,7 @@ impl HttpAuth {
             ctx.update(&(part.len() as u64).to_le_bytes());
             ctx.update(part);
         }
-        let digest = ctx.finish();
-        let bytes: [u8; 8] = digest.as_ref()[..8].try_into().expect("SHA-256 prefix");
-        let raw = u64::from_be_bytes(bytes);
-        if raw == 0 { 1 } else { raw }
+        u64::from_be_bytes(ctx.finish().as_ref()[..8].try_into().unwrap()).max(1)
     }
 
     fn credentials(&self) -> Option<(&str, &SecretString)> {
@@ -406,16 +377,13 @@ impl HttpAuth {
 
 /// Redact sensitive HTTP headers before writing to structured logs or diagnostics.
 pub fn redact_header_for_log<'a>(name: &str, value: &'a str) -> &'a str {
-    if [
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "www-authenticate",
-        "proxy-authenticate",
-    ]
-    .iter()
-    .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
+    const EXACT: &str = "authorization|proxy-authorization|cookie|set-cookie|www-authenticate|proxy-authenticate|authentication-info|proxy-authentication-info";
+    const SUB: &[u8] = b"token|secret|api-key|apikey|password|credential";
+    let nb = name.as_bytes();
+    if EXACT.split('|').any(|s| name.eq_ignore_ascii_case(s))
+        || SUB
+            .split(|&b| b == b'|')
+            .any(|p| find_ascii_ignore_case_raw(nb, p).is_some())
     {
         "[REDACTED]"
     } else {
@@ -423,50 +391,230 @@ pub fn redact_header_for_log<'a>(name: &str, value: &'a str) -> &'a str {
     }
 }
 
+#[inline]
+fn is_sensitive_param_key(key: &str) -> bool {
+    let kb = key.as_bytes();
+    if kb.len() < 3 {
+        return false;
+    }
+    if key.eq_ignore_ascii_case("code")
+        || (kb.len() >= 5
+            && matches!(kb[kb.len() - 5], b'_' | b'-')
+            && kb[kb.len() - 4..].eq_ignore_ascii_case(b"code"))
+    {
+        return true;
+    }
+    let eq = |s: &[u8], p: &[u8]| s.len() >= p.len() && s[..p.len()].eq_ignore_ascii_case(p);
+    (0..=kb.len() - 3).any(|i| {
+        let r = &kb[i..];
+        match r[0] | 0x20 {
+            b't' => eq(r, b"token"),
+            b's' => eq(r, b"sig") || eq(r, b"secret") || eq(r, b"session"),
+            b'k' => eq(r, b"key"),
+            b'a' => eq(r, b"auth"),
+            b'p' => eq(r, b"pwd") || eq(r, b"pass"),
+            b'c' => eq(r, b"cookie") || eq(r, b"credential"),
+            b'b' => eq(r, b"bearer"),
+            b'j' => eq(r, b"jwt"),
+            _ => false,
+        }
+    })
+}
+
+#[inline]
+fn decode_param_key(raw_key: &str) -> Cow<'_, str> {
+    if !raw_key.as_bytes().iter().any(|&b| matches!(b, b'%' | b'+')) {
+        return Cow::Borrowed(raw_key);
+    }
+    let s = if raw_key.contains('+') {
+        Cow::Owned(raw_key.replace('+', " "))
+    } else {
+        Cow::Borrowed(raw_key)
+    };
+    Cow::Owned(
+        percent_encoding::percent_decode_str(&s)
+            .decode_utf8_lossy()
+            .into_owned(),
+    )
+}
+
+fn redact_matrix_path(path: &str) -> Option<String> {
+    if !path.as_bytes().contains(&b';') {
+        return None;
+    }
+    let (mut changed, mut out) = (false, String::with_capacity(path.len()));
+    for (i, seg) in path.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        let mut parts = seg.split(';');
+        out.push_str(parts.next().unwrap_or_default());
+        for param in parts {
+            out.push(';');
+            match param.split_once('=') {
+                Some((k, _)) if is_sensitive_param_key(&decode_param_key(k)) => {
+                    out.push_str(k);
+                    out.push_str("=REDACTED");
+                    changed = true;
+                }
+                None if is_sensitive_param_key(&decode_param_key(param)) => {
+                    out.push_str("REDACTED");
+                    changed = true;
+                }
+                _ => out.push_str(param),
+            }
+        }
+    }
+    changed.then_some(out)
+}
+
+fn push_scrubbed_query(out: &mut String, raw_query: &str) {
+    for (i, part) in raw_query
+        .split(['&', ';'])
+        .filter(|p| !p.is_empty())
+        .enumerate()
+    {
+        out.push(if i == 0 { '?' } else { '&' });
+        let raw_k = part.split_once('=').map_or(part, |(k, _)| k);
+        let decoded = decode_param_key(raw_k);
+        if is_sensitive_param_key(&decoded) {
+            out.push_str(&decoded);
+            out.push_str("=REDACTED");
+        } else {
+            out.push_str(part);
+        }
+    }
+}
+
+const CLEAN_HOST_LUT: [u8; 256] = {
+    let (mut t, mut i) = ([0u8; 256], 0);
+    while i < 256 {
+        let b = i as u8;
+        t[i] = (b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-')) as u8;
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+fn is_clean_borrowed_http_url(raw: &str) -> bool {
+    let rb = raw.as_bytes();
+    let (scheme_len, def_port): (usize, &[u8]) = if rb.starts_with(b"https://") {
+        (8, b"443")
+    } else if rb.starts_with(b"http://") {
+        (7, b"80")
+    } else {
+        return false;
+    };
+    let rest = &rb[scheme_len..];
+    let (hp, q) =
+        memchr::memchr(b'?', rest).map_or((rest, None), |i| (&rest[..i], Some(&rest[i + 1..])));
+    let Some(slash) = memchr::memchr(b'/', hp) else {
+        return false;
+    };
+    let (auth, path) = (&hp[..slash], &hp[slash..]);
+    let (host, port) =
+        memchr::memchr(b':', auth).map_or((auth, None), |c| (&auth[..c], Some(&auth[c + 1..])));
+    if host.is_empty()
+        || host[0] == b'.'
+        || host[host.len() - 1] == b'.'
+        || host.iter().any(|&b| CLEAN_HOST_LUT[b as usize] == 0)
+        || host.windows(2).any(|w| w == b"..")
+        || find_ascii_ignore_case_raw(host, b"xn--").is_some()
+        || port.is_some_and(|p| {
+            p.is_empty()
+                || p[0] == b'0'
+                || p == def_port
+                || std::str::from_utf8(p)
+                    .ok()
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .is_none()
+        })
+    {
+        return false;
+    }
+    let last_label = host.rsplit(|&b| b == b'.').next().unwrap_or_default();
+    if last_label.iter().all(u8::is_ascii_digit) {
+        let mut octs = host.split(|&b| b == b'.');
+        let ok = (0..4).all(|_| {
+            octs.next().is_some_and(|o| {
+                (o == b"0" || !o.starts_with(b"0"))
+                    && std::str::from_utf8(o)
+                        .ok()
+                        .and_then(|s| s.parse::<u8>().ok())
+                        .is_some()
+            })
+        }) && octs.next().is_none();
+        if !ok {
+            return false;
+        }
+    }
+    path.iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'-' | b'_'))
+        && !path.windows(2).any(|w| w == b"/.")
+        && q.is_none_or(|qb| {
+            !qb.is_empty()
+                && qb.iter().all(|&b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'&' | b'=' | b'.' | b'-' | b'_' | b'/' | b'~')
+                })
+                && qb.split(|&b| b == b'&').all(|p| {
+                    !p.is_empty() && {
+                        let k = memchr::memchr(b'=', p).map_or(p, |e| &p[..e]);
+                        !is_sensitive_param_key(std::str::from_utf8(k).unwrap_or_default())
+                    }
+                })
+        })
+}
+
+/// Strip embedded userinfo, fragments, matrix credentials, and sensitive query
+/// parameter values from a URL, returning `Cow::Borrowed` with zero allocations
+/// when `raw` is already a clean `http://` or `https://` URL.
+pub fn redact_url_credentials_cow(raw: &str) -> Cow<'_, str> {
+    if is_clean_borrowed_http_url(raw) {
+        return Cow::Borrowed(raw);
+    }
+    let Ok(mut url) = Url::parse(raw) else {
+        return Cow::Borrowed("[REDACTED_URL]");
+    };
+    if url.cannot_be_a_base()
+        || ((!url.username().is_empty() || url.password().is_some())
+            && (url.set_username("").is_err() || url.set_password(None).is_err()))
+    {
+        return Cow::Borrowed("[REDACTED_URL]");
+    }
+    url.set_fragment(None);
+    if let Some(clean_path) = redact_matrix_path(url.path()) {
+        url.set_path(&clean_path);
+    }
+    if let Some(raw_query) = url.query().filter(|q| !q.is_empty()).map(str::to_owned) {
+        let mut scrubbed = String::with_capacity(raw_query.len() + 16);
+        push_scrubbed_query(&mut scrubbed, &raw_query);
+        url.set_query(scrubbed.strip_prefix('?'));
+    }
+    Cow::Owned(url.into())
+}
+
 /// Strip embedded userinfo, fragments, and sensitive query parameter values from a URL
 /// before displaying or logging it.
 pub fn redact_url_credentials(raw: &str) -> String {
-    let Ok(mut url) = Url::parse(raw) else {
-        return "[REDACTED_URL]".to_owned();
-    };
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_fragment(None);
-    if url.query().is_some() {
-        const SENSITIVE: [&str; 8] = [
-            "token",
-            "sig",
-            "key",
-            "auth",
-            "pass",
-            "secret",
-            "credential",
-            "session",
-        ];
-        let pairs: Vec<(String, String)> = url
-            .query_pairs()
-            .map(|(k, v)| {
-                let lower = k.to_ascii_lowercase();
-                let val = if SENSITIVE.iter().any(|n| lower.contains(n)) {
-                    "REDACTED".to_owned()
-                } else {
-                    v.into_owned()
-                };
-                (k.into_owned(), val)
-            })
-            .collect();
-        url.query_pairs_mut().clear().extend_pairs(pairs);
-    }
-    url.into()
+    redact_url_credentials_cow(raw).into_owned()
 }
 
-fn encode_basic(username: &str, password: &str) -> String {
-    let mut combined = format!("{username}:{password}");
-    let mut encoded = BASE64_STANDARD.encode(combined.as_bytes());
-    zeroize_string(&mut combined);
+pub(crate) fn encode_basic_bytes(username: &[u8], password: &[u8]) -> String {
+    let mut combined = Vec::with_capacity(username.len() + 1 + password.len());
+    combined.extend_from_slice(username);
+    combined.push(b':');
+    combined.extend_from_slice(password);
+    let mut encoded = BASE64_STANDARD.encode(&combined);
+    zeroize_bytes(&mut combined);
     let header = format!("Basic {encoded}");
     zeroize_string(&mut encoded);
     header
+}
+
+fn encode_basic(username: &str, password: &str) -> String {
+    encode_basic_bytes(username.as_bytes(), password.as_bytes())
 }
 
 fn escape_quoted(input: &str) -> String {
@@ -490,23 +638,21 @@ struct RawChallenge {
 }
 
 fn select_best_digest(challenges: &[RawChallenge]) -> Result<DigestChallenge, AuthError> {
-    let mut saw_unsupported_alg = false;
-    let mut best: Option<DigestChallenge> = None;
-
-    for raw in challenges {
-        if !raw.scheme.eq_ignore_ascii_case("digest") {
-            continue;
-        }
+    let (mut bad_alg, mut best) = (false, None::<DigestChallenge>);
+    for raw in challenges
+        .iter()
+        .filter(|r| r.scheme.eq_ignore_ascii_case("digest"))
+    {
         let Some(algorithm) =
             DigestAlgorithm::parse(raw.params.get("algorithm").map(String::as_str))
         else {
-            saw_unsupported_alg = true;
+            bad_alg = true;
             continue;
         };
-        let Some(realm) = raw.params.get("realm") else {
-            return Err(AuthError::InvalidChallenge);
-        };
-        let Some(nonce) = raw.params.get("nonce").filter(|n| !n.is_empty()) else {
+        let (Some(realm), Some(nonce)) = (
+            raw.params.get("realm"),
+            raw.params.get("nonce").filter(|n| !n.is_empty()),
+        ) else {
             return Err(AuthError::InvalidChallenge);
         };
         let qop_auth = match raw.params.get("qop") {
@@ -514,7 +660,7 @@ fn select_best_digest(challenges: &[RawChallenge]) -> Result<DigestChallenge, Au
             Some(q) if q.split(',').any(|s| s.trim().eq_ignore_ascii_case("auth")) => true,
             Some(_) => continue,
         };
-        let candidate = DigestChallenge {
+        let cand = DigestChallenge {
             realm: realm.clone(),
             nonce: nonce.clone(),
             opaque: raw.params.get("opaque").cloned(),
@@ -527,13 +673,12 @@ fn select_best_digest(challenges: &[RawChallenge]) -> Result<DigestChallenge, Au
         };
         if best
             .as_ref()
-            .is_none_or(|b| (candidate.algorithm, candidate.qop_auth) > (b.algorithm, b.qop_auth))
+            .is_none_or(|b| (cand.algorithm, cand.qop_auth) > (b.algorithm, b.qop_auth))
         {
-            best = Some(candidate);
+            best = Some(cand);
         }
     }
-
-    best.ok_or(if saw_unsupported_alg {
+    best.ok_or(if bad_alg {
         AuthError::UnsupportedAlgorithm
     } else {
         AuthError::UnsupportedScheme
@@ -550,111 +695,108 @@ fn parse_challenges(header: &str) -> Result<Vec<RawChallenge>, AuthError> {
     }
     let bytes = header.as_bytes();
     let (mut pos, mut out) = (0, Vec::new());
-    let skip_while = |p: &mut usize, pred: fn(u8) -> bool| {
+    let skip = |p: &mut usize, pred: fn(u8) -> bool| {
         while bytes.get(*p).is_some_and(|&b| pred(b)) {
             *p += 1;
         }
     };
-    let skip_ows = |p: &mut usize| skip_while(p, |b| matches!(b, b' ' | b'\t'));
+    let skip_ows = |p: &mut usize| skip(p, |b| matches!(b, b' ' | b'\t'));
     let eat_comma = |p: &mut usize| {
         let hit = bytes.get(*p) == Some(&b',');
         *p += usize::from(hit);
         hit
     };
-    let read_token = |p: &mut usize| -> Option<String> {
+    let read_token = |p: &mut usize| {
         let start = *p;
-        skip_while(p, is_tchar);
+        skip(p, is_tchar);
         (*p > start).then(|| header[start..*p].to_owned())
+    };
+    let try_token68 = |p: &mut usize, from: usize| {
+        let mut q = from;
+        while bytes
+            .get(q)
+            .is_some_and(|&b| is_token68_char(b) && b != b'=')
+        {
+            q += 1;
+        }
+        if q == from {
+            return false;
+        }
+        while bytes.get(q) == Some(&b'=') {
+            q += 1;
+        }
+        skip_ows(&mut q);
+        matches!(bytes.get(q), None | Some(b',')) && {
+            *p = q;
+            eat_comma(p);
+            true
+        }
     };
 
     while pos < bytes.len() {
-        skip_while(&mut pos, |b| matches!(b, b' ' | b'\t' | b','));
+        skip(&mut pos, |b| matches!(b, b' ' | b'\t' | b','));
         if pos >= bytes.len() {
             break;
         }
         if out.len() >= MAX_CHALLENGES {
             return Err(AuthError::InvalidChallenge);
         }
-        let mut current = RawChallenge {
+        let mut cur = RawChallenge {
             scheme: read_token(&mut pos).ok_or(AuthError::InvalidChallenge)?,
             params: BTreeMap::new(),
         };
         skip_ows(&mut pos);
-        if eat_comma(&mut pos) {
-            out.push(current);
-            continue;
-        }
-
-        loop {
-            skip_ows(&mut pos);
-            if pos >= bytes.len() {
-                break;
-            }
-            if eat_comma(&mut pos) {
-                continue;
-            }
-            // Distinguish `key=value`, `NextScheme ...`, or opaque `token68` (e.g. Negotiate/NTLM).
-            let saved = pos;
-            let Some(ident) = read_token(&mut pos) else {
-                if !current.params.is_empty() {
-                    return Err(AuthError::InvalidChallenge);
-                }
-                skip_while(&mut pos, is_token68_char);
+        if !eat_comma(&mut pos) {
+            loop {
                 skip_ows(&mut pos);
-                eat_comma(&mut pos);
-                break;
-            };
-            skip_ows(&mut pos);
-            if bytes.get(pos) == Some(&b'=') {
-                // Bare `token68==` padding (immediately followed by `=`, `,`, or EOF) when no params exist.
-                if current.params.is_empty()
-                    && ident.bytes().all(is_token68_char)
-                    && matches!(bytes.get(pos + 1), None | Some(b'=' | b','))
-                {
-                    skip_while(&mut pos, |b| b == b'=');
-                    skip_ows(&mut pos);
-                    eat_comma(&mut pos);
+                if pos >= bytes.len() {
                     break;
                 }
-                pos += 1;
-                skip_ows(&mut pos);
-                if current.params.len() >= MAX_PARAMS_PER_CHALLENGE {
-                    return Err(AuthError::InvalidChallenge);
+                if eat_comma(&mut pos) {
+                    continue;
                 }
-                let value = if bytes.get(pos) == Some(&b'"') {
-                    parse_quoted_string(header, &mut pos)?
-                } else {
-                    read_token(&mut pos).ok_or(AuthError::InvalidChallenge)?
+                let saved = pos;
+                let Some(ident) = read_token(&mut pos) else {
+                    if !cur.params.is_empty() || !try_token68(&mut pos, saved) {
+                        return Err(AuthError::InvalidChallenge);
+                    }
+                    break;
                 };
-                if current
-                    .params
-                    .insert(ident.to_ascii_lowercase(), value)
-                    .is_some()
-                {
-                    return Err(AuthError::InvalidChallenge);
-                }
                 skip_ows(&mut pos);
-                if pos < bytes.len() && !eat_comma(&mut pos) {
-                    return Err(AuthError::InvalidChallenge);
+                if bytes.get(pos) == Some(&b'=') {
+                    if cur.params.is_empty() && try_token68(&mut pos, saved) {
+                        break;
+                    }
+                    pos += 1;
+                    skip_ows(&mut pos);
+                    if cur.params.len() >= MAX_PARAMS_PER_CHALLENGE {
+                        return Err(AuthError::InvalidChallenge);
+                    }
+                    let val = if bytes.get(pos) == Some(&b'"') {
+                        parse_quoted_string(header, &mut pos)?
+                    } else {
+                        read_token(&mut pos).ok_or(AuthError::InvalidChallenge)?
+                    };
+                    if cur.params.insert(ident.to_ascii_lowercase(), val).is_some() {
+                        return Err(AuthError::InvalidChallenge);
+                    }
+                    skip_ows(&mut pos);
+                    if pos < bytes.len() && !eat_comma(&mut pos) {
+                        return Err(AuthError::InvalidChallenge);
+                    }
+                } else if cur.params.is_empty() && try_token68(&mut pos, saved) {
+                    break;
+                } else {
+                    pos = saved;
+                    break;
                 }
-            } else if current.params.is_empty()
-                && matches!(bytes.get(pos), None | Some(b','))
-                && ident.bytes().all(is_token68_char)
-            {
-                eat_comma(&mut pos);
-                break;
-            } else {
-                pos = saved;
-                break;
             }
         }
-        out.push(current);
+        out.push(cur);
     }
-
-    if out.is_empty() {
-        return Err(AuthError::InvalidChallenge);
-    }
-    Ok(out)
+    (!out.is_empty())
+        .then_some(out)
+        .ok_or(AuthError::InvalidChallenge)
 }
 
 fn parse_quoted_string(header: &str, pos: &mut usize) -> Result<String, AuthError> {
@@ -712,16 +854,14 @@ fn md5(input: &[u8]) -> [u8; 16] {
     let mut msg = Vec::with_capacity((input.len() + 9).next_multiple_of(64));
     msg.extend_from_slice(input);
     msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
+    msg.resize((msg.len() + 8).next_multiple_of(64) - 8, 0);
     msg.extend_from_slice(&bit_len.to_le_bytes());
 
     for chunk in msg.as_chunks::<64>().0 {
-        let mut words = [0u32; 16];
-        for (i, &w) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            words[i] = u32::from_le_bytes(w);
-        }
+        let words: [u32; 16] = chunk.as_chunks::<4>().0[..16]
+            .try_into()
+            .map(|a: [[u8; 4]; 16]| a.map(u32::from_le_bytes))
+            .unwrap();
         let [mut a, mut b, mut c, mut d] = state;
         for (i, &k) in K.iter().enumerate() {
             let (f, g) = match i {
@@ -780,47 +920,32 @@ mod tests {
 
     #[test]
     fn rfc7616_section_3_9_1_digest_md5_and_sha256_vectors() {
-        // RFC 7616 §3.9.1 official example vectors.
         let auth = HttpAuth::digest("Mufasa", "Circle of Life").unwrap();
+        let sign = |c: &DigestChallenge| {
+            auth.authorize_digest_with_cnonce(
+                c,
+                "GET",
+                "/dir/index.html",
+                1,
+                "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ",
+            )
+            .unwrap()
+        };
         let www = r#"Digest realm="http-auth@example.org", qop="auth, auth-int", algorithm=SHA-256, nonce="7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v", opaque="FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS", Digest realm="http-auth@example.org", qop="auth, auth-int", algorithm=MD5, nonce="7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v", opaque="FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS""#;
-        // Prefers SHA-256 over MD5 when both are offered.
         let sha_challenge = auth.parse_digest_challenge(www).unwrap();
         assert_eq!(sha_challenge.algorithm, DigestAlgorithm::Sha256);
-        let sha_header = auth
-            .authorize_digest_with_cnonce(
-                &sha_challenge,
-                "GET",
-                "/dir/index.html",
-                1,
-                "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ",
-            )
-            .unwrap();
-        assert!(
-            sha_header.contains(
-                r#"response="753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1""#
-            ),
-            "got {sha_header}"
-        );
-        assert!(sha_header.contains("algorithm=SHA-256"));
-        assert!(sha_header.contains("nc=00000001"));
-        assert!(sha_header.contains(r#"opaque="FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS""#));
-
-        // MD5-only challenge matches RFC 7616 §3.9.1 MD5 response bit-for-bit.
+        let sha_header = sign(&sha_challenge);
+        for tok in [
+            r#"response="753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1""#,
+            "algorithm=SHA-256",
+            "nc=00000001",
+            r#"opaque="FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS""#,
+        ] {
+            assert!(sha_header.contains(tok), "got {sha_header}");
+        }
         let md5_www = r#"Digest realm="http-auth@example.org", qop="auth, auth-int", algorithm=MD5, nonce="7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v", opaque="FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS""#;
-        let md5_challenge = auth.parse_digest_challenge(md5_www).unwrap();
-        let md5_header = auth
-            .authorize_digest_with_cnonce(
-                &md5_challenge,
-                "GET",
-                "/dir/index.html",
-                1,
-                "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ",
-            )
-            .unwrap();
-        assert!(
-            md5_header.contains(r#"response="8ca523f5e9506fed4657c9700eebdbec""#),
-            "got {md5_header}"
-        );
+        let md5_header = sign(&auth.parse_digest_challenge(md5_www).unwrap());
+        assert!(md5_header.contains(r#"response="8ca523f5e9506fed4657c9700eebdbec""#));
     }
 
     #[test]
@@ -830,58 +955,40 @@ mod tests {
             basic.preemptive_header().unwrap().as_deref(),
             Some("Basic YWxpY2U6czNjcjN0IQ==")
         );
-        assert!(basic.scheme_allowed("https", false));
-        assert!(!basic.scheme_allowed("http", false));
-        assert!(basic.scheme_allowed("http", true));
-        assert!(HttpAuth::Anonymous.scheme_allowed("http", false));
-
-        // Debug redacts username and password completely.
+        assert!(basic.scheme_allowed("https", false) && !basic.scheme_allowed("http", false));
+        assert!(
+            basic.scheme_allowed("http", true) && HttpAuth::Anonymous.scheme_allowed("http", false)
+        );
         let dbg = format!("{basic:?}");
-        assert!(!dbg.contains("alice") && !dbg.contains("s3cr3t!"));
-        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("alice") && !dbg.contains("s3cr3t!") && dbg.contains("[REDACTED]"));
 
-        // Auto waits for challenge, prefers Digest over Basic, falls back to Basic if only Basic offered.
         let auto = HttpAuth::auto("alice", "s3cr3t!").unwrap();
         assert_eq!(auto.preemptive_header().unwrap(), None);
         let both = r#"Basic realm="My, NAS", Digest realm="My, NAS", qop="auth", algorithm=SHA-256, nonce="n1""#;
         let resp = auto
             .respond_to_challenge(both, "PROPFIND", "/dav/", 1)
             .unwrap();
-        assert!(resp.starts_with("Digest "));
-        assert!(resp.contains(r#"realm="My, NAS""#));
-
+        assert!(resp.starts_with("Digest ") && resp.contains(r#"realm="My, NAS""#));
         let basic_only = r#"Basic realm="NAS""#;
         assert_eq!(
             auto.respond_to_challenge(basic_only, "PROPFIND", "/dav/", 1)
                 .unwrap(),
             "Basic YWxpY2U6czNjcjN0IQ=="
         );
-
-        // Digest mode refuses Basic-only challenge.
         let digest = HttpAuth::digest("alice", "s3cr3t!").unwrap();
-        assert_eq!(
-            digest.respond_to_challenge(basic_only, "GET", "/a", 1),
-            Err(AuthError::UnsupportedScheme)
-        );
-        // Rejects auth-int-only and unsupported algorithm.
-        assert_eq!(
-            digest.respond_to_challenge(
+        for (hdr, err) in [
+            (basic_only, AuthError::UnsupportedScheme),
+            (
                 r#"Digest realm="r", nonce="n", qop="auth-int""#,
-                "GET",
-                "/a",
-                1
+                AuthError::UnsupportedScheme,
             ),
-            Err(AuthError::UnsupportedScheme)
-        );
-        assert_eq!(
-            digest.respond_to_challenge(
+            (
                 r#"Digest realm="r", nonce="n", algorithm=SHA-512"#,
-                "GET",
-                "/a",
-                1
+                AuthError::UnsupportedAlgorithm,
             ),
-            Err(AuthError::UnsupportedAlgorithm)
-        );
+        ] {
+            assert_eq!(digest.respond_to_challenge(hdr, "GET", "/a", 1), Err(err));
+        }
     }
 
     #[test]
@@ -896,7 +1003,6 @@ mod tests {
             HttpAuth::basic("alice", "bad\npass"),
             Err(AuthError::InvalidCredentials)
         );
-
         assert_eq!(
             HttpAuth::Anonymous.account_fingerprint("https://nas.invalid"),
             0
@@ -910,35 +1016,43 @@ mod tests {
         let b1 = HttpAuth::basic("bob", "p1")
             .unwrap()
             .account_fingerprint("https://nas.invalid");
-        let a_other_origin = HttpAuth::basic("alice", "p1")
+        let a_other = HttpAuth::basic("alice", "p1")
             .unwrap()
             .account_fingerprint("https://other.invalid");
-        assert_ne!(a1, 0);
-        assert_eq!(a1, a2);
-        assert_ne!(a1, b1);
-        assert_ne!(a1, a_other_origin);
+        assert!(a1 != 0 && a1 == a2 && a1 != b1 && a1 != a_other);
 
-        assert_eq!(
-            redact_header_for_log("Authorization", "Basic xyz"),
-            "[REDACTED]"
-        );
-        assert_eq!(
-            redact_header_for_log("WWW-Authenticate", "Digest nonce=1"),
-            "[REDACTED]"
-        );
         assert_eq!(
             redact_header_for_log("Content-Type", "application/xml"),
             "application/xml"
         );
-
         let redacted = redact_url_credentials(
             "https://alice:topsecret@nas.invalid/dav/file.pdf?token=abc&page=3#frag",
         );
-        assert!(!redacted.contains("alice"));
-        assert!(!redacted.contains("topsecret"));
-        assert!(!redacted.contains("abc"));
-        assert!(!redacted.contains("frag"));
+        for s in ["alice", "topsecret", "abc", "frag"] {
+            assert!(!redacted.contains(s));
+        }
         assert!(redacted.contains("page=3"));
+
+        for clean in [
+            "https://cdn.example.com/media/season01/episode_01.mp4",
+            "http://127.0.0.1:18080/stream/seg0.ts?page=3&codec=avc1",
+        ] {
+            let cow = redact_url_credentials_cow(clean);
+            assert!(matches!(cow, Cow::Borrowed(_)) && cow.as_ptr() == clean.as_ptr());
+        }
+        for opaque in "mailto:alice:topsecret@example.com|data:text/plain;base64,dG9wc2VjcmV0|urn:auth:alice:topsecret@nas.invalid".split('|') {
+            assert_eq!(redact_url_credentials(opaque), "[REDACTED_URL]", "{opaque}");
+        }
+        let matrix_and_semi = redact_url_credentials(
+            "https://nas.invalid/dav;jsessionid=topsecret1/file.pdf?page=2;token=topsecret2&%74oken=topsecret3&code=oauth_secret&pwd=pw4&jwt=j5&codec=avc1",
+        );
+        for leaked in "topsecret1|topsecret2|topsecret3|oauth_secret|pw4|j5".split('|') {
+            assert!(!matrix_and_semi.contains(leaked), "{matrix_and_semi}");
+        }
+        assert!(matrix_and_semi.contains("page=2") && matrix_and_semi.contains("codec=avc1"));
+        for hdr in "Authorization|WWW-Authenticate|X-Api-Key|X-Auth-Token|X-Access-Token|Authentication-Info|Proxy-Authentication-Info|X-Client-Secret".split('|') {
+            assert_eq!(redact_header_for_log(hdr, "topsecret"), "[REDACTED]", "{hdr}");
+        }
     }
 
     #[test]

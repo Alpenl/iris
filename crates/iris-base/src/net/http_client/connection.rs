@@ -34,11 +34,11 @@ pub enum HttpClientError {
 
 impl std::fmt::Display for HttpClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Cancelled => f.write_str("HTTP request cancelled"),
-            Self::Timeout => f.write_str("HTTP request deadline exceeded"),
-            Self::Denied => f.write_str("HTTP destination denied"),
-        }
+        f.write_str(match self {
+            Self::Cancelled => "HTTP request cancelled",
+            Self::Timeout => "HTTP request deadline exceeded",
+            Self::Denied => "HTTP destination denied",
+        })
     }
 }
 
@@ -120,14 +120,8 @@ impl NetworkScope {
     }
 
     fn bypasses_proxy(&self, url: &Url) -> bool {
-        if let Some(policy) = &self.policy
-            && policy.bypass_proxy(url)
-        {
-            return true;
-        }
-        self.private_peers
-            .get()
-            .is_some_and(|peers| !peers.is_empty())
+        self.policy.as_ref().is_some_and(|p| p.bypass_proxy(url))
+            || self.private_peers.get().is_some_and(|p| !p.is_empty())
     }
 }
 
@@ -154,14 +148,15 @@ pub fn validate_parsed_stream_url(parsed: Url) -> Result<Url> {
             parsed.scheme()
         );
     }
+    let check_ip = |ip: IpAddr, kind: &str| {
+        if address_kind(ip) == AddressKind::Forbidden {
+            bail!("forbidden {kind} stream host: {ip}");
+        }
+        Ok(())
+    };
     match parsed.host() {
-        Some(Host::Ipv4(ip)) if address_kind(ip.into()) == AddressKind::Forbidden => {
-            bail!("forbidden IPv4 stream host: {ip}");
-        }
-        Some(Host::Ipv6(ip)) if address_kind(ip.into()) == AddressKind::Forbidden => {
-            bail!("forbidden IPv6 stream host: {ip}");
-        }
-        Some(Host::Ipv4(_) | Host::Ipv6(_)) => {}
+        Some(Host::Ipv4(ip)) => check_ip(ip.into(), "IPv4")?,
+        Some(Host::Ipv6(ip)) => check_ip(ip.into(), "IPv6")?,
         Some(Host::Domain(d)) if !d.is_empty() => {}
         _ => bail!("URL is missing host"),
     }
@@ -286,26 +281,20 @@ impl TimedSocket {
     pub fn into_tcp(self) -> TcpStream {
         self.tcp
     }
-
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
-
     fn set_timeouts(&mut self, timeout: Duration) -> io::Result<()> {
         self.tcp.set_read_timeout(Some(timeout))?;
         self.tcp.set_write_timeout(Some(timeout))?;
-        self.last_read_timeout = Some(timeout);
-        self.last_write_timeout = Some(timeout);
+        (self.last_read_timeout, self.last_write_timeout) = (Some(timeout), Some(timeout));
         Ok(())
     }
-
     fn restore_deadline(&mut self, cancel: &HttpCancel, deadline: Option<Instant>) -> Result<()> {
         let timeout = remaining_timeout(cancel, deadline, self.idle_timeout)?;
         self.deadline = deadline;
-        self.set_timeouts(timeout)?;
-        Ok(())
+        Ok(self.set_timeouts(timeout)?)
     }
-
     fn remaining(&self) -> io::Result<Option<Duration>> {
         self.deadline
             .map(|d| {
@@ -478,20 +467,21 @@ pub enum Transport {
 }
 
 impl Transport {
+    fn socket(&self) -> &TimedSocket {
+        match self {
+            Self::Plain(s) => s,
+            Self::Tls(s) => &s.sock,
+        }
+    }
     fn socket_mut(&mut self) -> &mut TimedSocket {
         match self {
             Self::Plain(s) => s,
             Self::Tls(s) => &mut s.sock,
         }
     }
-
     pub fn tcp_stream(&self) -> &TcpStream {
-        match self {
-            Self::Plain(s) => &s.tcp,
-            Self::Tls(s) => &s.sock.tcp,
-        }
+        &self.socket().tcp
     }
-
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.tcp_stream().peer_addr()
     }
@@ -644,20 +634,19 @@ fn resolve_authorized_addresses(
         return Err(anyhow::Error::new(HttpClientError::Denied)
             .context("proxy destination resolves to a disallowed address"));
     }
-    let addrs: Vec<_> = if literal.is_some() {
+    let addrs: Vec<_> = (if literal.is_some() {
         ips
     } else {
         filter_resolved_ips(ips)
-    }
+    })
     .into_iter()
     .map(|ip| SocketAddr::new(ip, port))
     .filter(|&addr| scope.permits(url, addr))
     .collect();
-    if addrs.is_empty() {
-        return Err(anyhow::Error::new(HttpClientError::Denied)
-            .context("blocked disallowed or empty HTTP destination"));
-    }
-    Ok(addrs)
+    (!addrs.is_empty()).then_some(addrs).ok_or_else(|| {
+        anyhow::Error::new(HttpClientError::Denied)
+            .context("blocked disallowed or empty HTTP destination")
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -666,34 +655,18 @@ struct ConnectOptions {
     allow_http_forward_proxy: bool,
 }
 
-fn connect_with(
-    url: &Url,
-    scope: &NetworkScope,
-    cancel: &HttpCancel,
-    deadline: Option<Instant>,
-    allow_http_forward_proxy: bool,
-) -> Result<(Transport, SocketRegistration, HttpProxyMode)> {
-    connect_authorized_with_resolver(
-        url,
-        scope,
-        cancel,
-        deadline,
-        ConnectOptions {
-            negotiate_tls: true,
-            allow_http_forward_proxy,
-        },
-        &resolve_system,
-    )
-}
-
 pub fn connect_transport(
     url: &Url,
     scope: &NetworkScope,
     cancel: &HttpCancel,
     deadline: Option<Instant>,
 ) -> Result<(Transport, SocketRegistration)> {
-    let (transport, reg, _) = connect_with(url, scope, cancel, deadline, false)?;
-    Ok((transport, reg))
+    let opts = ConnectOptions {
+        negotiate_tls: true,
+        allow_http_forward_proxy: false,
+    };
+    connect_authorized_with_resolver(url, scope, cancel, deadline, opts, &resolve_system)
+        .map(|(t, r, _)| (t, r))
 }
 
 /// Connects an HTTP/1.1 transport, allowing plain `http://` requests to fall back
@@ -705,7 +678,11 @@ pub fn connect_http_transport(
     cancel: &HttpCancel,
     deadline: Option<Instant>,
 ) -> Result<(Transport, SocketRegistration, HttpProxyMode)> {
-    connect_with(url, scope, cancel, deadline, true)
+    let opts = ConnectOptions {
+        negotiate_tls: true,
+        allow_http_forward_proxy: true,
+    };
+    connect_authorized_with_resolver(url, scope, cancel, deadline, opts, &resolve_system)
 }
 
 /// Formats an HTTP/1.1 request-target according to [`HttpProxyMode`].

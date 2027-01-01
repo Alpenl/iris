@@ -283,3 +283,39 @@ fn a_rejected_restore_retries_the_original_target_once_and_never_replays_an_old_
     assert!(player.end_speed_boost(|_| panic!("late restore")));
     assert_eq!(player.adjust_speed(1), Action::SpeedPercent(81));
 }
+
+#[test]
+fn rejected_boost_start_and_window_close_never_retain_unapplied_speed_or_audio_targets() {
+    let (mut player, id) = open_observed("clip.mkv", at_speed(100));
+    let (mut q150, mut h250) = (None, None);
+    assert!(player.submit(Action::SpeedPercent(150), |c| {
+        q150 = Some(c);
+        true
+    }));
+    assert!(player.begin_speed_boost(250, |c| {
+        h250 = Some(c);
+        true
+    }));
+    assert!(!player.settle(Receipt::Rejected(q150.unwrap())));
+    assert!(!player.settle(Receipt::Rejected(h250.unwrap())));
+    assert!(player.end_speed_boost(|_| panic!("rejected boost must not fire restore")));
+    assert_eq!(player.adjust_speed(0), Action::SpeedPercent(100));
+    assert!(player.begin_speed_boost(250, |_| true));
+    for a in [
+        Action::Volume(10),
+        Action::Mute(true),
+        Action::AudioDelayMs(350),
+        Action::SpeedPercent(180),
+    ] {
+        assert!(player.submit(a, |_| true));
+    }
+    assert!(player.close() && !player.is_current(id));
+    assert_eq!(
+        (player.adjust_speed(0), player.adjust_volume(0)),
+        (Action::SpeedPercent(100), Action::Volume(100))
+    );
+    assert_eq!(
+        (player.toggle_mute(), player.adjust_audio_delay(0)),
+        (Action::Mute(true), Action::AudioDelayMs(0))
+    );
+}

@@ -87,30 +87,25 @@ fn request_error(error: anyhow::Error) -> ReadError {
 
 impl ConnectionPolicy for DestinationPolicy {
     fn check_url(&self, url: &Url) -> anyhow::Result<()> {
-        if self.cancel.is_cancelled() || url != &self.target {
-            return Err(HttpClientError::Denied.into());
-        }
-        Ok(())
+        (!self.cancel.is_cancelled() && url == &self.target)
+            .then_some(())
+            .ok_or_else(|| HttpClientError::Denied.into())
     }
 
     fn check_address(&self, url: &Url, addr: SocketAddr) -> anyhow::Result<()> {
         self.check_url(url)?;
         let kind = address_kind(addr.ip());
-        let approved = match self.destination {
-            HttpDestination::Public => kind == AddressKind::Public,
-            HttpDestination::ConfirmedLocal(peer) => {
-                addr == peer
-                    && match kind {
-                        AddressKind::Private => true,
-                        AddressKind::Loopback => peer.port() >= 1024,
-                        _ => false,
-                    }
-            }
-        };
-        if url.port_or_known_default() != Some(addr.port()) || !approved {
-            return Err(HttpClientError::Denied.into());
-        }
-        Ok(())
+        let ok = url.port_or_known_default() == Some(addr.port())
+            && match self.destination {
+                HttpDestination::Public => kind == AddressKind::Public,
+                HttpDestination::ConfirmedLocal(p) => {
+                    addr == p
+                        && (kind == AddressKind::Private
+                            || (kind == AddressKind::Loopback && p.port() >= 1024))
+                }
+            };
+        ok.then_some(())
+            .ok_or_else(|| HttpClientError::Denied.into())
     }
 
     fn cancel(&self) -> &HttpCancel {
@@ -118,9 +113,7 @@ impl ConnectionPolicy for DestinationPolicy {
     }
 
     fn reserve_dns(&self) -> anyhow::Result<Box<dyn Any + Send + Sync>> {
-        // iris-base deduplicates lookups and charges its process-wide DNS worker cap.
-        self.check_url(&self.target)?;
-        Ok(Box::new(()))
+        self.check_url(&self.target).map(|()| Box::new(()) as _)
     }
 
     fn bypass_proxy(&self, _url: &Url) -> bool {
@@ -129,7 +122,6 @@ impl ConnectionPolicy for DestinationPolicy {
 }
 
 /// Host-side connection policy for one explicit read or directory request.
-/// This does not perform I/O, grant a reader, or allow a second request URL.
 pub fn http_scope(
     mode: ProfileMode,
     url: &str,
@@ -154,15 +146,12 @@ pub fn http_scope(
             .check_address(&target, peer)
             .map_err(|_| ReadError::Denied)?;
     }
-    if let Some(ip) = match target.host() {
-        Some(Host::Ipv4(ip)) => Some(std::net::IpAddr::V4(ip)),
-        Some(Host::Ipv6(ip)) => Some(std::net::IpAddr::V6(ip)),
-        _ => None,
-    } {
-        policy
-            .check_address(&target, SocketAddr::new(ip, port))
-            .map_err(|_| ReadError::Denied)?;
+    match target.host() {
+        Some(Host::Ipv4(ip)) => policy.check_address(&target, SocketAddr::new(ip.into(), port)),
+        Some(Host::Ipv6(ip)) => policy.check_address(&target, SocketAddr::new(ip.into(), port)),
+        _ => Ok(()),
     }
+    .map_err(|_| ReadError::Denied)?;
     NetworkScope::authorized(target, Arc::new(policy)).map_err(|_| ReadError::Denied)
 }
 
@@ -206,13 +195,11 @@ impl Remote {
             return Err(ReadError::Denied);
         };
         let url = self.scope.source();
-        if self.auth.is_authenticated()
-            || url.query().is_some()
-            || !matches!(url.host(), Some(Host::Ipv4(_) | Host::Ipv6(_)))
-        {
-            return Err(ReadError::Denied);
-        }
-        Ok((url, peer))
+        (!self.auth.is_authenticated()
+            && url.query().is_none()
+            && matches!(url.host(), Some(Host::Ipv4(_) | Host::Ipv6(_))))
+        .then_some((url, peer))
+        .ok_or(ReadError::Denied)
     }
 
     pub(super) fn resume_binding(&self, id: &super::ResourceId) -> Option<[u8; 32]> {
@@ -287,12 +274,12 @@ impl Remote {
         let (auth_header, sent_basic) = match cached {
             Some((value, sent_basic)) => (Some(value), sent_basic),
             None => {
-                let preemptive = self
+                let p = self
                     .auth
                     .preemptive_header()
                     .map_err(|_| ReadError::Denied)?;
-                let sent_basic = preemptive.is_some();
-                (preemptive, sent_basic)
+                let basic = p.is_some();
+                (p, basic)
             }
         };
         if let Some(value) = auth_header {

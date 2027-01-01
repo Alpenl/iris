@@ -66,9 +66,13 @@ pub struct LocalBatch {
 
 impl LocalBatch {
     pub fn route(inputs: impl IntoIterator<Item = LocalInput>) -> Self {
-        let mut batch = Self::default();
-        let mut matches = HashMap::new();
-        for input in inputs {
+        let iter = inputs.into_iter();
+        let mut batch = Self {
+            items: Vec::with_capacity(iter.size_hint().0),
+            ..Self::default()
+        };
+        let mut has_subtitles = false;
+        for input in iter {
             let row = batch.items.len();
             let listed = matches!(input, LocalInput::Listed(_));
             let (path, intent) = match input {
@@ -78,12 +82,7 @@ impl LocalBatch {
                 }
                 LocalInput::File(path) | LocalInput::Listed(path) => {
                     let mut intent = file_intent(&path);
-                    if intent == OpenIntent::Media {
-                        matches
-                            .entry(path.with_extension(""))
-                            .and_modify(|target| *target = None)
-                            .or_insert(Some(row));
-                    }
+                    has_subtitles |= matches!(intent, OpenIntent::Subtitle { .. });
                     if !listed && batch.playing.is_none() && intent.can_play() {
                         batch.playing = Some((row, intent));
                         intent = OpenIntent::Play;
@@ -98,11 +97,32 @@ impl LocalBatch {
             });
         }
 
-        // A subtitle can precede its target. Never guess across directories
-        // or when the same stem names two different rows.
-        for item in &mut batch.items {
-            if let (Some(path), OpenIntent::Subtitle { media }) = (&item.path, &mut item.intent) {
-                *media = matches.get(&path.with_extension("")).copied().flatten();
+        if has_subtitles {
+            // A subtitle can precede its target. Never guess across directories
+            // or when the same stem names two different rows.
+            let key = |p: &Path| {
+                (
+                    p.parent().map(Path::to_path_buf),
+                    p.file_stem().map(std::ffi::OsStr::to_os_string),
+                )
+            };
+            let mut matches = HashMap::new();
+            for (row, item) in batch.items.iter().enumerate() {
+                if (item.intent == OpenIntent::Media
+                    || batch.playing == Some((row, OpenIntent::Media)))
+                    && let Some(path) = item.path.as_deref()
+                {
+                    matches
+                        .entry(key(path))
+                        .and_modify(|target| *target = None)
+                        .or_insert(Some(row));
+                }
+            }
+            for item in &mut batch.items {
+                if let (Some(path), OpenIntent::Subtitle { media }) = (&item.path, &mut item.intent)
+                {
+                    *media = matches.get(&key(path)).copied().flatten();
+                }
             }
         }
         batch
@@ -111,15 +131,12 @@ impl LocalBatch {
     pub fn items(&self) -> &[LocalItem] {
         &self.items
     }
-
     pub fn start_row(&self) -> Option<usize> {
         self.playing.map(|(row, _)| row)
     }
-
     pub fn playback(&self) -> Option<&Path> {
         self.items.get(self.start_row()?)?.path()
     }
-
     pub fn select_media(&mut self, row: usize) -> Option<&Path> {
         let kind = self.items.get(row)?.intent;
         if !matches!(kind, OpenIntent::Media | OpenIntent::Image) {
@@ -133,10 +150,34 @@ impl LocalBatch {
     }
 }
 
-const VIDEO: [&str; 23] = [
-    "mp4", "m4v", "mov", "mkv", "webm", "avi", "flv", "wmv", "asf", "ogv", "3gp", "3g2", "mts",
-    "m2ts", "ts", "mpg", "mpeg", "vob", "m2v", "y4m", "rm", "rmvb", "mxf",
-];
+fn is_video_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "mp4"
+            | "m4v"
+            | "mov"
+            | "mkv"
+            | "webm"
+            | "avi"
+            | "flv"
+            | "wmv"
+            | "asf"
+            | "ogv"
+            | "3gp"
+            | "3g2"
+            | "mts"
+            | "m2ts"
+            | "ts"
+            | "mpg"
+            | "mpeg"
+            | "vob"
+            | "m2v"
+            | "y4m"
+            | "rm"
+            | "rmvb"
+            | "mxf"
+    )
+}
 
 fn lower_ext<'a>(path: &Path, buf: &'a mut [u8; 10]) -> Option<&'a str> {
     let bytes = path.extension()?.to_str()?.as_bytes();
@@ -151,7 +192,7 @@ fn lower_ext<'a>(path: &Path, buf: &'a mut [u8; 10]) -> Option<&'a str> {
 /// A name that promises moving pictures. Playback still decides by content.
 pub fn is_video(path: &Path) -> bool {
     let mut buf = [0u8; 10];
-    lower_ext(path, &mut buf).is_some_and(|ext| VIDEO.contains(&ext))
+    lower_ext(path, &mut buf).is_some_and(is_video_ext)
 }
 
 pub fn file_intent(path: &Path) -> OpenIntent {
@@ -160,7 +201,7 @@ pub fn file_intent(path: &Path) -> OpenIntent {
         return OpenIntent::Unknown;
     };
     match ext {
-        ext if VIDEO.contains(&ext) => OpenIntent::Media,
+        ext if is_video_ext(ext) => OpenIntent::Media,
         "mp3" | "m4a" | "m4b" | "aac" | "alac" | "flac" | "opus" | "ogg" | "oga" | "wav"
         | "aif" | "aiff" | "wma" | "ac3" | "eac3" | "dts" | "ape" | "wv" | "mka" => {
             OpenIntent::Media

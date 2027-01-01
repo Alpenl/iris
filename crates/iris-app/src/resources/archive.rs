@@ -99,10 +99,8 @@ impl Archive {
         header.extend_from_slice(&metadata);
         let end = layout.data + entry.compressed_size;
         if layout.descriptor != 0 {
-            let bytes = self.reader.read_at(end, layout.descriptor)?;
-            entry.validate_descriptor(&bytes)?;
+            entry.validate_descriptor(&self.reader.read_at(end, layout.descriptor)?)?;
         }
-
         let stopped = Cell::new(false);
         let mut input = Member {
             reader: &self.reader,
@@ -116,7 +114,8 @@ impl Archive {
             .override_uncompressed_size(entry.size)
             .override_crc(entry.crc);
         let mut file = read_zipfile_from_stream_with_options(&mut input, options)
-            .map_err(|_| INVALID)?
+            .ok()
+            .flatten()
             .ok_or(INVALID)?;
         let result = if file.name_raw() != entry.name.as_bytes()
             || file.encrypted()
@@ -139,12 +138,9 @@ impl Archive {
         }
         self.check()?;
         let bytes = result?;
-        if !input.remaining.is_empty()
-            || input.block.position() != input.block.get_ref().len() as u64
-        {
-            return Err(INVALID);
-        }
-        Ok(bytes)
+        (input.remaining.is_empty() && input.block.position() == input.block.get_ref().len() as u64)
+            .then_some(bytes)
+            .ok_or(INVALID)
     }
 
     fn decode(&self, file: &mut impl Read, size: usize) -> Result<Vec<u8>> {
@@ -153,11 +149,9 @@ impl Archive {
             self.reader.check()?;
             file.read_exact(chunk).map_err(|_| INVALID)?;
         }
-        // Force the decoder's CRC and EOF checks even for empty entries.
-        if file.read(&mut [0]).map_err(|_| INVALID)? != 0 {
-            return Err(INVALID);
-        }
-        Ok(bytes)
+        (file.read(&mut [0]).map_err(|_| INVALID)? == 0)
+            .then_some(bytes)
+            .ok_or(INVALID)
     }
 }
 

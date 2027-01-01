@@ -1,19 +1,5 @@
 //! Zero-configuration OS-following `HTTP CONNECT` and `SOCKS5`/`SOCKS5h` proxy
-//! tunneling, environment and desktop system-proxy discovery, and strict
-//! private/loopback/`NO_PROXY` bypass.
-//!
-//! Security boundary:
-//! - Outbound routing follows the operating system (`scutil` on macOS, WinINET
-//!   registry on Windows, `kioslaverc` on Linux, plus standard `HTTPS_PROXY` /
-//!   `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` environment variables); plugins have
-//!   zero API to inspect or mutate proxy state.
-//! - Confirmed private plugin `OriginGrant`s, loopback/private IP literals, `.local`
-//!   mDNS names, and `NO_PROXY` matches always bypass the proxy and connect directly.
-//! - If a stale loopback system proxy port refuses TCP connection before any bytes
-//!   are exchanged, transport transparently falls back to direct OS/TUN sockets; an
-//!   active proxy that rejects `CONNECT` or authentication still fails closed.
-//! - HTTPS/WSS negotiates `rustls` end-to-end inside the tunnel using the target's
-//!   real `ServerName`, and `Proxy-Authorization` never leaves the `CONNECT` frame.
+//! tunneling, environment and desktop discovery, and private/loopback/`NO_PROXY` bypass.
 
 mod os_probe;
 
@@ -25,7 +11,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use percent_encoding::percent_decode_str;
 use url::{Host, Url};
 
@@ -54,12 +39,7 @@ impl fmt::Display for HttpConnectRejected {
 impl std::error::Error for HttpConnectRejected {}
 
 pub(super) fn basic_proxy_auth_header(auth: &ProxyAuth) -> String {
-    let mut raw = format!("{}:{}", auth.username, auth.password).into_bytes();
-    let mut token = STANDARD.encode(&raw);
-    crate::text::zeroize_bytes(&mut raw);
-    let header = format!("Basic {token}");
-    crate::text::zeroize_string(&mut token);
-    header
+    crate::net::http_auth::encode_basic_bytes(auth.username.as_bytes(), auth.password.as_bytes())
 }
 
 const MAX_CONNECT_HEADER_BYTES: usize = 16 * 1024;
@@ -101,11 +81,9 @@ impl ProxyRouteKey {
     pub fn direct() -> Self {
         Self(None)
     }
-
     pub(super) fn from_endpoint(ep: ProxyEndpoint) -> Self {
         Self(Some(ep))
     }
-
     pub fn is_direct(&self) -> bool {
         self.0.is_none()
     }
@@ -126,20 +104,19 @@ impl ProxyEndpoint {
             ProxyProto::HttpConnect => "http",
             ProxyProto::Socks5 => "socks5",
         };
-        let host_fmt = if self.host.contains(':') && !self.host.starts_with('[') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
         let auth = if self.auth.is_some() { "***@" } else { "" };
-        format!("{scheme}://{auth}{host_fmt}:{}", self.port)
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("{scheme}://{auth}[{}]:{}", self.host, self.port)
+        } else {
+            format!("{scheme}://{auth}{}:{}", self.host, self.port)
+        }
     }
 
     pub(crate) fn is_loopback_host(&self) -> bool {
-        if let Ok(ip) = self.host.parse::<IpAddr>() {
-            return address_kind(ip) == AddressKind::Loopback;
-        }
-        self.host.eq_ignore_ascii_case("localhost")
+        self.host.parse::<IpAddr>().map_or_else(
+            |_| self.host.eq_ignore_ascii_case("localhost"),
+            |ip| address_kind(ip) == AddressKind::Loopback,
+        )
     }
 }
 
@@ -526,22 +503,29 @@ fn read_env_ci(upper_key: &str) -> Option<String> {
         .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
 }
 
-fn connect_proxy_socket(
+/// Shared timing, cancellation, and policy options for proxy transport connections.
+pub(crate) struct ProxyConnectOptions<'a> {
+    pub(crate) idle_timeout: Duration,
+    pub(crate) cancel: &'a HttpCancel,
+    pub(crate) connect_deadline: Option<Instant>,
+    pub(crate) body_deadline: Option<Instant>,
+    pub(crate) scope: &'a NetworkScope,
+}
+
+fn connect_proxy_with(
     proxy: &ProxyEndpoint,
-    idle_timeout: Duration,
-    cancel: &HttpCancel,
-    connect_deadline: Option<Instant>,
-    scope: &NetworkScope,
+    opts: &ProxyConnectOptions<'_>,
+    handshake: impl FnOnce(&mut TimedSocket) -> Result<()>,
 ) -> Result<Option<(TimedSocket, SocketRegistration)>> {
     let (mut connected, mut all_refused, mut last_error) = (None, true, None);
-    for addr in resolve_proxy_addrs(proxy, cancel, connect_deadline, scope)? {
-        match connect_tcp(addr, cancel, connect_deadline) {
+    for addr in resolve_proxy_addrs(proxy, opts.cancel, opts.connect_deadline, opts.scope)? {
+        match connect_tcp(addr, opts.cancel, opts.connect_deadline) {
             Ok(tcp) => {
                 connected = Some(tcp);
                 break;
             }
             Err(err) => {
-                if cancel.is_cancelled()
+                if opts.cancel.is_cancelled()
                     || matches!(
                         err.downcast_ref::<super::HttpClientError>(),
                         Some(super::HttpClientError::Cancelled | super::HttpClientError::Timeout)
@@ -559,7 +543,7 @@ fn connect_proxy_socket(
     let Some(tcp) = connected else {
         if proxy.is_loopback_host() && all_refused {
             log::debug!(
-                "loopback system proxy {} refused connection; falling back to direct OS transport",
+                "loopback system proxy {} refused; using direct transport",
                 proxy.redacted_string()
             );
             return Ok(None);
@@ -567,41 +551,14 @@ fn connect_proxy_socket(
         return Err(last_error.unwrap_or_else(|| anyhow!("no usable proxy addresses")))
             .context(HttpPhase::ProxyConnect);
     };
-    let registration = cancel.register(&tcp)?;
-    let handshake_end =
-        Instant::now() + remaining_timeout(cancel, connect_deadline, CONNECT_TIMEOUT)?;
-    let timeout = remaining_timeout(cancel, Some(handshake_end), idle_timeout)?;
-    let timed = TimedSocket::from_connected(tcp, Some(handshake_end), idle_timeout, timeout)?;
-    Ok(Some((timed, registration)))
-}
-
-/// Shared timing, cancellation, and policy options for proxy transport connections.
-pub(crate) struct ProxyConnectOptions<'a> {
-    pub(crate) idle_timeout: Duration,
-    pub(crate) cancel: &'a HttpCancel,
-    pub(crate) connect_deadline: Option<Instant>,
-    pub(crate) body_deadline: Option<Instant>,
-    pub(crate) scope: &'a NetworkScope,
-}
-
-fn connect_proxy_with(
-    proxy: &ProxyEndpoint,
-    opts: &ProxyConnectOptions<'_>,
-    handshake: impl FnOnce(&mut TimedSocket) -> Result<()>,
-) -> Result<Option<(TimedSocket, SocketRegistration)>> {
-    let Some((mut timed, registration)) = connect_proxy_socket(
-        proxy,
-        opts.idle_timeout,
-        opts.cancel,
-        opts.connect_deadline,
-        opts.scope,
-    )?
-    else {
-        return Ok(None);
-    };
+    let reg = opts.cancel.register(&tcp)?;
+    let end =
+        Instant::now() + remaining_timeout(opts.cancel, opts.connect_deadline, CONNECT_TIMEOUT)?;
+    let timeout = remaining_timeout(opts.cancel, Some(end), opts.idle_timeout)?;
+    let mut timed = TimedSocket::from_connected(tcp, Some(end), opts.idle_timeout, timeout)?;
     handshake(&mut timed)?;
     timed.restore_deadline(opts.cancel, opts.body_deadline)?;
-    Ok(Some((timed, registration)))
+    Ok(Some((timed, reg)))
 }
 
 pub(crate) fn connect_via_proxy(
@@ -710,9 +667,7 @@ fn handshake_http_connect(
             .into());
         }
         window[..overlap].copy_from_slice(&buf[buf.len() - overlap..]);
-        let consume = window[..overlap + n]
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
+        let consume = memchr::memmem::find(&window[..overlap + n], b"\r\n\r\n")
             .map_or(n, |pos| pos + 4 - overlap);
         let start = buf.len();
         buf.resize(start + consume, 0);

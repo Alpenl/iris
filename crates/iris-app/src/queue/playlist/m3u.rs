@@ -30,22 +30,18 @@ pub struct PlaylistExport {
 }
 
 fn directory(path: &Path) -> Result<&Path, PlaylistError> {
-    let extension = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or("");
-    if !path.is_absolute()
-        || !(extension.eq_ignore_ascii_case("m3u") || extension.eq_ignore_ascii_case("m3u8"))
-        || path.components().any(|part| part == Component::ParentDir)
-    {
-        return Err(PlaylistError::Invalid);
-    }
-    path.parent().ok_or(PlaylistError::Invalid)
+    let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("");
+    (path.is_absolute()
+        && (ext.eq_ignore_ascii_case("m3u") || ext.eq_ignore_ascii_case("m3u8"))
+        && !path.components().any(|p| p == Component::ParentDir))
+    .then(|| path.parent())
+    .flatten()
+    .ok_or(PlaylistError::Invalid)
 }
 
 fn starts(line: &str, prefix: &str) -> bool {
     line.get(..prefix.len())
-        .is_some_and(|text| text.eq_ignore_ascii_case(prefix))
+        .is_some_and(|t| t.eq_ignore_ascii_case(prefix))
 }
 
 fn public_http(line: &str) -> bool {

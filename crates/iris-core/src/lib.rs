@@ -370,12 +370,10 @@ impl Session {
         if let Some(length) = state.duration {
             state.position = state.position.min(length);
         }
-        self.phase = if state.ended {
-            Phase::Ended
-        } else if state.paused {
-            Phase::Paused
-        } else {
-            Phase::Playing
+        self.phase = match (state.ended, state.paused) {
+            (true, _) => Phase::Ended,
+            (_, true) => Phase::Paused,
+            _ => Phase::Playing,
         };
         self.state = state;
         true
@@ -391,37 +389,39 @@ impl Session {
         {
             return None;
         }
+        let live_video = s.can_step_frames && !s.ended;
         let action = match action {
             Action::Toggle if s.ended => Action::Replay,
             Action::Seek(pos) => Action::Seek(pos.min(s.duration?)),
             Action::SeekBy(0) => return None,
             Action::SeekBy(secs) => {
-                // Keep the delta relative until execution. A second key press
-                // may still share the first one's observed playback position.
-                let length = s.duration?;
-                if Duration::from_secs(u64::from(secs.unsigned_abs())) >= length {
-                    Action::Seek(if secs < 0 { Duration::ZERO } else { length })
+                // Keep the delta relative until execution.
+                let len = s.duration?;
+                if Duration::from_secs(u64::from(secs.unsigned_abs())) >= len {
+                    Action::Seek(if secs < 0 { Duration::ZERO } else { len })
                 } else {
                     Action::SeekBy(secs)
                 }
             }
-            Action::FrameForward if s.ended => return None,
-            Action::FrameForward | Action::FrameBack if !s.can_step_frames => return None,
-            Action::Hwdec(_) | Action::Deinterlace(_) | Action::VideoAdjust(_)
-                if !s.can_step_frames || s.ended =>
+            Action::FrameForward
+            | Action::Hwdec(_)
+            | Action::Deinterlace(_)
+            | Action::VideoAdjust(_)
+                if !live_video =>
             {
                 return None;
             }
+            Action::FrameBack if !s.can_step_frames => return None,
             Action::Hwdec(_) if s.hwdec.is_none() => return None,
             Action::Deinterlace(_) if s.deinterlace.is_none() => return None,
-            Action::VideoAdjust(target) if !s.video_adjustments?.permits(target) => return None,
-            Action::Volume(volume) => Action::Volume(volume.min(s.volume_limit())),
+            Action::VideoAdjust(t) if !s.video_adjustments?.permits(t) => return None,
+            Action::Volume(v) => Action::Volume(v.min(s.volume_limit())),
             Action::AudioDelayMs(ms) => {
                 Action::AudioDelayMs(ms.clamp(-MAX_AUDIO_DELAY_MS, MAX_AUDIO_DELAY_MS))
             }
-            Action::AudioOutput(req) if !s.output_menu?.contains(req.device) => return None,
+            Action::AudioOutput(r) if !s.output_menu?.contains(r.device) => return None,
             Action::AudioEffects { device, .. } if !s.output_menu?.contains(device) => return None,
-            Action::SelectAudio(choice) if !s.audio?.includes(choice) => return None,
+            Action::SelectAudio(c) if !s.audio?.includes(c) => return None,
             Action::CycleAudio if s.audio.is_none_or(|t| t.count < 2) => return None,
             Action::PrevChapter if s.chapter.is_none() => return None,
             Action::NextChapter if s.chapter.is_none_or(|c| c.ordinal >= c.count) => return None,
@@ -430,9 +430,8 @@ impl Session {
             {
                 return None;
             }
-            // A clear can be queued behind a mark not yet seen by the UI.
             Action::ClearAbLoop if s.duration.is_none() && s.ab_loop == AbLoop::Off => return None,
-            Action::SpeedPercent(percent) => Action::SpeedPercent(percent.clamp(25, 400)),
+            Action::SpeedPercent(p) => Action::SpeedPercent(p.clamp(25, 400)),
             other => other,
         };
         static NEXT_COMMAND: AtomicU64 = AtomicU64::new(1);
@@ -444,12 +443,10 @@ impl Session {
     }
 
     pub fn fail(&mut self, id: LoadId) -> bool {
-        if !self.is_current(id) {
-            return false;
+        self.is_current(id) && {
+            (self.active, self.phase) = (None, Phase::Failed);
+            true
         }
-        self.active = None;
-        self.phase = Phase::Failed;
-        true
     }
 
     pub fn close(&mut self) -> bool {
@@ -480,44 +477,33 @@ mod tests {
             video_adjustments: Some(initial),
             ..State::default()
         };
-        for invalid in [
-            State {
-                can_step_frames: false,
-                ..state
-            },
-            State {
-                ended: true,
-                ..state
-            },
-            State {
-                still_image: true,
-                ..state
-            },
-            State {
-                video_adjustments: None,
-                ..state
-            },
-        ] {
+        let mut s_no_step = state;
+        s_no_step.can_step_frames = false;
+        let mut s_ended = state;
+        s_ended.ended = true;
+        let mut s_still = state;
+        s_still.still_image = true;
+        let mut s_no_adj = state;
+        s_no_adj.video_adjustments = None;
+        for invalid in [s_no_step, s_ended, s_still, s_no_adj] {
             assert!(session.observe(id, invalid));
             assert!(session.command(Action::VideoAdjust(valid)).is_none());
         }
         assert!(session.observe(id, state));
-        for invalid in [
-            initial,
-            VideoAdjustments {
-                revision: 8,
-                ..valid
-            },
-            VideoAdjustments {
-                contrast: 101,
-                ..valid
-            },
-            VideoAdjustments {
-                saturation: -101,
-                ..valid
-            },
-        ] {
-            assert!(session.command(Action::VideoAdjust(invalid)).is_none());
+        for (rev, c, s) in [(7, 0, 0), (8, 0, 0), (7, 101, 0), (7, 0, -101)] {
+            let mut adj = if (rev, c, s) == (7, 0, 0) {
+                initial
+            } else {
+                valid
+            };
+            adj.revision = rev;
+            if c != 0 {
+                adj.contrast = c;
+            }
+            if s != 0 {
+                adj.saturation = s;
+            }
+            assert!(session.command(Action::VideoAdjust(adj)).is_none());
         }
         assert!(session.command(Action::VideoAdjust(valid)).is_some());
         assert_eq!(session.state(), state);
@@ -540,25 +526,16 @@ mod tests {
             deinterlace: Some(DeinterlaceMode::No),
             ..State::default()
         };
-        for state in [
-            State {
-                can_step_frames: false,
-                ..video
-            },
-            State {
-                still_image: true,
-                ..video
-            },
-            State {
-                ended: true,
-                ..video
-            },
-            State {
-                hwdec: None,
-                deinterlace: None,
-                ..video
-            },
-        ] {
+        let mut s_no_step = video;
+        s_no_step.can_step_frames = false;
+        let mut s_still = video;
+        s_still.still_image = true;
+        let mut s_ended = video;
+        s_ended.ended = true;
+        let mut s_no_dec = video;
+        s_no_dec.hwdec = None;
+        s_no_dec.deinterlace = None;
+        for state in [s_no_step, s_still, s_ended, s_no_dec] {
             assert!(player.observe(id, state));
             assert!(player.command(hardware).is_none());
             assert!(player.command(fields).is_none());

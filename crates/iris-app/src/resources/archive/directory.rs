@@ -21,7 +21,6 @@ const DESCRIPTOR: u16 = 8;
 fn short(data: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([data[offset], data[offset + 1]])
 }
-
 fn long(data: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(
         data[offset..offset + 4]
@@ -280,18 +279,16 @@ impl Entry {
     }
 
     pub(super) fn validate_descriptor(&self, bytes: &[u8]) -> Result<()> {
-        let descriptor = match bytes.len() {
+        let d = match bytes.len() {
             12 => bytes,
             16 => bytes.strip_prefix(b"PK\x07\x08").ok_or(Invalid)?,
             _ => return Err(Invalid),
         };
-        if long(descriptor, 0) != self.crc
-            || u64::from(long(descriptor, 4)) != self.compressed_size
-            || u64::from(long(descriptor, 8)) != self.size
-        {
-            return Err(Invalid);
-        }
-        Ok(())
+        (long(d, 0) == self.crc
+            && u64::from(long(d, 4)) == self.compressed_size
+            && u64::from(long(d, 8)) == self.size)
+            .then_some(())
+            .ok_or(Invalid)
     }
 }
 
@@ -327,27 +324,9 @@ mod tests {
 
     #[test]
     fn no_misleading_names_aliases_or_file_directory_collisions() {
-        for invalid in [
-            "a/../b",
-            "/absolute",
-            "C:/x",
-            r"a\b",
-            "a//b",
-            "./a",
-            "..",
-            "a/./b",
-            "line\nbreak",
-            "a\u{202e}x",
-            "a\0b",
-            "x. ",
-            "part:stream",
-        ] {
+        for invalid in "a/../b|/absolute|C:/x|a\\b|a//b|./a|..|a/./b|line\nbreak|a\u{202e}x|a\0b|x. |part:stream".split('|') {
             let (dir, bytes) = make(&[invalid]);
-            assert_eq!(
-                dir.parse(&bytes, || Ok(())).err(),
-                Some(Denied),
-                "{invalid:?}"
-            );
+            assert_eq!(dir.parse(&bytes, || Ok(())).err(), Some(Denied), "{invalid:?}");
         }
         for names in [["a", "a"], ["A", "a"], ["a", "a/b"], ["a/b", "A"]] {
             let (dir, bytes) = make(&names);

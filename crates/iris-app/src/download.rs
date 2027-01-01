@@ -83,25 +83,20 @@ fn map_file_err(reader: &ReadHandle, resumed: bool, error: io::Error) -> Downloa
 }
 
 fn require_download(mode: ProfileMode, reader: &ReadHandle) -> Result<(), ReadError> {
-    if mode != ProfileMode::Normal {
+    if mode != ProfileMode::Normal || reader.purpose() != ReadPurpose::Download {
         return Err(ReadError::Denied);
     }
     reader.check()?;
-    if reader.purpose() != ReadPurpose::Download {
-        return Err(ReadError::Denied);
-    }
-    if reader.range() != (0..reader.size()) {
-        return Err(ReadError::InvalidRange);
-    }
-    Ok(())
+    (reader.range() == (0..reader.size()))
+        .then_some(())
+        .ok_or(ReadError::InvalidRange)
 }
 
 fn check_resumable(reader: &ReadHandle, require: bool) -> Result<(), DownloadError> {
     reader.check()?;
-    if require && !reader.cacheable() {
-        return Err(DownloadError::NotResumable);
-    }
-    Ok(())
+    (!require || reader.cacheable())
+        .then_some(())
+        .ok_or(DownloadError::NotResumable)
 }
 
 impl Download {
@@ -313,17 +308,17 @@ impl Transfer {
         Ok((offset, remaining.min(MAX_READ_BYTES as u64) as usize))
     }
 
-    fn receive(&mut self, shared: Option<&mut RangeReply<'_>>) -> Step {
+    fn receive(&mut self, mut shared: Option<&mut RangeReply<'_>>) -> Step {
         let (offset, length) = self.next_range()?;
-        let reader = &self.reader;
-        let file = &mut self.file;
+        let (reader, file) = (&self.reader, &mut self.file);
         if length != 0 {
             let own;
-            let received = match shared {
-                Some(reply) => reply.take(reader.cacheable())?,
-                None => None,
-            };
-            let bytes = match received {
+            let bytes = match shared
+                .as_mut()
+                .map(|r| r.take(reader.cacheable()))
+                .transpose()?
+                .flatten()
+            {
                 Some(block) => block,
                 None => {
                     own = reader.read_at(offset, length)?;
@@ -474,14 +469,11 @@ impl SharedRead {
         let reader = Arc::new(reader);
         let group = Arc::downgrade(&reader);
         let release: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            // Resource membership includes expiry as well as explicit revocation.
-            if let Some(group) = group.upgrade()
-                && group.check_readers().is_err()
-            {
-                group.revoke();
+            if let Some(g) = group.upgrade().filter(|g| g.check_readers().is_err()) {
+                g.revoke();
             }
         });
-        let registrations = [
+        let _registrations = [
             first
                 .cancellation()
                 .register_callback(Arc::clone(&release))
@@ -490,7 +482,7 @@ impl SharedRead {
         ];
         Some(Self {
             reader,
-            _registrations: registrations,
+            _registrations,
         })
     }
 }

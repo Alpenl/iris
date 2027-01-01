@@ -88,13 +88,14 @@ impl DocumentView {
         if !(1..=MAX_PDF_BYTES).contains(&reader.size()) {
             return Err(DocumentError::Size);
         }
-        let header = reader.read_at(0, reader.size().min(1024) as usize)?;
-        let header = header.trim_ascii_start();
-        let header = header
+        let raw = reader.read_at(0, reader.size().min(1024) as usize)?;
+        let h = raw.trim_ascii_start();
+        if !h
             .strip_prefix(b"\xef\xbb\xbf")
-            .unwrap_or(header)
-            .trim_ascii_start();
-        if !header.starts_with(b"%PDF-") {
+            .unwrap_or(h)
+            .trim_ascii_start()
+            .starts_with(b"%PDF-")
+        {
             return Err(DocumentError::NotPdf);
         }
         Ok(Self {
@@ -114,14 +115,13 @@ impl DocumentView {
 
     /// The page, its semantic text and its pixels always belong to one revision.
     pub fn page(&self) -> Option<&RenderedPage> {
-        self.reader.check().ok()?;
-        self.visible.as_ref()
+        self.reader.check().ok().and(self.visible.as_ref())
     }
 
     pub fn loading(&self) -> bool {
         self.pending
             .as_ref()
-            .is_some_and(|ticket| Arc::weak_count(ticket) != 0)
+            .is_some_and(|t| Arc::weak_count(t) != 0)
             && self.reader.check().is_ok()
     }
 
@@ -133,8 +133,8 @@ impl DocumentView {
         let number = match target {
             PageTarget::First => Some(1),
             PageTarget::Number(number) => Some(number),
-            PageTarget::Previous => current.map(|number| number - 1),
-            PageTarget::Next => current.map(|number| number + 1),
+            PageTarget::Previous => current.and_then(|number| number.checked_sub(1)),
+            PageTarget::Next => current.and_then(|number| number.checked_add(1)),
             PageTarget::Last => count,
         }
         .filter(|number| (1..=count.unwrap_or(MAX_PAGES)).contains(number))
@@ -162,7 +162,7 @@ impl DocumentView {
         if !self
             .pending
             .as_ref()
-            .is_some_and(|pending| result.ticket.ptr_eq(&Arc::downgrade(pending)))
+            .is_some_and(|p| result.ticket.ptr_eq(&Arc::downgrade(p)))
         {
             return Err(DocumentError::Stale);
         }
@@ -188,12 +188,9 @@ impl DocumentView {
     pub fn interval(&self) -> Duration {
         Duration::from_secs(INTERVAL_SECONDS[self.interval])
     }
-
     pub fn next_turn(&self) -> Option<Instant> {
-        self.reader.check().ok()?;
-        self.next_turn
+        self.reader.check().ok().and(self.next_turn)
     }
-
     pub fn playing(&self) -> bool {
         self.playing && (self.next_turn().is_some() || self.loading())
     }
@@ -204,34 +201,32 @@ impl DocumentView {
     }
 
     fn schedule(&mut self, now: Instant) {
-        if !self.playing || self.loading() {
-            return;
+        if self.playing && !self.loading() {
+            if self.page().is_none_or(|p| p.page == p.count) {
+                self.pause();
+            } else {
+                self.next_turn = now.checked_add(self.interval());
+                self.playing = self.next_turn.is_some();
+            }
         }
-        if self.page().is_none_or(|page| page.page == page.count) {
-            self.pause();
-            return;
-        }
-        self.next_turn = now.checked_add(self.interval());
-        self.playing = self.next_turn.is_some();
     }
 
     pub fn pause(&mut self) {
-        self.playing = false;
-        self.next_turn = None;
+        (self.playing, self.next_turn) = (false, None);
     }
 
-    /// Starting from the last page replays from page one. A full interval only
-    /// starts once a successful render becomes visible.
+    /// Starting from the last page replays from page one.
     pub fn play(&mut self, now: Instant) -> Result<Option<PageRequest>, DocumentError> {
         self.reader.check()?;
         let page = self.page().ok_or(DocumentError::PageNumber)?;
         let restart = page.page == page.count && !self.loading();
         self.playing = true;
         if restart {
-            return self.begin(1).map(Some);
+            self.begin(1).map(Some)
+        } else {
+            self.schedule(now);
+            Ok(None)
         }
-        self.schedule(now);
-        Ok(None)
     }
 
     /// Drive this with the host's timer, never a private thread.
@@ -240,8 +235,8 @@ impl DocumentView {
         if self.next_turn.is_none_or(|due| now < due) {
             return Ok(None);
         }
-        let page = self.page().ok_or(DocumentError::PageNumber)?;
-        self.begin(page.page + 1).map(Some)
+        self.begin(self.page().ok_or(DocumentError::PageNumber)?.page + 1)
+            .map(Some)
     }
 }
 

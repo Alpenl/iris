@@ -77,6 +77,7 @@ fn frozen_families_keep_their_distinct_keys_but_navigation_is_always_reachable()
         ToggleDirectory.matches("目录")
             && ToggleInfo.matches("信息")
             && CycleAspect.matches("aspect RATIO")
+            && PhotoKeepView.matches("\u{212A}eep")
     );
     for &cmd in Command::ALL {
         assert_eq!(Command::from_id(cmd.id()), Some(cmd));
@@ -177,16 +178,7 @@ fn legacy_import_retains_reserved_and_unavailable_keys_and_suppresses_ambiguous_
 fn shortcut_resolution_leaves_composition_editing_and_local_navigation_alone() {
     let map = Keymap::default();
     for focus in [Focus::Text, Focus::Composing, Focus::Modal] {
-        for key in [
-            "space",
-            "a",
-            "m",
-            "]",
-            "right",
-            "alt-x",
-            "secondary-c",
-            "ctrl-shift-l",
-        ] {
+        for key in "space|a|m|]|right|alt-x|secondary-c|ctrl-shift-l".split('|') {
             assert_eq!(
                 map.resolve(Video, focus, &Chord::parse(key).unwrap()),
                 Route::Local
@@ -228,18 +220,31 @@ fn primary_modifiers_and_shifted_punctuation_normalize_for_the_actual_host() {
         } else {
             "control"
         };
-        assert_eq!(
-            route(&map, Audio, &format!("{primary}-ArrowRight")),
-            Route::Command(OpenNext)
-        );
-        assert_eq!(
-            route(&map, Video, &format!("{primary}-Shift-p")),
-            Route::Command(OpenPalette)
-        );
-        assert_eq!(
-            route(&map, Video, &format!("{primary}-alt-shift-r")),
-            Route::Host(HostKey::ResetAppearance)
-        );
+        for (c, k, want) in [
+            (
+                Audio,
+                format!("{primary}-ArrowRight"),
+                Route::Command(OpenNext),
+            ),
+            (
+                Video,
+                format!("{primary}-Shift-p"),
+                Route::Command(OpenPalette),
+            ),
+            (
+                Video,
+                format!("{primary}-alt-shift-r"),
+                Route::Host(HostKey::ResetAppearance),
+            ),
+            (Video, "ctrl-shift-l".into(), Route::Command(CycleAbLoop)),
+            (
+                Image,
+                format!("{primary}-w"),
+                Route::Host(HostKey::CloseWindow),
+            ),
+        ] {
+            assert_eq!(route(&map, c, &k), want);
+        }
         assert_eq!(Chord::parse("ctrl-?"), Chord::parse("control-shift-/"));
         assert_eq!(
             Chord::from_parts("{", false, false, false, false),
@@ -248,14 +253,6 @@ fn primary_modifiers_and_shifted_punctuation_normalize_for_the_actual_host() {
         assert_eq!(
             Chord::from_parts(" ", false, false, false, false),
             Chord::parse("space")
-        );
-        assert_eq!(
-            route(&map, Video, "ctrl-shift-l"),
-            Route::Command(CycleAbLoop)
-        );
-        assert_eq!(
-            route(&map, Image, &format!("{primary}-w")),
-            Route::Host(HostKey::CloseWindow)
         );
         let alternate = if host == Host::Mac { "control" } else { "cmd" };
         for key in ["w", "q"] {

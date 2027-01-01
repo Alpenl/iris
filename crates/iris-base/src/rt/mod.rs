@@ -66,10 +66,10 @@ pub enum WaitError {
 
 impl fmt::Display for WaitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Cancelled => f.write_str("operation cancelled"),
-            Self::TimedOut => f.write_str("operation deadline exceeded"),
-        }
+        f.write_str(match self {
+            Self::Cancelled => "operation cancelled",
+            Self::TimedOut => "operation deadline exceeded",
+        })
     }
 }
 
@@ -84,38 +84,30 @@ impl Deadline {
     pub const fn at(instant: Instant) -> Self {
         Self(instant)
     }
-
     pub fn after(duration: Duration) -> Self {
         Self(saturating_instant_add(Instant::now(), duration))
     }
-
     pub fn from_optional(instant: Option<Instant>) -> Option<Self> {
         instant.map(Self)
     }
-
     pub const fn instant(self) -> Instant {
         self.0
     }
-
     pub fn min(self, other: Self) -> Self {
-        if self.0 <= other.0 { self } else { other }
+        Self(self.0.min(other.0))
     }
-
     pub fn min_duration(self, cap: Duration) -> Self {
         self.min(Self::after(cap))
     }
-
     pub fn is_expired(self) -> bool {
         Instant::now() >= self.0
     }
-
     pub fn remaining(self) -> std::result::Result<Duration, WaitError> {
         self.0
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
             .ok_or(WaitError::TimedOut)
     }
-
     pub fn remaining_capped(self, cap: Duration) -> std::result::Result<Duration, WaitError> {
         self.remaining().map(|d| d.min(cap))
     }
@@ -125,8 +117,7 @@ fn saturating_instant_add(now: Instant, duration: Duration) -> Instant {
     if let Some(target) = now.checked_add(duration) {
         return target;
     }
-    let mut lo = 0u64;
-    let mut hi = u64::MAX;
+    let (mut lo, mut hi) = (0u64, u64::MAX);
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         if now.checked_add(Duration::from_secs(mid)).is_some() {
@@ -191,7 +182,10 @@ impl CancelToken {
         if self.is_cancelled() {
             bail!(WaitError::Cancelled);
         }
-        state.next_id += 1;
+        state.next_id = state
+            .next_id
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("cancel registration ID exhausted"))?;
         let id = state.next_id;
         Ok(insert(&mut state, id))
     }
@@ -207,7 +201,13 @@ impl CancelToken {
             child.cancel();
             bail!(WaitError::Cancelled);
         }
-        state.children.retain(|w| w.strong_count() > 0);
+        state.children.retain(|w| {
+            w.upgrade()
+                .is_some_and(|c| !c.cancelled.load(Ordering::Acquire))
+        });
+        if child.is_cancelled() {
+            return Ok(());
+        }
         let weak = Arc::downgrade(&child.0);
         if !state.children.iter().any(|w| w.ptr_eq(&weak)) {
             state.children.push(weak);
@@ -252,9 +252,7 @@ impl CancelToken {
         }
         for child in children {
             if let Some(arc) = child.upgrade() {
-                run(&mut || {
-                    Self(Arc::clone(&arc)).cancel();
-                });
+                run(&mut || _ = Self(Arc::clone(&arc)).cancel());
             }
         }
         if let Some(payload) = first_panic {
@@ -265,20 +263,17 @@ impl CancelToken {
 
     pub fn child(&self) -> Result<Self> {
         let child = Self::new();
-        self.link(&child)?;
-        Ok(child)
+        self.link(&child).map(|()| child)
     }
-
     pub fn check(
         &self,
         deadline: Option<Deadline>,
     ) -> std::result::Result<Option<Duration>, WaitError> {
-        if self.is_cancelled() {
-            return Err(WaitError::Cancelled);
-        }
-        deadline.map(Deadline::remaining).transpose()
+        (!self.is_cancelled())
+            .then_some(())
+            .ok_or(WaitError::Cancelled)
+            .and_then(|()| deadline.map(Deadline::remaining).transpose())
     }
-
     /// Computes the remaining timeout bounded by `limit`, failing immediately on
     /// cancellation or an expired [`Deadline`].
     pub fn remaining_timeout(
@@ -292,37 +287,32 @@ impl CancelToken {
             None => Ok(limit),
         }
     }
-
     pub fn register(&self, socket: &TcpStream) -> Result<SocketRegistration> {
         if self.is_cancelled() {
             bail!(WaitError::Cancelled);
         }
         let cloned = socket.try_clone()?;
-        self.register_entry(|state, id| {
-            state.sockets.insert(id, cloned);
+        self.register_entry(|s, id| {
+            s.sockets.insert(id, cloned);
             SocketRegistration(self.clone(), id)
         })
     }
-
     pub fn register_connect(&self, wake: Waker) -> Result<ConnectRegistration> {
         self.register_shared_wake(Arc::new(wake))
     }
-
     pub fn register_shared_wake(&self, wake: Arc<Waker>) -> Result<ConnectRegistration> {
-        self.register_entry(|state, id| {
-            state.connects.insert(id, wake);
+        self.register_entry(|s, id| {
+            s.connects.insert(id, wake);
             ConnectRegistration(self.clone(), id)
         })
     }
-
-    /// Registers a wakeup callback invoked after `CancelState`'s lock is released
-    /// when [`Self::cancel`] runs. Fails immediately if already cancelled.
+    /// Registers a wakeup callback invoked after `CancelState`'s lock is released.
     pub fn register_callback(
         &self,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<CancelCallbackRegistration> {
-        self.register_entry(|state, id| {
-            state.callbacks.insert(id, wake);
+        self.register_entry(|s, id| {
+            s.callbacks.insert(id, wake);
             CancelCallbackRegistration(self.clone(), id)
         })
     }
@@ -409,7 +399,7 @@ pub fn retry_with_deadline<T, E>(
         if cancel.is_cancelled() {
             return Err(RetryError::Cancelled);
         }
-        let err = match op(attempt, deadline) {
+        let error = match op(attempt, deadline) {
             Ok(value) => return Ok(value),
             Err(err) => err,
         };
@@ -417,15 +407,12 @@ pub fn retry_with_deadline<T, E>(
             return Err(RetryError::Cancelled);
         }
         let backoff_until = Deadline::after(policy.backoff);
-        if !is_retryable(&err) || attempt >= max_attempts || backoff_until >= deadline {
-            return Err(RetryError::Failed {
-                error: err,
-                attempt,
-            });
+        if !is_retryable(&error) || attempt >= max_attempts || backoff_until >= deadline {
+            return Err(RetryError::Failed { error, attempt });
         }
-        if cancel.sleep_until(backoff_until).is_err() {
-            return Err(RetryError::Cancelled);
-        }
+        cancel
+            .sleep_until(backoff_until)
+            .map_err(|_| RetryError::Cancelled)?;
         attempt += 1;
     }
 }
@@ -651,40 +638,29 @@ mod tests {
     fn retry_with_deadline_respects_retryability_deadline_and_immediate_cancel() {
         use super::{RetryError, RetryPolicy, retry_with_deadline};
         use std::time::Instant;
+        let policy = |max_attempts, timeout, backoff| RetryPolicy {
+            max_attempts,
+            timeout,
+            backoff,
+        };
 
-        // 1. Retries transient failure within budget and keeps one shared deadline.
-        let mut seen_deadlines = Vec::new();
+        let mut seen = Vec::new();
         let value = retry_with_deadline(
             &CancelToken::new(),
-            RetryPolicy {
-                max_attempts: 3,
-                timeout: Duration::from_secs(5),
-                backoff: Duration::from_millis(5),
-            },
+            policy(3, Duration::from_secs(5), Duration::from_millis(5)),
             |attempt, deadline| {
-                seen_deadlines.push(deadline);
-                if attempt < 2 {
-                    Err("transient")
-                } else {
-                    Ok(42)
-                }
+                seen.push(deadline);
+                (attempt >= 2).then_some(42).ok_or("transient")
             },
             |err| *err == "transient",
         )
         .unwrap();
-        assert_eq!(value, 42);
-        assert_eq!(seen_deadlines.len(), 2);
-        assert_eq!(seen_deadlines[0], seen_deadlines[1]);
+        assert_eq!((value, seen.len(), seen[0]), (42, 2, seen[1]));
 
-        // 2. Non-retryable error fails immediately on attempt 1.
         let mut calls = 0u32;
         let err = retry_with_deadline(
             &CancelToken::new(),
-            RetryPolicy {
-                max_attempts: 4,
-                timeout: Duration::from_secs(5),
-                backoff: Duration::from_millis(50),
-            },
+            policy(4, Duration::from_secs(5), Duration::from_millis(50)),
             |_, _| -> Result<(), &'static str> {
                 calls += 1;
                 Err("fatal")
@@ -692,25 +668,21 @@ mod tests {
             |err| *err == "transient",
         )
         .unwrap_err();
-        assert_eq!(calls, 1);
         assert_eq!(
-            err,
-            RetryError::Failed {
-                error: "fatal",
-                attempt: 1
-            }
+            (calls, err),
+            (
+                1,
+                RetryError::Failed {
+                    error: "fatal",
+                    attempt: 1
+                }
+            )
         );
 
-        // 3. Never sleeps or retries when backoff_until >= deadline.
-        let started = Instant::now();
-        let mut attempts = 0u32;
+        let (started, mut attempts) = (Instant::now(), 0u32);
         let err = retry_with_deadline(
             &CancelToken::new(),
-            RetryPolicy {
-                max_attempts: 5,
-                timeout: Duration::from_millis(20),
-                backoff: Duration::from_millis(500),
-            },
+            policy(5, Duration::from_millis(20), Duration::from_millis(500)),
             |_, _| -> Result<(), &'static str> {
                 attempts += 1;
                 Err("transient")
@@ -718,17 +690,18 @@ mod tests {
             |_| true,
         )
         .unwrap_err();
-        assert_eq!(attempts, 1);
-        assert!(started.elapsed() < Duration::from_millis(250));
         assert_eq!(
-            err,
-            RetryError::Failed {
-                error: "transient",
-                attempt: 1
-            }
+            (attempts, err),
+            (
+                1,
+                RetryError::Failed {
+                    error: "transient",
+                    attempt: 1
+                }
+            )
         );
+        assert!(started.elapsed() < Duration::from_millis(250));
 
-        // 4. Cancellation wakes backoff sleep promptly without waiting for full backoff.
         let cancel = CancelToken::new();
         let cancel_bg = cancel.clone();
         let started = Instant::now();
@@ -738,11 +711,7 @@ mod tests {
         });
         let err = retry_with_deadline(
             &cancel,
-            RetryPolicy {
-                max_attempts: 3,
-                timeout: Duration::from_secs(10),
-                backoff: Duration::from_secs(5),
-            },
+            policy(3, Duration::from_secs(10), Duration::from_secs(5)),
             |_, _| -> Result<(), &'static str> { Err("transient") },
             |_| true,
         )
@@ -764,5 +733,21 @@ mod tests {
             far.remaining_capped(Duration::from_secs(10)).unwrap(),
             Duration::from_secs(10)
         );
+    }
+
+    #[test]
+    fn cancelled_children_are_pruned_from_long_lived_parent_token() {
+        let root = CancelToken::new();
+        let mut retained_cancelled = Vec::with_capacity(64);
+        for _ in 0..64 {
+            let child = root.child().unwrap();
+            assert!(child.cancel());
+            retained_cancelled.push(child);
+        }
+        let already_cancelled = CancelToken::new();
+        already_cancelled.cancel();
+        root.link(&already_cancelled).unwrap();
+        assert_eq!(root.lock().children.len(), 0);
+        drop(retained_cancelled);
     }
 }

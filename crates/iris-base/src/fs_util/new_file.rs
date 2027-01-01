@@ -79,23 +79,32 @@ fn leaf(path: &Path) -> io::Result<CString> {
 }
 
 #[cfg(unix)]
-fn open_at(directory: &File, path: &Path, create: bool) -> io::Result<File> {
+pub(super) fn open_at_flags(directory: &File, path: &Path, extra: libc::c_int) -> io::Result<File> {
     let name = leaf(path)?;
-    let flags = libc::O_CLOEXEC
-        | libc::O_NOFOLLOW
-        | if create {
-            libc::O_CREAT | libc::O_EXCL | libc::O_RDWR
-        } else {
-            libc::O_RDONLY | libc::O_NONBLOCK
-        };
-    // SAFETY: the directory and single component are live. O_EXCL forbids
-    // replacing a pre-existing entry, and the returned fd has exactly one owner.
-    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags, 0o600_u32) };
+    // SAFETY: the directory and single component are live, and the returned fd has one owner.
+    let fd = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_CLOEXEC | libc::O_NOFOLLOW | extra,
+            0o600_u32,
+        )
+    };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: openat returned a fresh, valid descriptor which we own.
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn open_at(directory: &File, path: &Path, create: bool) -> io::Result<File> {
+    let flags = if create {
+        libc::O_CREAT | libc::O_EXCL | libc::O_RDWR
+    } else {
+        libc::O_RDONLY | libc::O_NONBLOCK
+    };
+    open_at_flags(directory, path, flags)
 }
 
 impl NewFile {
@@ -446,19 +455,20 @@ mod tests {
     fn batch_targets_are_new_single_leaves_and_never_transfer_the_grant() {
         let root = tempdir().unwrap();
         let path = root.path().join("first.jpg");
-        let single = NewFile::selected(&path).unwrap();
-        assert!(single.sibling("other.jpg".as_ref()).is_err());
+        assert!(
+            NewFile::selected(&path)
+                .unwrap()
+                .sibling("other.jpg".as_ref())
+                .is_err()
+        );
         let first = NewFile::selected_for_batch(&path).unwrap();
-        for name in [
-            "", ".", "..", "/x", "c:x", "..\\x", "a/./b", "x/", "n.", "x\0", "x\n",
-        ] {
+        for name in "|.|..|/x|c:x|..\\x|a/./b|x/|n.|x\0|x\n".split('|') {
             assert!(first.sibling(name.as_ref()).is_err());
         }
         let other = first.sibling("other.jpg".as_ref()).unwrap();
         assert!(other.sibling("third.jpg".as_ref()).is_err());
         other.stage(0, None).unwrap().publish(|| true).unwrap();
-        assert!(first.sibling("other.jpg".as_ref()).is_err());
-        assert!(!path.exists());
+        assert!(first.sibling("other.jpg".as_ref()).is_err() && !path.exists());
         first.stage(0, None).unwrap().publish(|| true).unwrap();
         assert_eq!(root.path().read_dir().unwrap().count(), 2);
     }
@@ -482,8 +492,10 @@ mod tests {
                 Err(ErrorKind::StorageFull.into())
             })
             .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::StorageFull);
-        assert_eq!(stage.confirmed(), 2);
+        assert_eq!(
+            (error.kind(), stage.confirmed()),
+            (ErrorKind::StorageFull, 2)
+        );
         stage.verify_prefix(|| true).unwrap();
         assert_eq!(
             stage.publish(|| true).unwrap_err().kind(),
@@ -571,15 +583,13 @@ mod tests {
         );
         let (scratch, stamp) = stage.verified_input(|| true).unwrap();
         let scratch = scratch.to_owned();
-        assert_ne!(path, scratch);
-        assert_eq!(fs::read(&scratch).unwrap(), b"ab");
+        assert!(path != scratch && fs::read(&scratch).unwrap() == b"ab");
         FileStamp::verify(&scratch, Some(&stamp)).unwrap();
         fs::rename(&scratch, root.path().join("moved")).unwrap();
         fs::write(&scratch, b"ab").unwrap();
         assert!(stage.verified_input(|| true).is_err());
         drop(stage);
-        assert_eq!(fs::read(scratch).unwrap(), b"ab");
-        assert!(!path.exists());
+        assert!(fs::read(scratch).unwrap() == b"ab" && !path.exists());
     }
 
     #[test]

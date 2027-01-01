@@ -2,7 +2,6 @@
 //! own valid program tables. No hidden tracks or discontinuities.
 use super::Result;
 use iris_core::resource::ReadError::InvalidResponse as Invalid;
-use std::collections::BTreeMap;
 
 mod pes;
 #[cfg(test)]
@@ -10,11 +9,45 @@ mod tests;
 
 pub(super) const PACKET: usize = 188;
 
+const CRC32_MPEG2: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = (i as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = (crc << 1) ^ if crc >> 31 == 0 { 0 } else { 0x04c1_1db7 };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 #[derive(Default)]
 pub(super) struct Transport {
-    counters: BTreeMap<u16, u8>,
+    // At most 5 valid PIDs (PAT, SDT, PMT, video, audio); 8 inline slots avoid heap maps.
+    counters: [(u16, u8); 8],
+    counter_len: usize,
     pat: Vec<u8>,
     pmt: Vec<u8>,
+}
+
+impl Transport {
+    #[inline]
+    fn track_cc(&mut self, pid: u16, cc: u8) -> Option<u8> {
+        for slot in &mut self.counters[..self.counter_len] {
+            if slot.0 == pid {
+                return Some(std::mem::replace(&mut slot.1, cc));
+            }
+        }
+        if self.counter_len < self.counters.len() {
+            self.counters[self.counter_len] = (pid, cc);
+            self.counter_len += 1;
+        }
+        None
+    }
 }
 
 #[derive(Default)]
@@ -45,7 +78,7 @@ impl Transport {
                 continue;
             }
             let cc = packet[3] & 15;
-            if let Some(last) = self.counters.insert(pid, cc)
+            if let Some(last) = self.track_cc(pid, cc)
                 && cc != (last + u8::from(!data.is_empty())) & 15
             {
                 return Err(Invalid);
@@ -84,10 +117,7 @@ impl Transport {
                 }
             }
         }
-        let program = program.ok_or(Invalid)?;
-        if !clock {
-            return Err(Invalid);
-        }
+        let program = program.filter(|_| clock).ok_or(Invalid)?;
         if program.video.is_some() {
             video.finish(true)?;
         }
@@ -150,35 +180,28 @@ fn section(payload: &[u8], start: bool, table: u8) -> Result<&[u8]> {
         return Err(Invalid);
     }
     let data = &payload[1..end];
-    // CRC-32/MPEG-2, including the section's four transmitted check bytes.
     let mut crc = u32::MAX;
     for &byte in data {
-        crc ^= u32::from(byte) << 24;
-        for _ in 0..8 {
-            crc = (crc << 1) ^ if crc >> 31 == 0 { 0 } else { 0x04c1_1db7 };
-        }
+        crc = (crc << 8) ^ CRC32_MPEG2[((crc >> 24) as u8 ^ byte) as usize];
     }
-    if crc != 0 {
-        return Err(Invalid);
-    }
-    Ok(data)
+    (crc == 0).then_some(data).ok_or(Invalid)
 }
 
 fn unchanged(previous: &mut Vec<u8>, current: &[u8]) -> Result<()> {
     if previous.is_empty() {
         previous.extend_from_slice(current);
-    } else if previous != current {
-        return Err(Invalid);
+        Ok(())
+    } else {
+        (previous == current).then_some(()).ok_or(Invalid)
     }
-    Ok(())
 }
 
 fn stream_pid(table: &[u8], offset: usize) -> Result<u16> {
     let raw = word(table, offset);
-    if !(0xe020..0xffff).contains(&raw) {
-        return Err(Invalid);
-    }
-    Ok(raw & 0x1fff)
+    (0xe020..0xffff)
+        .contains(&raw)
+        .then_some(raw & 0x1fff)
+        .ok_or(Invalid)
 }
 
 impl Program {

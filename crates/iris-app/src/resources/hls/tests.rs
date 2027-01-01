@@ -176,28 +176,28 @@ fn only_reviewed_segments_reach_the_viewer_once_and_authorization_outlives_deliv
     let listener = listener();
     let [root, first, second] = selections(&listener, TWO.len());
     let plan = open(&listener, &root);
-    assert!(plan.authorized_by(&root));
-    assert!(!plan.authorized_by(&selections(&listener, TWO.len())[0]));
-    assert_eq!(plan.duration(), Duration::from_secs(4));
-    assert_eq!(plan.names(), [name(ONE), name(TWO)]);
+    assert!(plan.authorized_by(&root) && !plan.authorized_by(&selections(&listener, TWO.len())[0]));
+    assert_eq!(
+        (plan.duration(), plan.names()),
+        (Duration::from_secs(4), &[name(ONE), name(TWO)][..])
+    );
     let vod = plan.approve(vec![grant(&first), grant(&second)]).unwrap();
     assert_eq!(vod.total_bytes(), (ONE.len() + TWO.len()) as u64);
-    let bytes = serve(
-        &listener,
-        &[
-            (&name(ONE), ONE, Reply::Exact),
-            (&name(TWO), TWO, Reply::Exact),
-        ],
-        || vod.read(),
-    )
-    .unwrap();
-    assert_eq!(bytes, [ONE, TWO].concat());
+    let expected = [
+        (&name(ONE)[..], ONE, Reply::Exact),
+        (&name(TWO)[..], TWO, Reply::Exact),
+    ];
+    assert_eq!(
+        serve(&listener, &expected, || vod.read()).unwrap(),
+        [ONE, TWO].concat()
+    );
     assert_eq!(vod.read(), Err(ReadError::Denied));
     assert!(vod.is_active());
     root.revoke_all();
-    assert_eq!(vod.check(), Err(ReadError::Revoked));
-    assert!(!vod.is_active());
-    assert_eq!(grant(&first).check(), Ok(()));
+    assert_eq!(
+        (vod.check(), vod.is_active(), grant(&first).check()),
+        (Err(ReadError::Revoked), false, Ok(()))
+    );
 }
 
 #[test]

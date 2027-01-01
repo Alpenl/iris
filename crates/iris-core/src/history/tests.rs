@@ -102,3 +102,24 @@ fn photo_points_need_a_digest_and_stay_inside_the_picture() {
         assert_eq!(PointLink::parse(&bad), None, "{bad}");
     }
 }
+
+#[test]
+fn time_marker_encode_rejects_control_and_line_separator_labels() {
+    let digest = "01ab".repeat(16);
+    let mk = |label: &str| TimeMarker {
+        id: "m1".into(),
+        position_ms: 500,
+        label: label.into(),
+        color: None,
+    };
+    assert!(TimeMarker::encode(&digest, &[mk("line1\n\tline2")]).is_some());
+    for bad in [
+        "bad\0nul",
+        "bad\rcr",
+        "del\x7fx",
+        "sep\u{2028}x",
+        "sep\u{2029}y",
+    ] {
+        assert!(TimeMarker::encode(&digest, &[mk(bad)]).is_none(), "{bad:?}");
+    }
+}

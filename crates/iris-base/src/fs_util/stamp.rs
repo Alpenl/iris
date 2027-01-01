@@ -170,10 +170,9 @@ impl FileStamp {
     }
 
     pub fn verify(path: &Path, expected: Option<&Self>) -> io::Result<()> {
-        if Self::read(path)?.as_ref() != expected {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        Ok(())
+        (Self::read(path)?.as_ref() == expected)
+            .then_some(())
+            .ok_or_else(|| io::ErrorKind::AlreadyExists.into())
     }
 }
 

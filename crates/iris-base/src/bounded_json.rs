@@ -859,187 +859,69 @@ pub fn decode_exact<T: DeserializeOwned + serde::Serialize>(
     let shape = value
         .serialize(shape_ser::ShapeSerializer)
         .map_err(|_| BoundedJsonError::Invalid)?;
-    let mut d = serde_json::Deserializer::from_slice(bytes);
-    serde::de::DeserializeSeed::deserialize(shape_ser::ShapeCheck(&shape), &mut d)
-        .map_err(|_| BoundedJsonError::Invalid)?;
-    d.end().map_err(|_| BoundedJsonError::Invalid)?;
-    Ok(value)
+    let raw: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| BoundedJsonError::Invalid)?;
+    shape_ser::matches_shape(&shape, &raw)
+        .then_some(value)
+        .ok_or(BoundedJsonError::Invalid)
 }
 
 mod shape_ser {
-    use super::BorrowedKey;
-    use serde::de::{
-        self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor,
-    };
     use serde::ser::{
-        self, Impossible, Serialize, SerializeMap, SerializeSeq, SerializeStruct,
-        SerializeStructVariant, SerializeTuple, SerializeTupleStruct, SerializeTupleVariant,
-        Serializer,
+        self, Serialize, SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant,
+        SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
     };
-    use std::{borrow::Cow, collections::BTreeMap, fmt};
+    use serde_json::{Error as SerError, Value};
+    use std::{borrow::Cow, collections::BTreeMap};
 
-    const SMALL_OBJECT_LIMIT: usize = 16;
+    type ShapeObject = BTreeMap<Cow<'static, str>, Shape>;
 
     pub(super) enum Shape {
         Scalar,
         Skipped,
-        ScalarArray(usize),
         Array(Vec<Shape>),
         Object(ShapeObject),
     }
 
-    pub(super) enum ShapeObject {
-        Small(Vec<(Cow<'static, str>, Shape)>),
-        Large(BTreeMap<Cow<'static, str>, Shape>),
+    fn singleton(key: &'static str, value: Shape) -> Shape {
+        Shape::Object(BTreeMap::from([(Cow::Borrowed(key), value)]))
     }
 
-    impl ShapeObject {
-        fn with_capacity(len: usize) -> Self {
-            if len <= SMALL_OBJECT_LIMIT {
-                Self::Small(Vec::with_capacity(len))
-            } else {
-                Self::Large(BTreeMap::new())
-            }
-        }
-        fn singleton(key: &'static str, value: Shape) -> Shape {
-            Shape::Object(Self::Small(vec![(Cow::Borrowed(key), value)]))
-        }
-        fn insert(&mut self, key: Cow<'static, str>, value: Shape) {
-            match self {
-                Self::Small(entries) => {
-                    if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| *k == key) {
-                        *slot = value;
-                    } else if entries.len() < SMALL_OBJECT_LIMIT {
-                        entries.push((key, value));
-                    } else {
-                        let mut map: BTreeMap<_, _> = entries.drain(..).collect();
-                        map.insert(key, value);
-                        *self = Self::Large(map);
-                    }
-                }
-                Self::Large(map) => {
-                    map.insert(key, value);
-                }
-            }
-        }
-        fn get(&self, key: &str) -> Option<&Shape> {
-            match self {
-                Self::Small(entries) => entries.iter().find_map(|(k, v)| (k == key).then_some(v)),
-                Self::Large(map) => map.get(key),
-            }
-        }
+    fn is_scalar(v: &Value) -> bool {
+        !matches!(v, Value::Array(_) | Value::Object(_))
     }
 
-    pub(super) struct ShapeCheck<'a>(pub(super) &'a Shape);
-    impl<'de> DeserializeSeed<'de> for ShapeCheck<'_> {
-        type Value = ();
-        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-            d.deserialize_any(self)
-        }
-    }
-
-    macro_rules! ok_visitors {
-        ($($m:ident($($t:ty),*)),+ $(,)?) => {
-            $(fn $m<E: de::Error>(self, $(_: $t),*) -> Result<(), E> { Ok(()) })+
-        };
-    }
-
-    impl<'de> Visitor<'de> for ShapeCheck<'_> {
-        type Value = ();
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a JSON value matching expected shape")
-        }
-        ok_visitors!(
-            visit_bool(bool),
-            visit_i64(i64),
-            visit_u64(u64),
-            visit_i128(i128),
-            visit_u128(u128),
-            visit_f64(f64),
-            visit_str(&str),
-            visit_borrowed_str(&'de str),
-            visit_unit(),
-            visit_none(),
-        );
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-            match self.0 {
-                Shape::Array(expected) => {
-                    for item in expected {
-                        seq.next_element_seed(ShapeCheck(item))?
-                            .ok_or_else(|| de::Error::custom("short array"))?;
-                    }
-                }
-                Shape::ScalarArray(len) => {
-                    for _ in 0..*len {
-                        seq.next_element_seed(ShapeCheck(&Shape::Scalar))?
-                            .ok_or_else(|| de::Error::custom("short array"))?;
-                    }
-                }
-                Shape::Skipped => {}
-                Shape::Scalar | Shape::Object(_) => {
-                    return Err(de::Error::custom("unexpected array"));
-                }
+    pub(super) fn matches_shape(shape: &Shape, v: &Value) -> bool {
+        match (shape, v) {
+            (Shape::Scalar, _) => is_scalar(v),
+            (Shape::Skipped, Value::Array(a)) => a.is_empty(),
+            (Shape::Skipped, Value::Object(m)) => m.values().all(is_scalar),
+            (Shape::Skipped, _) => true,
+            (Shape::Array(exp), Value::Array(act)) => {
+                exp.len() == act.len() && exp.iter().zip(act).all(|(s, x)| matches_shape(s, x))
             }
-            if seq.next_element::<IgnoredAny>()?.is_some() {
-                return Err(de::Error::custom("extra array element"));
-            }
-            Ok(())
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-            match self.0 {
-                Shape::Object(entries) => {
-                    while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
-                        let other = entries
-                            .get(key.0.as_ref())
-                            .ok_or_else(|| de::Error::custom("unknown field"))?;
-                        map.next_value_seed(ShapeCheck(other))?;
-                    }
-                    Ok(())
-                }
-                Shape::Skipped => {
-                    while map.next_key::<IgnoredAny>()?.is_some() {
-                        map.next_value_seed(ShapeCheck(&Shape::Scalar))?;
-                    }
-                    Ok(())
-                }
-                Shape::Scalar | Shape::Array(_) | Shape::ScalarArray(_) => {
-                    Err(de::Error::custom("unexpected object"))
-                }
-            }
-        }
-    }
-
-    #[derive(Debug)]
-    pub(super) struct ShapeError;
-    impl fmt::Display for ShapeError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("invalid JSON shape")
-        }
-    }
-    impl std::error::Error for ShapeError {}
-    impl ser::Error for ShapeError {
-        fn custom<T: fmt::Display>(_: T) -> Self {
-            Self
+            (Shape::Object(exp), Value::Object(act)) => act
+                .iter()
+                .all(|(k, x)| exp.get(k.as_str()).is_some_and(|s| matches_shape(s, x))),
+            _ => false,
         }
     }
 
     pub(super) struct ShapeSerializer;
     macro_rules! const_ser_fns {
         ($ret:ty => $body:expr; $($m:ident($($t:ty),*)),+ $(,)?) => {
-            $(fn $m(self, $(_: $t),*) -> Result<$ret, ShapeError> { $body })+
+            $(fn $m(self, $(_: $t),*) -> Result<$ret, SerError> { $body })+
         };
     }
     macro_rules! forward_ser_fns {
         ($ret:ty; $($m:ident($($p:ty),*)),+ $(,)?) => {
-            $(fn $m<T: ?Sized + Serialize>(self, $(_: $p,)* v: &T) -> Result<$ret, ShapeError> { v.serialize(self) })+
+            $(fn $m<T: ?Sized + Serialize>(self, $(_: $p,)* v: &T) -> Result<$ret, SerError> { v.serialize(self) })+
         };
     }
 
     impl Serializer for ShapeSerializer {
         type Ok = Shape;
-        type Error = ShapeError;
+        type Error = SerError;
         type SerializeSeq = ShapeSeq;
         type SerializeTuple = ShapeSeq;
         type SerializeTupleStruct = ShapeSeq;
@@ -1056,14 +938,17 @@ mod shape_ser {
             serialize_unit(), serialize_unit_struct(&'static str),
             serialize_unit_variant(&'static str, u32, &'static str),
         );
-        const_ser_fns!(ShapeSeq => Ok(ShapeSeq::new(None));
+        const_ser_fns!(ShapeSeq => Ok(ShapeSeq(None, Vec::new()));
             serialize_seq(Option<usize>), serialize_tuple(usize),
             serialize_tuple_struct(&'static str, usize),
         );
+        const_ser_fns!(ShapeMap => Ok(ShapeMap(None, BTreeMap::new(), None));
+            serialize_map(Option<usize>), serialize_struct(&'static str, usize),
+        );
         forward_ser_fns!(Shape; serialize_some(), serialize_newtype_struct(&'static str));
 
-        fn serialize_bytes(self, v: &[u8]) -> Result<Shape, ShapeError> {
-            Ok(Shape::ScalarArray(v.len()))
+        fn serialize_bytes(self, v: &[u8]) -> Result<Shape, SerError> {
+            Ok(Shape::Array((0..v.len()).map(|_| Shape::Scalar).collect()))
         }
         fn serialize_newtype_variant<T: ?Sized + Serialize>(
             self,
@@ -1071,8 +956,8 @@ mod shape_ser {
             _: u32,
             variant: &'static str,
             v: &T,
-        ) -> Result<Shape, ShapeError> {
-            Ok(ShapeObject::singleton(variant, v.serialize(self)?))
+        ) -> Result<Shape, SerError> {
+            Ok(singleton(variant, v.serialize(self)?))
         }
         fn serialize_tuple_variant(
             self,
@@ -1080,81 +965,39 @@ mod shape_ser {
             _: u32,
             variant: &'static str,
             _: usize,
-        ) -> Result<ShapeSeq, ShapeError> {
-            Ok(ShapeSeq::new(Some(variant)))
-        }
-        fn serialize_map(self, len: Option<usize>) -> Result<ShapeMap, ShapeError> {
-            Ok(ShapeMap::new(None, len.unwrap_or(0)))
-        }
-        fn serialize_struct(self, _: &'static str, len: usize) -> Result<ShapeMap, ShapeError> {
-            Ok(ShapeMap::new(None, len))
+        ) -> Result<ShapeSeq, SerError> {
+            Ok(ShapeSeq(Some(variant), Vec::new()))
         }
         fn serialize_struct_variant(
             self,
             _: &'static str,
             _: u32,
             variant: &'static str,
-            len: usize,
-        ) -> Result<ShapeMap, ShapeError> {
-            Ok(ShapeMap::new(Some(variant), len))
+            _: usize,
+        ) -> Result<ShapeMap, SerError> {
+            Ok(ShapeMap(Some(variant), BTreeMap::new(), None))
         }
     }
 
-    fn wrap_variant(variant: Option<&'static str>, inner: Shape) -> Result<Shape, ShapeError> {
+    fn wrap_variant(variant: Option<&'static str>, inner: Shape) -> Result<Shape, SerError> {
         Ok(match variant {
-            Some(v) => ShapeObject::singleton(v, inner),
+            Some(v) => singleton(v, inner),
             None => inner,
         })
     }
 
-    pub(super) struct ShapeSeq {
-        variant: Option<&'static str>,
-        items: SeqKind,
-    }
-    enum SeqKind {
-        Scalars(usize),
-        Mixed(Vec<Shape>),
-    }
-
-    impl ShapeSeq {
-        fn new(variant: Option<&'static str>) -> Self {
-            Self {
-                variant,
-                items: SeqKind::Scalars(0),
-            }
-        }
-        fn push<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), ShapeError> {
-            match (&mut self.items, v.serialize(ShapeSerializer)?) {
-                (SeqKind::Scalars(count), Shape::Scalar) => *count += 1,
-                (slot @ SeqKind::Scalars(_), other) => {
-                    let SeqKind::Scalars(count) = *slot else {
-                        unreachable!()
-                    };
-                    let mut items = Vec::with_capacity(count + 1);
-                    items.extend(std::iter::repeat_with(|| Shape::Scalar).take(count));
-                    items.push(other);
-                    *slot = SeqKind::Mixed(items);
-                }
-                (SeqKind::Mixed(items), other) => items.push(other),
-            }
-            Ok(())
-        }
-        fn finish(self) -> Result<Shape, ShapeError> {
-            let seq = match self.items {
-                SeqKind::Scalars(count) => Shape::ScalarArray(count),
-                SeqKind::Mixed(items) => Shape::Array(items),
-            };
-            wrap_variant(self.variant, seq)
-        }
-    }
+    pub(super) struct ShapeSeq(Option<&'static str>, Vec<Shape>);
 
     macro_rules! impl_seq_ser {
         ($($tr:ident::$f:ident),+ $(,)?) => {
             $(impl $tr for ShapeSeq {
                 type Ok = Shape;
-                type Error = ShapeError;
-                fn $f<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), ShapeError> { self.push(v) }
-                fn end(self) -> Result<Shape, ShapeError> { self.finish() }
+                type Error = SerError;
+                fn $f<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
+                    self.1.push(v.serialize(ShapeSerializer)?);
+                    Ok(())
+                }
+                fn end(self) -> Result<Shape, SerError> { wrap_variant(self.0, Shape::Array(self.1)) }
             })+
         };
     }
@@ -1165,121 +1008,60 @@ mod shape_ser {
         SerializeTupleVariant::serialize_field,
     );
 
-    pub(super) struct ShapeMap {
-        variant: Option<&'static str>,
-        entries: ShapeObject,
-        next_key: Option<Cow<'static, str>>,
-    }
-    impl ShapeMap {
-        fn new(variant: Option<&'static str>, len: usize) -> Self {
-            Self {
-                variant,
-                entries: ShapeObject::with_capacity(len),
-                next_key: None,
-            }
-        }
-        fn finish(self) -> Result<Shape, ShapeError> {
-            wrap_variant(self.variant, Shape::Object(self.entries))
-        }
-    }
+    pub(super) struct ShapeMap(Option<&'static str>, ShapeObject, Option<Cow<'static, str>>);
     impl SerializeMap for ShapeMap {
         type Ok = Shape;
-        type Error = ShapeError;
-        fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), ShapeError> {
-            self.next_key = Some(k.serialize(MapKeyStr)?);
+        type Error = SerError;
+        fn serialize_key<T: ?Sized + Serialize>(&mut self, k: &T) -> Result<(), SerError> {
+            struct SingleKey<'a, K: ?Sized>(&'a K);
+            impl<K: ?Sized + Serialize> Serialize for SingleKey<'_, K> {
+                fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                    let mut m = s.serialize_map(Some(1))?;
+                    m.serialize_entry(self.0, &())?;
+                    m.end()
+                }
+            }
+            let Some(Value::Object(obj)) = serde_json::to_value(SingleKey(k)).ok() else {
+                return Err(ser::Error::custom("bad map key"));
+            };
+            self.2 = Some(Cow::Owned(
+                obj.into_iter()
+                    .next()
+                    .ok_or_else(|| ser::Error::custom("bad map key"))?
+                    .0,
+            ));
             Ok(())
         }
-        fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), ShapeError> {
-            let key = self.next_key.take().ok_or(ShapeError)?;
-            self.entries.insert(key, v.serialize(ShapeSerializer)?);
+        fn serialize_value<T: ?Sized + Serialize>(&mut self, v: &T) -> Result<(), SerError> {
+            let k = self
+                .2
+                .take()
+                .ok_or_else(|| ser::Error::custom("missing key"))?;
+            self.1.insert(k, v.serialize(ShapeSerializer)?);
             Ok(())
         }
-        fn end(self) -> Result<Shape, ShapeError> {
-            self.finish()
+        fn end(self) -> Result<Shape, SerError> {
+            wrap_variant(self.0, Shape::Object(self.1))
         }
     }
     macro_rules! impl_struct_ser {
         ($($tr:ident),+ $(,)?) => {
             $(impl $tr for ShapeMap {
                 type Ok = Shape;
-                type Error = ShapeError;
-                fn serialize_field<T: ?Sized + Serialize>(&mut self, k: &'static str, v: &T) -> Result<(), ShapeError> {
-                    self.entries.insert(Cow::Borrowed(k), v.serialize(ShapeSerializer)?);
+                type Error = SerError;
+                fn serialize_field<T: ?Sized + Serialize>(&mut self, k: &'static str, v: &T) -> Result<(), SerError> {
+                    self.1.insert(Cow::Borrowed(k), v.serialize(ShapeSerializer)?);
                     Ok(())
                 }
-                fn skip_field(&mut self, k: &'static str) -> Result<(), ShapeError> {
-                    self.entries.insert(Cow::Borrowed(k), Shape::Skipped);
+                fn skip_field(&mut self, k: &'static str) -> Result<(), SerError> {
+                    self.1.insert(Cow::Borrowed(k), Shape::Skipped);
                     Ok(())
                 }
-                fn end(self) -> Result<Shape, ShapeError> { self.finish() }
+                fn end(self) -> Result<Shape, SerError> { wrap_variant(self.0, Shape::Object(self.1)) }
             })+
         };
     }
     impl_struct_ser!(SerializeStruct, SerializeStructVariant);
-
-    type KeyStr = Cow<'static, str>;
-    struct MapKeyStr;
-    macro_rules! key_to_str {
-        ($($m:ident($t:ty)),+ $(,)?) => {
-            $(fn $m(self, v: $t) -> Result<KeyStr, ShapeError> { Ok(Cow::Owned(v.to_string())) })+
-        };
-    }
-    impl Serializer for MapKeyStr {
-        type Ok = KeyStr;
-        type Error = ShapeError;
-        type SerializeSeq = Impossible<KeyStr, ShapeError>;
-        type SerializeTuple = Impossible<KeyStr, ShapeError>;
-        type SerializeTupleStruct = Impossible<KeyStr, ShapeError>;
-        type SerializeTupleVariant = Impossible<KeyStr, ShapeError>;
-        type SerializeMap = Impossible<KeyStr, ShapeError>;
-        type SerializeStruct = Impossible<KeyStr, ShapeError>;
-        type SerializeStructVariant = Impossible<KeyStr, ShapeError>;
-
-        key_to_str!(
-            serialize_bool(bool),
-            serialize_i8(i8),
-            serialize_i16(i16),
-            serialize_i32(i32),
-            serialize_i64(i64),
-            serialize_i128(i128),
-            serialize_u8(u8),
-            serialize_u16(u16),
-            serialize_u32(u32),
-            serialize_u64(u64),
-            serialize_u128(u128),
-            serialize_char(char),
-            serialize_str(&str),
-        );
-        const_ser_fns!(KeyStr => Err(ShapeError);
-            serialize_f32(f32), serialize_f64(f64), serialize_bytes(&[u8]),
-            serialize_none(), serialize_unit(), serialize_unit_struct(&'static str),
-        );
-        const_ser_fns!(Impossible<KeyStr, ShapeError> => Err(ShapeError);
-            serialize_seq(Option<usize>), serialize_tuple(usize),
-            serialize_tuple_struct(&'static str, usize),
-            serialize_tuple_variant(&'static str, u32, &'static str, usize),
-            serialize_map(Option<usize>), serialize_struct(&'static str, usize),
-            serialize_struct_variant(&'static str, u32, &'static str, usize),
-        );
-        forward_ser_fns!(KeyStr; serialize_some(), serialize_newtype_struct(&'static str));
-        fn serialize_unit_variant(
-            self,
-            _: &'static str,
-            _: u32,
-            v: &'static str,
-        ) -> Result<KeyStr, ShapeError> {
-            Ok(Cow::Borrowed(v))
-        }
-        fn serialize_newtype_variant<T: ?Sized + Serialize>(
-            self,
-            _: &'static str,
-            _: u32,
-            _: &'static str,
-            _: &T,
-        ) -> Result<KeyStr, ShapeError> {
-            Err(ShapeError)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1335,70 +1117,45 @@ mod tests {
 
     #[test]
     fn rejects_duplicate_keys_depth_and_escaped_overflow() {
-        assert_eq!(
-            decode::<serde_json::Value>(br#"{"x":{"a":1,"a":2}}"#, 65536),
-            Err(BoundedJsonError::Invalid)
+        let deep = format!(
+            "{}0{}",
+            "[".repeat(JSON_DEPTH_LIMIT + 1),
+            "]".repeat(JSON_DEPTH_LIMIT + 1)
         );
-        // Escaped duplicate key matches unescaped key via owned Cow fallback.
-        assert_eq!(
-            decode::<serde_json::Value>(br#"{"a":1,"\u0061":2}"#, 65536),
-            Err(BoundedJsonError::Invalid)
-        );
-        // Duplicate key beyond the 8-key inline fast path triggers BTreeSet spill.
-        assert_eq!(
-            decode::<serde_json::Value>(
-                br#"{"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k1":10}"#,
-                65536
-            ),
-            Err(BoundedJsonError::Invalid)
-        );
-        assert_eq!(
-            decode::<serde_json::Value>(
-                br#"{"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"\u006b9":10}"#,
-                65536
-            ),
-            Err(BoundedJsonError::Invalid)
-        );
-        // Duplicate key inside an ignored struct field is still rejected in single-pass decode.
-        assert_eq!(
-            decode::<PermissiveStruct>(br#"{"keep":1,"ignored":{"a":1,"a":2}}"#, 65536),
-            Err(BoundedJsonError::Invalid)
-        );
-        // Excess depth inside an ignored struct field is still rejected in single-pass decode.
+        for bad in [
+            r#"{"x":{"a":1,"a":2}}"#,
+            r#"{"a":1,"\u0061":2}"#,
+            r#"{"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k1":10}"#,
+            r#"{"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"\u006b9":10}"#,
+            deep.as_str(),
+            "{} {}",
+            "1e999",
+        ] {
+            assert_eq!(
+                decode::<serde_json::Value>(bad.as_bytes(), 65536),
+                Err(BoundedJsonError::Invalid)
+            );
+        }
         let deep_ignored = format!(
             r#"{{"keep":1,"ignored":{}0{}}}"#,
             "[".repeat(JSON_DEPTH_LIMIT),
             "]".repeat(JSON_DEPTH_LIMIT)
         );
-        assert_eq!(
-            decode::<PermissiveStruct>(deep_ignored.as_bytes(), 65536),
-            Err(BoundedJsonError::Invalid)
-        );
-        // Exact depth limit boundary: 32 nested arrays succeed, 33 fail.
+        for bad in [
+            r#"{"keep":1,"ignored":{"a":1,"a":2}}"#,
+            deep_ignored.as_str(),
+        ] {
+            assert_eq!(
+                decode::<PermissiveStruct>(bad.as_bytes(), 65536),
+                Err(BoundedJsonError::Invalid)
+            );
+        }
         let max_depth = format!(
             "{}0{}",
             "[".repeat(JSON_DEPTH_LIMIT),
             "]".repeat(JSON_DEPTH_LIMIT)
         );
         assert!(decode::<serde_json::Value>(max_depth.as_bytes(), 65536).is_ok());
-        let deep = format!(
-            "{}0{}",
-            "[".repeat(JSON_DEPTH_LIMIT + 1),
-            "]".repeat(JSON_DEPTH_LIMIT + 1)
-        );
-        assert_eq!(
-            decode::<serde_json::Value>(deep.as_bytes(), 65536),
-            Err(BoundedJsonError::Invalid)
-        );
-        // Trailing data and non-finite/overflowing floats fail.
-        assert_eq!(
-            decode::<serde_json::Value>(b"{} {}", 65536),
-            Err(BoundedJsonError::Invalid)
-        );
-        assert_eq!(
-            decode::<serde_json::Value>(b"1e999", 65536),
-            Err(BoundedJsonError::Invalid)
-        );
         assert_eq!(encode(&"\0\0", 13), Err(BoundedJsonError::QuotaExceeded));
         assert_eq!(encode(&"\0\0", 14).unwrap(), br#""\u0000\u0000""#);
     }
@@ -1428,10 +1185,9 @@ mod tests {
 
     #[test]
     fn decode_exact_accepts_explicit_empty_defaults_and_rejects_unknown_fields() {
-        let explicit_empty: StrictManifestLike =
-            decode_exact(br#"{"id":"demo","sensitive_keys":[]}"#, 4096).unwrap();
         assert_eq!(
-            explicit_empty,
+            decode_exact::<StrictManifestLike>(br#"{"id":"demo","sensitive_keys":[]}"#, 4096)
+                .unwrap(),
             StrictManifestLike {
                 id: "demo".into(),
                 sensitive_keys: Vec::new(),
@@ -1445,24 +1201,24 @@ mod tests {
             decode_exact::<StrictTaggedCommand>(br#"{"command":"toggle_playback"}"#, 4096).unwrap(),
             StrictTaggedCommand::TogglePlayback
         );
-        assert_eq!(
-            decode_exact::<StrictTaggedCommand>(
-                br#"{"command":"toggle_playback","extra":1}"#,
-                4096
-            ),
-            Err(BoundedJsonError::Invalid)
-        );
-        assert_eq!(
-            decode_exact::<StrictTaggedCommand>(
-                br#"{"command":"set_speed","speed":1.5,"extra":1}"#,
-                4096
-            ),
-            Err(BoundedJsonError::Invalid)
-        );
-        assert_eq!(
-            decode_exact::<PermissiveStruct>(br#"{"keep":1,"extra":2}"#, 4096),
-            Err(BoundedJsonError::Invalid)
-        );
+        for bad in [
+            r#"{"command":"toggle_playback","extra":1}"#,
+            r#"{"command":"set_speed","speed":1.5,"extra":1}"#,
+        ] {
+            assert_eq!(
+                decode_exact::<StrictTaggedCommand>(bad.as_bytes(), 4096),
+                Err(BoundedJsonError::Invalid)
+            );
+        }
+        for bad in [
+            r#"{"keep":1,"extra":2}"#,
+            r#"{"keep":1,"ignored":{"dup":1,"dup":2}}"#,
+        ] {
+            assert_eq!(
+                decode_exact::<PermissiveStruct>(bad.as_bytes(), 4096),
+                Err(BoundedJsonError::Invalid)
+            );
+        }
         assert_eq!(
             decode_exact::<ExternalEnum>(br#"{"Struct":{"x":7}}"#, 4096).unwrap(),
             ExternalEnum::Struct { x: 7 }
@@ -1470,13 +1226,6 @@ mod tests {
         assert_eq!(
             decode_exact::<ExternalEnum>(br#"{"Tuple":[1,2]}"#, 4096).unwrap(),
             ExternalEnum::Tuple(1, 2)
-        );
-
-        // Single-pass shape recorder preserves duplicate-key rejection inside ignored fields,
-        // nested externally-tagged enums, options, escaped keys, and large out-of-order maps (> 64 keys).
-        assert_eq!(
-            decode_exact::<PermissiveStruct>(br#"{"keep":1,"ignored":{"dup":1,"dup":2}}"#, 4096),
-            Err(BoundedJsonError::Invalid)
         );
         assert_eq!(
             decode_exact::<Option<ExternalEnum>>(br#"{"Newtype":{"Struct":{"x":42}}}"#, 4096)
@@ -1492,19 +1241,20 @@ mod tests {
                 sensitive_keys: Vec::new(),
             }
         );
-        let mut reverse_entries = Vec::with_capacity(120);
-        for i in (0..120).rev() {
-            reverse_entries.push(format!("\"key_{i:03}\":{i}"));
-        }
-        let reverse_json = format!("{{{}}}", reverse_entries.join(","));
+        let reverse_json = format!(
+            "{{{}}}",
+            (0..120)
+                .rev()
+                .map(|i| format!("\"key_{i:03}\":{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         let catalog: BTreeMap<String, i32> = decode_exact(reverse_json.as_bytes(), 65536).unwrap();
-        assert_eq!(catalog.len(), 120);
-        assert_eq!(catalog["key_000"], 0);
-        assert_eq!(catalog["key_119"], 119);
+        assert_eq!(
+            (catalog.len(), catalog["key_000"], catalog["key_119"]),
+            (120, 0, 119)
+        );
 
-        // `#[serde(default, skip_serializing_if = ...)]` fields accept explicit empty/null/false
-        // wire values on structs and internally-tagged enum struct variants while still rejecting
-        // unknown keys on unit and struct variants.
         #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
         struct PlainStyle {
@@ -1535,63 +1285,47 @@ mod tests {
                 style: PlainStyle,
             },
         }
-
-        assert_eq!(
-            decode_exact::<SkipFieldCommand>(
-                br#"{"op":"open_entry","id":"e1","start":null,"variants":[],"gestures":{},"style":{"bold":false}}"#,
-                4096,
-            )
-            .unwrap(),
-            SkipFieldCommand::OpenEntry {
-                id: "e1".into(),
-                start: None,
-                variants: Vec::new(),
-                gestures: BTreeMap::new(),
-                style: PlainStyle::default(),
-            }
-        );
-        assert_eq!(
-            decode_exact::<SkipFieldCommand>(
-                br#"{"op":"open_entry","id":"e1","style":{"bold":true,"italic":false}}"#,
-                4096,
-            )
-            .unwrap(),
-            SkipFieldCommand::OpenEntry {
-                id: "e1".into(),
-                start: None,
-                variants: Vec::new(),
-                gestures: BTreeMap::new(),
-                style: PlainStyle {
-                    bold: true,
-                    italic: false,
-                },
-            }
-        );
-        assert_eq!(
-            decode_exact::<SkipFieldCommand>(br#"{"op":"ping","start":null}"#, 4096),
-            Err(BoundedJsonError::Invalid)
-        );
-        assert_eq!(
-            decode_exact::<SkipFieldCommand>(
-                br#"{"op":"open_entry","id":"e1","unknown":null}"#,
-                4096,
+        let open_entry = |variants: Vec<String>, style: PlainStyle| SkipFieldCommand::OpenEntry {
+            id: "e1".into(),
+            start: None,
+            variants,
+            gestures: BTreeMap::new(),
+            style,
+        };
+        for (raw, expected) in [
+            (
+                r#"{"op":"open_entry","id":"e1","start":null,"variants":[],"gestures":{},"style":{"bold":false}}"#,
+                open_entry(Vec::new(), PlainStyle::default()),
             ),
-            Err(BoundedJsonError::Invalid)
-        );
-        // Streaming ShapeCheck rejects nested containers inside skipped fields and non-empty skipped arrays.
-        assert_eq!(
-            decode_exact::<SkipFieldCommand>(
-                br#"{"op":"open_entry","id":"e1","variants":["a"]}"#,
-                4096,
+            (
+                r#"{"op":"open_entry","id":"e1","style":{"bold":true,"italic":false}}"#,
+                open_entry(
+                    Vec::new(),
+                    PlainStyle {
+                        bold: true,
+                        italic: false,
+                    },
+                ),
             ),
-            Ok(SkipFieldCommand::OpenEntry {
-                id: "e1".into(),
-                start: None,
-                variants: vec!["a".into()],
-                gestures: BTreeMap::new(),
-                style: PlainStyle::default(),
-            })
-        );
+            (
+                r#"{"op":"open_entry","id":"e1","variants":["a"]}"#,
+                open_entry(vec!["a".into()], PlainStyle::default()),
+            ),
+        ] {
+            assert_eq!(
+                decode_exact::<SkipFieldCommand>(raw.as_bytes(), 4096),
+                Ok(expected)
+            );
+        }
+        for bad in [
+            r#"{"op":"ping","start":null}"#,
+            r#"{"op":"open_entry","id":"e1","unknown":null}"#,
+        ] {
+            assert_eq!(
+                decode_exact::<SkipFieldCommand>(bad.as_bytes(), 4096),
+                Err(BoundedJsonError::Invalid)
+            );
+        }
         #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
         struct AlwaysSkipped {
             #[serde(default, skip_serializing_if = "always_skip")]
@@ -1600,14 +1334,12 @@ mod tests {
         fn always_skip(_: &serde_json::Value) -> bool {
             true
         }
-        assert_eq!(
-            decode_exact::<AlwaysSkipped>(br#"{"ignored":[1]}"#, 4096),
-            Err(BoundedJsonError::Invalid)
-        );
-        assert_eq!(
-            decode_exact::<AlwaysSkipped>(br#"{"ignored":{"nested":{}}}"#, 4096),
-            Err(BoundedJsonError::Invalid)
-        );
+        for bad in [r#"{"ignored":[1]}"#, r#"{"ignored":{"nested":{}}}"#] {
+            assert_eq!(
+                decode_exact::<AlwaysSkipped>(bad.as_bytes(), 4096),
+                Err(BoundedJsonError::Invalid)
+            );
+        }
         assert!(decode_exact::<AlwaysSkipped>(br#"{"ignored":{"flat":1}}"#, 4096).is_ok());
     }
 }

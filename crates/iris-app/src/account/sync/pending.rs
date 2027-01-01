@@ -152,17 +152,14 @@ impl Batch {
         remote: Stamp,
         now: Instant,
     ) -> Result<Slot, PreviewError> {
-        if self.local != local || self.remote != remote || self.approval.strong_count() == 0 {
-            return Err(PreviewError::Stale);
-        }
-        account
-            .resolve(&self.lease, Authority::Iris(remote.space), now)
+        (self.local == local && self.remote == remote && self.approval.strong_count() != 0)
+            .then(|| account.resolve(&self.lease, Authority::Iris(remote.space), now))
+            .flatten()
             .filter(|slot| slot.local == local.local)
             .ok_or(PreviewError::Stale)
     }
 
-    /// Resolve the opaque credential slot only at the trusted adapter. An
-    /// uncertain outcome leaves changes pending. Never retry automatically.
+    /// Resolve the opaque credential slot only at the trusted adapter.
     pub fn dispatch<T>(
         self,
         account: &Account,
@@ -172,11 +169,8 @@ impl Batch {
         send: impl FnOnce(Slot, &[Id]) -> T,
     ) -> Result<(Delivery, Response<T>), PreviewError> {
         let slot = self.resolve(account, local, remote, now)?;
-        let response = Response {
-            origin: self.approval.clone(),
-            value: send(slot, &self.ids),
-        };
-        Ok((Delivery(self), response))
+        let (origin, value) = (self.approval.clone(), send(slot, &self.ids));
+        Ok((Delivery(self), Response { origin, value }))
     }
 }
 

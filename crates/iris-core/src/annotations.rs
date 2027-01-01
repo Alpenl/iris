@@ -137,20 +137,18 @@ impl PhotoFilter {
     }
 
     pub fn matches(self, marks: PhotoMarks) -> bool {
-        if !self.valid() || (self.hide_rejected && marks.rejected()) {
-            return false;
-        }
-        let rating = match self.rating {
-            PhotoRatingFilter::Any => true,
-            PhotoRatingFilter::Unrated => marks.rating() == 0,
-            PhotoRatingFilter::Exact(value) => marks.rating() == value,
-            PhotoRatingFilter::AtLeast(value) => marks.rating() >= value,
-        };
-        rating
+        self.valid()
+            && !(self.hide_rejected && marks.rejected())
+            && match self.rating {
+                PhotoRatingFilter::Any => true,
+                PhotoRatingFilter::Unrated => marks.rating() == 0,
+                PhotoRatingFilter::Exact(v) => marks.rating() == v,
+                PhotoRatingFilter::AtLeast(v) => marks.rating() >= v,
+            }
             && match self.color {
                 PhotoColorFilter::Any => true,
                 PhotoColorFilter::Unlabelled => marks.color().is_none(),
-                PhotoColorFilter::Label(label) => marks.color() == Some(label),
+                PhotoColorFilter::Label(l) => marks.color() == Some(l),
             }
     }
 }
@@ -252,9 +250,10 @@ impl Addition {
                     || target.caret.is_some()
                     || text.trim().is_empty()
                     || text.len() > MINUTES_BYTES
-                    || text
-                        .chars()
-                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                    || text.chars().any(|c| {
+                        matches!(c, '\u{2028}' | '\u{2029}')
+                            || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                    })
                 {
                     return None;
                 }
@@ -290,7 +289,7 @@ impl Addition {
                         if c.is_ascii_punctuation() {
                             body.push('\\');
                         }
-                        if !c.is_control() || c == '\t' {
+                        if (!c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}')) || c == '\t' {
                             body.push(c);
                         }
                     }
@@ -342,6 +341,17 @@ impl<'a> References<'a> {
     }
 
     fn parse(source: &'a str, mut indexed: Option<&mut ReferenceLines<'a>>) -> Self {
+        fn find_pat(s: &str, mut from: usize, ch: char, tail: &[u8]) -> Option<usize> {
+            let b = s.as_bytes();
+            while let Some(rel) = s[from..].find(ch) {
+                let at = from + rel;
+                if b[at + 1..].starts_with(tail) {
+                    return Some(at);
+                }
+                from = at + 1;
+            }
+            None
+        }
         let mut refs = Self {
             source,
             images: Vec::new(),
@@ -349,20 +359,78 @@ impl<'a> References<'a> {
             points: Vec::new(),
             media: Vec::new(),
         };
-        if !source.contains("](") {
+        let Some(first_link) = find_pat(source, 0, ']', b"(") else {
             return refs;
-        }
+        };
+        let bytes = source.as_bytes();
+        let (mut next_link, mut next_bt, mut next_tl) = (
+            Some(first_link),
+            find_pat(source, 0, '`', b"``"),
+            find_pat(source, 0, '~', b"~~"),
+        );
+        let has_cr = source.find('\r').is_some();
+        let refresh = |slot: &mut Option<usize>, from: usize, ch: char, tail: &[u8]| {
+            if slot.is_some_and(|p| p < from) {
+                *slot = find_pat(source, from, ch, tail);
+            }
+            *slot
+        };
         let (mut row, mut offset, mut fence, mut labels) = (0, 0, None, Vec::new());
-        let process = |line: &'a str| {
-            let trimmed = if line
-                .as_bytes()
-                .first()
-                .is_some_and(|&b| b > b' ' && b < 0x80)
-            {
-                line
-            } else {
-                line.trim_start()
+        while offset < bytes.len() {
+            let (bt, tl) = (
+                refresh(&mut next_bt, offset, '`', b"``"),
+                refresh(&mut next_tl, offset, '~', b"~~"),
+            );
+            let next_hit = match fence {
+                Some((b'`', _)) => bt,
+                Some((b'~', _)) => tl,
+                _ => [refresh(&mut next_link, offset, ']', b"("), bt, tl]
+                    .into_iter()
+                    .flatten()
+                    .min(),
             };
+            let Some(hit) = next_hit else { break };
+            let rpos = if !has_cr {
+                source[offset..hit].rfind('\n')
+            } else {
+                bytes[offset..hit]
+                    .iter()
+                    .rposition(|&b| matches!(b, b'\n' | b'\r'))
+            };
+            let line_start = rpos.map_or(offset, |p| offset + p + 1);
+            if indexed.is_some() && line_start > offset {
+                let slice = &bytes[offset..line_start];
+                row += if !has_cr {
+                    let (chunks, rem) = slice.as_chunks::<128>();
+                    chunks
+                        .iter()
+                        .map(|c| usize::from(c.iter().fold(0u8, |a, &b| a + u8::from(b == b'\n'))))
+                        .sum::<usize>()
+                        + rem.iter().map(|&b| usize::from(b == b'\n')).sum::<usize>()
+                } else {
+                    slice
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, &b)| {
+                            b == b'\n' || (b == b'\r' && slice.get(i + 1) != Some(&b'\n'))
+                        })
+                        .count()
+                };
+            }
+            let nl = if !has_cr {
+                source[hit..].find('\n')
+            } else {
+                bytes[hit..]
+                    .iter()
+                    .position(|&b| matches!(b, b'\n' | b'\r'))
+            };
+            let (end, next_offset) = nl.map_or((bytes.len(), bytes.len()), |rel| {
+                let at = hit + rel;
+                let crlf = has_cr && bytes[at] == b'\r' && bytes.get(at + 1) == Some(&b'\n');
+                (at, at + 1 + usize::from(crlf))
+            });
+            let line = &source[line_start..end];
+            let trimmed = line.trim_start();
             if let Some((first, width)) = fence {
                 if trimmed.bytes().take_while(|c| *c == first).count() >= width
                     && trimmed[width..]
@@ -377,16 +445,11 @@ impl<'a> References<'a> {
             } else if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
                 let first = trimmed.as_bytes()[0];
                 fence = Some((first, trimmed.bytes().take_while(|c| *c == first).count()));
-            } else if line.contains("](") {
-                refs.inline(line, offset, row, &mut labels, indexed.as_deref_mut());
+            } else {
+                refs.inline(line, line_start, row, &mut labels, indexed.as_deref_mut());
             }
-            row += usize::from(line.ends_with('\n'));
-            offset += line.len();
-        };
-        if source.contains('\r') {
-            source.split_inclusive(['\r', '\n']).for_each(process);
-        } else {
-            source.split_inclusive('\n').for_each(process);
+            row += usize::from(nl.is_some());
+            offset = next_offset;
         }
         refs
     }
@@ -440,32 +503,32 @@ impl<'a> References<'a> {
                         .split_ascii_whitespace()
                         .next()
                         .unwrap_or_default();
-                    if let Some(label_start) = image {
-                        if let Some(digest) =
+                    if let Some(ls) = image {
+                        if let Some(d) =
                             dest.strip_prefix("attachment:").filter(|v| valid_digest(v))
                             && rest.starts_with(dest)
                         {
                             match &mut indexed {
-                                Some(l) => l.frames.push((row, &line[label_start..i], digest)),
+                                Some(l) => l.frames.push((row, &line[ls..i], d)),
                                 None => self
                                     .images
-                                    .push((offset + start..offset + start + dest.len(), digest)),
+                                    .push((offset + start..offset + start + dest.len(), d)),
                             }
                         }
                     } else if let Some(link) = TimeLink::parse(dest) {
                         match &mut indexed {
                             Some(l) => l.times.push((row, link)),
-                            None => {
-                                self.media.push(link.media.clone());
-                                self.times.push(link);
-                            }
+                            None => (self.media.push(link.media.clone()), self.times.push(link)).1,
                         }
                     } else if let Some(link) = PointLink::parse(dest) {
                         match &mut indexed {
                             Some(l) => l.points.push((row, link)),
                             None => {
-                                self.media.push(Some(link.media.clone()));
-                                self.points.push(link);
+                                (
+                                    self.media.push(Some(link.media.clone())),
+                                    self.points.push(link),
+                                )
+                                    .1
                             }
                         }
                     }
@@ -597,42 +660,34 @@ mod tests {
     #[test]
     fn legacy_links_never_seek_an_unmatched_or_replaced_media() {
         let digest = "1a".repeat(32);
-        let duration = Duration::from_millis(70);
+        let other_sha = "a".repeat(64);
+        let dur = Duration::from_millis(70);
         let old = TimeLink::parse("#t=13").unwrap();
         let tagged = TimeLink::parse(&format!("#t=13&media={digest}")).unwrap();
-        let binding = NoteTarget::Media(key());
-        let replacement = MediaKey {
-            revision: ContentRevision(8),
-            ..key()
-        };
-        assert!(binding.seek(&old, key(), &digest, duration).is_some());
-        assert!(binding.seek(&old, replacement, &digest, duration).is_none());
-        assert!(
-            binding
-                .seek(&tagged, replacement, &digest, duration)
-                .is_none()
+        let (k, rep) = (
+            key(),
+            MediaKey {
+                revision: ContentRevision(8),
+                ..key()
+            },
         );
-        assert!(
-            binding
-                .seek(&tagged, key(), &"a".repeat(64), duration)
-                .is_none()
+        let (media, general, unmatched) = (
+            NoteTarget::Media(k),
+            NoteTarget::General,
+            NoteTarget::Unmatched(digest.clone()),
         );
-        assert!(binding.seek(&old, key(), &digest, Duration::ZERO).is_none());
-        assert!(
-            NoteTarget::General
-                .seek(&old, key(), &digest, duration)
-                .is_none()
-        );
-        assert!(
-            NoteTarget::General
-                .seek(&tagged, key(), &digest, duration)
-                .is_some()
-        );
-        assert!(
-            NoteTarget::Unmatched(digest.clone())
-                .seek(&tagged, key(), &digest, duration)
-                .is_none()
-        );
+        for (target, link, cur, sha, d, ok) in [
+            (&media, &old, k, &digest, dur, true),
+            (&media, &old, rep, &digest, dur, false),
+            (&media, &tagged, rep, &digest, dur, false),
+            (&media, &tagged, k, &other_sha, dur, false),
+            (&media, &old, k, &digest, Duration::ZERO, false),
+            (&general, &old, k, &digest, dur, false),
+            (&general, &tagged, k, &digest, dur, true),
+            (&unmatched, &tagged, k, &digest, dur, false),
+        ] {
+            assert_eq!(target.seek(link, cur, sha, d).is_some(), ok);
+        }
     }
 
     #[test]
@@ -699,6 +754,15 @@ mod tests {
             lines.into_iter().map(|(_, link)| link).collect::<Vec<_>>(),
             References::read(text).times
         );
+        // Classic CR-only (`\r`) line breaks count rows identically to LF/CRLF.
+        let cr_only = "引言\r```\r[skip](#t=1)\r```\r[丙](#t=7)";
+        assert_eq!(
+            References::timed_lines(cr_only)
+                .into_iter()
+                .map(|(row, link)| (row, link.position_ms))
+                .collect::<Vec<_>>(),
+            [(4, 7)]
+        );
     }
 
     #[test]
@@ -749,6 +813,24 @@ mod tests {
                 .fragment(target, None)
                 .is_none()
         );
+        // Unicode line/paragraph separators are rejected in Minutes and stripped in Excerpts.
+        let mut general = target;
+        general.media = None;
+        assert!(
+            Addition::Minutes("sep\u{2028}text".into())
+                .fragment(general, None)
+                .is_none()
+        );
+        let excerpt_sep = Addition::Excerpt {
+            at: TimeLink {
+                position_ms: 1000,
+                media: Some(digest),
+            },
+            text: "sub\u{2029}line".into(),
+        }
+        .fragment(target, None)
+        .unwrap();
+        assert!(!excerpt_sep.contains('\u{2029}') && excerpt_sep.contains("subline"));
     }
 
     #[test]

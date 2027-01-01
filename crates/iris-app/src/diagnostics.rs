@@ -143,8 +143,7 @@ pub struct LocalStatus {
 pub struct Diagnostics {
     scope: Option<Scope>,
     recording: bool,
-    usage_status: Status,
-    error_status: Status,
+    status: [Status; 2],
     local: Arc<ErrorCounts>,
     usage: Arc<UsageCounts>,
     errors: Arc<ErrorCounts>,
@@ -155,8 +154,7 @@ impl Diagnostics {
         Self {
             scope: Some(scope),
             recording: scope != Scope::Private,
-            usage_status: Status::Unavailable,
-            error_status: Status::Unavailable,
+            status: [Status::Unavailable; 2],
             local: Arc::default(),
             usage: Arc::default(),
             errors: Arc::default(),
@@ -173,32 +171,25 @@ impl Diagnostics {
     }
 
     /// Pause future local counts without discarding an inspected summary.
-    /// Automatic reporting permissions and queues remain independent.
     pub fn set_local_recording(&mut self, recording: bool) {
         if matches!(self.scope, Some(Scope::Normal | Scope::Safe)) {
             self.recording = recording;
         }
     }
 
-    /// End the session before waiting on window teardown. Old reviews stop
-    /// working immediately and late events cannot populate a new profile.
     pub fn close(&mut self) {
         self.scope = None;
         self.recording = false;
         self.clear_local();
-        self.set_status(Channel::Usage, Status::Unavailable);
-        self.set_status(Channel::Errors, Status::Unavailable);
-    }
-
-    pub fn status(&self, channel: Channel) -> Status {
-        match channel {
-            Channel::Usage => self.usage_status,
-            Channel::Errors => self.error_status,
+        for ch in [Channel::Usage, Channel::Errors] {
+            self.set_status(ch, Status::Unavailable);
         }
     }
 
-    /// A verified deployment only permits an opt-in. On removal or recipient
-    /// change, deactivate that service before offering it to the user again.
+    pub fn status(&self, channel: Channel) -> Status {
+        self.status[channel as usize]
+    }
+
     pub fn set_available(&mut self, channel: Channel, available: bool) {
         if !available {
             self.set_status(channel, Status::Unavailable);
@@ -207,8 +198,6 @@ impl Diagnostics {
         }
     }
 
-    /// Call only for a device-local user decision. Neither feedback, backup
-    /// restoration, sign-in nor an installation import is a consent source.
     pub fn set_consent(&mut self, channel: Channel, granted: bool) {
         if self.status(channel) != Status::Unavailable {
             self.set_status(channel, if granted { Status::On } else { Status::Off });
@@ -216,17 +205,15 @@ impl Diagnostics {
     }
 
     fn set_status(&mut self, channel: Channel, status: Status) {
-        if self.status(channel) == status {
-            return;
-        }
-        match channel {
-            Channel::Usage => (self.usage, self.usage_status) = (Arc::default(), status),
-            Channel::Errors => (self.errors, self.error_status) = (Arc::default(), status),
+        if self.status(channel) != status {
+            self.status[channel as usize] = status;
+            match channel {
+                Channel::Usage => self.usage = Arc::default(),
+                Channel::Errors => self.errors = Arc::default(),
+            }
         }
     }
 
-    /// Observe a completed open without reading, formatting or retaining either
-    /// its resource or its error. A failure is never an activity heartbeat.
     pub fn record_open<T, E>(&mut self, result: &Result<T, E>) {
         if result.is_ok() {
             self.record_usage(Metric::Open);
@@ -236,7 +223,7 @@ impl Diagnostics {
     }
 
     pub fn record_usage(&mut self, metric: Metric) {
-        if self.usage_status == Status::On {
+        if self.status(Channel::Usage) == Status::On {
             increment(&mut self.usage, metric);
         }
     }
@@ -245,7 +232,7 @@ impl Diagnostics {
         if self.recording {
             increment(&mut self.local, fault);
         }
-        if self.error_status == Status::On {
+        if self.status(Channel::Errors) == Status::On {
             increment(&mut self.errors, fault);
         }
     }
@@ -268,11 +255,10 @@ impl Diagnostics {
     }
 
     pub fn preview_local(&self, show: impl FnOnce(&str)) -> Option<LocalPreview> {
-        if self.local.is_empty() {
-            return None;
-        }
-        show(&self.local_text());
-        Some(LocalPreview(Arc::downgrade(&self.local)))
+        (!self.local.is_empty()).then(|| {
+            show(&self.local_text());
+            LocalPreview(Arc::downgrade(&self.local))
+        })
     }
 
     /// A separate user-selected local export. It neither grants consent nor
@@ -315,13 +301,15 @@ impl Diagnostics {
     ) -> Option<R> {
         match preview.0 {
             Pending::Usage(id)
-                if self.usage_status == Status::On && id.ptr_eq(&Arc::downgrade(&self.usage)) =>
+                if self.status(Channel::Usage) == Status::On
+                    && id.ptr_eq(&Arc::downgrade(&self.usage)) =>
             {
                 let counts = std::mem::take(&mut self.usage);
                 Some(handoff(usage_report(&counts)))
             }
             Pending::Errors(id)
-                if self.error_status == Status::On && id.ptr_eq(&Arc::downgrade(&self.errors)) =>
+                if self.status(Channel::Errors) == Status::On
+                    && id.ptr_eq(&Arc::downgrade(&self.errors)) =>
             {
                 let counts = std::mem::take(&mut self.errors);
                 Some(handoff(Report::Errors { counts: &counts }))
@@ -357,9 +345,7 @@ mod tests {
                 version,
                 platform,
                 counts,
-            } => {
-                format!("{version} {platform} {counts:?}")
-            }
+            } => format!("{version} {platform} {counts:?}"),
             Report::Errors { counts } => counts
                 .iter()
                 .map(|(item, n)| format!("{} {} {n}", item.category(), item.code()))
@@ -370,8 +356,7 @@ mod tests {
 
     fn inspected(d: &Diagnostics, channel: Channel) -> Option<(Preview, String)> {
         let mut seen = String::new();
-        let ticket = d.preview(channel, |report| seen = receive(report))?;
-        Some((ticket, seen))
+        Some((d.preview(channel, |r| seen = receive(r))?, seen))
     }
 
     #[test]
@@ -515,14 +500,12 @@ mod tests {
         assert_eq!(text, "player open 2");
         assert_eq!(d.publish(errors, receive), Some(text));
         let (usage, text) = inspected(&d, Usage).unwrap();
-        assert_eq!(
-            text,
-            format!(
-                "{} {} {{Seek: 1, FirstFrameUnderOneSecond: 2, FirstFrameOneToThreeSeconds: 2, FirstFrameAtLeastThreeSeconds: 2}}",
-                env!("CARGO_PKG_VERSION"),
-                std::env::consts::OS,
-            )
+        let want = format!(
+            "{} {} {{Seek: 1, FirstFrameUnderOneSecond: 2, FirstFrameOneToThreeSeconds: 2, FirstFrameAtLeastThreeSeconds: 2}}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
         );
+        assert_eq!(text, want);
         assert_eq!(d.publish(usage, receive), Some(text));
     }
 

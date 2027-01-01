@@ -85,66 +85,63 @@ impl Row {
         mut load: impl FnMut(Id) -> Option<&'a TimeMarker>,
         choose: impl FnMut(Field) -> Option<Side>,
     ) -> Result<Comparison<TimeMarker>, PreviewError> {
-        let invalid = PreviewError::InconsistentRecord;
+        let inv = PreviewError::InconsistentRecord;
         let (Value::Bookmark(a), Value::Bookmark(b)) = self.revisions(revision)? else {
-            return Err(invalid);
+            return Err(inv);
         };
-        let left = load(a).ok_or(invalid)?;
-        let right = load(b).ok_or(invalid)?;
+        let (left, right) = (load(a).ok_or(inv)?, load(b).ok_or(inv)?);
         if base.id.is_empty() || base.id != left.id || base.id != right.id {
-            return Err(invalid);
+            return Err(inv);
         }
-        let mut choices = Choices {
+        let mut c = Choices {
             choose,
             unresolved: Vec::new(),
         };
-        let merged = TimeMarker {
+        let marker = TimeMarker {
             id: base.id.clone(),
-            position_ms: choices.field(
+            position_ms: c.field(
                 Field::Position,
                 &base.position_ms,
                 &left.position_ms,
                 &right.position_ms,
             ),
-            label: choices.field(Field::Label, &base.label, &left.label, &right.label),
-            color: choices.field(Field::Color, &base.color, &left.color, &right.color),
+            label: c.field(Field::Label, &base.label, &left.label, &right.label),
+            color: c.field(Field::Color, &base.color, &left.color, &right.color),
         };
-        Ok(choices.finish(merged))
+        Ok(c.finish(marker))
     }
 
-    /// Stable occurrence IDs must be paired before this comparison. Keep
-    /// both complete copies on concurrent reorder or deletion versus edit.
+    /// Stable occurrence IDs must be paired before this comparison.
     pub fn playlist_fields<'a>(
         &self,
         (revision, base): (Id, &Playlist),
         mut load: impl FnMut(Id) -> Option<&'a Playlist>,
         choose: impl FnMut(Field) -> Option<Side>,
     ) -> Result<Comparison<Playlist>, PreviewError> {
-        let invalid = PreviewError::InconsistentRecord;
+        let inv = PreviewError::InconsistentRecord;
         let (Value::NamedList(a), Value::NamedList(b)) = self.revisions(revision)? else {
-            return Err(invalid);
+            return Err(inv);
         };
-        let left = load(a).ok_or(invalid)?;
-        let right = load(b).ok_or(invalid)?;
-        let mut version = left.version();
-        if version.profile.0 != self.profile.get()
+        let (left, right) = (load(a).ok_or(inv)?, load(b).ok_or(inv)?);
+        let mut v = left.version();
+        if v.profile.0 != self.profile.get()
             || [base, right]
                 .iter()
-                .any(|p| p.version().profile != version.profile || p.version().id != version.id)
+                .any(|p| (p.version().profile, p.version().id) != (v.profile, v.id))
         {
-            return Err(invalid);
+            return Err(inv);
         }
-        let mut choices = Choices {
+        let mut c = Choices {
             choose,
             unresolved: Vec::new(),
         };
-        let name = choices.field(Field::ListName, &base.name(), &left.name(), &right.name());
-        let rows = choices.rows(base, left, right)?;
-        version.revision = version.revision.checked_add(1).ok_or(invalid)?;
+        let (name, rows) = (
+            c.field(Field::ListName, &base.name(), &left.name(), &right.name()),
+            c.rows(base, left, right)?,
+        );
+        v.revision = v.revision.checked_add(1).ok_or(inv)?;
         let last = base.last_row().max(left.last_row()).max(right.last_row());
-        let merged =
-            Playlist::restore(version, name.to_owned(), last, rows).map_err(|_| invalid)?;
-        Ok(choices.finish(merged))
+        Ok(c.finish(Playlist::restore(v, name.to_owned(), last, rows).map_err(|_| inv)?))
     }
 }
 

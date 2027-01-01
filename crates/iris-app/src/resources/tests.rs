@@ -145,6 +145,7 @@ fn only_explicitly_bound_destinations_are_accepted_before_io() {
     );
     let pub_http = "http://fixture.invalid/dav/untitled";
     let pub_https = "https://fixture.invalid/dav/untitled";
+    let with_auth = |u, d, auth| HttpSelection { auth, ..http(u, d) };
     for denied in [
         http(url, HttpDestination::Public),
         http(url, other),
@@ -166,18 +167,9 @@ fn only_explicitly_bound_destinations_are_accepted_before_io() {
             etag: "W/\"weak\"",
             ..http(url, local)
         },
-        HttpSelection {
-            auth: basic.clone(),
-            ..http(pub_http, HttpDestination::Public)
-        },
-        HttpSelection {
-            auth: digest.clone(),
-            ..http(pub_http, HttpDestination::Public)
-        },
-        HttpSelection {
-            auth: auto.clone(),
-            ..http(pub_http, HttpDestination::Public)
-        },
+        with_auth(pub_http, HttpDestination::Public, basic.clone()),
+        with_auth(pub_http, HttpDestination::Public, digest.clone()),
+        with_auth(pub_http, HttpDestination::Public, auto.clone()),
     ] {
         assert!(matches!(
             ReadSource::from_http(ID, denied),
@@ -186,26 +178,11 @@ fn only_explicitly_bound_destinations_are_accepted_before_io() {
     }
     for allowed in [
         http(url, local),
-        HttpSelection {
-            auth: basic.clone(),
-            ..http(pub_https, HttpDestination::Public)
-        },
-        HttpSelection {
-            auth: digest.clone(),
-            ..http(pub_https, HttpDestination::Public)
-        },
-        HttpSelection {
-            auth: basic,
-            ..http(url, local)
-        },
-        HttpSelection {
-            auth: digest,
-            ..http(url, local)
-        },
-        HttpSelection {
-            auth: auto,
-            ..http(url, local)
-        },
+        with_auth(pub_https, HttpDestination::Public, basic.clone()),
+        with_auth(pub_https, HttpDestination::Public, digest.clone()),
+        with_auth(url, local, basic),
+        with_auth(url, local, digest),
+        with_auth(url, local, auto),
     ] {
         assert!(ReadSource::from_http(ID, allowed).is_ok());
     }

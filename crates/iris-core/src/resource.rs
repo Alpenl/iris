@@ -92,10 +92,7 @@ impl ReadScope {
     }
 
     pub fn check(&self, now: Instant) -> Result<(), ReadError> {
-        if now >= self.expires {
-            return Err(ReadError::Expired);
-        }
-        Ok(())
+        (now < self.expires).then_some(()).ok_or(ReadError::Expired)
     }
 
     /// Reject rather than clip. A caller can never mistake a prefix for a complete read.
@@ -103,13 +100,11 @@ impl ReadScope {
         if length > MAX_READ_BYTES {
             return Err(ReadError::LimitExceeded);
         }
-        let end = offset
+        offset
             .checked_add(length as u64)
-            .ok_or(ReadError::InvalidRange)?;
-        if length == 0 || offset < self.bytes.start || end > self.bytes.end {
-            return Err(ReadError::InvalidRange);
-        }
-        Ok(offset..end)
+            .filter(|&end| length != 0 && offset >= self.bytes.start && end <= self.bytes.end)
+            .map(|end| offset..end)
+            .ok_or(ReadError::InvalidRange)
     }
 }
 

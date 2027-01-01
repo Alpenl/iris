@@ -6,6 +6,7 @@ pub mod extension;
 mod gesture;
 
 pub use catalog::{Command, Content, Group, Scheme};
+use chord::FAST_SLOTS;
 pub use chord::{Chord, Focus, Host, HostKey};
 pub use gesture::{Gesture, GestureAction, GestureChange};
 use std::{collections::BTreeMap, sync::Arc};
@@ -92,6 +93,40 @@ impl Preview {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScopeTable {
+    fast: [Route; FAST_SLOTS],
+    overflow: BTreeMap<Chord, Route>,
+}
+
+impl ScopeTable {
+    fn new() -> Self {
+        Self {
+            fast: [Route::Unbound; FAST_SLOTS],
+            overflow: BTreeMap::new(),
+        }
+    }
+    fn clear(&mut self) {
+        self.fast.fill(Route::Unbound);
+        self.overflow.clear();
+    }
+    #[inline]
+    fn get(&self, key: &Chord) -> Route {
+        key.fast_slot().map_or_else(
+            || self.overflow.get(key).copied().unwrap_or(Route::Unbound),
+            |slot| self.fast[slot],
+        )
+    }
+    fn insert(&mut self, key: Chord, route: Route) {
+        match key.fast_slot() {
+            Some(slot) => self.fast[slot] = route,
+            None => {
+                self.overflow.insert(key, route);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Keymap {
     host: Host,
@@ -100,7 +135,7 @@ pub struct Keymap {
     // A content-specific reset suppresses only that inherited customization.
     edits: BTreeMap<(Content, Command), Row>,
     selected: BTreeMap<(Content, Chord), Command>,
-    index: [BTreeMap<Chord, Route>; 5],
+    index: Box<[ScopeTable; 5]>,
     conflicts: Vec<Conflict>,
 }
 
@@ -150,7 +185,7 @@ impl Keymap {
             },
             edits: BTreeMap::new(),
             selected: BTreeMap::new(),
-            index: std::array::from_fn(|_| BTreeMap::new()),
+            index: Box::new(std::array::from_fn(|_| ScopeTable::new())),
             conflicts: Vec::new(),
         };
         map.rebuild();
@@ -175,18 +210,18 @@ impl Keymap {
             .unwrap_or_else(|| self.source.row(cmd))
     }
 
-    fn inherited(&self, cmd: Command, content: Content) -> Vec<Claim> {
-        let row = self.row(cmd, content);
-        let key = row.primary(cmd, self.scheme());
-        let primary = (!key.is_empty()).then(|| Claim {
-            command: cmd,
-            raw: key.to_owned(),
-            custom: row.primary.is_some(),
-        });
-        primary
+    fn inherited(&self, command: Command, content: Content) -> Vec<Claim> {
+        let row = self.row(command, content);
+        let key = row.primary(command, self.scheme());
+        (!key.is_empty())
+            .then(|| Claim {
+                command,
+                raw: key.to_owned(),
+                custom: row.primary.is_some(),
+            })
             .into_iter()
             .chain(row.extras.into_iter().map(|raw| Claim {
-                command: cmd,
+                command,
                 raw,
                 custom: true,
             }))
@@ -200,13 +235,14 @@ impl Keymap {
 
     /// Includes displaced keys, for the settings editor and import review.
     pub fn recorded(&self, cmd: Command, content: Content) -> Vec<String> {
-        if !cmd.applies(content) {
-            return Vec::new();
+        if cmd.applies(content) {
+            self.inherited(cmd, content)
+                .into_iter()
+                .map(|e| e.raw)
+                .collect()
+        } else {
+            Vec::new()
         }
-        self.inherited(cmd, content)
-            .into_iter()
-            .map(|entry| entry.raw)
-            .collect()
     }
 
     /// Show only keys that actually dispatch this command on this host.
@@ -236,17 +272,15 @@ impl Keymap {
         keys
     }
 
+    #[inline]
     pub fn resolve(&self, content: Content, focus: Focus, key: &Chord) -> Route {
-        let key = key.resolve_on(self.host);
+        let key = key.on(self.host);
         if key.local(focus) {
             return Route::Local;
         }
         let result = match key.protected(self.host) {
             Some(host) => host_command(host).map_or(Route::Host(host), Route::Command),
-            None => self.index[content as usize]
-                .get(key.as_ref())
-                .copied()
-                .unwrap_or(Route::Unbound),
+            None => self.index[content as usize].get(&key),
         };
         match result {
             Route::Command(cmd) if !key.permits(cmd, focus, self.host) => Route::Local,
@@ -256,7 +290,7 @@ impl Keymap {
     }
 
     fn rebuild(&mut self) {
-        self.index.iter_mut().for_each(BTreeMap::clear);
+        self.index.iter_mut().for_each(ScopeTable::clear);
         self.conflicts.clear();
         for content in Content::ALL {
             let mut claims: BTreeMap<Chord, Vec<Claim>> = BTreeMap::new();
@@ -306,16 +340,18 @@ impl Keymap {
             // M2 also accepts '+' for default image zoom. Never steal a
             // recorded chord, or revive zoom after an explicit unbind.
             if content == Content::Image
-                && scope_index.get(&Chord::parse("=").unwrap())
-                    == Some(&Route::Command(Command::ZoomIn))
+                && self.index[content as usize].get(&Chord::parse("=").unwrap())
+                    == Route::Command(Command::ZoomIn)
                 && self
                     .inherited(Command::ZoomIn, content)
                     .iter()
                     .any(|claim| !claim.custom)
             {
-                self.index[content as usize]
-                    .entry(Chord::parse("+").unwrap())
-                    .or_insert(Route::Command(Command::ZoomIn));
+                let plus = Chord::parse("+").unwrap();
+                let slot = &mut self.index[content as usize];
+                if slot.get(&plus) == Route::Unbound {
+                    slot.insert(plus, Route::Command(Command::ZoomIn));
+                }
             }
         }
     }
@@ -420,8 +456,7 @@ impl Keymap {
             return Err(Error::Unavailable);
         }
         let mut next = self.clone();
-        let mut row = self.row(cmd, content);
-        let mut chosen = None;
+        let (mut row, mut chosen) = (self.row(cmd, content), None);
         match edit {
             Edit::Reset => row = Row::default(),
             Edit::Disable => {
@@ -451,7 +486,7 @@ impl Keymap {
                     if let Some(host) = chord.protected(self.host) {
                         return Err(Error::Protected(host));
                     }
-                    if self.index[content as usize].get(&chord) == Some(&Route::Blocked)
+                    if self.index[content as usize].get(&chord) == Route::Blocked
                         && Command::ALL.iter().any(|o| {
                             o.awaits_extension()
                                 && self.recorded(*o, content).iter().any(|k| same(k))
@@ -494,26 +529,25 @@ impl Keymap {
     /// never silently expand a video-only edit to audio or document playback.
     pub fn export(&self) -> Result<Bindings, Error> {
         let mut out = self.source.clone();
-        for (&(_, command), row) in &self.edits {
+        for (&(_, cmd), row) in &self.edits {
             if Content::ALL
                 .into_iter()
-                .any(|other| command.applies(other) && self.row(command, other) != *row)
+                .any(|c| cmd.applies(c) && self.row(cmd, c) != *row)
             {
                 return Err(Error::Scoped);
             }
-            out.set(command, row);
+            out.set(cmd, row);
         }
         self.check_export(out, None)
     }
 
     /// An explicit export for one foreground context uses the same fields.
-    /// Its caller must label the chosen context and retain that scope on import.
     pub fn export_for(&self, content: Content) -> Result<Bindings, Error> {
         let mut out = self.source.clone();
         out.gestures.retain(|(scope, _), _| *scope == content);
-        for (&(scope, command), row) in &self.edits {
+        for (&(scope, cmd), row) in &self.edits {
             if scope == content {
-                out.set(command, row);
+                out.set(cmd, row);
             }
         }
         self.check_export(out, Some(content))
@@ -523,10 +557,10 @@ impl Keymap {
         if !self.edits.is_empty() {
             let roundtrip = self.import(out.clone())?;
             let other = roundtrip.candidate();
-            let same = match scope {
-                Some(wanted) => self.index[wanted as usize] == other.index[wanted as usize],
-                None => self.index == other.index,
-            };
+            let same = scope.map_or_else(
+                || self.index == other.index,
+                |w| self.index[w as usize] == other.index[w as usize],
+            );
             if !same {
                 return Err(Error::Scoped);
             }
@@ -534,32 +568,26 @@ impl Keymap {
         Ok(out)
     }
 
-    /// Confirmation consumes the exact reviewed change. An ABA sequence or
-    /// a proposal from a different window cannot replace current preferences.
+    /// Confirmation consumes the exact reviewed change.
     pub fn confirm(&mut self, preview: Preview) -> Result<(), Error> {
-        if !Arc::ptr_eq(&self.revision, &preview.previous) {
-            return Err(Error::Stale);
-        }
-        *self = *preview.next;
-        Ok(())
+        Arc::ptr_eq(&self.revision, &preview.previous)
+            .then(|| *self = *preview.next)
+            .ok_or(Error::Stale)
     }
 
     /// Clears all keyboard overrides, extras, per-content edits, and conflict
     /// selections while preserving the active scheme and pointer gestures.
-    /// Returns `true` when any customization was removed.
     pub fn reset_all(&mut self) -> bool {
-        let changed = !self.source.overrides.is_empty()
-            || !self.source.extra_bindings.is_empty()
-            || !self.edits.is_empty()
-            || !self.selected.is_empty();
-        if !changed {
+        if self.source.overrides.is_empty()
+            && self.source.extra_bindings.is_empty()
+            && self.edits.is_empty()
+            && self.selected.is_empty()
+        {
             return false;
         }
         self.revision = Arc::new(());
-        self.source.overrides.clear();
-        self.source.extra_bindings.clear();
-        self.edits.clear();
-        self.selected.clear();
+        (self.source.overrides, self.source.extra_bindings) = (BTreeMap::new(), BTreeMap::new());
+        (self.edits, self.selected) = (BTreeMap::new(), BTreeMap::new());
         self.rebuild();
         true
     }

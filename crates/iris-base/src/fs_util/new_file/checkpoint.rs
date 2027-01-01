@@ -104,23 +104,7 @@ impl NewFile {
 
     fn open_retained(&self, path: &Path) -> io::Result<File> {
         #[cfg(unix)]
-        {
-            let name = leaf(path)?;
-            // SAFETY: both the pinned directory and checked leaf outlive openat.
-            // Never create, truncate, or follow a replacement while checking it.
-            let fd = unsafe {
-                libc::openat(
-                    self.directory.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
-                )
-            };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: openat returned a newly owned descriptor.
-            Ok(unsafe { File::from_raw_fd(fd) })
-        }
+        return super::open_at_flags(&self.directory, path, libc::O_RDWR | libc::O_NONBLOCK);
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
@@ -383,17 +367,13 @@ mod tests {
         fs::write(&scratch, b"abc").unwrap();
         assert!(select().reopen(&receipt, BINDING, 6, || true).is_err());
         assert!(select().discard_checkpoint(&receipt, || true).is_err());
-        for invalid in [
-            "../x",
-            ".iris-0123456789abcdef.part/..",
-            "own",
-            ".iris-0123456789abcdef:stream.part",
-        ] {
+        for invalid in
+            "../x|.iris-0123456789abcdef.part/..|own|.iris-0123456789abcdef:stream.part".split('|')
+        {
             invalid.clone_into(&mut receipt.leaf);
             assert!(!receipt.matches(&select(), BINDING, 6));
         }
-        assert_eq!(fs::read(&scratch).unwrap(), b"abc");
-        assert!(!path.exists());
+        assert!(fs::read(&scratch).unwrap() == b"abc" && !path.exists());
     }
 
     #[test]

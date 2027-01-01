@@ -108,22 +108,18 @@ impl GestureAction {
     /// Forward side button or upward wheel motion selects the positive step.
     pub fn command(self, positive: bool) -> Command {
         use Command::*;
-        match self {
-            Self::Pause => TogglePause,
-            Self::Fullscreen => ToggleFullscreen,
-            Self::Mute => ToggleMute,
-            Self::Palette => OpenPalette,
-            Self::Media if positive => OpenNext,
-            Self::Media => OpenPrev,
-            Self::Seek if positive => SeekForward,
-            Self::Seek => SeekBack,
-            Self::Volume if positive => VolumeUp,
-            Self::Volume => VolumeDown,
-            Self::Zoom if positive => ZoomIn,
-            Self::Zoom => ZoomOut,
-            Self::Speed if positive => SpeedUp,
-            Self::Speed => SpeedDown,
-        }
+        let (neg, pos) = match self {
+            Self::Pause => (TogglePause, TogglePause),
+            Self::Fullscreen => (ToggleFullscreen, ToggleFullscreen),
+            Self::Mute => (ToggleMute, ToggleMute),
+            Self::Palette => (OpenPalette, OpenPalette),
+            Self::Media => (OpenPrev, OpenNext),
+            Self::Seek => (SeekBack, SeekForward),
+            Self::Volume => (VolumeDown, VolumeUp),
+            Self::Zoom => (ZoomOut, ZoomIn),
+            Self::Speed => (SpeedDown, SpeedUp),
+        };
+        if positive { pos } else { neg }
     }
 }
 
@@ -138,12 +134,11 @@ pub struct GestureChange {
 
 impl Bindings {
     pub(super) fn validate_gestures(&self) -> Result<(), Error> {
-        for (&(scope, gesture), action) in &self.gestures {
-            if !gesture.choices(scope).contains(action) {
-                return Err(Error::Invalid);
-            }
-        }
-        Ok(())
+        self.gestures
+            .iter()
+            .all(|(&(s, g), a)| g.choices(s).contains(a))
+            .then_some(())
+            .ok_or(Error::Invalid)
     }
 }
 
@@ -163,32 +158,31 @@ impl Keymap {
             return Err(Error::Unavailable);
         }
         let mut next = self.clone();
-        if let Some(action) = action {
-            next.source.gestures.insert((content, gesture), action);
-        } else {
-            next.source.gestures.remove(&(content, gesture));
+        match action {
+            Some(a) => _ = next.source.gestures.insert((content, gesture), a),
+            None => _ = next.source.gestures.remove(&(content, gesture)),
         }
         Ok(self.preview(next, false))
     }
 
     pub(super) fn gesture_changes(&self, next: &Self) -> Vec<GestureChange> {
-        let mut changes = Vec::new();
-        for content in Content::ALL {
-            for &gesture in Gesture::ALL {
-                let before = self.gesture(content, gesture);
-                let after = next.gesture(content, gesture);
-                if before != after {
-                    changes.push(GestureChange {
-                        content,
-                        gesture,
-                        before,
-                        after,
-                        conflict: before.is_some() && after.is_some(),
-                    });
-                }
-            }
-        }
-        changes
+        Content::ALL
+            .into_iter()
+            .flat_map(|content| Gesture::ALL.iter().map(move |&g| (content, g)))
+            .filter_map(|(content, gesture)| {
+                let (before, after) = (
+                    self.gesture(content, gesture),
+                    next.gesture(content, gesture),
+                );
+                (before != after).then_some(GestureChange {
+                    content,
+                    gesture,
+                    before,
+                    after,
+                    conflict: before.is_some() && after.is_some(),
+                })
+            })
+            .collect()
     }
 }
 

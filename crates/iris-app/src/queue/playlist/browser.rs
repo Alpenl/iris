@@ -1,6 +1,6 @@
 use super::{MediaKey, Origin, Player, PlaylistError, PlaylistRequest, ProfileId, RowId};
 use crate::{OpenRequest, Phase, file_intent};
-use std::{collections::HashMap, path::PathBuf};
+use std::path::PathBuf;
 
 /// Snapshot of the visible source, independent of the player's active queue.
 pub struct SourceBrowser {
@@ -97,10 +97,19 @@ impl SourceBrowser {
         if order.len() != self.len() {
             return Err(PlaylistError::Invalid);
         }
-        let mut lookup: HashMap<_, _> = self.rows.iter().copied().collect();
+        // SourceBrowser assigns dense RowIds 1..=len; index directly in O(1) without hashing.
+        let mut slots = vec![None; self.rows.len()];
+        for &(id, media) in &self.rows {
+            slots[id.0 as usize - 1] = Some(media);
+        }
         let mut next = Vec::with_capacity(order.len());
         for &id in order {
-            let media = lookup.remove(&id).ok_or(PlaylistError::Stale)?;
+            let slot =
+                id.0.checked_sub(1)
+                    .and_then(|idx| usize::try_from(idx).ok())
+                    .and_then(|idx| slots.get_mut(idx))
+                    .ok_or(PlaylistError::Stale)?;
+            let media = slot.take().ok_or(PlaylistError::Stale)?;
             next.push((id, media));
         }
         if self.rows != next {
@@ -136,29 +145,24 @@ impl Player {
             browser.origin(),
             browser.rows.iter().copied(),
             selected.id,
+            Some(selected.index),
             None,
         )
     }
 
-    /// Recover an interrupted local video opened from a scanned library source
-    /// without replacing the active queue, shuffle permutation, or pending
-    /// play-next inserts. Callers must supply a verified local file path bound
-    /// to this exact source occurrence.
     pub fn recover_source(
         &mut self,
         browser: &SourceBrowser,
         row: usize,
         path: PathBuf,
     ) -> Option<OpenRequest> {
-        if self.phase() != Phase::Failed
-            || self.queue.playback.waiting()
-            || self.source_target(browser) != Some(row)
-            || self.queue_row() != Some(row)
-            || !path.is_absolute()
-            || !file_intent(&path).can_play()
-        {
-            return None;
-        }
-        self.begin(path)
+        (self.phase() == Phase::Failed
+            && !self.queue.playback.waiting()
+            && self.source_target(browser) == Some(row)
+            && self.queue_row() == Some(row)
+            && path.is_absolute()
+            && file_intent(&path).can_play())
+        .then(|| self.begin(path))
+        .flatten()
     }
 }

@@ -107,15 +107,21 @@ impl<O: Clone + Eq> ExtensionBindings<O> {
         if keys.is_empty() {
             return Status::Unbound;
         }
-        if map.conflicts().iter().any(|entry| {
-            entry.content == content
-                && (entry.command == cmd || entry.with == Blocker::Command(cmd))
-        }) {
+        if map
+            .conflicts()
+            .iter()
+            .any(|e| e.content == content && (e.command == cmd || e.with == Blocker::Command(cmd)))
+        {
             return Status::Conflict;
         }
-        match self.accepted.get(&(cmd, content)) {
-            Some(saved) if &saved.owner == owner && saved.keys == keys => Status::Restored,
-            _ => Status::AwaitingConfirmation,
+        if self
+            .accepted
+            .get(&(cmd, content))
+            .is_some_and(|s| &s.owner == owner && s.keys == keys)
+        {
+            Status::Restored
+        } else {
+            Status::AwaitingConfirmation
         }
     }
 
@@ -140,18 +146,16 @@ impl<O: Clone + Eq> ExtensionBindings<O> {
         content: Content,
         owner: &O,
     ) -> Result<Review<O>, Error> {
-        if self.status(map, command, content, Availability::Ready(owner))
-            != Status::AwaitingConfirmation
-        {
-            return Err(Error::Unavailable);
-        }
-        Ok(Review {
-            owner: owner.clone(),
-            command,
-            content,
-            keymap: map.revision.clone(),
-            state: self.epoch.clone(),
-        })
+        (self.status(map, command, content, Availability::Ready(owner))
+            == Status::AwaitingConfirmation)
+            .then(|| Review {
+                owner: owner.clone(),
+                command,
+                content,
+                keymap: map.revision.clone(),
+                state: self.epoch.clone(),
+            })
+            .ok_or(Error::Unavailable)
     }
 
     pub fn confirm(&mut self, map: &Keymap, review: Review<O>, owner: &O) -> Result<(), Error> {
@@ -161,8 +165,8 @@ impl<O: Clone + Eq> ExtensionBindings<O> {
         {
             return Err(Error::Stale);
         }
-        let keys = map.recorded(review.command, review.content);
         self.declined.remove(&review.command);
+        let keys = map.recorded(review.command, review.content);
         self.accepted.insert(
             (review.command, review.content),
             Accepted {

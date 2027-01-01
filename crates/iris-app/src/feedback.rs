@@ -34,23 +34,14 @@ impl FeedbackPreview {
                 .split("bearer")
                 .skip(1)
                 .any(|rest| rest.starts_with(char::is_whitespace))
-            || [
-                "authorization",
-                "cookie",
-                "password",
-                "token",
-                "api_key",
-                "api-key",
-                "api key",
-                "apikey",
-            ]
-            .iter()
-            .any(|key| {
-                lower
-                    .split(key)
-                    .skip(1)
-                    .any(|rest| rest.trim_start().starts_with([':', '=', '：', '＝']))
-            })
+            || "authorization|cookie|password|token|api_key|api-key|api key|apikey"
+                .split('|')
+                .any(|key| {
+                    lower
+                        .split(key)
+                        .skip(1)
+                        .any(|r| r.trim_start().starts_with([':', '=', '：', '＝']))
+                })
         {
             return Err(FeedbackError::PrivateDetails);
         }

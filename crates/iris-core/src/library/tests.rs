@@ -383,4 +383,20 @@ fn try_update_rolls_back_all_indices_and_search_matches_mixed_ascii_unicode_orde
         .map(|e| e.title.as_str())
         .collect();
     assert_eq!(filtered, ["Item 2.mkv"]);
+
+    // Non-ASCII CJK + Kelvin / Turkish dotted-I folding parity without dropping matches.
+    let _ = library.add(file("电影_300K_Take.mkv", 4, 4)).unwrap();
+    let _ = library.add(file("İstanbul_01.mkv", 5, 5)).unwrap();
+    assert_eq!(
+        library
+            .search(Scope::Local, "电影_300k", Filter::All, Sort::Name, false)
+            .len(),
+        1
+    );
+    assert!(
+        library
+            .search(Scope::Local, "i", Filter::All, Sort::Name, false)
+            .iter()
+            .any(|e| e.title == "İstanbul_01.mkv")
+    );
 }
