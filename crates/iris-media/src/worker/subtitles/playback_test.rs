@@ -332,9 +332,10 @@ fn single_thread(path: PathBuf) -> (Session, LoadId, Playback, Receiver<()>) {
         let bytes = client.get_property_f64("demuxer-max-bytes").unwrap();
         assert_eq!(
             client.get_property_f64("demuxer-max-back-bytes").unwrap(),
-            1.0
+            0.0
         );
         let preroll = client.get_property_f64("hr-seek-demuxer-offset").unwrap();
+        assert_eq!(cache, "yes");
         worker::pump(
             id,
             path.to_str().unwrap(),
@@ -358,7 +359,7 @@ fn single_thread(path: PathBuf) -> (Session, LoadId, Playback, Receiver<()>) {
         assert_eq!(client.get_property_f64("demuxer-max-bytes").unwrap(), bytes);
         assert_eq!(
             client.get_property_f64("demuxer-max-back-bytes").unwrap(),
-            1.0
+            0.0
         );
         assert_eq!(
             client.get_property_f64("hr-seek-demuxer-offset").unwrap(),
@@ -546,6 +547,21 @@ fn embedded_line_seeks(
     forward(5400, |u| {
         u.subtitles.embedded_text.as_deref() == Some("TAG-5")
     });
+    // A fresh sid can also be followed immediately by a normal seek.
+    // Wait for the cue on the decoded frame, not just the requested PTS.
+    let rewind = [
+        send(select(None)),
+        send(Action::Seek(Duration::from_millis(400))),
+    ];
+    wait(&rewind.map(Receipt::Applied), |u| {
+        u.subtitles.embedded_selected.is_none() && u.state.position == Duration::from_millis(400)
+    });
+    let seek = [send(on), send(Action::Seek(Duration::from_millis(4400)))];
+    let landed = wait(&seek.map(Receipt::Applied), |u| {
+        u.subtitles.embedded_text.as_deref() == Some("TAG-4")
+    });
+    assert!(landed.state.paused);
+    assert_eq!(landed.state.position, Duration::from_millis(4400));
     let reset = [
         send(select(None)),
         send(Action::Seek(Duration::from_millis(150))),

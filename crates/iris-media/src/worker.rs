@@ -87,10 +87,13 @@ fn open_with_sink<const TIMED_NULL: bool>(
         input,
         crate::PlaybackInput::File | crate::PlaybackInput::Split(_)
     ) {
-        // During a paused embedded line request, borrow only unused space
-        // in the forward buffer. In mpv's prune_old_packets, zero disables
-        // borrowing and one byte exactly offsets its reserved byte.
-        client.set_option("demuxer-max-back-bytes", "1")?;
+        // In mpv's demux.c an immediate seek can race a track refresh.
+        // Without a fresh range the old ds->refreshing flag survives a
+        // queue reset and add_packet_locked can drop the first keyframe.
+        // Reset stream cursors and refresh flags together on a range miss.
+        // Index the forward queue without reserving a backward cache.
+        client.set_option("demuxer-seekable-cache", "yes")?;
+        client.set_option("demuxer-max-back-bytes", "0")?;
     }
     client.initialize()?;
     if let crate::PlaybackInput::Live(stream) = input {

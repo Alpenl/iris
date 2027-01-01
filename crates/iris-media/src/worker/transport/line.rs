@@ -8,16 +8,18 @@ use super::{
     Request, SubtitleAction, Value, Waiting,
 };
 
-const CACHE: &str = "demuxer-seekable-cache";
+// In mpv's prune_old_packets, zero disables borrowing. One byte
+// offsets the reserved byte, borrowing only unused forward space.
+const BACK_BYTES: &str = "demuxer-max-back-bytes";
 const IDLE: &str = "demuxer-cache-idle";
 
 enum Phase {
     // A sid refresh can discard the preceding keyframe. The very first
     // seek needs the same preroll as a paused audio-track switch, or it
-    // can land after a VFR gap before the cache has even been enabled.
+    // can land after a VFR gap before even the first read.
     Preroll,
     // With sid just reselected the paused demuxer can be empty, or
-    // halfway through a refresh. Seeking before enabling the cache
+    // halfway through a refresh. Seeking before retaining past data
     // starts it reading and keeps mpv from joining a partial range
     // that drops the next sparse packet (demux.c: attempt_range_joining).
     Prime(Motion),
@@ -167,7 +169,7 @@ impl Preparation {
             } else if current.state.paused && current.state.position != self.frame {
                 // A cache may lack the keyframe before our target. mpv
                 // can then pick the first keyframe *after* it. Undo that
-                // motion without cache seeking before rejecting the input.
+                // motion after restoring the normal buffer budget.
                 self.phase = Phase::Recover(
                     Motion::begin(Action::Seek(self.frame), current.state.position, now).unwrap(),
                 );
@@ -296,7 +298,7 @@ impl Receipts {
         }
         if self.line.take().is_some() {
             // Shutdown retires the client. Do not wait for a stopped stream.
-            let _ = client.command_async(&["set", CACHE, "auto"]);
+            let _ = client.command_async(&["set", BACK_BYTES, "0"]);
             let _ = client.set_property_f64_async("hr-seek-demuxer-offset", 0.0);
         }
     }
@@ -319,7 +321,7 @@ impl Receipts {
         };
         let action = Action::Subtitle(line.request);
         let result = match next {
-            Next::Enable => client.command_with_reply(serial, &["set", CACHE, "yes"]),
+            Next::Enable => client.command_with_reply(serial, &["set", BACK_BYTES, "1"]),
             Next::Wait => {
                 self.line = Some(line);
                 return Ok(None);
@@ -327,7 +329,7 @@ impl Receipts {
             Next::Seek(frame) => Request::Resync(frame).send(client, serial),
             Next::ReadClock => client.get_property_async(serial, "time-pos", Format::Double),
             Next::ReadIdle => client.get_property_async(serial, IDLE, Format::Flag),
-            Next::Restore => client.command_with_reply(serial, &["set", CACHE, "auto"]),
+            Next::Restore => client.command_with_reply(serial, &["set", BACK_BYTES, "0"]),
             Next::RestorePreroll => Request::Restore.send(client, serial),
             Next::Reject => return Ok(Some(action)),
             Next::Submit => {
@@ -359,7 +361,7 @@ impl Receipts {
             }
             match line.restore(false, now) {
                 Next::RestorePreroll => Request::Restore.send(client, serial),
-                _ => client.command_with_reply(serial, &["set", CACHE, "auto"]),
+                _ => client.command_with_reply(serial, &["set", BACK_BYTES, "0"]),
             }
             .map_err(|_| Error::Decoder)?;
         }
@@ -700,9 +702,9 @@ mod tests {
     #[test]
     fn stop_during_prefetch_restores_the_isolated_client() {
         let client = crate::worker::open(0.into()).unwrap();
-        let original = client.get_property_string(CACHE).unwrap();
+        let original = client.get_property_string(BACK_BYTES).unwrap();
         let (mut preparation, _) = paused(Instant::now());
-        client.command(&["set", CACHE, "yes"]).unwrap();
+        client.command(&["set", BACK_BYTES, "1"]).unwrap();
         client
             .command(&["set", "hr-seek-demuxer-offset", "0.5"])
             .unwrap();
@@ -716,7 +718,9 @@ mod tests {
         assert!(!receipts.ready());
         receipts.cancel_line(&client);
         assert!(receipts.line.is_none());
-        client.get_property_async(6, CACHE, Format::Str).unwrap();
+        client
+            .get_property_async(6, BACK_BYTES, Format::Str)
+            .unwrap();
         let until = Instant::now() + Duration::from_secs(3);
         loop {
             let left = until.checked_duration_since(Instant::now()).unwrap();
