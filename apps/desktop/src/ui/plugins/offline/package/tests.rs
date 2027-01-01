@@ -148,7 +148,7 @@ impl Case {
         let (store, trust) = self.center.installer(self.scope(), &self.page()).unwrap();
         let cancel = CancelToken::new();
         Source::open(&self.profile, self.scope(), store, trust, &cancel)?
-            .review(&self.path(version), &cancel)
+            .review(Input::Archive(self.path(version)), &cancel)
     }
 
     fn manage(&self, action: Management) -> Review {

@@ -9,12 +9,11 @@ pub(in crate::ui) use reading::Bookmark;
 pub(in crate::ui::plugins) mod tests;
 
 use super::{Desktop, Filters, PluginCenter, Snapshot, catalog::Scan};
-use crate::startup::Mode;
 use gpui::{
     Context, EntityId, FocusHandle, ScrollHandle, Subscription, Task, WeakFocusHandle, Window,
 };
 use input::{Origin, Prepared, Selection};
-use iris_app::{LoadId, Phase, resources::ReadSource};
+use iris_app::{LoadId, resources::ReadSource};
 use iris_base::rt::CancelToken;
 use iris_plugin_host::{ProfileMode, catalog::viewers::Offer, grants::Scope, runner::Installation};
 use std::{
@@ -154,15 +153,8 @@ impl Picker {
 }
 
 impl Desktop {
-    pub(in crate::ui) fn can_review_viewers(&self, _cx: &Context<Self>) -> bool {
-        self.mode == Mode::Normal
-            && self.profile.is_some()
-            && self.plugin_owner().entity_id() == self.plugin_center.entity_id()
-            && self.player.phase() != Phase::Closed
-    }
-
     fn viewer_target(&self, gesture: Option<u64>, cx: &Context<Self>) -> Option<Target> {
-        if !self.can_review_viewers(cx)
+        if !self.can_review_plugins()
             || self.choosing
             || gesture.map_or_else(|| self.sources.is_none(), |rev| !self.inputs.current(rev))
         {

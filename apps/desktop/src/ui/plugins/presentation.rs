@@ -253,7 +253,7 @@ fn command(
     )
 }
 
-fn cmd_btn(
+pub(super) fn cmd_btn(
     page: &Rc<Page>,
     action: Action,
     id: impl Into<SharedString>,
@@ -958,6 +958,7 @@ fn install_summary(summary: &str, t: ThemeTokens) -> Vec<Div> {
     const NAMED: &[&str] = &[
         "来源",
         "社区来源",
+        "官方来源",
         "已核来源",
         "公钥 SHA-256",
         "包 SHA-256",
@@ -1276,7 +1277,7 @@ impl Desktop {
             let (text, actions) = run_review(page, run, t, cx);
             dialog.child(text).child(actions)
         } else if let Some(Readout::Bundled(details)) = &page.readout {
-            dialog.child(offline::bundled::report(page, details, t))
+            dialog.child(offline::bundled::report(page, details, t, cx))
         } else if let Some(Readout::Notification(text, _)) = &page.readout {
             dialog.child(
                 reading("plugins-notification", text.clone(), &page.list, t)

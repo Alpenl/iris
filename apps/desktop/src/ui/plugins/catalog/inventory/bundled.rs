@@ -5,39 +5,34 @@ use iris_plugin_host::catalog::bundled::Package;
 use std::time::SystemTime;
 
 impl PluginCenter {
-    /// Called after finish_offline has revalidated the window, profile and
-    /// snapshot. Hand the page only a description of the state at inspection.
+    /// Settings and the installer must agree on both the package and its source.
     pub(in crate::ui::plugins) fn bundled_status(
         &self,
         package: &Package,
-    ) -> (String, Result<SystemTime, InstallError>) {
+    ) -> (String, Result<SystemTime, InstallError>, bool) {
         let release = package.check_release(&self.installed.trust);
         let manifest = package.manifest();
         let record = self
             .installed
             .records
             .get(&manifest.id.to_ascii_lowercase());
-        let state = match record {
-            None => "未安装此包，未授权，未运行".to_owned(),
+        let (state, installed) = match record {
+            None => ("未安装此包，未授权，未运行".to_owned(), false),
             Some(row)
                 if row.selection.id() != manifest.id
                     || row.selection.version() != manifest.version
                     || row.selection.sha256() != package.sha256() =>
             {
-                "同名安装记录对应其他包，未授权，未运行".to_owned()
+                ("同名安装记录对应其他包，未授权，未运行".to_owned(), false)
             }
             Some(row) => {
                 if let Some(owner) = &row.owner
                     && self.index.get(owner).is_some()
-                {
-                    let installation = if release
+                    && self.installed.authorized(owner)
+                    && release
                         .as_ref()
                         .is_ok_and(|r| &r.source == row.selection.source())
-                    {
-                        "已安装"
-                    } else {
-                        "安装记录未通过核验"
-                    };
+                {
                     let granted = manifest
                         .permissions
                         .iter()
@@ -48,25 +43,16 @@ impl PluginCenter {
                     } else {
                         format!("已授权 {granted} 项")
                     };
-                    format!("{installation}，{access}，{}", self.status(owner).label())
+                    (
+                        format!("已安装，{access}，{}", self.status(owner).label()),
+                        true,
+                    )
                 } else {
-                    "安装记录未通过核验，未授权，未运行".to_owned()
+                    ("安装记录未通过核验，未授权，未运行".to_owned(), false)
                 }
             }
         };
-        (state, release.map(|r| r.valid_until))
-    }
-
-    pub(in crate::ui::plugins) fn has_installed_bundle(&self, package: &Package) -> bool {
-        let manifest = package.manifest();
-        self.installed
-            .records
-            .get(&manifest.id.to_ascii_lowercase())
-            .is_some_and(|row| {
-                row.selection.id() == manifest.id
-                    && row.selection.version() == manifest.version
-                    && row.selection.sha256() == package.sha256()
-            })
+        (state, release.map(|r| r.valid_until), installed)
     }
 }
 

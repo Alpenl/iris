@@ -149,6 +149,19 @@ impl Inputs {
         self.revision == request
     }
 
+    // While the plugin center scans the profile, a different drop, window
+    // action or directory lookup may replace the original selection.
+    pub(in crate::ui) fn archive_for_review(
+        &self,
+        revision: u64,
+        row: usize,
+    ) -> Option<&std::path::Path> {
+        if !self.current(revision) || self.loading_inputs() {
+            return None;
+        }
+        self.navigation.selected_archive(row)
+    }
+
     // A row can still receive focus or an accessibility activation while a
     // new listing is being prepared. Retire those handles on publication.
     fn remount(&mut self, cx: &Context<Desktop>) {
@@ -324,7 +337,7 @@ impl Desktop {
         match local_document_route(
             &path,
             self.mode == startup::Mode::Safe,
-            self.can_review_viewers(cx),
+            self.can_review_plugins(),
         ) {
             LocalDocumentRoute::PptxDisabled => {
                 self.message = Some(crate::ui::PPTX_DISABLED);
@@ -445,6 +458,10 @@ impl Desktop {
             return;
         }
         let rows = &self.inputs.navigation;
+        if self.can_review_archive(cx) {
+            self.begin_input_archive_review(self.inputs.revision, rows.row, window, cx);
+            return;
+        }
         if let Some(path) = rows.batch.items().get(rows.row).and_then(viewer_input) {
             self.review_local_document(path.to_owned(), window, cx);
             cx.notify();
@@ -759,6 +776,18 @@ impl Desktop {
         Some(self.input_label(&self.input_state(a, false)?.0))
     }
 
+    fn can_review_archive(&self, _cx: &Context<Self>) -> bool {
+        #[cfg(feature = "devtools")]
+        if self.is_dev_profile(_cx) {
+            return false;
+        }
+        self.can_review_plugins()
+            && self
+                .inputs
+                .archive_for_review(self.inputs.revision, self.inputs.navigation.row)
+                .is_some()
+    }
+
     pub(in crate::ui) fn input_bar(&self, cx: &Context<Self>) -> Option<Div> {
         if !self.needs_input_bar() {
             return None;
@@ -774,8 +803,9 @@ impl Desktop {
                 .path()
                 .and_then(|p| p.extension())
                 .is_some_and(|e| e.eq_ignore_ascii_case("pptx"));
-        let viewers = viewer_input(item).is_some() && !pptx && self.can_review_viewers(cx);
-        let can_select = viewers || document || rows.can_select(&self.player);
+        let viewers = viewer_input(item).is_some() && !pptx && self.can_review_plugins();
+        let package = self.can_review_archive(cx);
+        let can_select = package || viewers || document || rows.can_select(&self.player);
         let retry = item.intent() == OpenIntent::Play && can_select;
         let title = item.path().map(startup::file_title).unwrap_or_default();
         let recovery = self.software_offer(row);
@@ -829,7 +859,9 @@ impl Desktop {
                     Glyph::Next,
                 ),
                 InputAction::Play => {
-                    let (text, glyph) = if viewers {
+                    let (text, glyph) = if package {
+                        (a.label("核验插件包", "Review package"), Glyph::Preview)
+                    } else if viewers {
                         (a.label("核对查看器", "Review viewers"), Glyph::Preview)
                     } else if document {
                         (a.label("查看文档", "View document"), Glyph::Preview)
@@ -838,7 +870,7 @@ impl Desktop {
                     } else {
                         (a.label("播放", "Play"), Glyph::Play)
                     };
-                    let v = if retry || viewers || document {
+                    let v = if retry || viewers || document || package {
                         ButtonVariant::Primary
                     } else {
                         ButtonVariant::Secondary
@@ -918,7 +950,7 @@ fn destination(intent: OpenIntent, a: Appearance) -> String {
             );
         }
         OpenIntent::Document => ("文档", "Document"),
-        OpenIntent::Package => ("插件包 · 未安装", "Plugin package · Not installed"),
+        OpenIntent::Package => ("插件包", "Plugin package"),
         OpenIntent::Directory { truncated: true } => {
             ("文件夹 · 仅列出部分文件", "Folder · Partial listing")
         }
@@ -976,6 +1008,28 @@ mod tests {
             Listed("dir/clip.mkv".into()),
         ]);
         assert!(!needs_file_navigation(&folder));
+    }
+
+    #[test]
+    fn archive_review_cannot_follow_a_changed_selection_or_a_playback_item() {
+        use iris_app::LocalInput::File;
+        use std::path::Path;
+
+        let batch = LocalBatch::route([
+            File("one.irisplugin".into()),
+            File("clip.mkv".into()),
+            File("two.irisplugin".into()),
+        ]);
+        let mut rows = Navigation::default();
+        rows.accept(batch, &mut Player::default()).unwrap();
+        assert_eq!(rows.row, 1);
+        assert_eq!(rows.selected_archive(1), None);
+        assert_eq!(rows.selected_archive(0), None);
+        rows.row = 0;
+        assert_eq!(rows.selected_archive(0), Some(Path::new("one.irisplugin")));
+        rows.row = 2;
+        assert_eq!(rows.selected_archive(0), None);
+        assert_eq!(rows.selected_archive(2), Some(Path::new("two.irisplugin")));
     }
 
     #[test]

@@ -65,6 +65,7 @@ zbus = { version = "=5.19.0", default-features = false, features = ["async-io"] 
 
 [dev-dependencies]
 iris-media = { path = "../../crates/iris-media", features = ["test-audio-clock"] }
+ring.workspace = true
 
 [lints]
 workspace = true

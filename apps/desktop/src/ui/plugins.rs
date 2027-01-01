@@ -26,6 +26,7 @@ use iris_app::Phase;
 use iris_plugin_host::ProfileMode;
 pub(super) use learning::Contributions;
 use loading::PendingOpen;
+pub(in crate::ui) use offline::restore_plugin_trust;
 pub(in crate::ui) use presentation::parse_capability_id;
 pub(super) use script_panel::ScriptPanel;
 use std::rc::Rc;
@@ -75,6 +76,7 @@ enum Action {
     ReviewPackage,
     InspectBundled,
     BundleDetails(usize),
+    ReviewBundled(usize),
     ReviewUninstall,
     ReviewRevocation,
     ReviewPin,
@@ -90,7 +92,7 @@ enum Action {
 
 enum Readout {
     Notification(String, bool),
-    Bundled(Vec<String>),
+    Bundled(Vec<offline::bundled::Row>),
 }
 
 type Outcome = Result<&'static str, &'static str>;
@@ -333,7 +335,9 @@ impl Page {
             if self.has(fb) { fb } else { Action::Refresh }
         };
         match resolved {
-            Action::BundleDetails(row) => self.list.scroll_to_item(row),
+            Action::BundleDetails(row) | Action::ReviewBundled(row) => {
+                self.list.scroll_to_item(row)
+            }
             Action::Select(row) => self.list.scroll_to_item(row % PAGE_SIZE),
             Action::Change(Change::Revoke(cap)) => {
                 if let Some(pos) = self
@@ -356,6 +360,13 @@ impl Page {
 }
 
 impl Desktop {
+    pub(in crate::ui) fn can_review_plugins(&self) -> bool {
+        self.mode == Mode::Normal
+            && self.profile.is_some()
+            && self.plugin_owner().entity_id() == self.plugin_center.entity_id()
+            && self.player.phase() != Phase::Closed
+    }
+
     pub(super) fn observe_plugin_playback(
         &mut self,
         load: iris_app::LoadId,
@@ -397,6 +408,19 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.begin_plugins_with(
+            plugin_id.map(|id| PendingOpen::Select(id.to_owned())),
+            window,
+            cx,
+        );
+    }
+
+    fn begin_plugins_with(
+        &mut self,
+        pending: Option<PendingOpen>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;
         }
@@ -412,7 +436,7 @@ impl Desktop {
                 .read(cx)
                 .snapshot(profile(self.mode), Filters::default(), None);
         let mut matched_target = false;
-        if let Some(id) = plugin_id
+        if let Some(id) = pending.as_ref().and_then(PendingOpen::selection)
             && let Some(idx) = snapshot.items.iter().position(|it| it.owner.id() == id)
         {
             snapshot.selected = idx;
@@ -456,44 +480,33 @@ impl Desktop {
             loading: None,
             install: None,
         });
-        self.read_plugins_with(
-            false,
-            None,
-            plugin_id.map(|id| PendingOpen::Select(id.to_owned())),
-            window,
-            cx,
-        );
+        self.read_plugins_with(false, None, pending, window, cx);
         cx.notify();
     }
 
-    fn open_or_defer_plugin_action(
+    pub(in crate::ui) fn begin_input_archive_review(
         &mut self,
-        plugin_id: Option<&str>,
-        pending: PendingOpen,
-        immediate: Action,
+        revision: u64,
+        row: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.begin_plugins_for(plugin_id, window, cx);
-        if let Some(loading) = self.plugins.as_mut().and_then(|p| p.loading.as_mut()) {
-            loading.pending = Some(pending);
-            return;
+        if self.can_review_plugins() && self.inputs.archive_for_review(revision, row).is_some() {
+            self.begin_plugins_with(
+                Some(PendingOpen::InputArchive { revision, row }),
+                window,
+                cx,
+            );
         }
-        if let Some(page) = self
-            .plugins
-            .as_ref()
-            .map(|p| p.page.clone())
-            .filter(|page| {
-                page.has(immediate)
-                    && plugin_id.is_none_or(|id| {
-                        page.snapshot
-                            .current()
-                            .is_some_and(|it| it.owner.id() == id)
-                    })
-            })
-        {
-            self.plugin_action(&page, immediate, window, cx);
-        }
+    }
+
+    pub(in crate::ui) fn begin_bundled_review(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_plugins_with(Some(PendingOpen::Bundled(id)), window, cx);
     }
 
     pub(in crate::ui) fn begin_plugin_package_review(
@@ -501,13 +514,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_or_defer_plugin_action(
-            None,
-            PendingOpen::PackageReview,
-            Action::ReviewPackage,
-            window,
-            cx,
-        );
+        self.begin_plugins_with(Some(PendingOpen::PackageReview), window, cx);
     }
 
     pub(in crate::ui) fn begin_plugin_uninstall(
@@ -516,10 +523,8 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_or_defer_plugin_action(
-            Some(plugin_id),
-            PendingOpen::Uninstall(plugin_id.to_owned()),
-            Action::ReviewUninstall,
+        self.begin_plugins_with(
+            Some(PendingOpen::Uninstall(plugin_id.to_owned())),
             window,
             cx,
         );
@@ -613,6 +618,7 @@ impl Desktop {
                 }
                 Action::ReviewPackage
                 | Action::InspectBundled
+                | Action::ReviewBundled(_)
                 | Action::ReviewUninstall
                 | Action::ReviewRevocation
                 | Action::ReviewPin

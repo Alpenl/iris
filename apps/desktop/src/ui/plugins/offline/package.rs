@@ -6,14 +6,15 @@ use iris_base::{rt::CancelToken, semver::parse_semver, text::hex_encode};
 use iris_data::Profile;
 use iris_plugin_host::{
     Capability,
-    catalog::{self, LocalTrust},
+    catalog::{self, LocalTrust, bundled::Package},
     install::{
         InstallError, InstallReview, InstallStore, ReleaseVerifier, SelectedRelease,
         VerifiedRelease,
     },
 };
 use std::{
-    path::Path,
+    path::PathBuf,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -21,6 +22,11 @@ use std::{
 mod tests;
 
 type Window = (SystemTime, SystemTime);
+
+pub(super) enum Input {
+    Archive(PathBuf),
+    Embedded(Arc<Package>),
+}
 
 pub(super) struct Source {
     scope: Scope,
@@ -43,18 +49,23 @@ impl Source {
         })
     }
 
-    pub(super) fn review(self, path: &Path, cancel: &CancelToken) -> Result<Review> {
+    pub(super) fn review(self, input: Input, cancel: &CancelToken) -> Result<Review> {
         if cancel.is_cancelled() {
             return Err(InstallError::Stale);
         }
-        if path
-            .extension()
-            .is_none_or(|ext| !ext.eq_ignore_ascii_case("irisplugin"))
-        {
-            return Err(InstallError::Archive);
-        }
         self.trust.restore_revocations(&self.store)?;
-        let package = self.store.review(path, &self.trust)?;
+        let package = match input {
+            Input::Archive(path) => {
+                if path
+                    .extension()
+                    .is_none_or(|ext| !ext.eq_ignore_ascii_case("irisplugin"))
+                {
+                    return Err(InstallError::Archive);
+                }
+                self.store.review(&path, &self.trust)?
+            }
+            Input::Embedded(candidate) => candidate.review_embedded(&self.store, &self.trust)?,
+        };
         let window = self.trust.review_window(&package)?;
         let prior = self.store.selected(&package.manifest().id)?;
         if package.prior_version() != prior.as_ref().map(SelectedRelease::version)
@@ -121,6 +132,13 @@ pub(super) struct Review {
 }
 
 impl Review {
+    pub(super) fn installed_id(&self) -> Option<&str> {
+        match &self.operation {
+            Operation::Install(package, ..) => Some(&package.manifest().id),
+            Operation::Manage(_) => None,
+        }
+    }
+
     pub(super) fn manage(
         scope: Scope,
         store: InstallStore,
@@ -279,9 +297,25 @@ struct Guard<'a> {
 impl ReleaseVerifier for Guard<'_> {
     fn verify(&self, id: &str, version: &str) -> Result<VerifiedRelease> {
         self.source.check(self.profile, self.cancel)?;
-        let trust = &self.source.trust;
-        let release = trust.verify(id, version)?;
-        if (trust.approved_at(id, version)?, release.valid_until) != self.window {
+        self.check_window(self.source.trust.verify(id, version)?)
+    }
+
+    fn verify_manifest(
+        &self,
+        manifest: &iris_plugin_host::manifest::Manifest,
+    ) -> Result<VerifiedRelease> {
+        self.source.check(self.profile, self.cancel)?;
+        self.check_window(self.source.trust.verify_manifest(manifest)?)
+    }
+}
+
+impl Guard<'_> {
+    fn check_window(&self, release: VerifiedRelease) -> Result<VerifiedRelease> {
+        let approved = self
+            .source
+            .trust
+            .approved_at(&release.plugin_id, &release.version)?;
+        if (approved, release.valid_until) != self.window {
             return Err(InstallError::Stale);
         }
         Ok(release)
@@ -399,6 +433,11 @@ fn installation_summary(
 ) -> String {
     let manifest = package.manifest();
     let source = package.source();
+    let origin = if source.official {
+        "官方来源"
+    } else {
+        "社区来源"
+    };
     let operation = package.prior_version().map_or_else(
         || "安装".to_owned(),
         |prior| format!("从 {prior} 更新，停止已有功能并收回本次授权"),
@@ -414,7 +453,7 @@ fn installation_summary(
             .join("、")
     };
     format!(
-        "{operation} · {} {} · {} 字节\n{changes}社区来源 · {}\n公钥 SHA-256 · {}\n包 SHA-256 · {}\n\
+        "{operation} · {} {} · {} 字节\n{changes}{origin} · {}\n公钥 SHA-256 · {}\n包 SHA-256 · {}\n\
          宿主 {} · 仅限本资料的此版本及摘要\n审批时间 {} · 到期时间 {}\n\
          已核验本地签名记录，未联网查询最新撤销状态。\n声明权限 · {}\n\
          可选依赖 · {dependencies}。不会自动安装依赖。\n安装不会运行插件。启用和授权须另行确认。",

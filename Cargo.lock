@@ -2731,6 +2731,7 @@ dependencies = [
  "iris-updater",
  "objc",
  "raw-window-handle",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

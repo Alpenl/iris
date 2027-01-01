@@ -391,7 +391,7 @@ fn build_plugins_snapshot(
         })
         .collect();
     let bundled = center
-        .bundled_summaries(english)
+        .bundled_summaries(wmode, english)
         .into_iter()
         .map(|b| BundledEntry {
             name: b.name,
@@ -1006,20 +1006,28 @@ impl Windows {
                     });
                     Self::sync_settings_for(mode, Some(owner), None, cx);
                 } else {
-                    with_target_sync(mode, &owner, cx, |view, _, cx| {
+                    with_target_sync(mode, &owner, cx, |view, window, cx| {
                         let wmode = view.plugins_profile_mode();
-                        view.plugin_center
-                            .update(cx, |c, _| _ = c.disable_plugin(wmode, &id));
+                        view.plugin_center.update(cx, |center, cx| {
+                            if center.disable_plugin(wmode, &id) {
+                                cx.notify();
+                            }
+                        });
+                        view.recheck_plugin_surfaces(window, cx);
                         cx.notify();
                     });
                 }
             }
             SettingsCommand::PluginRevokePermission { id, capability } => {
                 if let Some(cap) = plugins::parse_capability_id(&capability) {
-                    with_target(mode, &owner, cx, |view, _, cx| {
+                    with_target(mode, &owner, cx, |view, window, cx| {
                         let wmode = view.plugins_profile_mode();
-                        view.plugin_center
-                            .update(cx, |c, _| _ = c.revoke_plugin_permission(wmode, &id, cap));
+                        view.plugin_center.update(cx, |center, cx| {
+                            if center.revoke_plugin_permission(wmode, &id, cap) {
+                                cx.notify();
+                            }
+                        });
+                        view.recheck_plugin_surfaces(window, cx);
                         cx.notify();
                     });
                 }
@@ -1050,7 +1058,12 @@ impl Windows {
                 }
                 Self::sync_settings_for(mode, Some(owner), None, cx);
             }
-            SettingsCommand::PluginInstallOffline | SettingsCommand::PluginInstallBundled(_) => {
+            SettingsCommand::PluginInstallBundled(id) => {
+                raise_target(mode, &owner, cx, |v, w, cx| {
+                    v.begin_bundled_review(id, w, cx)
+                });
+            }
+            SettingsCommand::PluginInstallOffline => {
                 raise_target(mode, &owner, cx, |v, w, cx| {
                     v.begin_plugin_package_review(w, cx)
                 });

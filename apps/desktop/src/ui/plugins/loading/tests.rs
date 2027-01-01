@@ -98,6 +98,11 @@ fn pending_open_preserves_target_intent_until_taken_and_cancels_on_drop() {
     assert_eq!(loading.pending, None);
     for next in [
         PendingOpen::PackageReview,
+        PendingOpen::InputArchive {
+            revision: 17,
+            row: 1,
+        },
+        PendingOpen::Bundled("iris.guides".into()),
         PendingOpen::Select("example.slate-minimal".into()),
     ] {
         loading.pending = Some(next.clone());

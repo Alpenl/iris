@@ -25,20 +25,11 @@ struct Settings {
 
 /// Both original file revisions stay on the profile writer until shutdown.
 /// Only an owned snapshot and the in-memory layout edits cross threads.
-fn prepare<'p, const RECOVER_POSITION: bool>(
+fn prepare<'p, const NORMAL_WINDOW: bool>(
     profile: &'p Profile,
     config: Option<&Config<'p>>,
 ) -> (Settings, Option<Finish<'p>>) {
-    let plugin_trust = iris_plugin_host::catalog::LocalTrust::default();
-    // Restore persisted plugin revocations BEFORE any scan, approval or
-    // activation on this profile. Corrupt or unreadable revocation state (or
-    // an invalid profile root) seals `plugin_trust` fail-closed automatically.
-    match profile.root() {
-        Ok(root) => {
-            let _ = plugin_trust.restore_from_profile_dir(&root.join("plugins"));
-        }
-        Err(_) => plugin_trust.mark_revocations_unavailable(),
-    }
+    let plugin_trust = crate::ui::plugins::restore_plugin_trust(profile, NORMAL_WINDOW);
     let Some(config) = config else {
         return (
             Settings {
@@ -54,7 +45,7 @@ fn prepare<'p, const RECOVER_POSITION: bool>(
         plugin_trust,
         ..Settings::default()
     };
-    let Ok(layout) = Layout::open(Mode::Normal, profile, config, RECOVER_POSITION) else {
+    let Ok(layout) = Layout::open(Mode::Normal, profile, config, NORMAL_WINDOW) else {
         return (state, None);
     };
     state.layout = Some(layout.state());

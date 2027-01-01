@@ -9,7 +9,9 @@ mod package;
 mod store;
 pub(in crate::ui::plugins) use package::grouped;
 
-use super::{Action, Desktop, Filters, Page, Snapshot, loading::Loading};
+use super::{
+    Action, Desktop, Filters, Outcome, Page, PendingOpen, Readout, Snapshot, loading::Loading,
+};
 use gpui::{Context, EntityId, PathPromptOptions, Window};
 use iris_app::Phase;
 use iris_base::rt::CancelToken;
@@ -20,6 +22,50 @@ use iris_plugin_host::{
 use package::Management;
 use std::{path::PathBuf, rc::Rc};
 use store::Scope;
+
+struct SignedRelease<'a> {
+    publisher_key: &'a [u8; 32],
+    manifest: &'a [u8],
+    signature: &'a [u8; 64],
+}
+
+// Reviewed player build inputs only. This checkout has no approved release
+// key or signed release records. Neither user files nor build environment
+// variables may add to this list.
+const PLAYER_RELEASES: &[SignedRelease<'static>] = &[];
+
+pub(in crate::ui) fn restore_plugin_trust(
+    profile: &iris_data::Profile,
+    normal_window: bool,
+) -> LocalTrust {
+    let releases = if normal_window { PLAYER_RELEASES } else { &[] };
+    restore_trust(profile, releases)
+}
+
+fn restore_trust(profile: &iris_data::Profile, releases: &[SignedRelease<'_>]) -> LocalTrust {
+    let trust = LocalTrust::default();
+    let Ok(root) = profile.root() else {
+        trust.mark_revocations_unavailable();
+        return trust;
+    };
+    // Every worker shares these denials. A corrupt profile cannot fall back
+    // to a build-time approval, even on the first scan after an upgrade.
+    if trust
+        .restore_from_profile_dir(&root.join("plugins"))
+        .is_ok()
+    {
+        for release in releases {
+            // An invalid signature or expired decision leaves that release
+            // unavailable. Unrelated releases and local playback still work.
+            let _ = trust.approve_distribution(
+                release.publisher_key,
+                release.manifest,
+                release.signature,
+            );
+        }
+    }
+    trust
+}
 
 const STALE: &str = "窗口、资料或审核内容已变化，请重新核验。";
 const UNAVAILABLE: &str = "无法访问本机安装记录，请检查资料后刷新。";
@@ -78,7 +124,7 @@ impl Target {
 }
 
 enum Source {
-    Archive(package::Source, PathBuf),
+    Package(package::Source, package::Input),
     #[cfg(feature = "devtools")]
     Fixture(installation::Source),
 }
@@ -86,8 +132,8 @@ enum Source {
 impl Source {
     fn review(self, cancel: &CancelToken) -> store::Result<Review> {
         match self {
-            Self::Archive(s, path) => s
-                .review(&path, cancel)
+            Self::Package(s, input) => s
+                .review(input, cancel)
                 .map(|r| Review::Package(Box::new(r))),
             #[cfg(feature = "devtools")]
             Self::Fixture(s) => s.review(cancel).map(|r| Review::Fixture(Box::new(r))),
@@ -125,9 +171,9 @@ pub(super) struct Confirmation {
 }
 
 enum Finished {
-    Bundled(Result<Bundled, CatalogError>),
+    Bundled(Result<Bundled, CatalogError>, Option<String>),
     Reviewed(Review),
-    Applied(&'static str),
+    Applied(&'static str, Option<String>),
     Cancelled,
 }
 
@@ -151,10 +197,74 @@ impl Desktop {
         })
     }
 
-    fn recheck_plugin_surfaces(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn recheck_plugin_surfaces(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.check_workspace(window, cx);
         self.check_contributions(window, cx);
         self.check_script_panels(cx);
+    }
+
+    fn offline_context(
+        &self,
+        page: &Rc<Page>,
+        action: Action,
+        cx: &Context<Self>,
+    ) -> Result<(Target, Option<InstallStore>, LocalTrust), &'static str> {
+        if !self
+            .plugins
+            .as_ref()
+            .is_some_and(|p| Rc::ptr_eq(&p.page, page) && p.loading.is_none())
+        {
+            return Err(STALE);
+        }
+        let target = self
+            .offline_target(cx)
+            .filter(|_| page.has(action))
+            .ok_or(STALE)?;
+        let (store, trust) = self
+            .plugin_center
+            .read(cx)
+            .installer(target.scope, &page.snapshot)
+            .ok_or(UNAVAILABLE)?;
+        Ok((target, store, trust))
+    }
+
+    pub(super) fn review_input_archive(
+        &mut self,
+        page: &Rc<Page>,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let (target, store, trust) = self.offline_context(page, Action::ReviewPackage, cx)?;
+        if !ordinary(target.fixture, &page.snapshot) || page.reviewing() {
+            return Err(STALE);
+        }
+        self.pick_offline(
+            target,
+            store,
+            trust,
+            Some(package::Input::Archive(path)),
+            window,
+            cx,
+        )
+    }
+
+    pub(super) fn inspect_selected_bundle(
+        &mut self,
+        page: &Rc<Page>,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let (target, _, _) = self.offline_context(page, Action::InspectBundled, cx)?;
+        if !ordinary(target.fixture, &page.snapshot) || page.reviewing() {
+            return Err(STALE);
+        }
+        self.inspect_bundled(target, Some(id), window, cx)
     }
 
     pub(super) fn offline_action(
@@ -164,16 +274,8 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
-        let target = self
-            .offline_target(cx)
-            .filter(|_| page.has(action))
-            .ok_or(STALE)?;
+        let (target, store, trust) = self.offline_context(page, action, cx)?;
         let scope = target.scope;
-        let (store, trust) = self
-            .plugin_center
-            .read(cx)
-            .installer(scope, &page.snapshot)
-            .ok_or(UNAVAILABLE)?;
         if action == Action::ApproveInstall {
             let pending = self
                 .plugins
@@ -183,13 +285,33 @@ impl Desktop {
                 .ok_or(STALE)?;
             return self.apply_offline(target, page, pending.review, window, cx);
         }
+        if let Action::ReviewBundled(row) = action
+            && let Some(Readout::Bundled(rows)) = &page.readout
+            && ordinary(target.fixture, &page.snapshot)
+        {
+            let package = rows
+                .get(row)
+                .and_then(bundled::Row::candidate)
+                .ok_or(STALE)?;
+            package
+                .check_release(&trust)
+                .map_err(|err| target.problem(err))?;
+            return self.pick_offline(
+                target,
+                store,
+                trust,
+                Some(package::Input::Embedded(package)),
+                window,
+                cx,
+            );
+        }
         if page.reviewing() {
             return Err(STALE);
         }
         #[cfg(feature = "devtools")]
         if available(target.fixture, &page.snapshot) {
             return match action {
-                Action::ReviewInstall => self.pick_offline(target, store, trust, window, cx),
+                Action::ReviewInstall => self.pick_offline(target, store, trust, None, window, cx),
                 Action::RevokeInstall => {
                     let revoked = self.plugin_center.update(cx, |center, cx| {
                         let ok = center.revoke_fixture(scope, &page.snapshot);
@@ -203,7 +325,7 @@ impl Desktop {
                     }
                     self.recheck_plugin_surfaces(window, cx);
                     self.offline_list(
-                        "已撤销此测试版的信任，所有窗口的相关调用已停止。",
+                        Ok("已撤销此测试版的信任，所有窗口的相关调用已停止。"),
                         window,
                         cx,
                     );
@@ -216,8 +338,10 @@ impl Desktop {
             return Err(STALE);
         }
         let management = match action {
-            Action::InspectBundled => return self.inspect_bundled(target, window, cx),
-            Action::ReviewPackage => return self.pick_offline(target, store, trust, window, cx),
+            Action::InspectBundled => return self.inspect_bundled(target, None, window, cx),
+            Action::ReviewPackage => {
+                return self.pick_offline(target, store, trust, None, window, cx);
+            }
             Action::ReviewPin => Management::Pin,
             Action::ReviewUninstall => Management::Uninstall,
             Action::ReviewRevocation => Management::Revoke,
@@ -244,11 +368,12 @@ impl Desktop {
         target: Target,
         store: Option<InstallStore>,
         trust: LocalTrust,
+        input: Option<package::Input>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
         let client = self.profile.clone().ok_or(STALE)?;
-        let picker = (!target.fixture).then(|| {
+        let picker = (!target.fixture && input.is_none()).then(|| {
             cx.prompt_for_paths(PathPromptOptions {
                 files: true,
                 directories: false,
@@ -260,13 +385,15 @@ impl Desktop {
         let scope = target.scope;
         cx.spawn_in(window, async move |view, cx| {
             let result = async {
-                let path = match picker {
+                let input = match picker {
                     Some(p) => match p.await {
-                        Ok(Ok(Some(mut paths))) if paths.len() == 1 => paths.pop(),
+                        Ok(Ok(Some(mut paths))) if paths.len() == 1 => {
+                            paths.pop().map(package::Input::Archive)
+                        }
                         Ok(Ok(None)) => return Ok(Finished::Cancelled),
                         _ => return Err("无法选择插件包。"),
                     },
-                    None => None,
+                    None => input,
                 };
                 if cancel.is_cancelled() {
                     return Err(STALE);
@@ -286,7 +413,7 @@ impl Desktop {
                             .map(Source::Fixture);
                         }
                         package::Source::open(db.profile(), scope, store, trust, &guard)
-                            .and_then(|s| Ok(Source::Archive(s, path.ok_or(InstallError::Stale)?)))
+                            .and_then(|s| Ok(Source::Package(s, input.ok_or(InstallError::Stale)?)))
                     })
                     .map_err(|_| UNAVAILABLE)?
                     .recv()
@@ -326,6 +453,11 @@ impl Desktop {
             _ => return Err(STALE),
         };
         let revoking = prior.is_some_and(|(_, r)| r);
+        let installed = match &review {
+            Review::Package(pkg) => pkg.installed_id().map(str::to_owned),
+            #[cfg(feature = "devtools")]
+            Review::Fixture(_) => None,
+        };
         if let Some((selected, revoke)) = prior {
             let stopped = self.plugin_center.update(cx, |center, cx| {
                 let ok = center.retire_selection(target.scope, &page.snapshot, selected, revoke);
@@ -339,7 +471,7 @@ impl Desktop {
             }
             self.recheck_plugin_surfaces(window, cx);
             // The old page and every other open confirmation are now stale.
-            self.offline_list("正在保存选择…", window, cx);
+            self.offline_list(Ok("正在保存选择…"), window, cx);
         }
         let failed = if revoking { REVOKE_FAILED } else { UNAVAILABLE };
         let cancel = self.offline_loading(target, "正在复核并保存选择…", window, cx)?;
@@ -352,7 +484,7 @@ impl Desktop {
         cx.spawn_in(window, async move |view, cx| {
             let result = match work {
                 Ok(w) => match w.recv().await {
-                    Ok(Ok(msg)) => Ok(Finished::Applied(msg)),
+                    Ok(Ok(msg)) => Ok(Finished::Applied(msg, installed)),
                     Ok(Err(e)) if !revoking => Err(target.problem(e)),
                     _ => Err(failed),
                 },
@@ -416,16 +548,24 @@ impl Desktop {
                 .installer(target.scope, &panel.page.snapshot)
                 .is_none()
         {
-            return self.offline_list(STALE, window, cx);
+            return self.offline_list(Err(STALE), window, cx);
         }
         match result {
-            Err(error) => self.offline_list(error, window, cx),
-            Ok(Finished::Cancelled) => self.offline_list("已取消选择。", window, cx),
-            Ok(Finished::Applied(msg)) => {
-                self.offline_list(msg, window, cx);
-                self.read_plugins(false, Some(msg), window, cx);
+            Err(error) => self.offline_list(Err(error), window, cx),
+            Ok(Finished::Cancelled) => self.offline_list(Ok("已取消选择。"), window, cx),
+            Ok(Finished::Applied(msg, installed)) => {
+                self.offline_list(Ok(msg), window, cx);
+                self.read_plugins_with(
+                    false,
+                    Some(msg),
+                    installed.map(PendingOpen::Select),
+                    window,
+                    cx,
+                );
             }
-            Ok(Finished::Bundled(res)) => self.show_bundled(res, window, cx),
+            Ok(Finished::Bundled(res, selected)) => {
+                self.show_bundled(res, selected.as_deref(), window, cx)
+            }
             Ok(Finished::Reviewed(rev)) => self.show_offline(target, rev, window, cx),
         }
     }
@@ -465,7 +605,12 @@ impl Desktop {
         cx.notify();
     }
 
-    fn offline_list(&mut self, message: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn offline_list(
+        &mut self,
+        message: Outcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let snapshot = self.plugin_owner().read(cx).snapshot(
             super::profile(self.mode),
             Filters::default(),
@@ -477,7 +622,7 @@ impl Desktop {
             panel.install = None;
             panel.page = Page::new(
                 snapshot,
-                Some(Ok(message)),
+                Some(message),
                 #[cfg(feature = "devtools")]
                 fixture,
                 cx,

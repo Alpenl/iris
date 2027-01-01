@@ -40,7 +40,8 @@ fn matching_local_claims_never_approve_or_run_the_distribution() {
             .read(&CancelToken::new())
             .unwrap();
         assert!(center.reconcile(scan));
-        let (status, approval) = center.bundled_status(package);
+        let (status, approval, installed) = center.bundled_status(package);
+        assert!(!installed);
         assert!(status.contains(expected), "{status}");
         assert_eq!(approval, Err(InstallError::Untrusted));
         assert!(status.contains("未授权，未运行"));

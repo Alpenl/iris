@@ -18,7 +18,18 @@ mod tests;
 pub(super) enum PendingOpen {
     Select(String),
     PackageReview,
+    Bundled(String),
+    InputArchive { revision: u64, row: usize },
     Uninstall(String),
+}
+
+impl PendingOpen {
+    pub(super) fn selection(&self) -> Option<&str> {
+        match self {
+            Self::Select(id) | Self::Uninstall(id) => Some(id),
+            Self::PackageReview | Self::Bundled(_) | Self::InputArchive { .. } => None,
+        }
+    }
 }
 
 pub(super) struct Loading {
@@ -249,8 +260,7 @@ impl Desktop {
             self.plugin_center
                 .read(cx)
                 .project(mode, filters, preferred.as_ref(), directory);
-        if let Some(PendingOpen::Select(ref target_id) | PendingOpen::Uninstall(ref target_id)) =
-            pending
+        if let Some(target_id) = pending.as_ref().and_then(PendingOpen::selection)
             && let Some(idx) = snapshot
                 .items
                 .iter()
@@ -284,6 +294,24 @@ impl Desktop {
         next_page.focus(focus, window, cx);
         panel.page = next_page.clone();
         match pending {
+            Some(PendingOpen::Bundled(id)) if message.is_none() => {
+                if let Err(err) = self.inspect_selected_bundle(&next_page, id, window, cx) {
+                    self.offline_list(Err(err), window, cx);
+                }
+                return;
+            }
+            Some(PendingOpen::InputArchive { revision, row }) if message.is_none() => {
+                let result = self
+                    .inputs
+                    .archive_for_review(revision, row)
+                    .map(std::path::Path::to_owned)
+                    .ok_or("所选插件包已变化，请返回文件列表重新核验。")
+                    .and_then(|path| self.review_input_archive(&next_page, path, window, cx));
+                if let Err(err) = result {
+                    self.offline_list(Err(err), window, cx);
+                }
+                return;
+            }
             Some(PendingOpen::PackageReview)
                 if message.is_none() && next_page.has(Action::ReviewPackage) =>
             {

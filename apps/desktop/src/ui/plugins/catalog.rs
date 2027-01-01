@@ -1393,29 +1393,36 @@ impl PluginCenter {
         Some(self.format_item_diagnostics(&self.installed.unverified_item(plugin_id)?, 0, english))
     }
 
-    pub(in crate::ui) fn bundled_summaries(&self, english: bool) -> Vec<BundledPluginSummary> {
-        let Ok(inv) = iris_plugin_host::catalog::bundled::Bundled::embedded(ProfileMode::Normal)
-        else {
+    pub(in crate::ui) fn bundled_summaries(
+        &self,
+        window: ProfileMode,
+        english: bool,
+    ) -> Vec<BundledPluginSummary> {
+        if self.mode != ProfileMode::Normal {
+            return Vec::new();
+        }
+        let Ok(inv) = iris_plugin_host::catalog::bundled::Bundled::embedded(window) else {
             return Vec::new();
         };
         inv.packages()
             .iter()
             .map(|package| {
                 let m = package.manifest();
+                let (state, _, installed) = self.bundled_status(package);
                 let summary = if english {
                     format!(
                         "Bundled · API {}",
                         m.api_version.as_deref().unwrap_or("unspecified")
                     )
                 } else {
-                    self.bundled_status(package).0
+                    state
                 };
                 BundledPluginSummary {
                     id: m.id.clone(),
                     name: m.name.clone(),
                     version: m.version.clone(),
                     summary,
-                    installed: self.has_installed_bundle(package),
+                    installed,
                 }
             })
             .collect()

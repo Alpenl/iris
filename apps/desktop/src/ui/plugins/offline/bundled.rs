@@ -1,14 +1,14 @@
-//! Read-only inspection on the regular package-review worker. The result
-//! contains display text only. There is no install, grant or run action.
+//! Inspect the immutable distribution on a worker. An eligible row can only
+//! request a new review. The installer's separate confirmation publishes it.
 use super::{
     Action, Desktop, Finished, Page, Target,
     package::{grouped, permission_list, utc},
 };
 use crate::ui::{
-    kit::{ThemeTokens, ellipsis_text, hstack, vstack},
+    kit::{ButtonSize, ButtonStyle, ButtonVariant, ThemeTokens, ellipsis_text, hstack, vstack},
     plugins::{
         PluginCenter, Readout,
-        presentation::{digest, fact, reading},
+        presentation::{cmd_btn, digest, fact, reading},
     },
 };
 use gpui::{Context, Div, FontWeight, Role, Window, div, prelude::*, px, rgba};
@@ -21,6 +21,7 @@ use iris_plugin_host::{
     },
     install::InstallError,
 };
+use std::{rc::Rc, sync::Arc, time::SystemTime};
 
 fn inspect(cancel: &CancelToken) -> Result<Bundled, CatalogError> {
     if cancel.is_cancelled() {
@@ -40,40 +41,146 @@ fn failure(error: CatalogError) -> &'static str {
     }
 }
 
-fn package_details(center: &PluginCenter, package: &Package) -> String {
-    let manifest = package.manifest();
-    let (state, release) = center.bundled_status(package);
-    let approval = match release {
+fn approval_text(release: Result<SystemTime, InstallError>) -> String {
+    match release {
         Ok(until) => format!("官方签名审批仅适用于此版本和摘要，有效至 {}", utc(until)),
         Err(InstallError::Revoked) => "此版本或来源已撤销，拒绝安装".to_owned(),
         Err(InstallError::Expired) => "发行审批尚未生效或已过期，拒绝安装".to_owned(),
         Err(InstallError::Untrusted) => "缺少匹配的官方签名审批，拒绝安装".to_owned(),
         Err(_) => "无法核验发行审批，拒绝安装".to_owned(),
-    };
-    format!(
-        "{} · 版本 {} · API {}\n播放器随附 · 包和内容摘要均与索引一致\n\
-         发行核验 · {approval}\n仅查本机记录，未联网查询最新撤销状态。\n本资料 · {state}\n\
-         声明权限 · {}\n包 SHA-256 · {}\n内容 SHA-256 · {}",
-        manifest.id,
-        manifest.version,
-        manifest.api_version.as_deref().unwrap_or("未声明"),
-        permission_list(&manifest.permissions),
-        grouped(&hex_encode(&package.sha256())),
-        grouped(&hex_encode(&package.content_sha256())),
-    )
+    }
 }
 
-fn describe(center: &PluginCenter, result: Result<Bundled, CatalogError>) -> Vec<String> {
+pub(in crate::ui::plugins) enum Row {
+    Package {
+        package: Arc<Package>,
+        state: String,
+        release: Result<SystemTime, InstallError>,
+        installed: bool,
+    },
+    Error(String),
+}
+
+impl Row {
+    fn id(&self) -> Option<&str> {
+        match self {
+            Self::Package { package, .. } => Some(&package.manifest().id),
+            Self::Error(_) => None,
+        }
+    }
+
+    pub(super) fn candidate(&self) -> Option<Arc<Package>> {
+        match self {
+            Self::Package {
+                package,
+                release: Ok(_),
+                installed: false,
+                ..
+            } => Some(package.clone()),
+            _ => None,
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Error(reason) => reason.clone(),
+            Self::Package {
+                package,
+                state,
+                release,
+                ..
+            } => {
+                let manifest = package.manifest();
+                format!(
+                    "{} · 版本 {} · API {}\n播放器随附 · 包和内容摘要均与索引一致\n\
+                     发行核验 · {}\n仅查本机记录，未联网查询最新撤销状态。\n本资料 · {state}\n\
+                     声明权限 · {}\n包 SHA-256 · {}\n内容 SHA-256 · {}",
+                    manifest.id,
+                    manifest.version,
+                    manifest.api_version.as_deref().unwrap_or("未声明"),
+                    approval_text(*release),
+                    permission_list(&manifest.permissions),
+                    grouped(&hex_encode(&package.sha256())),
+                    grouped(&hex_encode(&package.content_sha256())),
+                )
+            }
+        }
+    }
+
+    fn render(&self, t: ThemeTokens) -> Div {
+        let Self::Package {
+            package,
+            state,
+            release,
+            ..
+        } = self
+        else {
+            return div().w_full().text_color(t.danger).child(self.label());
+        };
+        let manifest = package.manifest();
+        let api = manifest.api_version.as_deref().unwrap_or("未声明");
+        let head = hstack(8.)
+            .w_full()
+            .pb(px(2.))
+            .child(
+                ellipsis_text(manifest.id.clone())
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(t.text_md),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(t.font_mono)
+                    .text_size(t.text_xs)
+                    .text_color(t.text_faint)
+                    .child(format!("v{} · API {api}", manifest.version)),
+            );
+        let status = div()
+            .when(release.is_err(), |v| v.text_color(t.danger))
+            .child(approval_text(*release));
+        let sha = |bytes: [u8; 32]| digest(&grouped(&hex_encode(&bytes)), t);
+        vstack(4.)
+            .w_full()
+            .child(head)
+            .child(fact("发行核验", status, t))
+            .child(fact("本资料", div().child(state.clone()), t))
+            .child(fact(
+                "声明权限",
+                div().child(permission_list(&manifest.permissions)),
+                t,
+            ))
+            .child(fact("包 SHA-256", sha(package.sha256()), t))
+            .child(fact("内容 SHA-256", sha(package.content_sha256()), t))
+            .child(
+                div()
+                    .w_full()
+                    .pt(px(2.))
+                    .text_size(t.text_xs)
+                    .text_color(t.text_faint)
+                    .child(div().child("播放器随附 · 包和内容摘要均与索引一致"))
+                    .child(div().child("仅查本机记录，未联网查询最新撤销状态。")),
+            )
+    }
+}
+
+fn describe(center: &PluginCenter, result: Result<Bundled, CatalogError>) -> Vec<Row> {
     match result {
         Ok(inv) => inv
-            .packages()
-            .iter()
-            .map(|p| package_details(center, p))
+            .into_packages()
+            .map(|package| {
+                let (state, release, installed) = center.bundled_status(&package);
+                Row::Package {
+                    installed,
+                    package: Arc::new(package),
+                    state,
+                    release,
+                }
+            })
             .collect(),
-        Err(err) => vec![format!(
+        Err(err) => vec![Row::Error(format!(
             "{} 已停止核验本组随附包。请使用完整的播放器安装包。",
             failure(err)
-        )],
+        ))],
     }
 }
 
@@ -81,6 +188,7 @@ impl Desktop {
     pub(super) fn inspect_bundled(
         &mut self,
         target: Target,
+        selected: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
@@ -93,7 +201,13 @@ impl Desktop {
                 .await;
             if !cancel.is_cancelled() {
                 let _ = view.update_in(cx, |view, window, cx| {
-                    view.finish_offline(target, &cancel, Ok(Finished::Bundled(result)), window, cx);
+                    view.finish_offline(
+                        target,
+                        &cancel,
+                        Ok(Finished::Bundled(result, selected)),
+                        window,
+                        cx,
+                    );
                 });
             }
         })
@@ -104,15 +218,31 @@ impl Desktop {
     pub(super) fn show_bundled(
         &mut self,
         result: Result<Bundled, CatalogError>,
+        selected: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let details = describe(self.plugin_center.read(cx), result);
+        let focus = if let Some(id) = selected
+            && !matches!(details.first(), Some(Row::Error(_)))
+        {
+            let Some(index) = details.iter().position(|row| row.id() == Some(id)) else {
+                return self.offline_list(Err(super::STALE), window, cx);
+            };
+            index
+        } else {
+            0
+        };
         let Some(panel) = self.plugins.as_mut() else {
             return;
         };
-        let details = describe(self.plugin_center.read(cx), result);
         let mut actions = vec![Action::Refresh, Action::Close];
-        actions.extend((0..details.len()).map(Action::BundleDetails));
+        for (index, row) in details.iter().enumerate() {
+            actions.push(Action::BundleDetails(index));
+            if row.candidate().is_some() {
+                actions.push(Action::ReviewBundled(index));
+            }
+        }
         panel.page = Page::with_handles(
             panel.page.snapshot.clone(),
             None,
@@ -121,72 +251,16 @@ impl Desktop {
             actions,
             cx,
         );
-        panel.page.focus(Action::BundleDetails(0), window, cx);
+        panel.page.focus(Action::BundleDetails(focus), window, cx);
         cx.notify();
     }
 }
 
-fn package_text(text: &str, t: ThemeTokens) -> Div {
-    let mut lines = text.lines();
-    let mut head = lines.next().unwrap_or_default().split(" · ");
-    let (Some(id), Some(version), Some(api)) = (
-        head.next(),
-        head.next().and_then(|p| p.strip_prefix("版本 ")),
-        head.next().and_then(|p| p.strip_prefix("API ")),
-    ) else {
-        return div().w_full().text_color(t.danger).child(text.to_owned());
-    };
-    let mut rows = vstack(4.).w_full().child(
-        hstack(8.)
-            .w_full()
-            .pb(px(2.))
-            .child(
-                ellipsis_text(id.to_owned())
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_size(t.text_md),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .font_family(t.font_mono)
-                    .text_size(t.text_xs)
-                    .text_color(t.text_faint)
-                    .child(format!("v{version} · API {api}")),
-            ),
-    );
-    let mut notes = Vec::new();
-    for line in lines {
-        match line.split_once(" · ") {
-            Some((name, value)) if name.ends_with("SHA-256") => {
-                rows = rows.child(fact(name, digest(value, t), t));
-            }
-            Some((name @ ("发行核验" | "本资料" | "声明权限"), value)) => {
-                let refused = name == "发行核验" && !value.contains("有效至");
-                rows = rows.child(fact(
-                    name,
-                    div()
-                        .when(refused, |v| v.text_color(t.danger))
-                        .child(value.to_owned()),
-                    t,
-                ));
-            }
-            _ => notes.push(line.to_owned()),
-        }
-    }
-    rows.child(
-        div()
-            .w_full()
-            .pt(px(2.))
-            .text_size(t.text_xs)
-            .text_color(t.text_faint)
-            .children(notes.into_iter().map(|n| div().child(n))),
-    )
-}
-
 pub(in crate::ui::plugins) fn report(
-    page: &Page,
-    details: &[String],
+    page: &Rc<Page>,
+    details: &[Row],
     t: ThemeTokens,
+    cx: &Context<Desktop>,
 ) -> impl IntoElement + use<> {
     reading(
         "plugins-bundle-list",
@@ -197,8 +271,9 @@ pub(in crate::ui::plugins) fn report(
     .accessibility_id("plugins-bundle-list")
     .gap(px(0.))
     .py(px(8.))
-    .children(details.iter().enumerate().map(|(index, text)| {
-        div()
+    .children(details.iter().enumerate().map(|(index, row)| {
+        let review = Action::ReviewBundled(index);
+        vstack(4.)
             .w_full()
             .flex_none()
             .py(px(4.))
@@ -209,7 +284,7 @@ pub(in crate::ui::plugins) fn report(
                     .accessibility_id(format!("plugins-bundle-details-{index}"))
                     .track_focus(page.handle(Action::BundleDetails(index)))
                     .role(Role::Group)
-                    .aria_label(text.clone())
+                    .aria_label(row.label())
                     .mx(px(-9.))
                     .px(px(8.))
                     .py(px(6.))
@@ -217,8 +292,19 @@ pub(in crate::ui::plugins) fn report(
                     .border_1()
                     .border_color(rgba(0))
                     .focus_visible(move |s| s.border_color(t.line_strong))
-                    .child(package_text(text, t)),
+                    .child(row.render(t)),
             )
+            .when_some(row.id().filter(|_| page.has(review)), |v, id| {
+                v.child(hstack(6.).justify_end().child(cmd_btn(
+                    page,
+                    review,
+                    format!("plugins-bundle-review-{index}"),
+                    (format!("核对随附包 {id} 的来源和安装权限"), "核对安装"),
+                    ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
+                    t,
+                    cx,
+                )))
+            })
     }))
 }
 

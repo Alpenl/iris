@@ -63,6 +63,14 @@ pub(super) struct Navigation {
 }
 
 impl Navigation {
+    pub(super) fn selected_archive(&self, row: usize) -> Option<&Path> {
+        let item = self.batch.items().get(row)?;
+        if self.row != row || item.intent() != OpenIntent::Package {
+            return None;
+        }
+        item.path()
+    }
+
     pub fn accept(&mut self, batch: LocalBatch, player: &mut Player) -> Option<OpenRequest> {
         self.directory = None;
         self.row = batch.start_row().unwrap_or_default();

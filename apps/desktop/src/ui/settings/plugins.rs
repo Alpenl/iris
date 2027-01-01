@@ -337,7 +337,7 @@ pub(super) fn render_plugin_add(
             } else {
                 cmd_button(
                     SharedString::from(format!("settings-bundled-install-{idx}")),
-                    tr(english, "安装", "Install"),
+                    tr(english, "核验", "Review"),
                     ButtonVariant::Secondary,
                     false,
                     SettingsCommand::PluginInstallBundled(pkg.id.clone()),
