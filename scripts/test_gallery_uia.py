@@ -70,6 +70,8 @@ class GalleryUIATests(unittest.TestCase):
             ("retired width rejected", "retired width accepted"),
             ("retired retry rejected", "retired retry accepted"),
             ("retired attempt rejected", "retired attempt accepted"),
+            ("feedback-field ControlType.Edit 反馈内容 empty=True", "feedback-field ControlType.Edit 反馈内容 empty=False"),
+            ("retired failure-report rejected", "retired failure-report accepted"),
             ("input-play ControlType.Button 重试", "input-play ControlType.Button 播放"),
             ("retired option rejected", "retired option accepted"),
             ("nodes removed", "nodes retained"),
@@ -94,7 +96,7 @@ class GalleryUIATests(unittest.TestCase):
         self.assertNotIn("Start-Sleep", scenario)
         retired = re.findall(r"(?m)^    Test-IrisRetired '([^']+)'", scenario)
         self.assertEqual(retired, [
-            "projection", "option", "retry", "reselection", "restored", "attempt",
+            "projection", "option", "retry", "reselection", "restored", "attempt", "failure-report",
             "reappeared", "sidebar", "width", "zoom", "occurrence", "strip-retry",
             "strip-end", "strip",
         ])
@@ -106,6 +108,28 @@ class GalleryUIATests(unittest.TestCase):
             "不可用 gallery-list", "已就绪 gallery-list", "不可用 gallery-list", "已就绪 gallery-list",
             "不可用 photo-filmstrip", "已就绪 photo-filmstrip", "已就绪 gallery-list",
         ])
+
+    def test_missing_media_opens_a_blank_report_and_returns_focus_before_retry(self):
+        steps = probe.GALLERY.partition("Test-IrisStatus 'media-status'")[2]
+        for action in [
+            "Get-IrisFocus 'media-feedback' '离线反馈' $true",
+            "Send-IrisKey 13",
+            "Get-IrisDialog",
+            "Find-IrisNode 'feedback-field' $page",
+            "$field.Current.HasKeyboardFocus",
+            "$value.Value -cne ''",
+            "Find-IrisNode 'feedback-remove' $page",
+            "Find-IrisNode 'feedback-detach-errors' $page",
+            "Send-IrisKey 27",
+            "Get-IrisFocus 'media-feedback' '离线反馈' $false",
+            "$oldReport = $report.GetCurrentPattern($invoke)",
+            "Move-GalleryFixture 397 $true",
+            "Test-GalleryPhoto '397/398",
+            "Test-IrisRetired 'failure-report'",
+        ]:
+            before, found, steps = steps.partition(action)
+            self.assertTrue(found, action)
+            self.assertNotRegex(before, r"Invoke-IrisButton|Test-IrisText|feedback-(pick|copy|export)")
 
     def test_actions_stay_on_the_owned_tree_and_generated_files(self):
         script = probe.helper()

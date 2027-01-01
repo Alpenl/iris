@@ -111,6 +111,7 @@ pub(super) fn document(storage: Storage, a: Appearance, local_counts: bool) -> S
         return format!(
             "Iris {version} · Offline feedback\n\
              {local}\n\
+             If a file fails to open, choose Offline feedback beside the error. The report starts blank. No file or error summary is attached automatically.\n\
              Tab and Shift+Tab move focus. F6 switches regions. Esc goes back.\n\
              Enter one line of up to 4,000 characters. Omit paths, accounts and credentials.\n\
              Use Choose screenshot for one static PNG up to 2 MiB. Select Actual size and use the arrow keys to pan. Choose Attach screenshot to include it or press Esc to discard it. In the editor, use View screenshot or Remove screenshot.\n\
@@ -128,6 +129,7 @@ pub(super) fn document(storage: Storage, a: Appearance, local_counts: bool) -> S
     format!(
         "Iris {version} · 离线反馈\n\
          {local}\n\
+         文件打开失败时，也可在错误提示旁选“离线反馈”。编辑页初始为空，不自动附加文件或错误摘要。\n\
          Tab 和 Shift+Tab 移动焦点，F6 切换区域，Esc 返回。\n\
          输入单行文字，最多 4,000 字。请勿填写路径、账号或凭据。\n\
          用“选择截图”选一张不超过 2 MiB 的静态 PNG。选“原始尺寸”后可用方向键平移。选“添加这张截图”确认，或按 Esc 放弃。返回编辑页可用“查看截图”复核，也可移除截图。\n\
@@ -177,6 +179,14 @@ mod tests {
                 "Settings > Getting started > Import and recovery"
             )));
             for (zh, en) in [
+                (
+                    "错误提示旁选“离线反馈”",
+                    "Offline feedback beside the error",
+                ),
+                (
+                    "不自动附加文件或错误摘要",
+                    "No file or error summary is attached automatically",
+                ),
                 (
                     "私密入口联系 Iris 维护者",
                     "private report link for Iris maintainers",

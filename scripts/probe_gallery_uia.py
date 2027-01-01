@@ -319,6 +319,28 @@ GALLERY = r"""
     $retry = Find-IrisNode 'gallery-preview-retry'
     if ($retry.Current.Name -cne '重试缩略图' -or (Find-IrisNode 'photo-image') -or
         (Find-IrisNode 'transport')) { throw 'failed file retained previous content' }
+
+    $null = Get-IrisFocus 'media-feedback' '离线反馈' $true
+    Send-IrisKey 13
+    $page = Get-IrisDialog
+    if ($page.Current.AutomationId -cne 'feedback-dialog' -or (Find-IrisNode 'media-feedback')) {
+        throw 'wrong report dialog'
+    }
+    $script:focused = Wait-Iris 'feedback-field' {
+        if (Find-IrisNode 'feedback-stop' $page) { return }
+        $field = Find-IrisNode 'feedback-field' $page
+        if ($field -and $field.Current.HasKeyboardFocus) { $field }
+    }
+    $value = $script:focused.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current
+    if ($script:focused.Current.ControlType -ne $types::Edit -or $value.IsReadOnly -or $value.Value -cne '' -or
+        (Find-IrisNode 'feedback-remove' $page) -or (Find-IrisNode 'feedback-detach-errors' $page)) {
+        throw 'unexpected report contents'
+    }
+    Write-IrisNode $script:focused 'empty=True focus=True'
+    Send-IrisKey 27
+    $report = Get-IrisFocus 'media-feedback' '离线反馈' $false
+    $oldReport = $report.GetCurrentPattern($invoke)
+    $null = Get-GalleryItem 397 ($current + $bad) $true
     Move-GalleryFixture 397 $true
     Send-ListKey 82
     $null = Get-GalleryItem 397 '当前目标，图片，p397.png，缩略图已就绪'
@@ -330,6 +352,8 @@ GALLERY = r"""
     Send-IrisKey 13
     Test-GalleryPhoto '397/398  已选媒体  p397.png' '图片，32 × 24 像素'
     $null = Get-GalleryItem 397 '当前目标，图片，p397.png，缩略图已就绪'
+    if (Find-IrisNode 'media-feedback') { throw 'stale report control' }
+    Test-IrisRetired 'failure-report' { $oldReport.Invoke() }
 
     Send-ListKey 36
     $null = Get-GalleryItem 2 $a
@@ -501,9 +525,13 @@ def expected():
         "retired reselection rejected", item(398, ready_end), "retired restored rejected",
         item(397, missing), first, failure,
         status("无法读取这项媒体，请重试或选择其他文件", "media-status"), item(397, current + missing),
-        "retired attempt rejected", restored, failure, button("input-play", "重试", "pending"),
+        "retired attempt rejected", button("media-feedback", "离线反馈"),
+        "dialog ControlType.Window 帮助与离线反馈 background=hidden",
+        "feedback-field ControlType.Edit 反馈内容 empty=True focus=True",
+        button("media-feedback", "离线反馈"), item(397, current + missing),
+        restored, failure, button("input-play", "重试", "pending"),
         status("397/398  已选媒体  p397.png"),
-        "photo-image ControlType.Image 图片，32 × 24 像素 loaded", restored,
+        "photo-image ControlType.Image 图片，32 × 24 像素 loaded", restored, "retired failure-report rejected",
         item(2, a), "retired reappeared rejected", second, tall, item(2, current + a), fit,
         button("photo-out", "缩小"),
         button("photo-in", "放大"), button("photo-fit", "适应窗口"),

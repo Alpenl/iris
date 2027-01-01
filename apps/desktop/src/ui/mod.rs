@@ -201,6 +201,7 @@ pub(crate) struct Desktop {
     open_focus: FocusHandle,
     empty_folder_focus: FocusHandle,
     home_search_focus: FocusHandle,
+    failure_feedback_focus: Option<FocusHandle>,
     pub(crate) toggle_focus: FocusHandle,
     jump: Option<jump::Jump>,
     timeline: controls::Timeline,
@@ -400,6 +401,7 @@ impl Desktop {
             open_focus: tab(0),
             empty_folder_focus: tab(1),
             home_search_focus: tab(2),
+            failure_feedback_focus: None,
             toggle_focus: tab(1),
             jump: None,
             timeline,
@@ -672,6 +674,7 @@ impl Desktop {
     }
 
     fn retire(&mut self, cx: &mut Context<Self>) {
+        self.failure_feedback_focus = None;
         if !self
             .recovery
             .as_ref()
@@ -1020,8 +1023,14 @@ impl Desktop {
                     "Could not restore the interrupted video. Select the original file again.",
                 )
             } else {
-                "无法播放此文件，请检查文件是否完整或选择其他文件"
+                self.appearance.label(
+                    "无法播放此文件，请检查文件是否完整或选择其他文件",
+                    "Could not play this file. Check it or choose another file.",
+                )
             });
+            // Failed loads have no current media owner. Give this action its
+            // own lifetime so a retry cannot reuse an old accessibility node.
+            self.failure_feedback_focus = Some(cx.focus_handle().tab_index(3).tab_stop(true));
             self.note_load_failed(id, cx);
             if !self.modal_open()
                 && !self.tools_focused(window, cx)
@@ -1858,18 +1867,23 @@ impl Desktop {
     }
 
     fn render_stage_status(
+        &self,
         message: &'static str,
         active: bool,
-        position: &str,
-        header_inset: f32,
-        dock_inset: f32,
         t: ThemeTokens,
+        window: &Window,
+        cx: &Context<Self>,
     ) -> Stateful<Div> {
+        let feedback = self.failure_feedback_button(t, cx);
+        let width = if feedback.is_some() {
+            (self.tools.room(window)[0] - 28.).clamp(0., 560.)
+        } else {
+            560.
+        };
         let mut el = div()
-            .id("media-status")
-            .accessibility_id("media-status")
+            .id("media-status-row")
             .absolute()
-            .max_w(px(560.))
+            .max_w(px(width))
             .px(t.sp_3)
             .py(px(6.))
             .rounded(t.r_md)
@@ -1880,8 +1894,6 @@ impl Desktop {
             .flex()
             .items_center()
             .gap(t.sp_2)
-            .role(Role::Status)
-            .aria_label(message)
             .text_size(t.text_sm)
             .text_color(t.text)
             .child(
@@ -1891,8 +1903,20 @@ impl Desktop {
                     .rounded(t.r_pill)
                     .bg(t.accent),
             )
-            .child(message);
-        el = match position {
+            // Keep actions outside the live status region.
+            .child(
+                div()
+                    .id("media-status")
+                    .accessibility_id("media-status")
+                    .role(Role::Status)
+                    .aria_label(message)
+                    .min_w_0()
+                    .child(message),
+            )
+            .children(feedback);
+        let header_inset = self.floating_header(window);
+        let dock_inset = self.floating_dock(window);
+        el = match self.osd_position.as_str() {
             "top_left" => el.top(px(12. + header_inset)).left(px(14.)),
             "top_right" => el.top(px(12. + header_inset)).right(px(14.)),
             "bottom_center" => el.bottom(px(14. + dock_inset)),
@@ -1971,14 +1995,7 @@ impl Render for Desktop {
                 )
             })
             .when_some(self.message, |v, message| {
-                v.child(Self::render_stage_status(
-                    message,
-                    active,
-                    &self.osd_position,
-                    self.floating_header(window),
-                    self.floating_dock(window),
-                    s,
-                ))
+                v.child(self.render_stage_status(message, active, s, window, cx))
             });
 
         let dock = active.then(|| {

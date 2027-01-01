@@ -1,13 +1,13 @@
-use super::{Appearance, Command, Desktop, Feedback, Page, Picture, Storage, help, privacy};
+use super::{Appearance, Command, Desktop, Feedback, Owner, Page, Picture, Storage, help, privacy};
 use crate::ui::kit::{
     self, ButtonSize, ButtonStyle, ButtonVariant, Glyph, ThemeTokens, command_button,
 };
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, ObjectFit, Role, SharedString, div, img, prelude::*, px,
-    relative, rgba,
+    AnyElement, Context, Div, FocusHandle, ObjectFit, Role, SharedString, Stateful, div, img,
+    prelude::*, px, relative, rgba,
 };
 use iris_app::{
-    FeedbackPreview,
+    FeedbackPreview, Phase,
     diagnostics::{Diagnostics, ErrorCounts, Status},
 };
 
@@ -725,6 +725,48 @@ impl Desktop {
                 (a.label("反馈预览", "Feedback preview"), parts)
             }
         }
+    }
+
+    fn failure_feedback_target(&self) -> Option<(Owner, &FocusHandle)> {
+        let focus = self.failure_feedback_focus.as_ref()?;
+        (self.player.phase() == Phase::Failed
+            && self.message.is_some()
+            && !self.modal_open()
+            && !self.choosing)
+            .then(|| (self.feedback_owner(), focus))
+    }
+
+    pub(in crate::ui) fn failure_feedback_button(
+        &self,
+        t: ThemeTokens,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let (owner, focus) = self.failure_feedback_target()?;
+        let label = self.appearance.label("离线反馈", "Offline feedback");
+        let origin = focus.clone();
+        let button = command_button(
+            "media-feedback",
+            label,
+            focus,
+            cx,
+            move |view, window, cx| {
+                if view.failure_feedback_target() == Some((owner, &origin)) {
+                    view.begin_feedback(window, cx);
+                }
+            },
+        );
+        Some(
+            kit::style_button(
+                button,
+                ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
+                t,
+            )
+            .aria_description(self.appearance.label(
+                "无需登录。打开空白反馈，不自动附加文件或错误摘要。",
+                "Open a blank report without signing in. No files or errors are attached.",
+            ))
+            .child(label),
+        )
     }
 
     pub(in crate::ui) fn feedback_overlay(
