@@ -9,6 +9,8 @@ pub(in crate::ui) mod catalog;
 mod navigation;
 mod plugins;
 mod preview;
+#[cfg(feature = "devtools")]
+mod probe;
 mod shortcuts;
 mod subpages;
 #[cfg(test)]

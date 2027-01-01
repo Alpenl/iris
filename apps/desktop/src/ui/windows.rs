@@ -1341,7 +1341,7 @@ fn schedule_dev_snapshot(
         }
         let mut panel_capture = None;
         if let Some(panel_kind) = panel.as_deref() {
-            if panel_kind == "settings" {
+            if matches!(panel_kind, "settings" | "settings-navigation") {
                 cx.update(|cx| {
                     let _ = handle.update(cx, |view, window, cx| view.open_settings(window, cx));
                 });
@@ -1363,7 +1363,16 @@ fn schedule_dev_snapshot(
                         .timer(std::time::Duration::from_millis(25))
                         .await;
                 };
-                if let Some(settings_handle) = found {
+                if panel_kind == "settings-navigation" {
+                    if let Some(settings) = found {
+                        if let Err(error) = SettingsWindow::probe_navigation(settings, cx).await {
+                            eprintln!("iris-snapshot: err {error}");
+                        }
+                        panel_capture = Some(gpui::AnyWindowHandle::from(settings));
+                    } else {
+                        eprintln!("iris-snapshot: err settings window did not open");
+                    }
+                } else if let Some(settings_handle) = found {
                     cx.update(|cx| {
                         let _ = settings_handle.update(cx, |settings, window, cx| {
                             settings.configure_snapshot(
