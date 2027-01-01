@@ -130,6 +130,25 @@ impl TransportTargets {
             .filter(|&id| self.session(id).is_some_and(|s| s.phase == Phase::Playing))
     }
 
+    /// An exclusive start can arrive out of order. The most recent explicit
+    /// choice (even a pause) wins within the same profile. An automatic load
+    /// without a selected owner can play without claiming the media keys.
+    pub fn exclusive_owner(
+        &self,
+        started: LoadId,
+        eligible: impl Fn(LoadId) -> bool,
+    ) -> Option<LoadId> {
+        if !eligible(started) || self.session(started)?.phase != Phase::Playing {
+            return None;
+        }
+        Some(
+            self.target
+                .filter(|&id| eligible(id))
+                .or_else(|| self.latest_playing(eligible))
+                .unwrap_or(started),
+        )
+    }
+
     // A request can already be in flight when the local key is captured.
     // Invalidate it on every change of owner, even on an A -> B -> A return.
     fn bind(&mut self, owner: Option<LoadId>) {
@@ -139,10 +158,10 @@ impl TransportTargets {
         }
     }
 
-    fn fallback(&self) -> Option<LoadId> {
+    fn latest_playing(&self, eligible: impl Fn(LoadId) -> bool) -> Option<LoadId> {
         self.sessions
             .iter()
-            .filter(|s| s.phase == Phase::Playing && s.rank > 0)
+            .filter(|s| s.phase == Phase::Playing && s.rank > 0 && eligible(s.id))
             .max_by_key(|s| s.rank)
             .map(|s| s.id)
     }
@@ -150,7 +169,7 @@ impl TransportTargets {
     pub fn retire(&mut self, id: LoadId) {
         self.sessions.retain(|s| s.id != id);
         if self.target == Some(id) {
-            self.bind(self.fallback());
+            self.bind(self.latest_playing(|_| true));
         }
     }
 
@@ -228,7 +247,7 @@ impl TransportTargets {
                 self.bind(Some(id));
             }
         } else if self.target.is_none() || (self.target == Some(id) && phase == Phase::Ended) {
-            self.bind(self.fallback());
+            self.bind(self.latest_playing(|_| true));
         }
         returned
     }
@@ -383,6 +402,37 @@ mod tests {
         assert_eq!(t.target(), Some(b));
         t.retire(b);
         assert_eq!(t.target(), Some(third));
+    }
+
+    #[test]
+    fn exclusive_start_honors_the_last_choice_even_after_a_slow_load_or_queue_advance() {
+        let mut t = TransportTargets::default();
+        let mut slow = Player::default();
+        let first = slow.open("slow.wav".into()).unwrap();
+        let a = first.id();
+        t.selected(&first);
+        let (quick, b) = active(&mut t);
+        assert_eq!(t.exclusive_owner(a, |_| true), None);
+        t.observe(a, Phase::Playing, &[]);
+        assert_eq!(t.exclusive_owner(a, |_| true), Some(b));
+        assert_eq!(t.exclusive_owner(b, |_| true), Some(b));
+        assert_eq!(t.exclusive_owner(a, |id| id != b), Some(a));
+        assert_eq!(t.exclusive_owner(a, |id| id != a), None);
+
+        let pause = quick.command(Action::Toggle).unwrap();
+        t.submitted(pause);
+        t.observe(b, Phase::Paused, &[Receipt::Applied(pause)]);
+        assert_eq!(t.exclusive_owner(b, |_| true), None);
+        assert_eq!(t.exclusive_owner(a, |_| true), Some(b));
+        let next = slow.open("next.wav".into()).unwrap().id();
+        t.advance(Some(a), next);
+        t.observe(next, Phase::Playing, &[]);
+        assert_eq!(t.exclusive_owner(a, |_| true), None);
+        assert_eq!(t.exclusive_owner(next, |_| true), Some(b));
+        assert_eq!(t.target(), Some(b));
+        t.retire(b);
+        assert_eq!(t.exclusive_owner(next, |_| true), Some(next));
+        assert_eq!(t.target(), Some(next));
     }
 
     #[test]

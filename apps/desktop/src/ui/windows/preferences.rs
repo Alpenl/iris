@@ -389,9 +389,6 @@ impl Windows {
         {
             history.borrow().clears.progress.clear();
         }
-        if self.playback.simultaneous != prefs.simultaneous_playback {
-            self.latest_playing = None;
-        }
         self.playback = Playback::from(&prefs);
         self.preferences = prefs;
     }

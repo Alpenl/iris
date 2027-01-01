@@ -69,6 +69,22 @@ impl MediaTargets {
         self.owners.iter().find(|owner| owner.id == id).cloned()
     }
 
+    pub(in crate::ui) fn exclusive_owner(
+        &self,
+        started: LoadId,
+        session: u64,
+    ) -> Option<gpui::EntityId> {
+        if self.stops {
+            return None;
+        }
+        let owner = self.targets.exclusive_owner(started, |id| {
+            self.owners
+                .iter()
+                .any(|o| o.id == id && o.session == Some(session))
+        })?;
+        Some(self.owner(owner)?.view.upgrade()?.entity_id())
+    }
+
     fn wake(&mut self, id: LoadId) {
         self.keys.update(&self.targets);
         if let Some(index) = self
@@ -239,13 +255,6 @@ impl Desktop {
             return;
         }
         self.claim_transport(request, false, cx);
-    }
-
-    pub(in crate::ui) fn holds_transport(&self, id: LoadId, cx: &App) -> bool {
-        self.player.is_current(id)
-            && cx
-                .try_global::<MediaTargets>()
-                .is_some_and(|state| !state.stops && state.targets.target() == Some(id))
     }
 
     pub(in crate::ui) fn transport_retired(&self, id: LoadId, cx: &mut Context<Self>) {

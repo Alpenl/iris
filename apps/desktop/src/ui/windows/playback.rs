@@ -1,7 +1,7 @@
 //! Ordinary windows share a snapshot from the one authorized profile. Private
 //! sessions and startup recovery keep the player's built-in defaults.
 use super::{Desktop, Windows};
-use crate::startup::Mode;
+use crate::{startup::Mode, ui::feed::MediaTargets};
 use gpui::{App, Context, Window};
 use iris_app::{Action, LoadId, Phase, State};
 use iris_data::config::Preferences;
@@ -85,7 +85,6 @@ impl Desktop {
         if self.mode != Mode::Normal
             || self.player.state().still_image
             || self.reference_mode().preview()
-            || (self.reference.is_some() && !self.holds_transport(id, cx))
         {
             return;
         }
@@ -93,36 +92,42 @@ impl Desktop {
             return;
         };
         let current = window.window_handle().window_id();
-        let windows = cx.global_mut::<Windows>();
+        let windows = cx.global::<Windows>();
         if windows.playback.simultaneous || windows.quitting {
             return;
         }
-        windows.latest_playing = Some(id);
-        // Do not reenter the current view. If another start won the same
-        // event-loop turn, only the latest confirmed player can pause peers.
+        // Recompute after releasing the view. First-frame arrival order
+        // must never undo a later explicit choice in another window.
         cx.defer(move |cx| {
             let windows = cx.global::<Windows>();
-            if windows.quitting
-                || windows.playback.simultaneous
-                || windows.latest_playing != Some(id)
-            {
+            if windows.quitting || windows.playback.simultaneous {
                 return;
             }
-            let Some(owner) = windows.owners.get(&current) else {
+            let Some(source) = windows.owners.get(&current) else {
                 return;
             };
-            let owner = owner.read(cx);
-            if !owner.player.is_current(id)
-                || owner.player.phase() != Phase::Playing
-                || (owner.reference.is_some() && !owner.holds_transport(id, cx))
+            let source = source.read(cx);
+            if !source.player.is_current(id)
+                || source.player.phase() != Phase::Playing
+                || source.reference_mode().preview()
+                || source
+                    .profile
+                    .as_ref()
+                    .is_none_or(|p| p.session_id() != session)
             {
                 return;
             }
+            let Some(owner) = cx
+                .try_global::<MediaTargets>()
+                .and_then(|targets| targets.exclusive_owner(id, session))
+            else {
+                return;
+            };
             let peers: Vec<_> = windows
                 .owners
-                .iter()
-                .filter(|(other, _)| **other != current)
-                .map(|(_, peer)| peer.clone())
+                .values()
+                .filter(|peer| peer.entity_id() != owner)
+                .cloned()
                 .collect();
             for peer in peers {
                 peer.update(cx, |view, cx| {

@@ -59,7 +59,6 @@ struct Windows {
     preferences: Preferences,
     playback: Playback,
     edits: Option<preferences::Writes>,
-    latest_playing: Option<iris_app::LoadId>,
     last_active_normal: Option<WindowId>,
     quitting: bool,
     cleanup_failed: bool,
