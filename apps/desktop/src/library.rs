@@ -125,6 +125,12 @@ pub(crate) fn matches_file(path: &std::path::Path, stamp: FileStamp) -> bool {
     startup::recheck_media(path) && FileStamp::verify(path, Some(&stamp)).is_ok()
 }
 
+/// A recent item or a time link grants one specific file. Do not run
+/// directory expansion if its path is later occupied by a directory.
+pub(crate) fn verified_batch(path: PathBuf, stamp: FileStamp) -> Option<LocalBatch> {
+    matches_file(&path, stamp).then(|| LocalBatch::route([iris_app::LocalInput::File(path)]))
+}
+
 /// Add the one file the user opened, because something of theirs now points at
 /// it. Run on a background executor: the whole file is read.
 pub(crate) async fn add(
@@ -353,6 +359,21 @@ mod tests {
     use super::*;
     use iris_app::resume::progress_key;
     use iris_data::db::{Change, Collection};
+
+    #[test]
+    fn a_recent_file_replaced_by_a_directory_does_not_expand_into_its_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap().join("film.mp4");
+        std::fs::write(&path, b"first cut").unwrap();
+        let stamp = FileStamp::follow(&path).unwrap();
+        let granted = verified_batch(path.clone(), stamp).unwrap();
+        assert_eq!(granted.items().len(), 1);
+        assert_eq!(granted.start_row(), Some(0));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("not-selected.mp4"), b"another cut").unwrap();
+        assert!(verified_batch(path, stamp).is_none());
+    }
 
     #[test]
     fn folder_errors_follow_the_receiving_language_without_file_details() {
