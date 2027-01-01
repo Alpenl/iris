@@ -329,6 +329,9 @@ fn viewer_fixture_needs_an_isolated_read_only_declaration() {
     )))
     .unwrap();
     assert!(supported(&viewer));
+    let mut script = viewer.clone();
+    script.entry = Some("plugin.js".into());
+    assert!(supported(&script));
     for cap in [
         Capability::Notifications,
         Capability::ReadLocalFiles,
@@ -338,6 +341,8 @@ fn viewer_fixture_needs_an_isolated_read_only_declaration() {
     ] {
         let mut m = viewer.clone();
         m.permissions.push(cap);
+        assert!(!supported(&m));
+        m.entry = Some("plugin.js".into());
         assert!(!supported(&m));
     }
     for mutate in [
@@ -353,6 +358,8 @@ fn viewer_fixture_needs_an_isolated_read_only_declaration() {
     ] {
         let mut m = viewer.clone();
         mutate(&mut m);
+        assert!(!supported(&m));
+        m.entry = Some("plugin.js".into());
         assert!(!supported(&m));
     }
 }

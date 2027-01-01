@@ -16,7 +16,7 @@ use iris_plugin_host::{
     Capability,
     catalog::{LocalApproval, LocalTrust},
     install::{InstallError, InstallReview, InstallStore, ReleaseVerifier, VerifiedRelease},
-    manifest::Manifest,
+    manifest::{Manifest, supports_viewer},
 };
 use serde::Deserialize;
 use std::{
@@ -121,8 +121,7 @@ pub(in crate::ui::plugins) fn supported(manifest: &Manifest) -> bool {
     if manifest.permissions == [Capability::Notifications] {
         return !manifest.commands.is_empty() && manifest.viewer.is_none();
     }
-    if manifest.entry.as_deref() != Some("plugin.wasm")
-        || manifest.settings_command_id.is_some()
+    if manifest.settings_command_id.is_some()
         || !manifest.local_files.is_empty()
         || !manifest.sources.is_empty()
         || manifest.source_provider.is_some()
@@ -135,11 +134,12 @@ pub(in crate::ui::plugins) fn supported(manifest: &Manifest) -> bool {
         return false;
     }
     if manifest.permissions == [Capability::UiModal, Capability::Annotations] {
-        return manifest.viewer.is_none()
+        return manifest.entry.as_deref() == Some("plugin.wasm")
+            && manifest.viewer.is_none()
             && matches!(manifest.commands.as_slice(), [c] if c.id == iris_plugin_host::runner::PHOTO_COMPARE);
     }
     manifest.permissions == [Capability::ReadSelectedResource]
-        && manifest.supports_viewer()
+        && supports_viewer(manifest)
         && manifest.commands.is_empty()
         && manifest.viewport_gestures.is_empty()
         && manifest.delivery_contracts.is_empty()
@@ -369,7 +369,7 @@ impl Review {
         };
         let permissions = if manifest.permissions == [Capability::Notifications] {
             "声明权限仅限发送通知。请另行确认本窗的单次通知预览。"
-        } else if manifest.supports_viewer() {
+        } else if supports_viewer(manifest) {
             "仅声明单文件只读权限。需从来源另行选择文件并逐次授权。"
         } else if manifest.permissions.contains(&Capability::UiDockPanel) {
             if manifest.permissions.contains(&Capability::ReadMediaAudio) {
