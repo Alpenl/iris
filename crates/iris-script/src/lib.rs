@@ -73,7 +73,7 @@ impl CompiledModule {
         self.host_usage
     }
 
-    /// Recognized entry exports declared by this module (`activate`, `run`, `panel`, `open`).
+    /// Recognized entry exports declared by this module.
     pub fn entry_exports(&self) -> &[EntryExport] {
         &self.entry_exports
     }
@@ -170,6 +170,16 @@ impl ScriptInstance {
     /// Invoke exported `open(view)` and return structured [`ViewerOutput`].
     pub fn open_viewer(&mut self, host: &mut dyn HostBridge) -> Result<ViewerOutput, ScriptError> {
         self.vm.invoke_viewer(host)
+    }
+
+    /// Evaluate a source's `browse(request)` proposal without injecting any
+    /// host methods. The host validates the returned data before use.
+    pub fn browse(
+        &mut self,
+        request: &serde_json::Value,
+        host: &mut dyn HostBridge,
+    ) -> Result<serde_json::Value, ScriptError> {
+        self.vm.invoke_browse(request, host)
     }
 
     /// Permanently close this instance, clearing all registered callbacks and VM heap state.

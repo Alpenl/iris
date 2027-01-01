@@ -9,7 +9,7 @@ use iris_api::{
     v2::{MESSAGE_LIMIT, Manifest},
 };
 use iris_base::bounded_json;
-use iris_script::{CompiledModule, Limits as ScriptLimits};
+use iris_script::{CompiledModule, EntryExport, Limits as ScriptLimits};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Cursor, Read},
@@ -149,6 +149,14 @@ pub(super) fn inspect_files(mut files: Files) -> Result<Inspected, InstallError>
             .flatten()
             .filter(|m| !m.entry_exports().is_empty())
             .ok_or(Archive)?;
+        if compiled.has_entry(EntryExport::Browse) != manifest.source_provider.is_some()
+            || (manifest.source_provider.is_some()
+                && ![crate::Capability::MediaSource, crate::Capability::NetHttp]
+                    .iter()
+                    .all(|cap| manifest.permissions.contains(cap)))
+        {
+            return Err(Archive);
+        }
         Some((compiled, script_bytes.len()))
     } else {
         None

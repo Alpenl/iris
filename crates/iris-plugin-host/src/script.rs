@@ -1264,7 +1264,7 @@ impl ScriptExecutor {
         let mut bridge = Self::build_bridge(ctx, store, ctx.selected.clone(), trust, None);
         let res = self.prepare(package, ctx, &mut bridge).and_then(|active| {
             let target = match entry {
-                Some(EntryExport::Panel | EntryExport::Open) => {
+                Some(EntryExport::Panel | EntryExport::Open | EntryExport::Browse) => {
                     return Err(ErrorCode::Unsupported.into());
                 }
                 Some(explicit) => explicit,

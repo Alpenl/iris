@@ -443,7 +443,10 @@ impl Runner {
         request: ScriptCommandRequest<'_>,
     ) -> Result<ScriptPending<ScriptEffects>, ScriptRuntimeError> {
         session.expire();
-        if matches!(request.entry, Some(EntryExport::Panel | EntryExport::Open)) {
+        if matches!(
+            request.entry,
+            Some(EntryExport::Panel | EntryExport::Open | EntryExport::Browse)
+        ) {
             return Err(ErrorCode::Unsupported.into());
         }
         if !is_normal_window_scope(request.scope) {

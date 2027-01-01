@@ -20,6 +20,7 @@ pub enum EntryExport {
     Run,
     Panel,
     Open,
+    Browse,
 }
 
 impl EntryExport {
@@ -29,6 +30,7 @@ impl EntryExport {
             Self::Run => "run",
             Self::Panel => "panel",
             Self::Open => "open",
+            Self::Browse => "browse",
         }
     }
 
@@ -38,6 +40,7 @@ impl EntryExport {
             "run" => Some(Self::Run),
             "panel" => Some(Self::Panel),
             "open" => Some(Self::Open),
+            "browse" => Some(Self::Browse),
             _ => None,
         }
     }

@@ -1,0 +1,18 @@
+{
+  "id": "iris.webdav",
+  "name": "WebDAV 远程存储",
+  "version": "0.0.14",
+  "api_version": "0.0.10",
+  "author": "Iris",
+  "description": "在用户确认后逐层浏览只读 WebDAV 目录，按需打开所选文件。",
+  "protocol": 2,
+  "abi": 2,
+  "entry": "plugin.js",
+  "permissions": ["media_source", "net_http", "secrets"],
+  "source_provider": {
+    "label": "WebDAV 远程存储",
+    "short_name": "WebDAV",
+    "add_command_id": "add_server"
+  },
+  "commands": [{"id": "add_server", "title": "添加 WebDAV 服务器…"}]
+}

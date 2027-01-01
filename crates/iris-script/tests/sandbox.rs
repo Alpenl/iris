@@ -1995,3 +1995,35 @@ fn failed_string_plus_equals_preserves_live_binding_across_string_and_heap_limit
         assert!(label.starts_with("string:3276"), "got {label}");
     }
 }
+
+#[test]
+fn browse_receives_only_data_and_honors_cancellation_and_close() {
+    let limits = Limits::default();
+    let mut host = TestHost::new();
+    let module = CompiledModule::compile(
+        r#"export function browse(request) {
+            if (request.commands || request.readText || request.media_state || request.toast) throw "ambient host";
+            return {entries: request.entries.map(item => item.id)};
+        }"#,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(module.entry_exports(), &[EntryExport::Browse]);
+    let mut live = ScriptInstance::new(&module, limits, &mut host).unwrap();
+    let request = json!({"entries": [{"id": 1}, {"id": 2}]});
+    assert_eq!(
+        live.browse(&request, &mut host).unwrap(),
+        json!({"entries":[1, 2]})
+    );
+    host.cancelled.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        live.browse(&request, &mut host),
+        Err(ScriptError::Cancelled)
+    ));
+    live.close();
+    assert!(matches!(
+        live.browse(&request, &mut host),
+        Err(ScriptError::Closed)
+    ));
+    assert!(host.toasts.is_empty() && host.commands.is_empty() && host.media_state.is_empty());
+}

@@ -229,6 +229,20 @@ impl Vm {
         })
     }
 
+    pub(crate) fn invoke_browse(
+        &mut self,
+        request: &serde_json::Value,
+        host: &mut dyn HostBridge,
+    ) -> Result<serde_json::Value, ScriptError> {
+        self.ensure_open()?;
+        self.reset_invocation_budget(host)?;
+        let entry = self.require_export("browse")?;
+        let input = self.json_to_value(request, 0, None, host)?;
+        self.invoke_extract(entry, &[input], host, |vm, val, host| {
+            vm.value_to_json(val, None, host)
+        })
+    }
+
     fn invoke_extract<T>(
         &mut self,
         entry: Value,
