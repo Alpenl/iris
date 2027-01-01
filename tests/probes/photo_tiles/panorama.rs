@@ -26,3 +26,9 @@ pub fn write_to(mut output: impl Write) -> io::Result<()> {
     }
     output.flush()
 }
+
+// The isolated harness builds this generator separately from its worker.
+#[cfg(not(test))]
+fn main() -> io::Result<()> {
+    write_to(io::stdout().lock())
+}
