@@ -58,4 +58,6 @@ python3 -B scripts/release/package.py --next-dev \
 
 从解包后的 `source/` 目录运行 `python3 -E -S -B scripts/test_next_install.py`，可用临时样本核对独立装配、目录和模板。使用另行核实的同修订 CLI 运行 `iris-cli check --sdk-reference tests/fixtures/sdk`，可回放 0.0.3、0.0.9 和 0.0.10 的 JSON 样例。生成页面和工程文档不在这组样本中，`tools/cli/sdk_reference.py` 的完整文档比对需在原修订的全仓检出中执行。
 
+在还原的 `source/` 目录下可以运行 `python3 -E -S -B scripts/official_packages.py prepare ../frozen`，再用同一工具的 `verify ../frozen` 核对两份原始内置包。另行核对六个候选时，使用 `verify-candidates 目录 --index-sha256 独立保存的摘要`。归档保留 WebDAV 脚本和声明、四份待选插件工程与 `crates/iris-plugin-host/examples/distribution.rs`。候选检查不授予安装权限。
+
 只有在专用测试系统上才能运行原有 `scripts/check-windows-installer.py` 的安装、重装和卸载检查。macOS 磁盘映像、平台签名、公证、真实媒体播放及 Next 的独立安装身份须分别验证。缺少外部工具、样片、来源、版本、摘要或实际复测记录时，保留缺项，不得宣称完整离线复测、逐字节复现或正式验收通过。

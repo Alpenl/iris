@@ -179,6 +179,8 @@ class RebuildTests(unittest.TestCase):
                          "apps/desktop/native/thumbnails/decode.hpp", "Resources/dmg/template.dmg",
                          "Resources/NextInstall/windows.iss.in", "Resources/NextInstall/type2-runtime.LICENSE",
                          "scripts/official_packages.py", "scripts/build-example-plugins.py", "tools/cli/tests/legacy_packages.py",
+                         "crates/iris-plugin-host/examples/distribution.rs",
+                         "plugins/bundled/webdav/plugin.json", "plugins/bundled/webdav/plugin.js",
                          "tests/fixtures/learning/document-viewer/src/lib.rs", "tests/fixtures/learning/culling/plugin.json",
                          "tests/fixtures/learning/highlights/Cargo.lock", "tests/fixtures/learning/notebook/Cargo.toml"):
                 path = self.tree / name
@@ -590,12 +592,11 @@ class VerifyPayload(unittest.TestCase):
         paths = {path.relative_to(package.ROOT).as_posix(): path for path in package._application_input_paths()}
         env = {k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR"}}
         env["PATH"] = ""
-        for name in payload.required_inputs({"workspace": {"members": ["apps/desktop"]}}):
-            if (name in {"Cargo.toml", "rust-toolchain.toml", "LICENSE-MIT", "tools/cli/tests/legacy_packages.py"}
-                    or name.startswith("Resources/") or (name.startswith("scripts/") and name.endswith((".py", ".iss", ".json")))):
-                path = self.root / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(paths[name].read_bytes())
+        manifest = tomllib.loads(paths["Cargo.toml"].read_text(encoding="utf-8"))
+        for name in payload.required_inputs(manifest):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(paths[name].read_bytes())
         for entry in ("release/rebuild.py", "release/verify_payload.py", "release/package.py", "release/redelivery.py",
                       "release/community_plugins.py", "release/plugin_rollback.py", "release/sign-latest-manifest.py",
                       "release/verify_upgrade.py",
@@ -604,6 +605,13 @@ class VerifyPayload(unittest.TestCase):
                 subprocess.run([sys.executable, "-E", "-S", "-B", f"scripts/{entry}", "--help"],
                                cwd=self.root, check=True, env=env,
                                stdout=subprocess.DEVNULL)
+        for operation in ("prepare", "verify"):
+            result = subprocess.run([sys.executable, "-E", "-S", "-B", "scripts/official_packages.py",
+                                     operation, "frozen"], cwd=self.root, env=env, capture_output=True)
+            self.assertEqual(result.returncode, 0, (result.stderr + result.stdout).decode(errors="replace")[:1600])
+            report = json.loads(result.stdout)
+            self.assertEqual(set(report["static_archives"]), {"iris.guides.irisplugin", "iris.webdav.irisplugin"})
+            self.assertEqual(report["installable_archives"], [])
         # Run the packaged assembly tests from the isolated subset, including templates and tree hashes.
         staged = subprocess.run([sys.executable, "-E", "-S", "-B", "scripts/test_next_install.py"],
                                 cwd=self.root, env=env, capture_output=True)

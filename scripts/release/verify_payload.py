@@ -189,7 +189,7 @@ def required_inputs(manifest: dict) -> set[str]:
         "crates/iris-data": ("src/lib.rs",),
         "crates/iris-plugin-host": (
             "src/lib.rs", "src/wasm.rs", "src/wasm/guest.rs", "src/wasm/imports.rs", "src/wasm/memory.rs",
-            "src/wasm/tests.rs", "tests/wasm.rs",
+            "src/wasm/tests.rs", "tests/wasm.rs", "examples/distribution.rs",
         ),
         "crates/iris-mpv": ("src/lib.rs", "build.rs"),
         "crates/iris-pdf-worker": ("src/main.rs", "build.rs", "Info.plist"),
@@ -205,6 +205,8 @@ def required_inputs(manifest: dict) -> set[str]:
         # The installation and Pulley replays open the original archives by path.
         required.update(f"Resources/Plugins/{name}" for name in
                         ("index.json", "iris.guides.irisplugin", "iris.webdav.irisplugin"))
+        # The JS candidate is assembled from its own sources, separately from the frozen Wasm distribution.
+        required.update(("plugins/bundled/webdav/plugin.json", "plugins/bundled/webdav/plugin.js"))
     if "apps/desktop" in manifest["workspace"]["members"]:
         required.update(("Resources/Iris.entitlements", "Resources/dmg/template.dmg"))
         required.update(f"Resources/Fonts/{name}" for name in (
