@@ -151,6 +151,79 @@ impl Journal for SwapOnCommit {
 }
 
 #[test]
+fn changing_the_package_during_checkpoint_open_cannot_start_or_resume_inference() {
+    let mut fx = Fixture::new();
+    let owner = fx.register("sample.open");
+    let mut queue = jobs();
+    Sample::new(LOUD).install(&fx, &mut queue, &owner);
+    let installed = fx.host().store.selected(owner.id()).unwrap().unwrap();
+    let retained = fx
+        .temp
+        .join("plugins")
+        .join(hex_encode(&installed.sha256()))
+        .join("package.irisplugin");
+    let original = std::fs::read(&retained).unwrap();
+    let mut journal = SwapOnCommit {
+        records: Records::default(),
+        retained,
+    };
+    let audio = Sample::audio(120, 1);
+    for revision in 1..=2 {
+        let request = audio.request(&owner, 6);
+        let mut source = fx.authorize(&request);
+        let persistence = if revision == 1 {
+            Persistence::Create {
+                journal: &mut journal,
+                recipient: None,
+            }
+        } else {
+            Persistence::Resume {
+                journal: &mut journal,
+                recipient: None,
+            }
+        };
+        let result = queue.start(&fx.host(), &mut source, request, persistence);
+        let progress = queue.advance(&fx.host(), Pressure::Idle);
+        assert_eq!((result, progress), (Err(Error::Denied), Ok(None)));
+        assert!(queue.control(6).is_none());
+        assert_eq!(queue.bytes_in_use(), LOUD.len() + 12);
+        assert_eq!(journal.records.rows[&(1, 6)].0, revision);
+        assert_eq!(
+            queue
+                .local_checkpoint(&journal, 6)
+                .unwrap()
+                .progress()
+                .frames,
+            0
+        );
+        std::fs::write(&journal.retained, &original).unwrap();
+    }
+    // Restoring the verified bytes cannot restart the old invocation.
+    assert_eq!(queue.advance(&fx.host(), Pressure::Idle), Ok(None));
+    let request = audio.request(&owner, 6);
+    let mut source = fx.authorize(&request);
+    queue
+        .start(
+            &fx.host(),
+            &mut source,
+            request,
+            Persistence::Resume {
+                journal: &mut journal.records,
+                recipient: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        queue
+            .advance(&fx.host(), Pressure::Idle)
+            .unwrap()
+            .unwrap()
+            .frames,
+        1
+    );
+}
+
+#[test]
 fn a_completed_local_checkpoint_cannot_release_counts_to_a_replaced_package_or_run_twice() {
     let mut fx = Fixture::new();
     let owner = fx.register("sample.local");

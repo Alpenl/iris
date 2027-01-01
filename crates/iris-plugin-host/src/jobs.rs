@@ -311,6 +311,7 @@ impl Jobs {
                 input.scope.expires(),
             )
             .map_err(|_| Error::Denied)?;
+        let persistent = !matches!(persistence, Persistence::Temporary);
         let record = match Record::open(&request, selection, persistence) {
             Ok(record) => record,
             Err(error) => {
@@ -318,7 +319,7 @@ impl Jobs {
                 return Err(error);
             }
         };
-        self.work.push_back(Work {
+        let work = Work {
             control: Control::new(&call),
             priority: request.priority,
             pcm: input.data.into(),
@@ -327,7 +328,15 @@ impl Jobs {
             record,
             call,
             binding,
-        });
+        };
+        // Opening or resuming a checkpoint crosses the profile writer.
+        // Its durable revision remains valid, but it cannot authorize a
+        // replacement installation to start the first inference slice.
+        if persistent && let Err(error) = work.revalidate(host) {
+            session.cancel(&work.call);
+            return Err(error);
+        }
+        self.work.push_back(work);
         Ok(())
     }
 
