@@ -1,4 +1,4 @@
-"""Exercise the ordinary Next player's offline preference and paired work export.
+"""Exercise offline preferences, staged input inspection and paired work export.
 
 Use --ordinary-bin with the just-built player. No user profile, update source,
 package or approval is accepted as input. This does not exercise a transfer.
@@ -20,8 +20,10 @@ import threading
 
 if __package__:
     from . import probe_profile_maintenance as maintenance
+    from .release import next_install_layout as layout
 else:
     import probe_profile_maintenance as maintenance
+    from release import next_install_layout as layout
 
 restart = maintenance.restart
 require = restart.require
@@ -42,6 +44,7 @@ ERRORS = {
     "reply": b"profile maintenance confirmation rejected; preview again",
     "export-conflict": b"choose a separate empty local directory, then review the export again",
     "selector": b"missing, unsafe or invalid Next update record, preserve all copies",
+    "assembly": b"staged files missing, changed or inconsistent with the pinned build",
 }
 
 
@@ -85,11 +88,44 @@ def only_publication(case, before, target, content):
             require(stamp == after[path], "publication changed unrelated data")
 
 
-def recovery_fixture(root, *, committed):
-    """Independent copy of the on-disk format. No execution, pins or network input."""
+def host_install():
     system, install = {"win32": ("windows", "windows-zip"), "darwin": ("macos", "macos-app"),
                        "linux": ("linux", "linux-appimage")}[sys.platform]
     arch = "arm64" if system == "macos" and platform.machine() == "arm64" else "x86_64"
+    return system, arch, install
+
+
+def staged_fixture(folder):
+    """Use only inert files and the repository's local installation templates."""
+    system, arch, install = host_install()
+    item = layout.identity(f"{system}-{arch}", install, "dev")
+    root = folder / "payload" / item["root"]
+    player = Path(item["executable"])
+    worker = player.with_name("iris-pdf-worker" + player.suffix)
+    resource = Path("Contents/Resources") if system == "macos" else worker.parent
+    seal = resource / "iris-pdf-worker.sha256"
+    notice = Path(item["compliance"]) / "LICENSE"
+    helper = b"inert helper"
+    inputs = {player.as_posix(): (b"inert player", True), worker.as_posix(): (helper, True),
+              seal.as_posix(): (hashlib.sha256(helper).hexdigest().encode() + b"\n", False),
+              notice.as_posix(): (b"synthetic notice", False)}
+    build = dict(schema=1, version="0.0.71", build=31, commit="5" * 40, identity=item,
+                 files={name: layout.record(*data) for name, data in inputs.items()})
+    data = layout.encode(build)
+    digest = hashlib.sha256(data).hexdigest()
+    additions, _ = layout.generated(build, digest, Path.read_bytes)
+    for name, (body, executable) in (inputs | additions).items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        create(path, body)
+        path.chmod(0o755 if executable else 0o644)
+    create(folder / "next-build.json", data)
+    return digest, [root / path for path in (worker, seal, notice)]
+
+
+def recovery_fixture(root, *, committed):
+    """Independent copy of the on-disk format. No execution, pins or network input."""
+    system, arch, install = host_install()
     target = dict(app_id="io.github.alpenl.iris-next.dev", channel="dev", platform=system, arch=arch,
                   install_type=install, repository="fixture/next")
     owner = root / "installations" / install
@@ -300,6 +336,24 @@ class Preference(maintenance.Maintenance):
         original.rename(path)
         self.status("notify")
 
+    def check_assembly(self):
+        folder = self.case / "build"
+        pin, inputs = staged_fixture(folder)
+        args = ["--update-status", "--assembly", folder, "--build-sha256", pin]
+        expected = (f"iris-next: offline read-only default-policy=notify automatic-check=stopped "
+                    f"check-now=stopped download=stopped install=blocked scope=build-inputs-and-policy-match-digest "
+                    f"channel=dev install-type={host_install()[2]} version=0.0.71 build=31 "
+                    f"package-policy=disabled signature=unsigned reason=no-trusted-next-source\n").encode()
+        self.check(*args, expected=expected)
+        for file in inputs:
+            original = file.read_bytes()
+            file.write_bytes(b"x" * len(original))
+            self.check(*args, error="assembly")
+            file.write_bytes(original)
+        self.check(*args, expected=expected)
+        create(inputs[0].with_name("unlisted-runtime"), b"extra")
+        self.check(*args, error="assembly")
+
     def export_work(self):
         for committed in (False, True):
             root = self.case / ("after" if committed else "before")
@@ -356,6 +410,7 @@ class Preference(maintenance.Maintenance):
         self.status("disabled", parent=other)
         self.choose("disabled", "pre-download", parent=other)
         self.status("notify")
+        self.check_assembly()
         self.export_work()
         require(snapshot(self.old) == legacy, "old settings or locks changed")
         require(set(self.root.iterdir()) == {self.case}, "unexpected writes outside the selected profiles")
@@ -388,7 +443,7 @@ def main():
     identity = run(args.ordinary_bin, args.mpv_lib_dir)
     prompt = "pipe+terminal" if hasattr(os, "openpty") else "pipe"
     print(f"update-preference: offline choices, cancellation, reopen, lock, corruption, replacement, "
-          f"both import orders and paired work export passed prompt={prompt} player-sha256={identity}")
+          f"both import orders, staged inputs and paired work export passed prompt={prompt} player-sha256={identity}")
 
 
 if __name__ == "__main__":

@@ -90,9 +90,24 @@ fn inspection_rejects_a_wrong_scope_and_uses_the_writers_strict_decoder() {
 struct Assembly {
     path: PathBuf,
     player: PathBuf,
+    worker: PathBuf,
+    seal: PathBuf,
+    other_input: PathBuf,
     policy: PathBuf,
     digest: String,
     embedded: Value,
+}
+
+fn fixture_file(path: &Path, body: &[u8], executable: bool) {
+    fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if executable { 0o755 } else { 0o644 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(windows)]
+    let _ = executable;
 }
 
 impl Assembly {
@@ -136,7 +151,52 @@ impl Assembly {
         };
         fs::create_dir_all(player.parent().unwrap()).unwrap();
         fs::create_dir_all(policy.parent().unwrap()).unwrap();
-        fs::write(&player, FULL).unwrap();
+        let worker = player.with_file_name(if cfg!(windows) {
+            "iris-pdf-worker.exe"
+        } else {
+            "iris-pdf-worker"
+        });
+        let seal = if cfg!(target_os = "macos") {
+            root.join("Contents/Resources/iris-pdf-worker.sha256")
+        } else {
+            player.with_file_name("iris-pdf-worker.sha256")
+        };
+        let other_input = policy.with_file_name("LICENSE");
+        let worker_bytes = b"independent native worker";
+        let worker_pin = format!("{}\n", hex_encode(&sha256(worker_bytes)));
+        let mut files = json!({});
+        for (file, body, executable) in [
+            (&player, FULL, true),
+            (&worker, worker_bytes.as_slice(), true),
+            (&seal, worker_pin.as_bytes(), false),
+            (&other_input, b"notices".as_slice(), false),
+        ] {
+            fixture_file(file, body, executable);
+            let key = file
+                .strip_prefix(&root)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace('\\', "/");
+            files[key] = json!({"size":body.len(),"sha256":hex_encode(&sha256(body)),"executable":executable});
+        }
+        if cfg!(target_os = "macos") {
+            fixture_file(&root.join("Contents/Info.plist"), b"application", false);
+            fixture_file(
+                &root.join("Contents/Resources/AppIcon.icns"),
+                b"icon",
+                false,
+            );
+        } else if cfg!(target_os = "linux") {
+            for name in [
+                ".DirIcon",
+                "io.github.alpenl.iris-next.dev.svg",
+                "io.github.alpenl.iris-next.dev.desktop",
+            ] {
+                fixture_file(&root.join(name), b"platform", false);
+            }
+            fixture_file(&root.join("AppRun"), b"launcher", true);
+        }
         let mut embedded = json!({
             "schema": 1, "version":"0.0.71", "build":31, "commit":"5".repeat(40),
             "identity": {
@@ -154,7 +214,7 @@ impl Assembly {
                 "legacy_notice":false, "replace_legacy":false, "migration":"explicit-separate-copy",
                 "inherit_credentials":false, "inherit_permissions":false
             },
-            "files":{ (exe): { "size":FULL.len(), "sha256":hex_encode(&sha256(FULL)), "executable":true }}
+            "files":files
         });
         let input = serde_json::to_vec(&embedded).unwrap();
         let digest = hex_encode(&sha256(&input));
@@ -163,10 +223,13 @@ impl Assembly {
         embedded["stage"] = json!("offline-unsigned");
         embedded["release_eligible"] = json!(false);
         embedded["input_sha256"] = json!(digest);
-        fs::write(&policy, serde_json::to_vec(&embedded).unwrap()).unwrap();
+        fixture_file(&policy, &serde_json::to_vec(&embedded).unwrap(), false);
         Self {
             path,
             player,
+            worker,
+            seal,
+            other_input,
             policy,
             digest,
             embedded,
@@ -216,6 +279,75 @@ fn a_matching_player_and_build_still_have_no_update_authority() {
     fs::write(&a.player, FULL).unwrap();
     fs::write(a.path.join("next-build.json"), b"{}").unwrap();
     assert_eq!(a.read(), Err(Failure::Trust));
+}
+
+#[test]
+fn assembly_rejects_unlisted_or_missing_input_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = Assembly::create(temp.path());
+    let extra = a.player.with_file_name("other-runtime");
+    fs::write(&extra, b"unlisted").unwrap();
+    assert_eq!(a.read(), Err(Failure::DamagedPackage));
+    assert_eq!(fs::read(&extra).unwrap(), b"unlisted");
+    fs::remove_file(extra).unwrap();
+    for file in [&a.other_input, &a.worker, &a.seal] {
+        let original = fs::read(file).unwrap();
+        fs::write(file, vec![b'x'; original.len()]).unwrap();
+        assert_eq!(a.read(), Err(Failure::DamagedPackage));
+        fs::write(file, original).unwrap();
+        a.read().unwrap();
+    }
+    fs::remove_file(&a.worker).unwrap();
+    assert_eq!(a.read(), Err(Failure::DamagedPackage));
+    assert!(!a.worker.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn assembly_rejects_changed_modes_or_a_link_to_an_external_worker() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = Assembly::create(temp.path());
+    let worker = fs::read(&a.worker).unwrap();
+    fixture_file(&a.worker, &worker, false);
+    assert_eq!(a.read(), Err(Failure::DamagedPackage));
+    fixture_file(&a.worker, &worker, true);
+    a.read().unwrap();
+    fs::hard_link(&a.worker, a.path.join("external")).unwrap();
+    assert_eq!(a.read(), Err(Failure::DamagedPackage));
+}
+
+#[test]
+fn pinning_an_inconsistent_worker_seal_or_an_external_name_never_admits_the_build() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut a = Assembly::create(temp.path());
+    let seal_file = a.seal.clone();
+    let file = a.path.join("next-build.json");
+    let original: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let mut repin = |build: Value| {
+        let raw = serde_json::to_vec(&build).unwrap();
+        a.digest = hex_encode(&sha256(&raw));
+        fs::write(&file, raw).unwrap();
+        a.embedded["input_sha256"] = json!(a.digest);
+        fs::write(&a.policy, serde_json::to_vec(&a.embedded).unwrap()).unwrap();
+        assert_eq!(a.read(), Err(Failure::InvalidRecord));
+    };
+    let mut external = original.clone();
+    external["files"]["../outside"] = json!({
+        "size":0, "sha256":hex_encode(&sha256(b"")), "executable":false
+    });
+    repin(external);
+    let mut broken = original;
+    let (_, seal) = broken["files"]
+        .as_object_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|(name, _)| name.ends_with("iris-pdf-worker.sha256"))
+        .unwrap();
+    let bad_seal = format!("{}\n", "0".repeat(64));
+    seal["sha256"] = json!(hex_encode(&sha256(bad_seal.as_bytes())));
+    fs::write(&seal_file, &bad_seal).unwrap();
+    repin(broken);
+    assert_eq!(fs::read_to_string(seal_file).unwrap(), bad_seal);
 }
 
 #[test]

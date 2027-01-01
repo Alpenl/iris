@@ -25,7 +25,7 @@ fn unavailable(reason: Failure) -> &'static str {
             "update identity, policy or build digest mismatch, keep the original files"
         }
         Failure::DamagedPackage => {
-            "staged player missing or its digest differs from the pinned build"
+            "staged files missing, changed or inconsistent with the pinned build"
         }
         Failure::InvalidRecord => {
             "missing, unsafe or invalid Next update record, preserve all copies"
@@ -101,7 +101,7 @@ fn report(query: Query<'_>) -> Result<String> {
         Query::Current => current_player()?,
         Query::Assembly { directory, digest } => {
             let info = status::staged_player(directory, digest, MODE).map_err(unavailable)?;
-            installation(info, "player-and-policy-match-build-digest")
+            installation(info, "build-inputs-and-policy-match-digest")
         }
         Query::Control(Control {
             directory,

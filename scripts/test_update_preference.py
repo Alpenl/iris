@@ -91,6 +91,27 @@ class PreferenceTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             check()
 
+    def test_staged_build_probe_checks_all_inputs_without_running_them(self):
+        folder = self.player.case / "assembly"
+        pin, inputs = probe.staged_fixture(folder)
+        data = folder / "next-build.json"
+        self.assertEqual(probe.digest(data), pin)
+        build = probe.restart.parse_evidence_json(data.read_bytes())
+        root = folder / "payload" / build["identity"]["root"]
+        records = build["files"]
+        self.assertEqual(len(records), 4)
+        for file in inputs:
+            self.assertEqual(records[file.relative_to(root).as_posix()]["sha256"], probe.digest(file))
+        worker, seal, _ = inputs
+        self.assertEqual(seal.read_bytes(), probe.digest(worker).encode() + b"\n")
+        policy = root / build["identity"]["compliance"] / "next-install.json"
+        self.assertEqual(probe.restart.parse_evidence_json(policy.read_bytes())["input_sha256"], pin)
+        with patch.object(self.player, "check") as checked:
+            self.player.check_assembly()
+        self.assertEqual(len(checked.call_args_list), 6)
+        self.assertEqual([call.kwargs.get("error") for call in checked.call_args_list],
+                         [None, "assembly", "assembly", "assembly", None, "assembly"])
+
     def test_recovery_copy_has_the_selected_generation_and_no_other_files(self):
         case = self.player.case
         for committed in (False, True):

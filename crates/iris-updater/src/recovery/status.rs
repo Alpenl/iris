@@ -1,6 +1,8 @@
 //! Read-only diagnostics for Next. Nothing returned here grants a launch,
 //! rollback, download or repair. In particular, the selector checksum only
 //! detects local corruption and a build digest is not a publisher signature.
+mod assembly;
+
 use super::engine::{Failure, Mode, Pending, Policy, Result, State};
 use super::journal::{Journal, checked_root};
 use super::packages::{Target, hash_file, sha256};
@@ -88,7 +90,6 @@ pub(super) fn selection(state: State) -> Selection {
 // file names, URLs or signing identities.
 const INPUT_LIMIT: usize = 4 << 20;
 const POLICY_LIMIT: usize = 64 << 10;
-const PLAYER_LIMIT: u64 = 512 << 20;
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct Installation {
@@ -340,8 +341,8 @@ pub fn installed(executable: &Path, mode: Mode) -> Result<Option<Installation>> 
     Ok(Some(info))
 }
 
-/// Check the host player and policy against a separately pinned next-build.json
-/// in a local unsigned assembly. Does not claim to verify other payload files,
+/// Verify all original inputs and the embedded policy against an independent
+/// pin. The inventory does not attest to generated platform resource bytes,
 /// native signing, release eligibility or provenance of the supplied digest.
 pub fn staged_player(directory: &Path, build_sha256: &str, mode: Mode) -> Result<Installation> {
     let arch = host_arch(mode)?;
@@ -357,31 +358,13 @@ pub fn staged_player(directory: &Path, build_sha256: &str, mode: Mode) -> Result
     let build: Value =
         bounded_json::decode(&bytes, INPUT_LIMIT).map_err(|_| Failure::InvalidRecord)?;
     let info = validate(&build, &layout, arch)?;
-    let files = &build["files"];
-    let player = &files[layout.executable];
-    let size = player["size"].as_u64().ok_or(Failure::InvalidRecord)?;
-    if build.as_object().is_none_or(|o| o.len() != 6)
-        || files.as_object().is_none_or(|o| o.len() > 8192)
-        || player.as_object().is_none_or(|o| o.len() != 3)
-        || player["executable"] != true
-        || !(1..=PLAYER_LIMIT).contains(&size)
-    {
+    if build.as_object().is_none_or(|o| o.len() != 6) {
         return Err(Failure::InvalidRecord);
     }
     let root = directory
         .join("payload")
         .join(root_name(&info.channel, &layout)?);
-    let path = root.join(layout.executable);
-    let parent = path.parent().ok_or(Failure::InvalidRecord)?;
-    checked_root(parent)?;
-    let mut file = fs_util::open_regular_file(&path)?.ok_or(Failure::DamagedPackage)?;
-    let (revision, hash) = hash_file(&mut file, size, || Ok(()))?;
-    if player["sha256"] != hex_encode(&hash) {
-        return Err(Failure::DamagedPackage);
-    }
-    let result = binding(&root, &layout, arch, Some((&build, build_sha256)))?;
-    checked_root(parent)?;
-    FileStamp::verify(&path, Some(&revision))?;
+    let result = assembly::verify(&root, &build, &layout, &info.channel, build_sha256, arch)?;
     FileStamp::verify(&input, Some(&stamp))?;
     Ok(result)
 }
