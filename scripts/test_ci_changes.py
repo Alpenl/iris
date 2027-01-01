@@ -71,6 +71,7 @@ class PathPolicyTests(unittest.TestCase):
             "scripts/fixtures/iris-next-baseline.json.bak", "scripts/fixtures/new.json",
             ".github/pull_request_template.md", "scripts/new.py", "scripts/check-project.py.bak",
             "scripts/release/build-media.py", ".github/workflows/media-sdk.yml",
+            ".github/workflows/next-preview.yml", "scripts/release/next_preview.py",
         ]:
             with self.subTest(path=path):
                 self.assertEqual(changes.classify([path], self.crates)[:3], PLATFORMS)

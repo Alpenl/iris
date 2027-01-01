@@ -1,0 +1,96 @@
+name: Next unsigned preview
+on:
+  push:
+    branches: [codex/iris-next]
+permissions:
+  contents: read
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+  PYTHONUTF8: '1'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_RELEASE_LTO: 'off'
+  CARGO_PROFILE_RELEASE_DEBUG: '0'
+jobs:
+  targets:
+    if: >-
+      github.repository == 'Alpenl/iris' && github.event_name == 'push' &&
+      github.ref == 'refs/heads/codex/iris-next' &&
+      contains(github.event.head_commit.message, '[next-preview]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          matrix="$(python -B scripts/release/next_preview.py matrix)"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          python -B scripts/test_next_preview.py
+  package:
+    needs: targets
+    name: Unsigned ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 100
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Install native Linux libraries and AppImage tools
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libmpv-dev libfontconfig1-dev libfreetype6-dev libwayland-dev \
+            libxkbcommon-x11-dev libx11-xcb-dev libxcb-xkb-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev libpoppler-glib8t64 libcairo2 squashfs-tools
+      - name: Install pinned Inno Setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/release/install-inno.ps1
+      - name: Select the pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(python -B -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml","rb"))["toolchain"]["channel"])')"
+          rustup toolchain install "$toolchain" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+      - name: Build ordinary development packages and check extracted startup
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B scripts/release/next_preview.py build --target "$TARGET" \
+            --commit "$GITHUB_SHA" --build "$GITHUB_RUN_NUMBER" --output "$RUNNER_TEMP/next"
+      - name: Verify exact package set, startup evidence and hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B scripts/release/next_preview.py verify --target "$TARGET" \
+            --commit "$GITHUB_SHA" --build "$GITHUB_RUN_NUMBER" --output "$RUNNER_TEMP/next" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: iris-next-dev-${{ matrix.target }}-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/next/dev-build.json
+            ${{ runner.temp }}/next/artifacts/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

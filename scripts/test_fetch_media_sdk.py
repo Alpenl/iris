@@ -133,6 +133,38 @@ class CandidateConsumptionTests(unittest.TestCase):
                 self.assertFalse((evidence / "corresponding-source.tar.gz").exists())
                 self.assertEqual(candidate_digest(self.candidate), digest)
 
+    def consume_pinned(self, target, *, archive=None):
+        with (patch.object(sdk, "PREBUILT_LOCK", self.lock),
+              patch.object(sdk.urllib.request, "build_opener", side_effect=AssertionError("network")),
+              contextlib.redirect_stdout(io.StringIO()),
+              contextlib.redirect_stderr(io.StringIO())):
+            return sdk.main(["consume-pinned", "--archive",
+                             str(archive or self.assets / f"media-sdk-{target}.tar.gz"),
+                             "--target", target, "--output", str(self.output)])
+
+    def test_package_inputs_keep_notices_and_corresponding_source(self):
+        for target in sdk.TARGETS:
+            with self.subTest(target=target):
+                self.output = self.root / target
+                self.assertEqual(self.consume_pinned(target), 0)
+                for evidence in ("NOTICES.txt", "corresponding-source.tar.gz"):
+                    self.assertEqual((self.output / "compliance" / evidence).read_bytes(), b"fixture")
+                self.assertEqual(self.consume_pinned(target), 1)
+                self.assertTrue((self.output / "prefix/include/mpv/client.h").is_file())
+
+    def test_pinned_package_requires_exact_fresh_archive_and_valid_target(self):
+        target = "macos-arm64"
+        self.assertEqual(self.consume_pinned(target, archive=self.assets / "media-sdk-macos-x86_64.tar.gz"), 1)
+        self.pin(sources_lock_sha256="0" * 64)
+        self.assertEqual(self.consume_pinned(target), 1)
+        self.assertFalse(self.output.exists())
+        for fault in ("changed", "architecture", "traversal", "incomplete", "duplicate", "license"):
+            with self.subTest(fault=fault):
+                self.archive(target, fault=fault)
+                self.pin()
+                self.assertEqual(self.consume_pinned(target), 1)
+                self.assertFalse(self.output.exists())
+
     def test_workflow_gates_publication_on_every_native_consumer(self):
         workflow = (sdk.ROOT / ".github/workflows/media-sdk-release.yml").read_text(encoding="utf-8")
         before, publish = workflow.split("\n  publish:\n", 1)

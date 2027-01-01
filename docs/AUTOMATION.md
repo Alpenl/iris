@@ -7,6 +7,7 @@
 | 文件 | 触发与实际作用 | 限制和下一步 |
 | --- | --- | --- |
 | [documentation.yml](../.github/workflows/documentation.yml) | PR、合并队列、`codex/iris-next` 与 `main` 的分支推送。只读检出，在 Ubuntu 运行 `docs-contract`。 | 做[文档及任务离线检查](GOVERNANCE.md#本地检查)。仅此作业为[新增登记复核](HARNESS.md#签收与重开)取完整历史，不依赖媒体环境，不写回或发布。远端是否要求此检查另行核实。 |
+| [next-preview.yml](../.github/workflows/next-preview.yml) | 仅本仓推送到 `codex/iris-next` 且最末提交消息含 `[next-preview]` 时构建。按安装清单分派四个原生目标，检查解包启动、实物集合和摘要。 | 只读检出。保留开发包和构建记录 14 天，无发行签名、公证、公开分发或分支写入权限。 |
 | [check.yml](../.github/workflows/check.yml) | `main` 和 `codex/iris-next` 推送、PR、合并队列、手动、每周一 03:41 UTC。分类、官方插件、Wasm 样例、Linux 无头与两种虚拟图形会话、双架构 macOS、Windows 媒体和桌面，计划运行另查依赖公告。 | macOS 和 Windows 的常规工程检查前显式执行 `scripts/check-project.py --prepare`，文档单测不需要 Cargo 下载。只有 PR 按文件减量。Intel 在 PR 上占位，Ubuntu 运行工具不能证明 Linux 桌面。重写推送与合并队列跑完整路径，不能用于正式发布。 |
 | [release-policy.yml](../.github/workflows/release-policy.yml) | 匹配路径的 PR 与推送、合并队列、手动。actionlint、打包与独立验包测试、媒体锁、依赖来源与许可检查。覆盖桌面清单和构建脚本、工具、契约、SDK、随附包、构建配方及资源目录。 | 所有工作流路径均触发。actionlint 扫描两个 YAML 扩展名。独立 ShellCheck、复合动作和远端规则仍须分别验证。 |
 | [official-plugins-build.yml](../.github/workflows/official-plugins-build.yml) | 手动构建固定容器内的官方 Wasm 产物，供维护者核对。 | 生成候选包与 Checks 对已提交文件逐字节比对是两个步骤。不得自动修改嵌入文件。 |
@@ -57,6 +58,19 @@ M0-3a 的 `linux-headless` 检查 `iris-core` 与 `iris-app` 的真实测试输�
 2. **整合。** 重写分支需要可重放的三端整合运行。稳定发行只认目标提交在受信主线产生的记录。若使用合并队列，先为所有必需流程验证 [merge_group 事件](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#merge_group)，重新核对队列提交。避免把会因路径过滤整份跳过的流程设为[必需检查](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#onpushpull_requestpull_request_targetpathspaths-ignore)。
 3. **夜间与周期任务。** 目标覆盖随机交错、资源泄漏、持续播放、实窗、网络模拟、可复现构建、第三方依赖及目录版本差异。现行 Checks 只有周任务。GitHub 的[定时任务](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)运行默认分支。重写分支未切换前，单独记录实际检出的提交与信任范围。外部依赖异常标记为缺证据，生成可复核报告，禁止自动发版。
 4. **候选。** 正式文件按平台和摘要单独归档。CI 记录运行 ID、尝试次数、事件、工作流版本、提交、工具链、运行环境、选择理由、输入摘要、命令、退出状态、执行数量、跳过原因、实际结果和脱敏证据。按[性能](PERFORMANCE.md)及[测试规范](TESTING.md)复核，按[验收表](ACCEPTANCE.md)签收。
+
+### 取回分支测试包
+
+经授权后在整合提交的正文写入 `[next-preview]`。先在本地核对 `python3 -B scripts/release/next_preview.py matrix` 和工程检查。推送后分别检查 Checks 和 Next unsigned preview。开发包使用普通桌面功能、独立的 Dev 身份，关闭发行构建的跨单元优化与调试行号。Windows 取安装器和 ZIP，macOS 每个架构取 DMG 和 ZIP，Linux 取 AppImage 和供解包检查的 AppDir 归档。后者不计入七份发行材料。
+
+从同次运行下载目标产物并保留 `dev-build.json` 和 `artifacts/` 的相对位置。在对应提交下用独立获得的提交和运行编号核对。文件摘要、目标、版本、构建号、启动记录或包集合不符就停止使用。
+
+```sh
+python3 -B scripts/release/next_preview.py verify --target "$TARGET" \
+  --commit "$COMMIT" --build "$RUN_NUMBER" --output "$DOWNLOAD"
+```
+
+Windows、macOS 的打包输入由 `fetch-media-sdk.py consume-pinned` 对已下载文件离线核对，保留许可证和对应源码。Linux 依赖系统媒体库，按指定版本和摘要取 AppImage 运行时。启动探针只证明已检查的程序目录能启动、回收和读取更新状态。安装器执行、DMG 挂载、FUSE、用户原有资料保护及真实桌面仍需另验。
 
 ## 发布资格与重跑
 

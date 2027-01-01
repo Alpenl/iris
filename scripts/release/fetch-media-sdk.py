@@ -5,7 +5,7 @@ Allows normal Iris releases and CI jobs to reuse checksum-pinned prebuilt
 `media-sdk-<target>.tar.gz` archives instead of recompiling 20 C/C++ upstream
 sources on every release, while automatically falling back to a clean source
 build whenever `sources.lock.json` or `build-media.py` changes.
-The explicit consume-candidate command is offline and never falls back.
+The explicit consume-candidate and consume-pinned commands are strictly offline.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -305,10 +305,12 @@ def verify_candidate_archives(lock: dict, assets_dir: Path) -> None:
             raise RuntimeError(f"Missing or inconsistent candidate SDK archive for {target}")
 
 
-def _extract_build_inputs(archive: Path, destination: Path) -> None:
-    """Stage a build-only SDK. Keep notices and corresponding source in the verified original."""
+def _extract_build_inputs(archive: Path, destination: Path, *, packaging=False) -> None:
+    """Keep compliance files in the original for build-only jobs and include them for packaging."""
     evidence = {"media-sdk/compliance/build-manifest.json", "media-sdk/compliance/sources.lock.json"}
     required = evidence | {"media-sdk/compliance/corresponding-source.tar.gz", "media-sdk/compliance/NOTICES.txt"}
+    if packaging:
+        evidence = required.copy()
     seen = set()
     total = 0
 
@@ -327,7 +329,8 @@ def _extract_build_inputs(archive: Path, destination: Path) -> None:
                 raise RuntimeError(f"Invalid archive evidence: {name}")
             required.remove(name)
         # Let tarfile create parent directories. Directory attributes trigger a second filter call.
-        if member.isdir() or (not name.startswith("media-sdk/prefix/") and name not in evidence):
+        license_file = packaging and name.startswith("media-sdk/compliance/licenses/")
+        if member.isdir() or (not name.startswith("media-sdk/prefix/") and name not in evidence and not license_file):
             return None
         # macOS links library aliases to versioned files in the same directory.
         if member.issym():
@@ -388,6 +391,28 @@ def _verify_build_inputs(directory: Path, target: str) -> None:
             matches = library.read(8) == b"\xcf\xfa\xed\xfe" + bytes([cpu, 0, 0, 1])
         if not matches:
             raise RuntimeError(f"Wrong libmpv architecture for {target}")
+
+
+def consume_pinned(archive: Path, target: str, output: Path) -> None:
+    """Stage only a published SDK pinned by this checkout, including its distribution materials."""
+    if archive.is_symlink() or not archive.is_file() or archive.stat().st_size > MAX_ARCHIVE_BYTES:
+        raise RuntimeError("Expected a bounded local SDK archive")
+    if output.exists() or output.is_symlink():
+        raise RuntimeError("Use a fresh directory for the verified SDK")
+    lock = json.loads(PREBUILT_LOCK.read_bytes())
+    reason = freshness_reason(lock, target)
+    if reason:
+        raise RuntimeError(f"Stale prebuilt SDK for {target}: {reason}")
+    with tempfile.TemporaryDirectory(dir=output.parent) as work:
+        # Hash and extract the same private copy. The supplied path can be a shared cache.
+        snapshot = Path(work) / "input.tar.gz"
+        shutil.copyfile(archive, snapshot)
+        if file_sha256(snapshot) != lock["targets"][target]["sha256"]:
+            raise RuntimeError(f"Prebuilt archive does not match the pin for {target}")
+        _extract_build_inputs(snapshot, Path(work), packaging=True)
+        staged = Path(work) / "media-sdk"
+        _verify_build_inputs(staged, target)
+        staged.rename(output)
 
 
 def consume_candidate(candidate: Path, digest: str, target: str, output: Path) -> None:
@@ -470,6 +495,11 @@ def main(argv: list[str] | None = None) -> int:
     p_fetch.add_argument("--test-runtime-only", action="store_true")
     p_fetch.add_argument("--github-output", type=Path, default=None)
 
+    pinned = sub.add_parser("consume-pinned", help="Stage the exact locked SDK and compliance files offline")
+    pinned.add_argument("--archive", required=True, type=Path)
+    pinned.add_argument("--target", choices=TARGETS, required=True)
+    pinned.add_argument("--output", required=True, type=Path, help="New, isolated SDK directory")
+
     candidate = sub.add_parser("consume-candidate", help="Stage verified, unpublished SDK build inputs offline")
     candidate.add_argument("--candidate-dir", required=True, type=Path, help="Root of the candidate job artifact")
     candidate.add_argument("--digest", required=True, help="Independent digest from the same candidate job")
@@ -483,6 +513,14 @@ def main(argv: list[str] | None = None) -> int:
     p_write.add_argument("--output", type=Path, required=True)
 
     args = parser.parse_args(argv)
+    if args.command == "consume-pinned":
+        try:
+            consume_pinned(args.archive, args.target, args.output)
+        except (OSError, RuntimeError, ValueError, tarfile.TarError, EOFError) as exc:
+            print(f"Pinned SDK rejected for {args.target}: {exc}", file=sys.stderr)
+            return 1
+        print(f"Staged pinned SDK for {args.target}: {args.output}")
+        return 0
     if args.command == "consume-candidate":
         try:
             consume_candidate(args.candidate_dir, args.digest, args.target, args.output)

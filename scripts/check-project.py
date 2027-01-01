@@ -76,6 +76,7 @@ REQUIRED_PYTHON_SUITES = {
     "scripts/test_official_source.py",
     "scripts/test_site_preview.py",
     "scripts/test_next_install.py",
+    "scripts/test_next_preview.py",
     "scripts/test_verify_payload.py",
     "scripts/test_timeline_probe.py",
     "scripts/test_fetch_media_sdk.py",
