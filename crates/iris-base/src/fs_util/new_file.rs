@@ -1,5 +1,5 @@
 //! Host-selected new files. Keep the directory and staged object open across interruptions.
-use super::{FileStamp, has_single_link, open_directory, same_directory};
+use super::{FileStamp, has_single_link, hold_directory, same_directory};
 use ring::digest::{Context, SHA256};
 #[cfg(unix)]
 use std::{
@@ -117,7 +117,7 @@ impl NewFile {
                 return Err(ErrorKind::InvalidInput.into());
             }
         }
-        let directory = open_directory(parent)?;
+        let directory = hold_directory(parent)?;
         let selected = Self {
             directory,
             path: parent.canonicalize()?.join(name),
@@ -157,7 +157,7 @@ impl NewFile {
     }
 
     fn check_directory(&self) -> io::Result<()> {
-        let current = open_directory(self.folder())?;
+        let current = hold_directory(self.folder())?;
         if !same_directory(&self.directory, &current)? {
             return Err(changed());
         }

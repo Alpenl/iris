@@ -22,7 +22,26 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub const PORTABLE_DATA_DIR_NAME: &str = "portable_data";
 
 /// Opens an existing directory without following symlinks or Windows reparse points.
+/// Others may still rename or replace it; compare with [`same_directory`] before use.
 pub fn open_directory(path: &Path) -> io::Result<std::fs::File> {
+    open_directory_with(path, &directory_options())
+}
+
+/// Like [`open_directory`], but on Windows the directory cannot be renamed or
+/// deleted while the handle is open. Unix has no equivalent lock.
+pub fn hold_directory(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut options = directory_options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    open_directory_with(path, &options)
+}
+
+fn directory_options() -> std::fs::OpenOptions {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -34,13 +53,14 @@ pub fn open_directory(path: &Path) -> io::Result<std::fs::File> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-            FILE_SHARE_WRITE,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
         };
-        options
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    options
+}
+
+fn open_directory_with(path: &Path, options: &std::fs::OpenOptions) -> io::Result<std::fs::File> {
     let file = match options.open(path) {
         Ok(file) => file,
         Err(err) if is_symlink_open_error(&err) => return Err(io::ErrorKind::AlreadyExists.into()),
