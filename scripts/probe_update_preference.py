@@ -115,7 +115,8 @@ def recovery_fixture(root, *, committed):
     create(control / "update-pair.lock")
     create(control / "update-pair.json", encode(dict(record=record, checksum=checksum(record))))
     programs = [second[1]]
-    create(revoked / "programs.json", encode(dict(programs=programs, checksum=checksum(programs))))
+    create(revoked / "programs.json", encode(programs))
+    create(revoked.parent / "withdrawal-head", bytes(checksum(programs)))
     drafts = [
         {"note.md": b"before upgrade"},
         {"note.md": b"edited after commit", "new.md": b"new", "files/frame.jpg": maintenance.FRAME},
@@ -131,7 +132,8 @@ def recovery_fixture(root, *, committed):
             path.parent.mkdir(mode=0o700, exist_ok=True)
             create(path, data)
     selected = drafts[int(committed)]
-    fields = dict(offline="true", selected=8 if committed else 4, **{"data-format": 2 if committed else 1},
+    fields = dict(offline="true", selected=8 if committed else 4,
+                  **{"data-format": 2 if committed else 1, "withdrawal-source": "local"},
                   phase="committed" if committed else "trial", withdrawn=str(committed).lower(),
                   files=len(selected), bytes=sum(map(len, selected.values())), install="blocked")
     args = ["--control", control, "--channel", "dev", "--install-type", install,
@@ -306,6 +308,11 @@ class Preference(maintenance.Maintenance):
             output.mkdir(mode=0o700)
             args = ["--export-update-work", output, *scope]
             self.check(*args[:-1], "fixture/foreign", error="selector")
+            path = root / "security/revocations/programs.json"
+            committed_table = path.read_bytes()
+            path.write_bytes(b"[]")
+            self.check(*args, error="selector")
+            path.write_bytes(committed_table)
             cancelled = maintenance.review(self, args, "export-update-work", fields, decision="cancel")
             maintenance.review(self, args, "export-update-work", fields, decision=cancelled)
             before = snapshot(self.case)

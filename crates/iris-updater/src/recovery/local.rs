@@ -366,10 +366,9 @@ impl LocalLauncher {
         for child in ["control", "programs", "staging"] {
             private_directory(&installation.join(child))?;
         }
-        Withdrawals::create(&root.join("security/revocations"))?;
+        Withdrawals::create(&root.join("security"))?;
         sync_dir(&installation)?;
         sync_dir(&root.join("installations"))?;
-        sync_dir(&root.join("security"))?;
         sync_dir(root)?;
         Self::open(root, target)
     }
@@ -403,7 +402,7 @@ impl LocalLauncher {
             staging,
             profiles,
             packages: BTreeMap::new(),
-            withdrawals: Withdrawals::open(&root.join("security/revocations"))?,
+            withdrawals: Withdrawals::open(&root.join("security"))?,
             checks: None,
             #[cfg(test)]
             requests: Vec::new(),
@@ -1718,6 +1717,12 @@ mod tests {
         );
         fs::write(&path, empty).unwrap();
         assert_eq!(local.authorize(active.program), Err(Failure::InvalidRecord));
+        // A reader started after the restore has no in-memory high water
+        // mark. The earlier, valid checksum cannot re-enable this program.
+        assert!(matches!(
+            LocalLauncher::open(&root, &host_target()),
+            Err(Failure::InvalidRecord)
+        ));
         fs::write(&path, b"damaged").unwrap();
         assert!(LocalLauncher::open(&root, &host_target()).is_err());
         assert!(local.revoke_program([6; 32]).is_err());
@@ -1727,6 +1732,60 @@ mod tests {
         assert!(LocalLauncher::new(&root, &host_target()).is_err());
         assert!(!path.exists());
         assert_eq!(read_work(&local, 1, 1, "notes.md"), b"keep");
+    }
+
+    #[test]
+    fn stale_or_interrupted_revocation_commit_blocks_reopen_and_offline_export() {
+        let (_tmp, root, mut local, coord, active) =
+            setup_env(1, &[("iris", b"v1")], 1, &[("notes.md", b"keep")]);
+        drop(coord);
+        let ledger = root.join("security/revocations/programs.json");
+        let head = root.join("security/withdrawal-head");
+        let pristine = fs::read(&ledger).unwrap();
+        let before = fs::read(&head).unwrap();
+        local.revoke_program(active.program.tree).unwrap();
+        let committed = fs::read(&ledger).unwrap();
+        let after = fs::read(&head).unwrap();
+        let t = host_target();
+        let output = TempDir::new().unwrap();
+        let destination = output.path().canonicalize().unwrap();
+        let control = local.control_dir();
+        let review = || {
+            WorkExport::review(
+                &control,
+                &t.channel,
+                &t.install_type,
+                &t.repository,
+                Mode::Offline,
+                &destination,
+            )
+        };
+        assert!(review().unwrap().withdrawn());
+        for (table, revision) in [
+            (&pristine, Some(&after)),
+            (&committed, Some(&before)),
+            (&committed, None),
+        ] {
+            fs::write(&ledger, table).unwrap();
+            if let Some(revision) = revision {
+                fs::write(&head, revision).unwrap();
+            } else {
+                fs::remove_file(&head).unwrap();
+            }
+            assert!(matches!(
+                LocalLauncher::open(&root, &t),
+                Err(Failure::InvalidRecord)
+            ));
+            assert!(matches!(review(), Err(Failure::InvalidRecord)));
+            assert!(local.revoke_program([6; 32]).is_err());
+            assert_eq!(&fs::read(&ledger).unwrap(), table);
+            assert_eq!(fs::read(&head).ok().as_ref(), revision);
+        }
+        fs::write(&head, after).unwrap();
+        let reopened = LocalLauncher::open(&root, &t).unwrap();
+        assert_eq!(read_work(&reopened, 1, 1, "notes.md"), b"keep");
+        assert!(review().unwrap().withdrawn());
+        assert_eq!(destination.read_dir().unwrap().count(), 0);
     }
 
     #[test]

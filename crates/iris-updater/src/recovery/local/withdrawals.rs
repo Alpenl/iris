@@ -1,78 +1,77 @@
-//! The local deny-list is independent of the selector and all work snapshots.
-//! Only a fresh installation may create it. A digest is never removed here.
+//! Deny-list and its independently stored revision. Never restore a revision
+//! from a selector, program, profile or copy of the revocations directory.
+//! Only the live host can authorize a launch, even with a matching local
+//! revision. This is not protection against rolling back the entire device.
 use super::{Digest, Failure, Result, checked_root, sync_dir};
 use crate::recovery::packages::sha256;
 use iris_base::{
     bounded_json,
     fs_util::{self, FileStamp},
 };
-use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
 };
 
 const LIMIT: usize = 1024 * 1024;
-const RECORD: &str = "programs.json";
+const RECORD: &str = "revocations/programs.json";
+const HEAD: &str = "withdrawal-head";
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Record {
-    programs: BTreeSet<Digest>,
-    checksum: Digest,
-}
-
-fn encode(programs: BTreeSet<Digest>) -> Result<Vec<u8>> {
-    let raw = bounded_json::encode(&programs, LIMIT).map_err(|_| Failure::InvalidRecord)?;
-    bounded_json::encode(
-        &Record {
-            programs,
-            checksum: sha256(&raw),
-        },
-        LIMIT,
-    )
-    .map_err(|_| Failure::InvalidRecord)
+fn encode(programs: &BTreeSet<Digest>) -> Result<Vec<u8>> {
+    bounded_json::encode(programs, LIMIT).map_err(|_| Failure::InvalidRecord)
 }
 
 pub(super) struct Withdrawals {
-    directory: PathBuf,
-    stamp: FileStamp,
+    security: PathBuf,
+    ledger: FileStamp,
+    head: FileStamp,
     programs: BTreeSet<Digest>,
 }
 
 impl Withdrawals {
-    pub(super) fn create(directory: &Path) -> Result<()> {
-        checked_root(directory)?;
-        fs_util::atomic_write_private_at(&directory.join(RECORD), encode(BTreeSet::new())?, None)?;
-        sync_dir(directory)
+    pub(super) fn create(security: &Path) -> Result<()> {
+        let directory = security.join("revocations");
+        checked_root(&directory)?;
+        let bytes = encode(&BTreeSet::new())?;
+        fs_util::atomic_write_private_at(&security.join(RECORD), &bytes, None)?;
+        sync_dir(&directory)?;
+        fs_util::atomic_write_private_at(&security.join(HEAD), sha256(&bytes), None)?;
+        sync_dir(security)
     }
 
-    pub(super) fn open(directory: &Path) -> Result<Self> {
-        checked_root(directory)?;
-        let path = directory.join(RECORD);
-        let (bytes, stamp) =
+    pub(super) fn open(security: &Path) -> Result<Self> {
+        checked_root(&security.join("revocations"))?;
+        let path = security.join(RECORD);
+        let revision = security.join(HEAD);
+        let (bytes, ledger) =
             fs_util::read_stamped_file_bounded(&path, LIMIT)?.ok_or(Failure::InvalidRecord)?;
-        let record: Record =
-            bounded_json::decode(&bytes, LIMIT).map_err(|_| Failure::InvalidRecord)?;
-        if encode(record.programs.clone())? != bytes {
+        let (checksum, head) =
+            fs_util::read_stamped_file_bounded(&revision, 32)?.ok_or(Failure::InvalidRecord)?;
+        if sha256(&bytes) != checksum.as_slice() {
             return Err(Failure::InvalidRecord);
         }
-        FileStamp::verify(&path, Some(&stamp))?;
+        let programs = bounded_json::decode(&bytes, LIMIT).map_err(|_| Failure::InvalidRecord)?;
+        if encode(&programs)? != bytes {
+            return Err(Failure::InvalidRecord);
+        }
+        FileStamp::verify(&path, Some(&ledger))?;
+        FileStamp::verify(&revision, Some(&head))?;
         Ok(Self {
-            directory: directory.into(),
-            stamp,
-            programs: record.programs,
+            security: security.into(),
+            ledger,
+            head,
+            programs,
         })
     }
 
     // Authorization also runs between transfer chunks. Reuse the decoded
-    // record only while the exact revision is still present on disk.
+    // record only while both revisions are unchanged.
     fn refresh(&mut self) -> Result<()> {
-        checked_root(&self.directory)?;
-        let current =
-            FileStamp::read(&self.directory.join(RECORD))?.ok_or(Failure::InvalidRecord)?;
-        if self.stamp != current {
-            let next = Self::open(&self.directory)?;
+        checked_root(&self.security.join("revocations"))?;
+        if FileStamp::read(&self.security.join(RECORD))?.as_ref() != Some(&self.ledger)
+            || FileStamp::read(&self.security.join(HEAD))?.as_ref() != Some(&self.head)
+        {
+            let next = Self::open(&self.security)?;
             if !self.programs.is_subset(&next.programs) {
                 return Err(Failure::InvalidRecord);
             }
@@ -94,21 +93,32 @@ impl Withdrawals {
     }
 
     pub(super) fn revoke(&mut self, tree: Digest) -> Result<()> {
-        checked_root(&self.directory)?;
-        let lock = self.directory.join("programs.lock");
+        let directory = self.security.join("revocations");
+        checked_root(&directory)?;
+        let lock = self.security.join("programs.lock");
         let writer = fs_util::lock_file(&lock)?;
         let lease = FileStamp::from_file(&writer, &writer.metadata()?)?;
         self.refresh()?;
         let mut next = self.programs.clone();
         if !next.insert(tree) {
-            return sync_dir(&self.directory);
+            return sync_dir(&self.security);
         }
-        let path = self.directory.join(RECORD);
-        fs_util::atomic_write_private_checked(&path, encode(next)?, || {
+        let path = self.security.join(RECORD);
+        let revision = self.security.join(HEAD);
+        let bytes = encode(&next)?;
+        let guard = |ledger| {
             FileStamp::verify(&lock, Some(&lease))?;
-            FileStamp::verify(&path, Some(&self.stamp))
-        })?;
-        sync_dir(&self.directory)?;
+            FileStamp::verify(&revision, Some(&self.head))?;
+            FileStamp::verify(&path, Some(ledger))
+        };
+        let written = fs_util::atomic_write_private_checked(&path, &bytes, || guard(&self.ledger))?;
+        let ledger = FileStamp::published(&path, written)?;
+        sync_dir(&directory)?;
+        // The separate head is the commit point. If interrupted here the
+        // mismatch blocks launch and export. Never roll the table back, or
+        // blindly bless bytes from a partial restore by rebuilding its head.
+        fs_util::atomic_write_private_checked(&revision, sha256(&bytes), || guard(&ledger))?;
+        sync_dir(&self.security)?;
         self.refresh()?;
         if !self.programs.contains(&tree) {
             return Err(Failure::InvalidRecord);

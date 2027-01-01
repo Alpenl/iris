@@ -394,7 +394,7 @@ mod tests {
         let preview = export::session(control, &output, |details, code| {
             assert_has(
                 details,
-                "selected=4|phase=trial|withdrawn=false|files=1 bytes=5|install=blocked",
+                "selected=4|phase=trial|withdrawal-source=local withdrawn=false|files=1 bytes=5|install=blocked",
             );
             assert_eq!(code.len(), 64);
             assert!(matches!(
@@ -452,7 +452,7 @@ mod tests {
         let done = export::session(control, &destination, |details, _| {
             assert_has(
                 details,
-                "selected=8|phase=committed|withdrawn=true|files=2 bytes=14|install=blocked",
+                "selected=8|phase=committed|withdrawal-source=local withdrawn=true|files=2 bytes=14|install=blocked",
             );
             Ok(true)
         })

@@ -137,6 +137,7 @@ class PreferenceTests(unittest.TestCase):
         self.assertEqual(probe.maintenance.receipt(preview, "preview", action, expected), TOKEN)
         for before, after in [
             (b"selected=8", b"selected=4"), (b"withdrawn=true", b"withdrawn=false"),
+            (b"withdrawal-source=local", b"withdrawal-source=remote"),
             (b"phase=committed", b"phase=trial"), (b"files=3", b"files=1"),
             (b"offline=true", b"offline=false"), (b"install=blocked", b"install=allowed"),
         ]:

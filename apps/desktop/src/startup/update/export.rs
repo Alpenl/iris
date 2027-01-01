@@ -67,7 +67,7 @@ pub(super) fn session(
         Phase::Trial(_) => "trial",
     };
     let details = format!(
-        "action=export-update-work offline=true selected={} data-format={} phase={phase} withdrawn={} files={} bytes={} install=blocked",
+        "action=export-update-work offline=true selected={} data-format={} phase={phase} withdrawal-source=local withdrawn={} files={} bytes={} install=blocked",
         selected.sequence,
         selected.data_format,
         review.withdrawn(),
