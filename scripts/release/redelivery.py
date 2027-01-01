@@ -29,8 +29,10 @@ iris-plugin-release/v1 JSON text) and signature (base64) in its support
 record and the original <id>.irisplugin alongside --support. Independently
 pin --publishers with --publishers-sha256. That JSON contains issuers
 (changed IDs mapped to {repository, public_key} with base64 Ed25519 keys)
-and revocations (the host's publishers, repositories and versions denial
-lists). A local candidate alone cannot override a frozen version.
+and revocations (the host's independently authenticated publishers, repositories
+and versions denial lists). Use empty issuers for a host denial list when no
+bundled archive changed. No publisher, catalog or download can supply that list.
+A local candidate alone cannot override a frozen version.
 
 --captures contains only en/ and zh-Hans/. Each contains the actual files
 (including its own entry and recovery pages) plus capture.json with schema,
@@ -410,27 +412,23 @@ def _distribution(pid, row, authority, host, candidate, denials, openssl, direct
             "support distribution policy differs from the package")
 
 
-def _bundled(records, host, publishers, openssl, directory, stamps):
+def _bundled(records, host, issuers, denials, openssl, directory, stamps):
     spec = official_source._inventory(official_source.ROOT)
     shipped = official_source._artifacts(official_source.ROOT / official_source.PLUGINS, spec, embedded=True)
     frozen = {p["id"]: dict(version=p["version"], sha256=p["sha256"])
               for p in _json(shipped["index.json"])["packages"]}
     require(isinstance(records, dict) and records.keys() == frozen.keys(), "support bundled package set mismatch")
     changed = {pid for pid, row in records.items() if row != frozen[pid]}
+    require(issuers.keys() == changed, "support missing or extra independent publisher")
     if not changed:
-        require(publishers is None, "unrelated publisher records for frozen packages")
         return
-    require(isinstance(publishers, dict) and publishers.keys() == {"issuers", "revocations"}
-            and isinstance(publishers["issuers"], dict) and publishers["issuers"].keys() == changed,
-            "support missing or extra independent publisher")
     import official_packages
 
     candidates = official_packages.bundled_candidates()
-    denials = community_plugins.revocations(publishers["revocations"])
     for pid in changed:
         require(release.version_key(candidates[pid][0]) > release.version_key(frozen[pid]["version"]),
                 "support cannot replace frozen package bytes")
-        _distribution(pid, records[pid], publishers["issuers"][pid], host, candidates[pid],
+        _distribution(pid, records[pid], issuers[pid], host, candidates[pid],
                       denials, openssl, directory, stamps)
 
 
@@ -444,11 +442,19 @@ def _support(snapshot, delivery, publishers, openssl, directory, stamps):
     enabled = set(delivery["enabled"])
     require(snapshot["pptx"] == ("included" if "M3-2f" in enabled else "deferred"),
             "support PPTX decision conflicts with delivery")
+    # Only the pinned application control can provide the host-wide denials.
+    # No such field is accepted in an issuer record, signed claim or directory.
+    issuers, denials = {}, None
+    if publishers is not None:
+        require(isinstance(publishers, dict) and publishers.keys() == {"issuers", "revocations"}
+                and isinstance(publishers["issuers"], dict), "invalid host publisher controls")
+        issuers = publishers["issuers"]
+        denials = community_plugins.revocations(publishers["revocations"])
     bundled = snapshot["bundled"]
-    _bundled(bundled, delivery["version"], publishers, openssl, directory, stamps)
+    _bundled(bundled, delivery["version"], issuers, denials, openssl, directory, stamps)
     official = snapshot["official"]
     require(isinstance(official, dict) and official.keys() == OFFICIAL, "support official roles incomplete")
-    ids = set(bundled)
+    versions = {pid: row["version"] for pid, row in bundled.items()}
     for item in delivery["files"].values():
         if item["role"] not in OFFICIAL:
             continue
@@ -460,8 +466,14 @@ def _support(snapshot, delivery, publishers, openssl, directory, stamps):
                 "support official package source, version or digest mismatch")
         community_plugins.validate_plugin_id(package["id"], allow_official=True)
         pid = package["id"].lower()
-        require(pid not in ids, "support duplicate package identity")
-        ids.add(pid)
+        require(pid not in versions, "support duplicate package identity")
+        versions[pid] = package["version"]
+
+    if denials is not None:
+        # A delivery URL does not identify a repository or a package issuer.
+        # Only signed distributions above have both independently pinned.
+        require(all(version not in denials["versions"].get(pid, ()) for pid, version in versions.items()),
+                "support contains a revoked official version")
 
     _, frozen = legacy_snapshot.inputs()
     registry = community_plugins.committed_directory(install._small(community_plugins.BASELINE), frozen)
@@ -472,10 +484,13 @@ def _support(snapshot, delivery, publishers, openssl, directory, stamps):
     for entry in entries:
         pid, repository = community_plugins.source(entry)
         package = community[pid]
-        require(pid.lower() not in ids and isinstance(package, dict)
+        require(pid.lower() not in versions and isinstance(package, dict)
                 and package.keys() == {"version", "sha256", "github_spec"}
                 and package["github_spec"] == repository and tasks.digest(package["sha256"])
                 and isinstance(package["version"], str), "support community identity mismatch")
+        if denials is not None:
+            require(not community_plugins.revoked(denials, pid, package["version"], repository, None),
+                    "support contains a revoked community version or repository")
         if entry.get("min_iris_version") is not None:
             require(release.version_key(entry["min_iris_version"]) <= release.version_key(delivery["version"]),
                     "support community package needs a newer host")

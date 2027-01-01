@@ -707,19 +707,49 @@ class Redelivery(unittest.TestCase):
             self.reject("support", args)
             original.write_bytes(package)
             for field, denied in (("repositories", ["fixture/player"]), ("versions", {pid: [version]}),
-                                  ("publishers", [claim["publisher"]])):
-                with self.subTest(denied=field):
+                                  ("publishers", [claim["publisher"]]),
+                                  ("versions", {"iris.guides": ["0.0.7"]}),
+                                  ("versions", {"fixture.official-documents": ["0.0.1"]}),
+                                  ("versions", {"community.bilibili": ["0.0.5"]}),
+                                  ("versions", {"community.slate": ["0.1.4"]}),
+                                  ("repositories", ["iris-plugins/iris-plugin-youtube"])):
+                with self.subTest(denied=field, target=denied):
                     revoked = deepcopy(controls)
                     revoked["revocations"][field] = denied
                     self.reject("support", inputs(revoked))
+            # Only the independently pinned host supplies denials. A publisher
+            # cannot revoke another package via its own record or signed claim.
+            withdrawn = dict(versions={"iris.guides": ["0.0.7"]}, repositories=[], publishers=[])
+            foreign = deepcopy(controls)
+            foreign["issuers"][pid]["revocations"] = withdrawn
+            self.reject("support", inputs(foreign))
             for wrong in ({"repository": "another/repo"}, {"approved_at": now + 3600}, {"valid_until": now},
                           {"allow_rollback": True}, {"dependencies": [{}]}, {"host_version": "0.0.1"},
-                          {"sha256": "a" * 64}, {"plugin_id": "iris.guides"}, {"version": "0.0.1"}):
+                          {"sha256": "a" * 64}, {"plugin_id": "iris.guides"}, {"version": "0.0.1"},
+                          {"revocations": withdrawn}):
                 with self.subTest(changes=wrong):
                     sign(claim | wrong)
                     self.reject("support", inputs(controls))
             sign(claim, update_protocol=True)
             self.reject("support", inputs(controls))
+
+    def test_denials_apply_to_the_exact_supported_release_even_without_new_bundles(self):
+        path = self.root / "host-denials.json"
+
+        def inputs(controls):
+            path.write_bytes(encode(controls))
+            return [*self.pinned, "--publishers", str(path), "--publishers-sha256", digest(encode(controls))]
+
+        # The feed host is a download address. It identifies neither the
+        # package publisher nor a registered community repository.
+        controls = dict(issuers={}, revocations=dict(
+            versions={"iris.guides": ["0.0.6"], "unrelated.download": ["0.0.7"], "community.slate": ["0.1.3"]},
+            publishers=[digest(self.public)], repositories=[self.repository, "iris-plugins/unrelated"]))
+        code, _, err = self.invoke(inputs(controls))
+        self.assertEqual(code, 0, err)
+        self.reject("support", inputs(dict(controls, issuers={"iris.guides": {}})))
+        controls["revocations"]["versions"]["iris.guides"].append("0.0.7")
+        self.reject("support", inputs(controls))
 
     def test_discovery_is_separate_from_delivery_and_cannot_reduce_supported_packages(self):
         self.receipt["enabled"] = self.delivery["enabled"] = ["M0-5b", "M0-5i", "M3-2f", "M3-3d"]
