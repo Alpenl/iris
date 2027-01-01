@@ -206,6 +206,35 @@ fn a_window_grows_away_from_the_screen_edge_and_a_width_chosen_since_is_kept() {
 }
 
 #[test]
+fn only_the_final_column_request_changes_the_normal_frame() {
+    let mut growth = Growth::default();
+    let column = Width::new();
+    // Open then close before the queued resize is dispatched.
+    assert_eq!(growth.column(DESK, MAIN.work, None), DESK);
+    assert!(!growth.expanded());
+    let expanded = growth.column(DESK, MAIN.work, Some(&column));
+    assert_eq!(expanded.w, DESK.w + 400.);
+    // A close then reopen before dispatch leaves the existing room alone.
+    assert_eq!(growth.column(expanded, MAIN.work, Some(&column)), expanded);
+    assert_eq!(growth.without(expanded), DESK);
+    assert_eq!(growth.column(expanded, MAIN.work, None), DESK);
+    assert!(!growth.expanded());
+    // The user's own size still wins if it changed since opening.
+    let mut chosen = growth.column(DESK, MAIN.work, Some(&column));
+    chosen.w -= 120.;
+    assert_eq!(growth.column(chosen, MAIN.work, None), chosen);
+}
+
+#[test]
+fn a_scale_that_takes_over_a_queued_close_never_returns_the_width_twice() {
+    let mut growth = Growth::default();
+    let expanded = growth.column(DESK, MAIN.work, Some(&Width::new()));
+    // The requested movie width happens to match the expanded frame.
+    growth.follow(expanded, expanded, None);
+    assert_eq!(growth.column(expanded, MAIN.work, None), expanded);
+}
+
+#[test]
 fn fitting_an_expanded_column_on_a_smaller_screen_preserves_the_picture() {
     let wide = Rect::new(0., 0., 2200., 1000.);
     let mut growth = Growth::default();

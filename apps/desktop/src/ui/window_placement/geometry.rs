@@ -90,6 +90,20 @@ struct Part {
 }
 
 impl Growth {
+    pub fn expanded(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Resolve the *current* column at dispatch. Reopening before a queued
+    /// close runs must not widen an already expanded frame a second time.
+    pub fn column(&mut self, frame: Rect, work: Rect, column: Option<&Width>) -> Rect {
+        match column {
+            Some(_) if self.expanded() => frame,
+            Some(column) => self.add(frame, column.window_for(frame.w), work),
+            None => self.take(frame).unwrap_or(frame),
+        }
+    }
+
     /// What was added, unless another width was chosen since. That one is kept.
     fn part(&self, frame: Rect) -> Option<Part> {
         self.0.filter(|part| (frame.w - part.width).abs() <= 1.)
@@ -117,12 +131,13 @@ impl Growth {
     /// Iris resized the window and left the column its room.
     pub fn follow(&mut self, from: Rect, to: Rect, column: Option<&Width>) {
         self.0 = self.part(from).and_then(|part| {
+            let column = column?;
             if (to.w - from.w).abs() <= 1. {
                 return Some(part);
             }
             // A different display can squeeze the column or put it below
             // the picture. The old offset and width no longer describe it.
-            let seat = column?.seat([to.w, to.h]);
+            let seat = column.seat([to.w, to.h]);
             (seat.form == Form::Beside).then_some(Part {
                 width: to.w,
                 added: seat.size,

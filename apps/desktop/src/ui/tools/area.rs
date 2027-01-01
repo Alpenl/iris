@@ -68,7 +68,13 @@ impl Desktop {
             el.aria_description(a.label("有新内容", "Something new"))
         })
         .on_a11y_action(action, move |_, window, cx| {
-            _ = weak.update(cx, |view, cx| view.toggle_tools(window, cx));
+            _ = weak.update(cx, |view, cx| {
+                // Native Collapse and Expand are requests for a specific
+                // state, even when delivered after the next keyboard action.
+                if !view.at_home() && view.tools.open() == open {
+                    view.toggle_tools(window, cx);
+                }
+            });
         });
         kit::style_title_button(button, Glyph::PanelRight, open, t)
             .relative()

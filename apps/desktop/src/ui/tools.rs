@@ -18,10 +18,16 @@ pub(super) use window::{DOCK_GLYPH, DOCK_WORDS, PanelWindow, follows};
 
 /// A panel in its own window. The window opens a moment after the panel left.
 struct Apart {
-    tab: Tab,
+    // One detached lifetime. A plugin may close and reopen a panel under
+    // the same public key before GPUI finishes opening its original window.
+    tab: Rc<Tab>,
     window: Option<WindowHandle<PanelWindow>>,
     /// Put away together with the minimized player.
     tucked: bool,
+}
+
+fn apart_at(panels: &[Apart], tab: &Rc<Tab>) -> Option<usize> {
+    panels.iter().position(|panel| Rc::ptr_eq(&panel.tab, tab))
 }
 
 pub(super) struct Tools {
@@ -122,12 +128,6 @@ impl Tools {
         self.front().map(|_| &self.width)
     }
 
-    /// Width of the window in which the column stands beside a picture as wide
-    /// as it is now.
-    pub(super) fn window_for(&self, width: f32) -> f32 {
-        self.width.window_for(width)
-    }
-
     /// Keep drawing this seat until the window has another width.
     pub(super) fn hold(&mut self, seat: Option<Seat>, window: &Window) {
         self.held = Some((seat, window.viewport_size().width));
@@ -142,7 +142,7 @@ impl Tools {
     }
 
     pub(super) fn is_apart(&self, tab: &Tab) -> bool {
-        self.apart.iter().any(|apart| apart.tab == *tab)
+        self.apart.iter().any(|apart| *apart.tab == *tab)
     }
 
     /// Something came up in a panel that is not in view.
@@ -152,24 +152,27 @@ impl Tools {
         }
     }
 
-    /// The column goes as soon as the notes in it have left. It is drawn until
-    /// the window had a chance to give its width back.
-    pub(super) fn fold(&mut self, window: &Window) {
+    /// Remember the tab before unmounting the notes changes the selection.
+    fn fold(&mut self, window: &Window) -> Option<Seat> {
         let seat = self.seat(window);
-        self.hold(seat, window);
         self.notes_return = self.shows(&Tab::Notes);
         self.open = false;
+        seat
     }
 
     pub(super) fn apart_windows(&self) -> Vec<(Tab, WindowHandle<PanelWindow>, bool)> {
         let windows = self.apart.iter();
         windows
-            .filter_map(|apart| Some((apart.tab.clone(), apart.window?, apart.tucked)))
+            .filter_map(|apart| Some(((*apart.tab).clone(), apart.window?, apart.tucked)))
             .collect()
     }
 
-    pub(super) fn tuck(&mut self, tab: &Tab, tucked: bool) {
-        if let Some(apart) = self.apart.iter_mut().find(|apart| apart.tab == *tab) {
+    pub(super) fn tuck(&mut self, window: WindowHandle<PanelWindow>, tucked: bool) {
+        if let Some(apart) = self
+            .apart
+            .iter_mut()
+            .find(|apart| apart.window == Some(window))
+        {
             apart.tucked = tucked;
         }
     }
@@ -250,14 +253,9 @@ impl Desktop {
 
     /// Redraw the column after one of its panels has left.
     pub(super) fn settle_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let was = self.tools.seat(window);
-        self.tools.release();
         let focused = self.tools_focused(window, cx);
         let previous = self.tools.front().cloned();
         self.sync_tools(window, cx);
-        if !self.tools.open {
-            self.fit_column(was, window, cx);
-        }
         // Unmounting a background panel must not interrupt the editor.
         let lost =
             focused && (self.tools.front().is_none() || self.tools.front() != previous.as_ref());
@@ -286,14 +284,19 @@ impl Desktop {
             return self.close_notes(cx);
         }
         let focused = self.tools_focused(window, cx);
-        let was = self.tools.seat(window);
-        self.tools.fold(window);
+        self.fold_tools(window, cx);
         self.sync_tools(window, cx);
-        self.fit_column(was, window, cx);
         if focused && !self.at_home() && !self.modal_open() {
             window.focus(&self.tools.trigger, cx);
         }
         cx.notify();
+    }
+
+    /// Only closing the column gives its space back. A background panel
+    /// leaving must not replace an unrelated window move or zoom.
+    pub(super) fn fold_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was = self.tools.fold(window);
+        self.fit_column(was, window, cx);
     }
 
     pub(super) fn choose_tab(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
@@ -330,36 +333,51 @@ impl Desktop {
     }
 
     fn pop_out(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tools.shows(tab) || self.modal_open() || self.choosing {
+            return;
+        }
         if *tab == Tab::Notes {
             return Self::pop_out_notes(cx);
+        }
+        if self.tools.is_apart(tab) || !self.script_tabs().contains(tab) {
+            return;
         }
         let Some(player) = window.window_handle().downcast::<Self>() else {
             return;
         };
         let beside = self.beside_picture(window::SIZE.0, window, cx);
+        let tab = Rc::new(tab.clone());
         self.tools.apart.push(Apart {
             tab: tab.clone(),
             window: None,
             tucked: false,
         });
         self.settle_tools(window, cx);
-        PanelWindow::open(player, tab.clone(), beside, cx);
+        PanelWindow::open(player, tab, beside, cx);
     }
 
     /// The window of a panel is up, or did not come up at all.
     fn panel_window_opened(
         &mut self,
-        tab: &Tab,
+        tab: &Rc<Tab>,
         opened: Option<WindowHandle<PanelWindow>>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(at) = self.tools.apart.iter().position(|apart| apart.tab == *tab) else {
+        let Some(at) = apart_at(&self.tools.apart, tab) else {
             return false;
         };
+        if !self.script_tabs().contains(tab) {
+            self.tools.apart.remove(at);
+            return false;
+        }
         if opened.is_some() {
             self.tools.apart[at].window = opened;
         } else {
             self.tools.apart.remove(at);
+            self.message = Some(self.appearance.label(
+                "无法单独打开，面板已放回右栏",
+                "Could not open a separate window. The panel is back in the column.",
+            ));
         }
         cx.notify();
         opened.is_some()
@@ -367,14 +385,50 @@ impl Desktop {
 
     /// A panel leaves its own window. Its tab is back at once, and the column
     /// opens for it only when asked to.
-    fn panel_back(&mut self, tab: &Tab, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.tools.apart.retain(|apart| apart.tab != *tab);
-        if open {
+    fn panel_back(
+        &mut self,
+        tab: &Rc<Tab>,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(at) = apart_at(&self.tools.apart, tab) else {
+            return;
+        };
+        self.tools.apart.remove(at);
+        if open && self.script_tabs().contains(tab) && !self.modal_open() && !self.choosing {
             window.activate_window();
-            self.open_tab(tab, window, cx);
+            self.choose_tab(tab, window, cx);
         } else {
             self.sync_tools(window, cx);
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_earlier_panel_window_cannot_claim_or_dock_the_same_key_twice() {
+        let key = Tab::Script("demo.panel/sidebar".into());
+        let old = Rc::new(key.clone());
+        let replacement = Rc::new(key);
+        let mut panels = vec![Apart {
+            tab: old.clone(),
+            window: None,
+            tucked: false,
+        }];
+        assert_eq!(apart_at(&panels, &old), Some(0));
+        panels.clear();
+        assert_eq!(apart_at(&panels, &old), None);
+        panels.push(Apart {
+            tab: replacement.clone(),
+            window: None,
+            tucked: false,
+        });
+        assert_eq!(apart_at(&panels, &old), None);
+        assert_eq!(apart_at(&panels, &replacement), Some(0));
     }
 }

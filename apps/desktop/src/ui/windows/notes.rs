@@ -335,9 +335,9 @@ impl Windows {
             host.tucked = away;
         }
         let panels = player.read_with(cx, |view, _| view.tools.apart_windows());
-        for (tab, panel, tucked) in panels.unwrap_or_default() {
+        for (_, panel, tucked) in panels.unwrap_or_default() {
             if let Some(away) = Self::stack_behind(player, panel, tucked, cx) {
-                _ = player.update(cx, |view, _, _| view.tools.tuck(&tab, away));
+                _ = player.update(cx, |view, _, _| view.tools.tuck(panel, away));
             }
         }
     }
@@ -759,7 +759,7 @@ impl Windows {
                 );
             } else {
                 if let Some(player) = beside {
-                    _ = player.update(cx, |v, w, _| v.tools.fold(w));
+                    _ = player.update(cx, Desktop::fold_tools);
                 }
                 Self::vacate_notes(cx);
             }

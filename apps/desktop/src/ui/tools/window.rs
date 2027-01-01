@@ -1,6 +1,6 @@
 //! A plugin panel in a window of its own. The player still owns the panel and
 //! draws it, so its grants end with the player and its media as before.
-use super::{Desktop, Tab};
+use super::{Desktop, Tab, apart_at};
 use crate::{
     platform,
     ui::{
@@ -13,6 +13,7 @@ use gpui::{
     App, AppContext, Context, FocusHandle, Render, SharedString, Subscription, WeakEntity, Window,
     WindowHandle, div, prelude::*, px,
 };
+use std::rc::Rc;
 
 /// What a panel gets the first time it leaves.
 pub(super) const SIZE: (f32, f32) = (420., 640.);
@@ -21,7 +22,7 @@ const MINIMUM: (f32, f32) = (320., 240.);
 pub(in crate::ui) struct PanelWindow {
     player: WindowHandle<Desktop>,
     desktop: WeakEntity<Desktop>,
-    tab: Tab,
+    tab: Rc<Tab>,
     focus: FocusHandle,
     dock: FocusHandle,
     _watch: [Subscription; 2],
@@ -30,20 +31,26 @@ pub(in crate::ui) struct PanelWindow {
 impl PanelWindow {
     pub(super) fn open(
         player: WindowHandle<Desktop>,
-        tab: Tab,
+        tab: Rc<Tab>,
         beside: Option<Saved>,
         cx: &mut Context<Desktop>,
     ) {
-        let desktop = cx.entity();
+        let desktop = cx.weak_entity();
         let options = window_placement::panel(beside, SIZE, MINIMUM, cx);
         cx.defer(move |cx| {
+            let Some(desktop) = desktop.upgrade().filter(|d| d.read(cx).has_panel(&tab)) else {
+                return;
+            };
             let (content, name) = (tab.clone(), desktop.read(cx).title_of(&tab));
             let task = cx.open_window(options, move |window, cx| {
                 window.set_window_title(&name);
                 cx.new(|cx| Self::new(player, desktop, content, window, cx))
             });
             cx.spawn(async move |cx| {
-                let opened = task.await.ok();
+                let opened = task
+                    .await
+                    .ok()
+                    .filter(|handle| handle.read_with(cx, |_, _| ()).is_ok());
                 let kept = player
                     .update(cx, |view, _, cx| view.panel_window_opened(&tab, opened, cx))
                     .unwrap_or(false);
@@ -58,7 +65,7 @@ impl PanelWindow {
     fn new(
         player: WindowHandle<Desktop>,
         desktop: gpui::Entity<Desktop>,
-        tab: Tab,
+        tab: Rc<Tab>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -118,8 +125,8 @@ impl Desktop {
         self.tab_name(tab, self.appearance)
     }
 
-    fn has_panel(&self, tab: &Tab) -> bool {
-        self.script_tabs().contains(tab)
+    fn has_panel(&self, tab: &Rc<Tab>) -> bool {
+        apart_at(&self.tools.apart, tab).is_some() && self.script_tabs().contains(tab)
     }
 }
 
@@ -138,13 +145,17 @@ pub(in crate::ui) const DOCK_WORDS: (&str, &str) = ("放回右栏", "Put back in
 
 impl Render for PanelWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(desktop) = self.desktop.upgrade() else {
+        let Some(desktop) = self
+            .desktop
+            .upgrade()
+            .filter(|d| d.read(cx).has_panel(&self.tab))
+        else {
             return div().into_any_element();
         };
         let (a, name, follows, body) = desktop.update(cx, |view, cx| {
             let a = view.workspace_appearance(cx);
             let following = (!view.title.is_empty()).then(|| follows(&view.title, a));
-            let body = match &self.tab {
+            let body = match self.tab.as_ref() {
                 Tab::Script(key) => view.script_panel_body(key, cx),
                 Tab::Files | Tab::Notes => None,
             };

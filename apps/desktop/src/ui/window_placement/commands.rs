@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy)]
 pub(super) enum Goal {
     Bounds(Rect),
+    Column,
     Center,
     Scale(Scale, LoadId),
     Recover(Scale, LoadId),
@@ -74,6 +75,9 @@ impl Desktop {
                     return Ok(Step::Wait);
                 }
             }
+            if matches!(goal, Goal::Column) && (self.at_home() || mode(window) != Mode::Windowed) {
+                return Ok(Step::Done);
+            }
             if mode(window) != Mode::Windowed {
                 return Err("请先还原窗口再调整尺寸");
             }
@@ -83,14 +87,26 @@ impl Desktop {
             let planned = match goal {
                 Goal::Center => now.work.centered(self.placement.default),
                 Goal::Bounds(rect) => rect,
+                Goal::Column => {
+                    self.placement
+                        .growth
+                        .column(current, now.work, self.tools.column())
+                }
                 Goal::Scale(scale, id) | Goal::Recover(scale, id) => {
                     let current_video = self.player.is_current(id)
                         && self
                             .placement
                             .source
                             .is_some_and(|(source, _)| source == id);
+                    // The display can disappear after a fullscreen close,
+                    // before the normal frame has given the column its room back.
+                    let normal = if self.tools.column().is_none() {
+                        self.placement.growth.without(current)
+                    } else {
+                        current
+                    };
                     let scaled = if current_video {
-                        self.scaled(scale, current, now, window)
+                        self.scaled(scale, normal, now, window)
                     } else {
                         None
                     };
@@ -98,7 +114,7 @@ impl Desktop {
                         Some(frame) => frame,
                         // Losing a display requires a reachable frame even
                         // when the movie changed or the controls no longer fit.
-                        None if matches!(goal, Goal::Recover(..)) => current,
+                        None if matches!(goal, Goal::Recover(..)) => normal,
                         None if !current_video => return Ok(Step::Done),
                         None => return Err("没有可用于缩放的视频画面"),
                     }
@@ -109,13 +125,13 @@ impl Desktop {
             if !planned.valid() {
                 return Err(native::FAILED);
             }
-            if current.near(planned, 0.25) {
-                return Ok(Step::Done);
-            }
             if matches!(goal, Goal::Scale(..) | Goal::Recover(..)) {
                 self.placement
                     .growth
                     .follow(current, planned, self.tools.column());
+            }
+            if current.near(planned, 0.25) {
+                return Ok(Step::Done);
             }
             self.placement.requested = Some(planned);
             native::Move::Windowed(bounds(planned))
@@ -184,31 +200,14 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = rect(window.bounds());
-        let open = self.tools.open();
-        let back = (!open)
-            .then(|| self.placement.growth.take(current))
-            .flatten();
         // At home the column is there all the time.
         if mode(window) != Mode::Windowed || self.at_home() || self.player.phase() == Phase::Closed
         {
             self.tools.release();
             return;
         }
-        let planned = if open {
-            output(window, cx).map(|now| {
-                let width = self.tools.window_for(current.w);
-                self.placement.growth.add(current, width, now.work)
-            })
-        } else {
-            back
-        };
-        if let Some(planned) = planned.filter(|planned| !planned.near(current, 1.)) {
-            self.tools.hold(was, window);
-            self.place(Goal::Bounds(planned), window, cx);
-        } else {
-            self.tools.release();
-        }
+        self.tools.hold(was, window);
+        self.place(Goal::Column, window, cx);
     }
 
     /// A frame next to the picture, where the column stands.

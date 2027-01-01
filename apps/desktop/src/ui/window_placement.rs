@@ -362,8 +362,11 @@ impl Desktop {
         if self.player.phase() == Phase::Closed {
             return;
         }
-        if self.placement.pending.is_none() && self.tools.release() {
-            cx.notify();
+        if self.placement.pending.as_ref().is_none_or(Task::is_ready) {
+            self.placement.pending = None;
+            if self.tools.release() {
+                cx.notify();
+            }
         }
         if self.pin_focus.is_focused(window) && self.titlebar_end(window) != &self.pin_focus {
             window.focus(self.entry_focus(), cx);
@@ -425,11 +428,21 @@ impl Desktop {
                     .or(self.placement.policy.fits().then_some(Scale::Current));
             if let (Some(scale), Some((id, _))) = (scale, self.placement.source) {
                 self.place(commands::Goal::Recover(scale, id), window, cx);
-            } else {
-                let planned = current.constrain(now.work, self.placement.min);
-                if !planned.near(current, 0.75) {
-                    self.place(commands::Goal::Bounds(planned), window, cx);
-                }
+                return;
+            }
+        }
+        // A fullscreen/maximized column close cannot resize the normal
+        // frame until the compositor has restored it.
+        if self.placement.pending.is_none()
+            && self.placement.growth.expanded()
+            && self.tools.column().is_none()
+            && !self.at_home()
+        {
+            self.place(commands::Goal::Column, window, cx);
+        } else if output_changed {
+            let planned = current.constrain(now.work, self.placement.min);
+            if !planned.near(current, 0.75) {
+                self.place(commands::Goal::Bounds(planned), window, cx);
             }
         } else if prior.is_none_or(|s| s.mode == Mode::Windowed)
             && let Some(saved) = requested.or(prior.map(|s| s.normal))
@@ -533,6 +546,23 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_column_closed_in_fullscreen_waits_for_the_original_normal_frame() {
+        let desk = Rect::new(150., 60., 900., 600.);
+        let work = Rect::new(0., 0., 1600., 900.);
+        let mut growth = Growth::default();
+        let wide = growth.column(desk, work, Some(&crate::ui::side::Width::new()));
+        let mut last = Some(1);
+        for (fullscreen, maximized) in [(true, false), (false, true)] {
+            assert_eq!(track_output(&mut last, 1, fullscreen, maximized), None);
+            assert!(growth.expanded());
+            assert_eq!(growth.without(wide), desk);
+        }
+        assert_eq!(track_output(&mut last, 1, false, false), Some(false));
+        assert_eq!(growth.column(wide, work, None), desk);
+        assert!(!growth.expanded());
+    }
 
     #[test]
     fn saved_normal_frame_survives_fullscreen_launch_and_same_output_exit() {
