@@ -93,15 +93,67 @@ pub(super) fn render_about_page(
     ));
 
     items.push(view.render_section_heading(tr(english, "诊断", "Diagnostics"), false, t));
-    macro_rules! diag_rows {
-        ($($id:literal, $btn:literal, $tzh:literal, $ten:literal, $desc:expr, $bzh:literal, $ben:literal, $dis:expr, $cmd:expr;)+) => {
-            $(items.push(view.render_cmd_row($id, $btn, tr(english, $tzh, $ten), Some($desc), tr(english, $bzh, $ben), $dis, $cmd, t, cx));)+
-        };
-    }
-    diag_rows! {
-        "settings-about-export-diag", "settings-about-export-diag-btn", "导出离线诊断包", "Export offline diagnostics", tr(english, "导出本机摘要，不含账号凭据与文件名", "Saves local summary without account credentials or filenames"), "导出", "Export", false, SettingsCommand::ExportDiagnostics;
-        "settings-about-run-log", "settings-about-run-log-btn", "运行日志", "Runtime log", if about.run_log_available { tr(english, "在文件管理器中显示运行日志", "Open log location in file manager") } else { tr(english, "当前尚无已落盘的运行日志", "No runtime log file recorded yet") }, "显示位置", "Reveal", !about.run_log_available, SettingsCommand::RevealRunLog;
-        "settings-about-events-log", "settings-about-events-log-btn", "诊断事件", "Diagnostic events", if about.events_log_available { tr(english, "供开发者排查问题的本机结构化事件", "Structured local events for troubleshooting") } else { tr(english, "当前尚无已落盘的诊断事件", "No diagnostic event file recorded yet") }, "显示位置", "Reveal", !about.events_log_available, SettingsCommand::RevealEventsLog;
+    let export = (
+        "导出本机摘要，不含账号凭据与文件名",
+        "Saves local summary without account credentials or filenames",
+    );
+    let rows = [
+        (
+            "settings-about-export-diag",
+            "settings-about-export-diag-btn",
+            ("导出离线诊断包", "Export offline diagnostics"),
+            true,
+            export,
+            export,
+            ("导出", "Export"),
+            SettingsCommand::ExportDiagnostics,
+        ),
+        (
+            "settings-about-run-log",
+            "settings-about-run-log-btn",
+            ("运行日志", "Runtime log"),
+            about.run_log_available,
+            (
+                "在文件管理器中显示运行日志",
+                "Open log location in file manager",
+            ),
+            (
+                "当前尚无已落盘的运行日志",
+                "No runtime log file recorded yet",
+            ),
+            ("显示位置", "Reveal"),
+            SettingsCommand::RevealRunLog,
+        ),
+        (
+            "settings-about-events-log",
+            "settings-about-events-log-btn",
+            ("诊断事件", "Diagnostic events"),
+            about.events_log_available,
+            (
+                "供开发者排查问题的本机结构化事件",
+                "Structured local events for troubleshooting",
+            ),
+            (
+                "当前尚无已落盘的诊断事件",
+                "No diagnostic event file recorded yet",
+            ),
+            ("显示位置", "Reveal"),
+            SettingsCommand::RevealEventsLog,
+        ),
+    ];
+    for (id, btn_id, (tzh, ten), avail, on, off, (bzh, ben), cmd) in rows {
+        let (dzh, den) = if avail { on } else { off };
+        items.push(view.render_cmd_row(
+            id,
+            btn_id,
+            tr(english, tzh, ten),
+            Some(tr(english, dzh, den)),
+            tr(english, bzh, ben),
+            !avail,
+            cmd,
+            t,
+            cx,
+        ));
     }
 
     items

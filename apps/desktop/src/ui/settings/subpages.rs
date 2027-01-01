@@ -266,19 +266,58 @@ pub(super) fn render_backup(
     } else {
         format!("当前资料中的收藏与书签（{} 条）", g.bookmarks_count)
     };
-    macro_rules! backup_rows {
-        ($($id:literal, $zh:literal, $en:literal, $desc:expr, $checked:expr, $slot:literal;)+) => {
-            [$(( $id, tr(english, $zh, $en), $desc, $checked, $slot )),+]
-        };
-    }
-    let sections = backup_rows! {
-        "settings-backup-sec-settings", "设置", "Settings", tr(english, "外观、播放、字幕音频与窗口偏好", "Appearance, playback, tracks, and window preferences"), sec.settings, 0u8;
-        "settings-backup-sec-shortcuts", "快捷键", "Shortcuts", if g.shortcuts_persisted { tr(english, "已保存的按键方案与自定义快捷键", "Saved keymap scheme and custom bindings") } else { tr(english, "当前尚未保存自定义快捷键文件", "No saved keymap file yet") }, sec.shortcuts, 1u8;
-        "settings-backup-sec-presets", "工作区预设", "Workspace presets", if g.presets_persisted { tr(english, "已保存的个人工作区布局", "Saved workspace layouts") } else { tr(english, "当前尚未保存个人工作区预设", "No saved presets file yet") }, sec.presets, 2u8;
-        "settings-backup-sec-bookmarks", "书签", "Bookmarks", bookmarks_desc.as_str(), sec.bookmarks, 3u8;
-    };
+    let (shortcuts_desc, presets_desc) = (
+        if g.shortcuts_persisted {
+            (
+                "已保存的按键方案与自定义快捷键",
+                "Saved keymap scheme and custom bindings",
+            )
+        } else {
+            ("当前尚未保存自定义快捷键文件", "No saved keymap file yet")
+        },
+        if g.presets_persisted {
+            ("已保存的个人工作区布局", "Saved workspace layouts")
+        } else {
+            ("当前尚未保存个人工作区预设", "No saved presets file yet")
+        },
+    );
+    let sections = [
+        (
+            "settings-backup-sec-settings",
+            ("设置", "Settings"),
+            tr(
+                english,
+                "外观、播放、字幕音频与窗口偏好",
+                "Appearance, playback, tracks, and window preferences",
+            ),
+            sec.settings,
+            0u8,
+        ),
+        (
+            "settings-backup-sec-shortcuts",
+            ("快捷键", "Shortcuts"),
+            tr(english, shortcuts_desc.0, shortcuts_desc.1),
+            sec.shortcuts,
+            1,
+        ),
+        (
+            "settings-backup-sec-presets",
+            ("工作区预设", "Workspace presets"),
+            tr(english, presets_desc.0, presets_desc.1),
+            sec.presets,
+            2,
+        ),
+        (
+            "settings-backup-sec-bookmarks",
+            ("书签", "Bookmarks"),
+            bookmarks_desc.as_str(),
+            sec.bookmarks,
+            3,
+        ),
+    ];
 
-    for (id, label, desc, checked, slot) in sections {
+    for (id, (zh, en), desc, checked, slot) in sections {
+        let label = tr(english, zh, en);
         let e_cb = cx.entity().downgrade();
         let desc = desc.to_owned();
         let cb_row = div()
@@ -408,16 +447,43 @@ pub(super) fn render_history(
     } else {
         format!("每个文件上次看到的位置（当前 {} 条）", g.progress_count)
     };
-    macro_rules! history_rows {
-        ($($key:literal, $tzh:literal, $ten:literal, $desc:expr, $azh:literal, $aen:literal, $czh:literal, $cen:literal, $dis:expr, $cmd:expr;)+) => {
-            [$(( $key, tr(english, $tzh, $ten), $desc, tr(english, $azh, $aen), tr(english, $czh, $cen), $dis, $cmd )),+]
-        };
-    }
-    for (key, title, desc, ask, confirm, disabled, cmd) in history_rows! {
-        "prune-missing", "清理失效记录", "Missing local files", tr(english, "移除磁盘上已不存在的本地最近打开与播放进度记录", "Remove recent and progress entries whose local files no longer exist"), "清理", "Prune", "确认清理", "Confirm prune", !view.state.persisted, SettingsCommand::PruneMissing;
-        "clear-recent", "最近打开", "Recent files", recent_desc.as_str(), "全部清除", "Clear all", "确认清除", "Confirm clear", !view.state.persisted || g.recent_count == 0, SettingsCommand::ClearRecent;
-        "clear-progress", "播放进度", "Playback progress", progress_desc.as_str(), "全部清除", "Clear all", "确认清除", "Confirm clear", !view.state.persisted || g.progress_count == 0, SettingsCommand::ClearProgress;
-    } {
+    let clear = (("全部清除", "Clear all"), ("确认清除", "Confirm clear"));
+    let rows = [
+        (
+            "prune-missing",
+            ("清理失效记录", "Missing local files"),
+            tr(
+                english,
+                "移除磁盘上已不存在的本地最近打开与播放进度记录",
+                "Remove recent and progress entries whose local files no longer exist",
+            ),
+            (("清理", "Prune"), ("确认清理", "Confirm prune")),
+            !view.state.persisted,
+            SettingsCommand::PruneMissing,
+        ),
+        (
+            "clear-recent",
+            ("最近打开", "Recent files"),
+            recent_desc.as_str(),
+            clear,
+            !view.state.persisted || g.recent_count == 0,
+            SettingsCommand::ClearRecent,
+        ),
+        (
+            "clear-progress",
+            ("播放进度", "Playback progress"),
+            progress_desc.as_str(),
+            clear,
+            !view.state.persisted || g.progress_count == 0,
+            SettingsCommand::ClearProgress,
+        ),
+    ];
+    for (key, (tzh, ten), desc, ((azh, aen), (czh, cen)), disabled, cmd) in rows {
+        let (title, ask, confirm) = (
+            tr(english, tzh, ten),
+            tr(english, azh, aen),
+            tr(english, czh, cen),
+        );
         let trailing = confirm_buttons(
             view,
             ConfirmSpec {

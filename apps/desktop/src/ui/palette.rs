@@ -472,28 +472,33 @@ impl Desktop {
         if !self.verify_palette(window, cx) || !self.palette_menu(cx).permits(item) {
             return;
         }
-        macro_rules! dismiss_or_match {
-            ({ $($pat:pat => $act:expr;)+ } { $($rest:tt)* }) => {
-                match item {
-                    $($pat => { self.dismiss_palette(window, cx); $act; })+
-                    $($rest)*
-                }
-            };
+        // These items leave the palette before opening their own surface.
+        if matches!(
+            item,
+            Item::Sources
+                | Item::Feed
+                | Item::Run(Command::OpenSettings)
+                | Item::Audio
+                | Item::Speed
+                | Item::Feedback
+                | Item::PhotoMarks
+                | Item::TimeMarkers
+                | Item::Notes
+                | Item::Plugins
+        ) {
+            self.dismiss_palette(window, cx);
         }
-        dismiss_or_match! {
-            {
-                Item::Sources => self.begin_sources(window, cx);
-                Item::Feed => self.begin_feed(window, cx);
-                Item::Run(Command::OpenSettings) => self.open_settings(window, cx);
-                Item::Audio => self.show_audio(window, cx);
-                Item::Speed => self.show_speed(owner, window, cx);
-                Item::Feedback => self.begin_feedback(window, cx);
-                Item::PhotoMarks => self.begin_photo_marks(window, cx);
-                Item::TimeMarkers => self.begin_marker_panel(window, cx);
-                Item::Notes => self.open_notes(window, cx);
-                Item::Plugins => self.begin_plugins(window, cx);
-            }
-            {
+        match item {
+            Item::Sources => self.begin_sources(window, cx),
+            Item::Feed => self.begin_feed(window, cx),
+            Item::Run(Command::OpenSettings) => self.open_settings(window, cx),
+            Item::Audio => self.show_audio(window, cx),
+            Item::Speed => self.show_speed(owner, window, cx),
+            Item::Feedback => self.begin_feedback(window, cx),
+            Item::PhotoMarks => self.begin_photo_marks(window, cx),
+            Item::TimeMarkers => self.begin_marker_panel(window, cx),
+            Item::Notes => self.open_notes(window, cx),
+            Item::Plugins => self.begin_plugins(window, cx),
             Item::Page(Page::Repairs) => self.scan_repairs(window, cx),
             Item::Repair(index) => self.review_repair(index, window, cx),
             Item::Page(page) => self.palette_page(page, window, cx),
@@ -595,7 +600,6 @@ impl Desktop {
                 self.mount_palette(panel.nav, location, window, cx);
             }
             Item::Maintenance(topic) => self.open_maintenance(topic, window, cx),
-            }
         }
     }
 
