@@ -155,3 +155,6 @@ impl Desktop {
         )
     }
 }
+
+#[cfg(test)]
+mod tests;
