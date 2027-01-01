@@ -383,11 +383,11 @@ impl WindowShell {
 
     /// Restores a saved plugin directory position after the target page has loaded.
     /// The position is applied after rows arrive so an empty loading view cannot clamp it to zero.
-    pub(in crate::ui) fn restore_plugin_directory_scroll(&mut self) {
+    pub(in crate::ui) fn restore_plugin_directory_scroll(&mut self) -> bool {
         let Some((plugin_id, source_id, folder_id, offset, focus)) =
             self.catalog_ui.pending_plugin_scroll_restore.clone()
         else {
-            return;
+            return false;
         };
         let view_ready = matches!(
             self.catalog().active_source(),
@@ -398,7 +398,7 @@ impl WindowShell {
                     && !view.loading
         );
         if !view_ready {
-            return;
+            return false;
         }
         let row_count = self.catalog().rows().len();
         self.catalog_ui.dir_focus_index = focus.filter(|index| *index < row_count);
@@ -411,6 +411,7 @@ impl WindowShell {
                 .set_offset(offset);
         }
         self.catalog_ui.pending_plugin_scroll_restore = None;
+        true
     }
 
     /// Triggers automatic next-page pagination once per `(dir_generation, plugin, source, folder, page)`
