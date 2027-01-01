@@ -46,7 +46,9 @@ python3 -B scripts/release/package.py --next-dev \
 - Windows 使用 `windows-x86_64`。默认只生成 ZIP，另加 `--windows-setup` 调用预装的 Inno Setup 6 生成当前用户安装器。可按需用 `--open-with mp4 --open-with png` 提供未勾选的安装选项。ZIP 不写注册表。打包脚本只检查安装器的输入和生成文件，未运行安装器。
 - Linux 使用 `linux-x86_64`，省略两个 SDK 参数，依赖系统的 libmpv 和 PDF 运行库。解开 `.AppDir.tar.gz` 后执行目录内的 `./AppRun`。另加 `--appimage-runtime "$RUNTIME" --appimage-runtime-sha256 "$RUNTIME_SHA256"` 生成 AppImage。须事先准备 squashfs-tools 和独立核实的 AppImage/type2-runtime 20251108 x86_64 文件。脚本检查 ELF 边界，用 `unsquashfs` 核对整棵目录和权限。缺少 FUSE 时可以在空目录中执行 `./文件名.AppImage --appimage-extract`，再运行 `./squashfs-root/AppRun`。解包版手动更新。
 
-输出中的 `artifacts/` 只含测试程序包。每种安装形式单独保存 `next-build.json` 和 `assembly.json`。同架构构建在隔离目录核对启动、更新关闭和移走安装身份后拒绝启动。跨架构 macOS 构建将 `startup_checked` 记为 `false`。这些检查不覆盖安装后的实机播放、系统集成、FUSE 挂载或卸载。拿到测试包后保留应用根目录名称及内部文件。程序在选择资料前核对 Dev 身份、版本、构建号与提交。
+输出中的 `artifacts/` 只含测试程序包。每种安装形式单独保存 `next-build.json` 和 `assembly.json`。同架构构建在隔离副本核对启动、更新关闭、便携资料初始化和重新打开，以及移走安装身份后拒绝启动。跨架构 macOS 构建将 `startup_checked` 记为 `false`。这些检查不覆盖安装后的实机播放、系统集成、FUSE 挂载或卸载。拿到测试包后保留应用根目录名称及内部文件。程序在选择资料前核对 Dev 身份、版本、构建号与提交。
+
+使用开发包的便携模式时，在可写目录中运行程序并添加 `--portable --init-profile`，随后用 `--portable --verify-profile` 核对，日常启动添加 `--portable`。程序在 `Iris Next Dev.app`、Windows 的 `Iris Next Dev` 程序目录或 Linux 的 `Iris Next Dev.AppDir` / `squashfs-root` 同级创建 `iris-next-dev-data/iris-next-portable`。Windows 安装版还会确认程序目录在当前用户的 `LOCALAPPDATA/Programs` 下。AppImage 挂载点无法证明原始镜像的位置，使用便携资料前须先解包。目标已占用时初始化会停止。移动或删除程序时保留独立的资料目录。
 
 在上文的 `rebuild.py --build` 命令中追加 `--dev-build "$OUT/dev-build.json" --dev-build-sha256 "$DEV_BUILD_SHA256"`，使用独立保存的回执摘要，另行核实同一修订的源码归档。复建脚本会比对源码清单、工具链、原始宿主架构与 SDK 摘要，按原 Dev 构建号和提交编译，再比较两个程序在重定位前的 SHA-256。原生构建输出在 `target/release/`。差异会导致命令失败，保留文件供复核。这份回执不授予签名、自动更新或发布权限。
 

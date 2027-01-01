@@ -1612,14 +1612,16 @@ def _next_startup(root, index, scratch):
     private.mkdir(mode=0o700)
     env = {k: str(private) for k in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
                                     "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR", "TEMP", "TMP")}
+    if item["install_type"] == "windows-setup":
+        env["LOCALAPPDATA"] = str(scratch / "local")
     env.update({k: v for k, v in os.environ.items() if k.upper() in ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE")})
     if os.name == "nt":
         env["PATH"] = str(Path(env["SYSTEMROOT"]) / "System32")
     else:
         env["PATH"] = "/usr/bin:/bin"
 
-    def query(option):
-        return subprocess.run([executable, option], cwd=private, env=env, stdin=subprocess.DEVNULL,
+    def query(*options):
+        return subprocess.run([executable, *options], cwd=private, env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=60, text=True, encoding="utf-8", errors="replace")
 
     startup = query("--check-startup")
@@ -1631,6 +1633,27 @@ def _next_startup(root, index, scratch):
     if (startup.returncode or startup.stdout.strip() != "iris-next-dev: startup ok, idle, closed"
             or status.returncode or not required.issubset(status.stdout.split())):
         raise RuntimeError("Next Dev startup or offline policy check failed")
+    # These are fresh disposable program copies. The portable parent must
+    # survive independently of the program and may never consume old files.
+    data = root.parent / item["portable_profile"].removeprefix("BESIDE/")
+    if query("--portable", "--verify-profile").returncode != 1 or os.path.lexists(data):
+        raise RuntimeError("Portable verification created or adopted an unexpected profile")
+    install._write(data, b"occupied")
+    if query("--portable", "--init-profile").returncode != 1 or install._small(data) != b"occupied":
+        raise RuntimeError("Portable initialization replaced an occupied location")
+    data.unlink()
+    initialized = query("--portable", "--init-profile")
+    profile = data / "iris-next-portable"
+    if initialized.returncode or initialized.stdout.strip() != "iris-next: profile initialized":
+        raise RuntimeError("Next Dev portable profile initialization failed")
+    marker = install._small(profile / "profile.id")
+    library = _next_record(profile / "library.sqlite3")
+    verified = query("--portable", "--verify-profile")
+    if (verified.returncode or verified.stdout.strip() != "iris-next: profile verified"
+            or not re.fullmatch(rb"iris-next-v1\n[1-9][0-9]{0,18}\n", marker)
+            or install._small(profile / "profile.id") != marker or _next_record(profile / "library.sqlite3") != library
+            or any(private.rglob("profile.id"))):
+        raise RuntimeError("Next Dev portable profile moved or changed during verification")
     # Losing the policy must stop even a startup-only launch. This also detects
     # accidental reuse of an ordinary cargo binary without the compiled pin.
     (root / item["compliance"] / "next-install.json").rename(scratch / "removed-policy")
@@ -1653,7 +1676,8 @@ def _next_export(staging, index, args, artifacts, native):
             check = _next_appimage(appdir, path, args, scratch)
             records[path.name] = _next_record(path, True)
         else:
-            check = scratch / item["root"]
+            parent = scratch / "local/Programs" if form == "windows-setup" else scratch
+            check = parent / item["root"]
             install._materialize(staging, index, check, files)
         install._inventory(check, files)
         if native:

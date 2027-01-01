@@ -888,6 +888,9 @@ class NextInstallTests(_Fixture):
 class DevPackageTests(_Fixture):
     """Exercise the real assembly/export paths, substituting only platform tools and Cargo."""
 
+    launches = ["--check-startup", "--update-status", "--portable --verify-profile", "--portable --init-profile",
+                "--portable --init-profile", "--portable --verify-profile", "--check-startup"]
+
     def setUp(self):
         super().setUp()
         self.commit = "be" * 20
@@ -936,7 +939,7 @@ class DevPackageTests(_Fixture):
         return receipt
 
     def check_launch(self, command, *, cwd, env, **kwargs):
-        executable, option = command
+        executable, option, *arguments = command
         self.assertTrue(executable.is_file())
         self.assertEqual(env["HOME"], str(cwd))
         self.assertNotIn("DYLD_LIBRARY_PATH", env)
@@ -944,7 +947,7 @@ class DevPackageTests(_Fixture):
         self.assertNotIn("IRIS_NEXT_DEV_PACKAGE", env)
         self.assertNotIn("build-cache", str(executable))
         self.assertTrue(cwd.is_relative_to(self.root))
-        self.startup.append(option)
+        self.startup.append(" ".join(command[1:]))
         if not (bindings := list(cwd.parent.rglob("next-install.json"))):
             self.assertEqual(option, "--check-startup")
             return subprocess.CompletedProcess(command, self.missing_policy_code, stdout="")
@@ -957,6 +960,26 @@ class DevPackageTests(_Fixture):
         if form.startswith("linux-"):
             self.assertEqual(executable.name, "AppRun")
             form = "linux-extracted"
+        if option == "--portable":
+            base = bindings[0].parents[len(Path(item["compliance"]).parts) + 1]
+            if form == "windows-setup":
+                self.assertEqual(base, Path(env["LOCALAPPDATA"]) / "Programs")
+            else:
+                self.assertEqual(base, cwd.parent)
+            data = base / "iris-next-dev-data"
+            profile = data / "iris-next-portable"
+            if arguments == ["--verify-profile"]:
+                success = profile.is_dir()
+                text = "iris-next: profile verified"
+            else:
+                self.assertEqual(arguments, ["--init-profile"])
+                success = not data.exists()
+                if success:
+                    profile.mkdir(parents=True)
+                    (profile / "profile.id").write_bytes(b"iris-next-v1\n78\n")
+                    (profile / "library.sqlite3").write_bytes(b"fixture library")
+                text = "iris-next: profile initialized"
+            return subprocess.CompletedProcess(command, 0 if success else 1, stdout=text if success else "")
         text = {"--check-startup": "iris-next-dev: startup ok, idle, closed\n",
                 "--update-status": f"scope=local-policy-only channel=dev install-type={form} version={self.version} "
                                    "build=7 package-policy=disabled signature=unsigned install=blocked\n"}[option]
@@ -1066,7 +1089,7 @@ class DevPackageTests(_Fixture):
         receipt = self.invoke()
         self.assertEqual(set(receipt["assemblies"]), {"linux-extracted"})
         self.assertEqual(set(receipt["artifacts"]), {f"Iris-Next-dev-{self.version}-b7-linux-x86_64.AppDir.tar.gz"})
-        self.assertEqual(self.startup, ["--check-startup", "--update-status", "--check-startup"])
+        self.assertEqual(self.startup, self.launches)
         self.assertNotIn("mksquashfs", [c[0] for c in self.commands])
         with self.assertRaises(ValueError):
             self.invoke()
@@ -1091,7 +1114,7 @@ class DevPackageTests(_Fixture):
         })
         license_file, = (self.out / "linux-appimage").rglob("type2-runtime.LICENSE")
         self.assertEqual(package.sha(license_file), "aa154fc9070614bbe7921f89db11efd1dba7a1f3a41685958110e2230f9c0ca1")
-        self.assertEqual(self.startup, ["--check-startup", "--update-status", "--check-startup"] * 2)
+        self.assertEqual(self.startup, self.launches * 2)
 
     def test_unbound_program_or_changed_checkout_never_produces_an_output(self):
         self.missing_policy_code = 0
@@ -1103,6 +1126,24 @@ class DevPackageTests(_Fixture):
         with self.assertRaisesRegex(RuntimeError, "Checkout changed"):
             self.invoke()
         self.assertFalse(self.out.exists())
+
+    def test_portable_startup_must_not_change_the_library_or_use_normal_profile_storage(self):
+        for fault in ("mutate", "fallback"):
+            def unexpected(command, **kwargs):
+                result = self.check_launch(command, **kwargs)
+                if command[1:] == ["--portable", "--verify-profile"] and not result.returncode:
+                    home = kwargs["cwd"]
+                    if fault == "mutate":
+                        library, = home.parent.rglob("library.sqlite3")
+                        library.write_bytes(b"unexpected edit")
+                    else:
+                        (home / "profile.id").write_bytes(b"fallback")
+                return result
+
+            with (self.subTest(fault=fault), patch.object(package.subprocess, "run", side_effect=unexpected),
+                  self.assertRaisesRegex(RuntimeError, "portable profile moved or changed")):
+                self.invoke()
+            self.assertFalse(self.out.exists())
 
     def test_windows_setup_is_explicit_and_each_copy_has_its_own_installation_policy(self):
         self.target = "windows-x86_64"

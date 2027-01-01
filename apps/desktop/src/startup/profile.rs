@@ -32,6 +32,14 @@ fn matches_package(expected: &str, installation: Option<&status::Installation>) 
     })
 }
 
+fn packaged_installation(path: &Path, expected: &str) -> io::Result<status::Installation> {
+    let installation =
+        status::installed(path, UpdateMode::Offline).map_err(|_| io::ErrorKind::InvalidData)?;
+    installation
+        .filter(|info| matches_package(expected, Some(info)))
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
 pub(crate) fn verify_package() -> Result<(), &'static str> {
     let Some(expected) = option_env!("IRIS_NEXT_DEV_PACKAGE") else {
         return Ok(());
@@ -39,10 +47,9 @@ pub(crate) fn verify_package() -> Result<(), &'static str> {
     const ERROR: &str =
         "missing or mismatched Iris Next Dev installation, restore the complete package";
     let path = std::env::current_exe().map_err(|_| ERROR)?;
-    let installation = status::installed(&path, UpdateMode::Offline).map_err(|_| ERROR)?;
-    matches_package(expected, installation.as_ref())
-        .then_some(())
-        .ok_or(ERROR)
+    packaged_installation(&path, expected)
+        .map(|_| ())
+        .map_err(|_| ERROR)
 }
 
 pub(crate) struct Persistent {
@@ -56,6 +63,42 @@ fn beside_program(exe: &Path) -> io::Result<&Path> {
         .unwrap_or(exe)
         .parent()
         .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
+
+/// The policy has already validated the platform, program root and channel.
+/// Keep the portable data outside a bundle, AppDir or Windows uninstall tree.
+fn packaged_portable_parent(
+    exe: &Path,
+    form: &str,
+    local_app_data: Option<&Path>,
+    action: Action,
+) -> io::Result<PathBuf> {
+    let relative = match form {
+        "windows-setup" | "windows-zip" => "iris.exe",
+        "macos-app" => "Contents/MacOS/iris",
+        "linux-extracted" => "usr/bin/iris",
+        // A FUSE mount only identifies the read-only directory. APPIMAGE
+        // can be inherited from another process and cannot select user data.
+        "linux-appimage" => return Err(io::ErrorKind::Unsupported.into()),
+        _ => return Err(io::ErrorKind::InvalidData.into()),
+    };
+    let base = exe
+        .ancestors()
+        .nth(Path::new(relative).components().count() + 1)
+        .filter(|_| exe.ends_with(relative))
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let base = checked_parent(base)?;
+    if form == "windows-setup" {
+        let local = local_app_data.ok_or(io::ErrorKind::InvalidData)?;
+        if base != checked_parent(&local.join("Programs"))? {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    let dir = base.join("iris-next-dev-data");
+    if action == Action::Initialize {
+        create_private_directory(&dir)?;
+    }
+    checked_parent(&dir)
 }
 
 pub(super) fn checked_parent(path: &Path) -> io::Result<PathBuf> {
@@ -84,12 +127,13 @@ pub(super) fn checked_parent(path: &Path) -> io::Result<PathBuf> {
     if parent.ancestors().any(|p| {
         p.file_name().is_some_and(|part| {
             let name = part.to_string_lossy().to_ascii_lowercase();
-            name.starts_with(PREFIX) || name.starts_with("iris-next-dev-")
+            name.starts_with(PREFIX) || name.starts_with(super::SESSION_PREFIX)
         })
     }) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     FileStamp::verify(&parent.join(MARKER), None)?;
+    FileStamp::verify(&parent.join("session.lock"), None)?;
     Ok(parent)
 }
 
@@ -117,6 +161,16 @@ pub(super) fn default_directory() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
+fn create_private_directory(dir: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
 fn ensure_parent(dir: &Path) -> io::Result<PathBuf> {
     if !dir.is_absolute()
         || dir
@@ -133,13 +187,7 @@ fn ensure_parent(dir: &Path) -> io::Result<PathBuf> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
                 checked_parent(parent)?;
-                let builder = &mut std::fs::DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
-                if let Err(e) = builder.create(path)
+                if let Err(e) = create_private_directory(path)
                     && e.kind() != io::ErrorKind::AlreadyExists
                 {
                     return Err(e);
@@ -167,7 +215,14 @@ impl Persistent {
             Target::Directory(path) => (checked_parent(&path)?, false),
             Target::Portable => {
                 let exe = std::env::current_exe()?.canonicalize()?;
-                (checked_parent(beside_program(&exe)?)?, true)
+                let parent = if let Some(expected) = option_env!("IRIS_NEXT_DEV_PACKAGE") {
+                    let package = packaged_installation(&exe, expected)?;
+                    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+                    packaged_portable_parent(&exe, &package.install_type, local.as_deref(), action)?
+                } else {
+                    checked_parent(beside_program(&exe)?)?
+                };
+                (parent, true)
             }
         };
         Ok(Self {
@@ -208,9 +263,16 @@ impl Scope {
                     self.finish()?;
                     return Err("profile maintenance cannot open media");
                 }
+                let portable = matches!(target, Target::Portable);
                 let Ok(profile) = Persistent::select(target, action) else {
                     self.finish()?;
-                    return Err("selected profile parent is unavailable or unsafe");
+                    return Err(if portable && cfg!(target_os = "linux") {
+                        "portable profile unavailable. Extract an AppImage before using --portable and select a writable location"
+                    } else if portable {
+                        "portable profile unavailable. Use a writable location beside the program"
+                    } else {
+                        "selected profile parent is unavailable or unsafe"
+                    });
                 };
                 self.persistent = Some(profile);
             }
@@ -292,6 +354,73 @@ mod tests {
         ] {
             assert_eq!(beside_program(&exe).unwrap(), root);
         }
+    }
+
+    #[test]
+    fn packaged_portable_roots_survive_program_removal_and_only_initialize_once() {
+        use iris_data::{Profile, ProfileMode};
+        for (form, program) in [
+            ("windows-zip", "Iris Next Dev/iris.exe"),
+            ("windows-setup", "Iris Next Dev/iris.exe"),
+            ("macos-app", "Iris Next Dev.app/Contents/MacOS/iris"),
+            ("linux-extracted", "Iris Next Dev.AppDir/usr/bin/iris"),
+            ("linux-extracted", "squashfs-root/usr/bin/iris"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let local = temp.path().canonicalize().unwrap();
+            let base = local.join(if form == "windows-setup" {
+                "Programs"
+            } else {
+                "Iris-Next-dev-0.0.67-b7"
+            });
+            let exe = base.join(program);
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(&exe, b"program").unwrap();
+            let legacy = base.join("portable_data");
+            fs::create_dir(&legacy).unwrap();
+            fs::write(legacy.join("settings.conf"), b"old").unwrap();
+            let select = |action| packaged_portable_parent(&exe, form, Some(&local), action);
+            let data = base.join("iris-next-dev-data");
+            assert!(select(Action::Verify).is_err());
+            assert!(select(Action::Window).is_err());
+            assert!(!data.exists());
+            fs::write(&data, b"occupied").unwrap();
+            assert!(select(Action::Initialize).is_err());
+            assert_eq!(fs::read(&data).unwrap(), b"occupied");
+            fs::remove_file(&data).unwrap();
+            let parent = select(Action::Initialize).unwrap();
+            assert_eq!(parent, data);
+            let profile = Profile::create(&parent, ProfileMode::Normal, true).unwrap();
+            assert_eq!(profile.root().unwrap(), data.join("iris-next-portable"));
+            let id = profile.id();
+            drop(profile);
+            assert!(select(Action::Initialize).is_err());
+            let parent = select(Action::Verify).unwrap();
+            assert_eq!(select(Action::Window).unwrap(), parent);
+            fs::remove_dir_all(base.join(Path::new(program).iter().next().unwrap())).unwrap();
+            let profile = Profile::reopen(&parent, ProfileMode::Normal, true).unwrap();
+            assert_eq!(profile.id(), id);
+            assert_eq!(fs::read(legacy.join("settings.conf")).unwrap(), b"old");
+            assert!(!base.join("iris-next-portable").exists());
+        }
+    }
+
+    #[test]
+    fn packaged_portable_refuses_a_mount_and_an_unknown_setup_location() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("Programs")).unwrap();
+        for (form, relative) in [
+            ("linux-appimage", ".mount_demo/usr/bin/iris"),
+            ("windows-setup", "Iris Next Dev/iris.exe"),
+            ("linux-extracted", "Iris Next Dev.AppDir/iris"),
+        ] {
+            let exe = root.join(relative);
+            for local in [None, Some(root.as_path())] {
+                assert!(packaged_portable_parent(&exe, form, local, Action::Initialize).is_err());
+            }
+        }
+        assert!(!root.join("iris-next-dev-data").exists());
     }
 
     #[test]

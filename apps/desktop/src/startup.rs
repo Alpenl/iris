@@ -17,6 +17,10 @@ use iris_base::fs_util::{FileStamp, is_symlink_or_reparse};
 use std::{env, fs::File};
 use tempfile::TempDir;
 
+// Only these directories belong to a temporary launch. The Dev package
+// archive and its persistent portable data also start with "iris-next-dev-".
+const SESSION_PREFIX: &str = "iris-next-dev-session-";
+
 /// Every launch owns a temporary session. The ordinary profile always lives
 /// outside the directory removed by finish().
 pub struct Scope {
@@ -44,7 +48,7 @@ impl Scope {
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
         let directory = builder
-            .prefix("iris-next-dev-")
+            .prefix(SESSION_PREFIX)
             .tempdir()
             .map_err(|_| "cannot reserve temporary profile")?;
         let owner = File::create_new(directory.path().join("session.lock"))
