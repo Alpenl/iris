@@ -368,10 +368,14 @@ fn validate(
     pinned: &std::fs::File,
     db: FileStamp,
 ) -> Result<()> {
-    if s != p.session_id() || external(p, dir)? != dir || database_stamp(dir)? != db {
+    if s != p.session_id() {
         return Err(DbError::Stale);
     }
+    // Reject a replaced root before probing any path inside it.
     same_directory(dir, Some(pinned))?;
+    if external(p, dir)? != dir || database_stamp(dir)? != db {
+        return Err(DbError::Stale);
+    }
     db::check_snapshot(&dir.join(db::FILE), db)?;
     match cur {
         None => db::require_absent(p),

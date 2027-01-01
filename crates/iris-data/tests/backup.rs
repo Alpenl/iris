@@ -108,6 +108,8 @@ fn creation_pins_a_database_and_every_source_file_without_publishing_during_revi
 
 #[test]
 fn replacing_the_backup_root_does_not_preserve_consent_even_if_its_files_are_moved_back() {
+    use iris_base::fs_util::{file_object_id, open_directory};
+
     let (tmp, archive, profile) = setup();
     let mut db = Database::open(&profile).unwrap();
     save(&mut db, "recoverable");
@@ -120,12 +122,36 @@ fn replacing_the_backup_root_does_not_preserve_consent_even_if_its_files_are_mov
     create(&db, &archive).unwrap();
     fs::rename(profile.works_dir().unwrap(), tmp.path().join("originals")).unwrap();
     let repair = preview_repair(&db, &archive).unwrap();
-    let moved = tmp.path().join("held");
-    fs::rename(&archive, &moved).unwrap();
+    let before_read = preview_repair(&db, &archive).unwrap();
+    let directory_id = |path: &Path| file_object_id(&open_directory(path).unwrap()).unwrap();
+    let children = || {
+        (
+            directory_id(&archive.join("works")),
+            file_object_id(&fs::File::open(archive.join("library.sqlite3")).unwrap()).unwrap(),
+        )
+    };
+    let (root, originals) = (directory_id(&archive), children());
+
+    // Windows can rename the pinned works directory itself, but rejects
+    // moving its parent while that child is open. Keep both reviews alive.
+    let moved = folder(tmp.path(), "held");
+    let entries = ["library.sqlite3", "works"];
+    for name in entries {
+        fs::rename(archive.join(name), moved.join(name)).unwrap();
+    }
+    fs::rename(&archive, tmp.path().join("old-root")).unwrap();
     fs::create_dir(&archive).unwrap();
-    for name in ["library.sqlite3", "works"] {
+    assert_ne!(directory_id(&archive), root);
+
+    // Touching the replacement's database path would report Invalid.
+    // Reject the directory itself before inspecting any of its children.
+    let decoy = folder(&archive, "library.sqlite3");
+    assert_eq!(before_read.repair(&db), Err(DbError::Stale));
+    fs::rename(decoy, tmp.path().join("decoy")).unwrap();
+    for name in entries {
         fs::rename(moved.join(name), archive.join(name)).unwrap();
     }
+    assert_eq!(children(), originals);
     assert_eq!(repair.repair(&db), Err(DbError::Stale));
     assert!(!profile.root().unwrap().join("works").exists());
     let repair = preview_repair(&db, &archive).unwrap();
