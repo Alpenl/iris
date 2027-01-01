@@ -1190,6 +1190,72 @@ declare function createElement(...args: unknown[]): unknown;
 }
 
 #[test]
+fn script_provider_requires_matching_browse_and_permissions_and_never_previews_network() {
+    let ws = Workspace::new();
+    let mut wire: Value =
+        serde_json::from_str(include_str!("../../../plugins/bundled/webdav/plugin.json")).unwrap();
+    let browse = include_str!("../../../plugins/bundled/webdav/plugin.js");
+    let save = |wire: &Value, code: &str| {
+        ws.save("provider/plugin.json", serde_json::to_vec(wire).unwrap());
+        ws.save("provider/plugin.js", code);
+    };
+    save(&wire, browse);
+    assert_eq!(
+        ws.run(&["check", "provider"], 1)["diagnostics"][0]["field"],
+        "id"
+    );
+    wire["id"] = json!("demo.source");
+    save(&wire, browse);
+    let result = ws.run(&["pack", "--out", "dist", "provider"], 0);
+    let hash = result["sha256"].as_str().unwrap();
+    let archive = format!("dist/{}", result["archive"].as_str().unwrap());
+    assert_eq!(result["runtime_executed"], false);
+    assert_eq!(result["preview_blocker"]["field"], "permissions");
+    for args in [vec!["provider"], vec!["--sha256", hash, &archive]] {
+        for cmd in ["check", "dev", "preview", "test"] {
+            let mut input = vec![cmd];
+            input.extend(args.iter().copied());
+            let report = ws.run(&input, i32::from(cmd != "check"));
+            assert_eq!(report["runtime_executed"], false);
+            if cmd != "check" {
+                assert_eq!(report["diagnostics"][0]["field"], "permissions");
+            }
+        }
+    }
+    wire["permissions"] = json!(["media_source", "net_http"]);
+    save(&wire, browse);
+    ws.run(&["check", "provider"], 0);
+
+    let mut unbound = wire.clone();
+    unbound.as_object_mut().unwrap().remove("source_provider");
+    let permissions = |names| {
+        let mut invalid = wire.clone();
+        invalid["permissions"] = names;
+        invalid
+    };
+    for (manifest, script, field) in [
+        (unbound, browse, "entry"),
+        (wire.clone(), "export function activate() {}", "entry"),
+        (permissions(json!(["net_http"])), browse, "permissions"),
+        (permissions(json!(["media_source"])), browse, "permissions"),
+    ] {
+        save(&manifest, script);
+        for cmd in ["lint", "check", "dev", "test"] {
+            let report = ws.run(&[cmd, "provider"], 1);
+            assert_eq!(report["runtime_executed"], false);
+            assert_eq!(report["diagnostics"][0]["field"], field);
+        }
+        ws.run(&["pack", "--out", "rejected", "provider"], 1);
+        assert!(!ws.0.join("rejected").exists());
+    }
+    ws.save(
+        "mixed.js",
+        format!("// @iris {{\"id\":\"demo.mixed\"}}\nexport function activate() {{}}\n{browse}"),
+    );
+    ws.run(&["check", "mixed.js"], 1);
+}
+
+#[test]
 fn ui_dock_panel_and_ui_toggle_work_end_to_end_without_deno() {
     let ws = Workspace::new();
 

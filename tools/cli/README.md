@@ -159,6 +159,8 @@ iris-cli test --sha256 "$TSX_SHA256" tsx-candidate/demo.panel-v0.0.1.irisplugin
 - 在 `plugin.json` 顶层加入 `"dependencies": []` 可复现草稿和交付检查的区别。`lint` 允许空占位，`check` 和 `pack` 会指出这个键。
 - `assets/` 算第 1 层，最多 16 层目录。清单、入口、文件和目录共用 1024 项上限。
 
+只读远程来源脚本使用目录工程。`plugin.json` 声明 `source_provider`，其中的 `add_command_id` 必须引用已声明命令。`plugin.js` 同时导出 `browse(request)`。需要 `media_source` 和 `net_http`，仅在确需凭据时声明 `secrets`。`check`、`build` 和 `pack` 可离线静态核对，`dev` 和 `test` 拒绝授予网络能力。请在受控宿主中经用户授权后验证实际浏览。
+
 本地结果始终显示 `UNVERIFIED`、`publishable=false` 和 `signed=false`。正式安装与发行仍需标准 Ed25519 签名与信任核验。
 
 ### 更新前对照两份本地包

@@ -472,13 +472,32 @@ pub(crate) fn validate_script_entries(
     if module.entry_exports().is_empty() {
         return Err(invalid(
             "script module exports no recognized Iris entry",
-            "Export at least one of activate, run, panel or open from plugin.js.",
+            "Export activate, run, panel, open or browse from plugin.js.",
         ));
     }
     if manifest.viewer.is_some() != module.has_entry(EntryExport::Open) {
         return Err(invalid(
             "viewer declaration and open(view) export disagree",
             "Declare a viewer with read_selected_resource and export open(view) together.",
+        ));
+    }
+    if manifest.source_provider.is_some() != module.has_entry(EntryExport::Browse) {
+        return Err(invalid(
+            "source_provider declaration and browse(request) export disagree",
+            "Use plugin.json and plugin.js to declare a provider and export browse(request) together.",
+        ));
+    }
+    if manifest.source_provider.is_some()
+        && ![Capability::MediaSource, Capability::NetHttp]
+            .iter()
+            .all(|cap| manifest.permissions.contains(cap))
+    {
+        return Err(Diagnostic::new(
+            file,
+            "permissions",
+            "IRIS-PLUGIN-001",
+            "source provider requires media_source and net_http",
+            "Declare both capabilities. Test access in the host after explicit authorization.",
         ));
     }
     Ok(())
