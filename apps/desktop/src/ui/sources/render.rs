@@ -744,7 +744,7 @@ impl Panel {
         } else if self.selected.is_some() {
             ("所选文件", "Selected file")
         } else {
-            ("浏览 WebDAV 来源", "Browse WebDAV sources")
+            ("浏览来源", "Browse sources")
         };
         a.label(zh, en)
     }
@@ -1201,7 +1201,7 @@ impl Panel {
             )
         } else if size <= media::MAX_BYTES {
             hint_l(
-                "点播会先按范围读取整个文件，写入本次会话的私有临时目录。仅支持 32 MiB 内的标准 16 位 PCM WAV 和自含 MP4（H.264、HEVC 或 AAC）。在“浏览 WebDAV 来源”中停止并断开，或换片、退出、授权到期后清理。",
+                "点播会先按范围读取整个文件，写入本次会话的私有临时目录。仅支持 32 MiB 内的标准 16 位 PCM WAV 和自含 MP4（H.264、HEVC 或 AAC）。在“浏览来源”中停止并断开，或换片、退出、授权到期后清理。",
                 "Playback reads the verified file by range into this session's private temp directory (up to 32 MiB standard 16-bit PCM WAV or self-contained MP4). Cleaned up on stop/disconnect, track change, exit, or expiry.",
             )
         } else {
@@ -1636,14 +1636,8 @@ mod tests {
         assert!(!zh.english() && en.english());
 
         // Preserve default Chinese strings expected by existing probes.
-        assert_eq!(
-            zh.label("浏览 WebDAV 来源", "Browse WebDAV sources"),
-            "浏览 WebDAV 来源"
-        );
-        assert_eq!(
-            en.label("浏览 WebDAV 来源", "Browse WebDAV sources"),
-            "Browse WebDAV sources"
-        );
+        assert_eq!(zh.label("浏览来源", "Browse sources"), "浏览来源");
+        assert_eq!(en.label("浏览来源", "Browse sources"), "Browse sources");
 
         for err in [
             Error::Address,

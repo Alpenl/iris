@@ -920,8 +920,8 @@ impl Desktop {
         self.install_source_playback(
             &request,
             a.label(
-                "WebDAV 点播 · 从“浏览 WebDAV 来源”可停止并断开",
-                "WebDAV playback · Stop & disconnect from Browse WebDAV Sources",
+                "WebDAV 点播 · 从“浏览来源”可停止并断开",
+                "WebDAV playback · Stop & disconnect from Browse sources",
             )
             .into(),
             Playing {

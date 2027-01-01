@@ -224,7 +224,7 @@ CONFIGURE = r"""
     Test-Clock 'resumed' 'playing'
     $null = Get-IrisTab 'workspace-frame_forward' '下一帧'
     $null = Get-IrisTab 'workspace-toggle_fullscreen' '切换全屏'
-    $null = Get-IrisTab 'workspace-source' '浏览 WebDAV 来源'
+    $null = Get-IrisTab 'workspace-source' '浏览来源'
     $null = Get-IrisTab 'workspace-reference' '新建静音预览窗'
     $null = Get-IrisTab 'workspace-edit' '调整预设'
     Invoke-Workspace 'workspace-edit' $true
@@ -237,7 +237,7 @@ CONFIGURE = r"""
     $null = Get-IrisTab 'workspace-buttons' '切换按钮组 · 上一帧 · 播放 / 暂停 · 下一帧 · 切换全屏'
     $script:editPhase = $null
     Confirm-WorkspaceEdit 'workspace-buttons' '切换按钮组 · 快退 · 播放 / 暂停 · 快进 · 切换播放循环模式' $true
-    $null = Get-IrisTab 'workspace-source-choice' '来源 · 浏览 WebDAV 来源'
+    $null = Get-IrisTab 'workspace-source-choice' '来源 · 浏览来源'
     Confirm-WorkspaceEdit 'workspace-source-choice' '来源 · 隐藏' $false
     $null = Get-IrisTab 'workspace-reference-choice' '双窗 · 新建静音预览窗'
     Confirm-WorkspaceEdit 'workspace-reference-choice' '双窗 · 隐藏' $false
@@ -372,7 +372,7 @@ def validate(pid, hwnd, stage, output, previous=0):
         clock("resumed", "playing")
         button("workspace-frame_forward", "下一帧")
         button("workspace-toggle_fullscreen", "切换全屏")
-        button("workspace-source", "浏览 WebDAV 来源")
+        button("workspace-source", "浏览来源")
         button("workspace-reference", "新建静音预览窗")
         button("workspace-edit", "调整预设")
         group("调整预设", "left")
@@ -383,7 +383,7 @@ def validate(pid, hwnd, stage, output, previous=0):
         button("workspace-buttons", "切换按钮组 · 上一帧 · 播放 / 暂停 · 下一帧 · 切换全屏")
         button("workspace-buttons", "切换按钮组 · 快退 · 播放 / 暂停 · 快进 · 切换播放循环模式")
         expected.append("retired buttons rejected")
-        button("workspace-source-choice", "来源 · 浏览 WebDAV 来源")
+        button("workspace-source-choice", "来源 · 浏览来源")
         button("workspace-source-choice", "来源 · 隐藏")
         expected.append("retired source-choice rejected")
         button("workspace-reference-choice", "双窗 · 新建静音预览窗")

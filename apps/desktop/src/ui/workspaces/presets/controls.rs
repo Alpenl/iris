@@ -29,7 +29,7 @@ impl Layout {
         match self.source {
             Source::File => a.label("选择本地文件", "Choose local file"),
             Source::Folder => a.label("选择本地文件夹", "Choose local folder"),
-            Source::Webdav => a.label("浏览 WebDAV 来源", "Browse WebDAV"),
+            Source::Webdav => a.label("浏览来源", "Browse sources"),
             Source::Hidden => a.label("隐藏", "Hidden"),
         }
     }

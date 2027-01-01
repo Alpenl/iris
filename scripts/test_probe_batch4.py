@@ -14,16 +14,30 @@ import sys
 import tempfile
 import tomllib
 import unittest
+import zipfile
 from unittest.mock import patch
 
 if __package__:
     from . import probe_batch3_plugins as b3
     from . import probe_batch4_v03_v10 as v03_v10
     from . import probe_batch4_webdav_v02 as webdav
+    from . import probe_source_install as source_install
+    from . import probe_sources_uia as sources
+    from .official_packages import legacy
 else:
     import probe_batch3_plugins as b3
     import probe_batch4_v03_v10 as v03_v10
     import probe_batch4_webdav_v02 as webdav
+    import probe_source_install as source_install
+    import probe_sources_uia as sources
+    from official_packages import legacy
+
+
+def _source_candidate(root):
+    project = webdav.REPO_ROOT / "plugins/bundled/webdav"
+    path = root / "iris.webdav-v0.0.14.irisplugin"
+    path.write_bytes(legacy.packed({name: (project / name).read_bytes() for name in ("plugin.js", "plugin.json")}))
+    return path
 
 
 def _http_request(
@@ -453,13 +467,8 @@ class Batch4FreezeAndExternalPackageTests(unittest.TestCase):
             fake_cli.write_bytes(b"fake-iris-cli-binary")
             fake_deno.write_bytes(b"fake-deno-binary")
 
-            if __package__:
-                from .official_packages import legacy
-            else:
-                from official_packages import legacy
-            source = webdav.REPO_ROOT / "plugins/bundled/webdav"
-            candidate = root / "iris.webdav-v0.0.14.irisplugin"
-            archive = legacy.packed({name: (source / name).read_bytes() for name in ("plugin.js", "plugin.json")})
+            candidate = _source_candidate(root)
+            archive = candidate.read_bytes()
             candidate.write_bytes(archive + b"unexpected")
             with self.assertRaisesRegex(ValueError, "exact source candidate"):
                 webdav.freeze_handoff(
@@ -691,17 +700,92 @@ class Batch4V03AndV10Tests(unittest.TestCase):
             self.assertEqual(res["tests_passed"], len(v03_v10.V10_DESKTOP_TESTS))
             self.assertEqual(tuple(ran), v03_v10.V10_DESKTOP_TESTS)
 
+    def test_source_uia_requires_an_exact_candidate_and_verified_inactive_install_before_use(self):
+        args = dict(iris_bin=Path(), desktop_test=Path(), pdf_worker=Path(), packages_dir=Path())
+        with self.assertRaisesRegex(ValueError, "requires --webdav-package"):
+            webdav.verify_webdav(**args, windows_uia=True)
+        with self.assertRaisesRegex(ValueError, "require --windows-uia"):
+            webdav.verify_webdav(**args, dev_source_bin=Path())
+        with self.assertRaisesRegex(ValueError, "does not install"):
+            sources.exercise(Path(), "pointer", dev_source=True)
+        for stage in ("photos", "live", "split"):
+            with self.assertRaisesRegex(ValueError, "requires --webdav-package"):
+                sources.exercise(Path(), stage)
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = _source_candidate(Path(tmp).resolve())
+            candidate.write_bytes(candidate.read_bytes() + b"modified")
+            with self.assertRaisesRegex(ValueError, "exact source candidate"):
+                sources.exercise(Path(), "photos", webdav_package=candidate, dev_source=True)
+        for code in (sources.helper(), source_install.prefix() + webdav.WINDOWS_WEBDAV_AUTH_UIA):
+            self.assertLess(len(subprocess.list2cmdline(["powershell", "-Command", code]).encode("utf-16-le")) // 2,
+                            32000)
+            for token in ("input-play", "核验插件包", "plugins-install-review", "source-distribution-approval-missing",
+                          "plugins-install-summary", "IRIS_SOURCE_HASH", "plugins-install-confirm",
+                          "source-installed-inactive", "，未启用", "IRIS_SOURCE_NAME", "IRIS_SOURCE_COMMAND"):
+                self.assertIn(token, code)
+            self.assertLess(code.index("plugins-install-summary"), code.index("plugins-install-confirm"))
+            self.assertLess(code.index("source-installed-inactive"), code.index("IRIS_SOURCE_NAME"))
+            self.assertLess(code.index("IRIS_SOURCE_NAME"), code.index("IRIS_SOURCE_COMMAND"))
+            self.assertNotIn("浏览 WebDAV 来源", code)
+
+    def test_dev_source_is_an_isolated_third_party_copy_with_a_short_lived_independent_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            candidate = _source_candidate(root)
+            original = candidate.read_bytes()
+            binary = root / "devtools"
+            clip = root / "clip.y4m"
+
+            def initialize(exe, parent, env, fixture, mode):
+                self.assertEqual((exe, parent, mode), (binary, root, "init"))
+                self.assertEqual(fixture.parent, root)
+                self.assertTrue(fixture.name.startswith("iris-next-restart-"))
+                fixture.mkdir()
+                return {"library": 0, "progress": 0}
+
+            keys = set()
+            for _ in range(2):
+                with patch.object(source_install.profile, "_inspect", side_effect=initialize):
+                    args, meta, result = source_install.launch(
+                        binary, root, {}, clip, candidate=webdav.checked_webdav_candidate(candidate),
+                        development=True, initialize=lambda *_: self.fail("ordinary path"),
+                    )
+                self.assertEqual(args[1], "--dev-profile")
+                self.assertNotIn(candidate, args)
+                self.assertEqual(result["source_installation"], "devtools-third-party")
+                self.assertNotEqual(result["candidate_sha256"], result["installed_sha256"])
+                self.assertEqual(meta["IRIS_SOURCE_ID"], "trial.directory")
+                fixture = args[2]
+                approval = json.loads((fixture / "trust/approval.json").read_text(encoding="utf-8"))
+                keys.add(bytes(approval["public_key"]))
+                self.assertEqual(approval["valid_until"] - approval["approved_at"], 300)
+                self.assertEqual(approval["plugin_id"], "trial.directory")
+                self.assertEqual(bytes(approval["sha256"]).hex(), result["installed_sha256"])
+                release = fixture / "release"
+                package, = release.glob("*.irisplugin")
+                self.assertEqual(b3.sha256_file(package), result["installed_sha256"])
+                self.assertEqual(len((release / "SHA256SUMS.sig").read_bytes()), 64)
+                with zipfile.ZipFile(package) as local, zipfile.ZipFile(candidate) as frozen:
+                    self.assertEqual(local.read("plugin.js"), frozen.read("plugin.js"))
+                    expected = json.loads(frozen.read("plugin.json"))
+                    expected.update(id="trial.directory", author="Fixture")
+                    self.assertEqual(json.loads(local.read("plugin.json")), expected)
+                self.assertEqual(candidate.read_bytes(), original)
+            self.assertEqual(len(keys), 2)
+
     def test_windows_uia_helpers_initialize_profile_before_launching_iris(self):
         with tempfile.TemporaryDirectory(prefix="iris-b4-uia-unit-") as tmp:
             root = Path(tmp).resolve()
             fake_iris = root / "iris.exe"
             fake_iris.write_bytes(b"MZstub")
+            candidate = _source_candidate(root)
 
             for label, invoke in [
                 (
                     "webdav_uia",
                     lambda: webdav.run_webdav_windows_uia(
                         fake_iris,
+                        webdav_package=candidate,
                         webdav_url="http://127.0.0.1:18080/dav/",
                         username="alice",
                         password="S3cret-UIA-Password!",
@@ -757,6 +841,11 @@ class Batch4V03AndV10Tests(unittest.TestCase):
                     self.assertEqual(calls[1][1][0], str(fake_iris))
                     self.assertEqual(calls[1][1][1:3], calls[0][1][1:3])
                     self.assertIn("-Mta", calls[2][1])
+                    if label == "webdav_uia":
+                        self.assertEqual(res["source_installation"], "ordinary")
+                        self.assertEqual(res["installed_sha256"], b3.sha256_file(candidate))
+                        self.assertEqual(Path(calls[1][1][-1]).name, candidate.name)
+                        self.assertNotIn("--dev-profile", calls[1][1])
 
                     # If --init-profile fails, Popen MUST NOT be called.
                     calls.clear()

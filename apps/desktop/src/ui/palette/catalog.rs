@@ -326,7 +326,7 @@ impl Item {
             Self::PhotoMarks => ("当前照片评分与色标", "Current photo rating and color label", "photo rating marks color label reject undo redo 标记 淘汰 撤销 重做"),
             Self::TimeMarkers => ("时间标记与导出", "Time markers and export", "time markers chapters copy export markdown ffmetadata 逐枚 章节 复制 跳转"),
             Self::Notes => ("笔记", "Notes", "notes markdown media history draft edit window dock right split preview insert time frame caption photo point link jump recover original export 作品 随手记 媒体笔记 历史 草稿 编辑 独立窗口 贴右侧 分屏 预览 插入 时间 画面 字幕 图片位置 链接 点时间跳转 找回原文 导出"),
-            Self::Sources => ("浏览 WebDAV 来源", "Browse WebDAV sources", "browse webdav source"),
+            Self::Sources => ("浏览来源", "Browse sources", "browse webdav source sources"),
             Self::Feed => ("浏览合成信息流", "Browse sample feed", "browse sample feed"),
             Self::Scheme(s) => (scheme_name(s), scheme_name(s), s.id()),
             Self::AssignGesture(Some(act)) => (act.zh(), act.en(), act.en()),

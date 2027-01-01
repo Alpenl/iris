@@ -1,5 +1,7 @@
 """Exercise the ordinary WebDAV UI and default pointer actions on Windows.
 
+The photos, live and split stages require --webdav-package and release approval.
+--dev-source is a separate third-party exercise with a devtools binary.
 A generated silent H.264/AAC stream, 96 PNGs and a loopback WebDAV server
 are in scope. Only the temporary player's foreground HWND receives input.
 No system pointer moves, global keys, real profile, clipboard or remote URLs.
@@ -17,9 +19,13 @@ from threading import Thread
 import zlib
 
 if __package__:
+    from . import probe_batch4_webdav_v02 as webdav
+    from . import probe_source_install as install
     from . import probe_gallery_uia as gallery
     from . import probe_source_samples as samples
 else:
+    import probe_batch4_webdav_v02 as webdav
+    import probe_source_install as install
     import probe_gallery_uia as gallery
     import probe_source_samples as samples
 
@@ -183,7 +189,7 @@ STEPS = r"""
         $button = Get-IrisFocus 'open-palette' '命令面板' $true
         Invoke-IrisButton $button
         $page = Get-ProfileDialog '命令面板'
-        $row = Get-ProfileResult $page 'webdav' 'palette-sources' '浏览 WebDAV 来源'
+        $row = Get-ProfileResult $page 'webdav' 'palette-sources' '浏览来源'
         Invoke-IrisButton $row
     }
     function Source-Button($step, $pattern) {
@@ -260,13 +266,15 @@ STEPS = r"""
     } else {
         Invoke-IrisButton $pause
         $null = Get-IrisFocus 'transport' '播放' $false
+        Install-Source
         Open-Sources
+        Source-Button 'enable-source' ('^启用 ' + [regex]::Escape($env:IRIS_SOURCE_NAME) + '$')
         $editor = Wait-Iris 'address' {
             $field = Find-IrisNode 'source-address'
             if ($field -and $field.Current.HasKeyboardFocus) { return $field }
         }
         Test-IrisText $editor $env:IRIS_LOOPBACK
-        Source-Button 'review-folder' '^检查地址$'
+        Source-Button 'review-folder' ('^检查地址 · ' + [regex]::Escape($env:IRIS_SOURCE_COMMAND) + '$')
         Source-Button 'browse' '^同意只读浏览$'
         if ($case -ceq 'photos') {
             Mark 'approved'
@@ -333,21 +341,26 @@ STEPS = r"""
 
 
 def helper():
-    prefix = base.UIA[:base.UIA.index("    function Test-IrisStatus(")]
+    prefix = install.prefix()
     marker = "\n'@\n\n    function Wait-Iris"
     if prefix.count(marker) != 1:
         raise RuntimeError("unrecognized UIA helper")
     code = (prefix.replace(marker, gallery.LIST_KEYS + base.CLICK_API + POINTER_API + marker)
-            + base.UIA[base.UIA.index("    function Pause-IrisTrack("):base.UIA.index("    function Get-IrisReturn(")]
-            + profile.PROFILE[profile.PROFILE.index("    function Get-ProfileDialog("):
-                              profile.PROFILE.index("    function Get-ProfileReturn(")]
             + STEPS + base.UIA[base.UIA.index("\n    $stage = 'shutdown'\n"):])
     if len(subprocess.list2cmdline(["powershell", "-Command", code]).encode("utf-16-le")) // 2 > 32000:
         raise RuntimeError("UIA helper exceeds Windows command line limit")
     return code
 
 
-def exercise(binary, stage):
+def exercise(binary, stage, *, webdav_package=None, dev_source=False):
+    if stage == "pointer":
+        if webdav_package is not None or dev_source:
+            raise ValueError("pointer does not install a source")
+        candidate = None
+    else:
+        if webdav_package is None:
+            raise ValueError(f"{stage} requires --webdav-package")
+        candidate = webdav.checked_webdav_candidate(webdav_package)
     with tempfile.TemporaryDirectory(prefix="iris-src-") as temp:
         root = Path(temp).resolve()
         if stage in {"split", "live"}:
@@ -356,15 +369,21 @@ def exercise(binary, stage):
         clip = root / "clip.y4m"
         base.write_clip(clip)
         env = base.environment("windows", root, os.environ)
+        args, metadata, report = [binary, clip], {}, {}
+        if candidate:
+            args, metadata, report = install.launch(
+                binary, root, env, clip, candidate=candidate, development=dev_source,
+                initialize=webdav.initialize_isolated_profile,
+            )
         shell = Path(env["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         with ThreadingHTTPServer(("127.0.0.1", 0), handler(directory)) as server:
             address = f"http://127.0.0.1:{server.server_port}/dav/"
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            player = subprocess.Popen([binary, clip], cwd=root, env=env, stdin=subprocess.DEVNULL,
+            player = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.DEVNULL,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
-                settings = dict(env, IRIS_UIA_PID=str(player.pid), IRIS_UIA_STAGE=stage,
+                settings = dict(env, **metadata, IRIS_UIA_PID=str(player.pid), IRIS_UIA_STAGE=stage,
                                 IRIS_UIA_M2="1", IRIS_LOOPBACK=address)
                 output = profile._command(
                     [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command", helper()],
@@ -389,19 +408,26 @@ def exercise(binary, stage):
         directory.verify()
         if any(root.glob("iris-next-dev-*")):
             raise RuntimeError("source session not cleaned up")
-        print(f"Verified {stage} in an ordinary Windows window, {len(directory.events)} requests", flush=True)
+        mode = report.get("source_installation", "ordinary")
+        print(f"Verified {stage} in a {mode} Windows window, {len(directory.events)} requests", flush=True)
+        if report:
+            print(f"Installed {report['source_identity']} SHA-256 {report['installed_sha256']}, "
+                  f"input candidate SHA-256 {report['candidate_sha256']}", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", required=True, type=Path)
+    parser.add_argument("--webdav-package", type=Path)
+    parser.add_argument("--dev-source", action="store_true", help="use a devtools --bin and an isolated third-party copy")
     parser.add_argument("stage", choices=("pointer", "photos", "live", "split"))
     options = parser.parse_args()
     if sys.platform != "win32":
         sys.exit("Use an interactive Windows desktop")
     try:
-        exercise(options.bin.resolve(strict=True), options.stage)
+        exercise(options.bin.resolve(strict=True), options.stage, webdav_package=options.webdav_package,
+                 dev_source=options.dev_source)
     except (OSError, subprocess.SubprocessError) as error:
         sys.exit(f"Source UIA launch or cleanup failed ({type(error).__name__})")
-    except RuntimeError as error:
+    except (RuntimeError, ValueError) as error:
         sys.exit(str(error))

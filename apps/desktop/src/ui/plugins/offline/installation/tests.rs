@@ -322,6 +322,104 @@ fn offline_signed_install_preview_and_revoke() {
 }
 
 #[test]
+fn isolated_source_review_accepts_only_the_declared_browse_action_and_permissions() {
+    let mut source: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../plugins/bundled/webdav/plugin.json"
+    )))
+    .unwrap();
+    source["id"] = "trial.directory".into();
+    source["author"] = "Fixture".into();
+    let mut valid =
+        iris_plugin_host::manifest::parse_manifest(source.to_string().as_bytes()).unwrap();
+    let mut claim = Approval::decode(approval().to_string().as_bytes()).unwrap();
+    (claim.version, claim.plugin_id) = (valid.version.clone(), valid.id.clone());
+    assert!(desktop_supported(&claim, &valid));
+    valid.permissions.retain(|cap| *cap != Capability::Secrets);
+    assert!(desktop_supported(&claim, &valid));
+    for mutate in [
+        (|m: &mut Manifest| m.commands.clear()) as fn(&mut Manifest),
+        |m| m.commands[0].id = "other".into(),
+        |m| m.commands.push(m.commands[0].clone()),
+        |m| m.entry = Some("plugin.wasm".into()),
+        |m| m.permissions.push(Capability::Notifications),
+        |m| m.permissions.retain(|cap| *cap != Capability::NetHttp),
+        |m| m.network.net_public = true,
+        |m| m.source_provider = None,
+    ] {
+        let mut changed = valid.clone();
+        mutate(&mut changed);
+        assert!(!desktop_supported(&claim, &changed));
+    }
+}
+
+#[test]
+#[ignore = "run scripts/probe_source_install.py with a devtools test binary"]
+fn signed_source_fixture_installs_disabled_and_requires_fresh_approval() {
+    use iris_plugin_host::webdav::{SourceInput, SourceOutput};
+    let input = PathBuf::from(std::env::var_os("IRIS_SOURCE_FIXTURE").unwrap());
+    let claim = Approval::decode(
+        &read(&input.join("trust/approval.json"), APPROVAL_LIMIT)
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert_eq!(claim.plugin_id, "trial.directory");
+    assert_eq!(claim.repository, "offline/source-fixture");
+    let name = format!("release/{}-v{}.irisplugin", claim.plugin_id, claim.version);
+    let (_dir, profile) = signed_fixture_at(&input, (&name, 1 << 20));
+    let (key, trust, token) = (scope(&profile), LocalTrust::default(), CancelToken::new());
+    let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust.clone());
+    scan(&mut center, &profile);
+    let list = center.snapshot(ProfileMode::Normal, Filters::default(), None);
+    let (prior, authority) = center.installer(key, &list).unwrap();
+    let review = Source::open(&profile, key, prior, authority, &token)
+        .unwrap()
+        .review(&token)
+        .unwrap();
+    assert_eq!(
+        hex_encode(&review.proof.approval.sha256),
+        std::env::var("IRIS_SOURCE_SHA256").unwrap()
+    );
+    assert!(
+        review
+            .summary()
+            .contains("声明媒体来源、网络访问和凭据权限")
+    );
+    assert!(trust.verify(&claim.plugin_id, &claim.version).is_err());
+    assert!(center.source_offers(key).is_empty());
+    review.install(&profile, &token).unwrap();
+    scan(&mut center, &profile);
+    let installed = center.snapshot(ProfileMode::Normal, Filters::default(), None);
+    assert!(installed.current().unwrap().status == Status::Disabled);
+    let offers = center.source_offers(key);
+    assert_eq!(offers.len(), 1);
+    let window = center.allocate_window_id();
+    let mut lease = center.enable_source(key, window, &offers[0]).unwrap();
+    assert!(center.submit_source(&lease, SourceInput::Request).is_err());
+    let reply = center
+        .authorize_source(&mut lease, 77, 0)
+        .unwrap()
+        .recv_blocking()
+        .unwrap();
+    assert!(matches!(
+        center.finish_source(&lease, reply),
+        Ok(SourceOutput::Request(_))
+    ));
+    let ready = center
+        .submit_source(&lease, SourceInput::Entries(vec![]))
+        .unwrap()
+        .recv_blocking()
+        .unwrap();
+    let active = center.snapshot(ProfileMode::Normal, Filters::default(), None);
+    assert!(center.revoke_fixture(key, &active));
+    assert!(center.source_offers(key).is_empty());
+    assert!(center.finish_source(&lease, ready).is_err());
+    center.release_source(&lease.sessions);
+    center.take_runner().shutdown().unwrap();
+}
+
+#[test]
 fn viewer_fixture_needs_an_isolated_read_only_declaration() {
     let viewer = iris_plugin_host::manifest::parse_manifest(include_bytes!(concat!(
         env!("CARGO_MANIFEST_DIR"),

@@ -1236,52 +1236,24 @@ def stage_signed_external_package(out_dir: Path, archive_path: Path) -> dict[str
 # Windows UIA Authenticated WebDAV Smoke Check (optional `--windows-uia`)
 # ---------------------------------------------------------------------------
 WINDOWS_WEBDAV_AUTH_UIA = r"""
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName UIAutomationTypes
-$element = [System.Windows.Automation.AutomationElement]
-$scope = [System.Windows.Automation.TreeScope]::Descendants
-$types = [System.Windows.Automation.ControlType]
+$privateMode = $false
+if (!$m2 -or $player.SessionId -eq 0) { throw 'not interactive' }
 $valuePat = [System.Windows.Automation.ValuePattern]::Pattern
-$invokePat = [System.Windows.Automation.InvokePattern]::Pattern
-$player = [Diagnostics.Process]::GetProcessById([int]$env:IRIS_UIA_PID)
-
-function Wait-Window {
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    do {
-        if ($player.HasExited) { throw 'player exited early' }
-        $player.Refresh()
-        if ($player.MainWindowHandle -ne [IntPtr]::Zero) {
-            return $element::FromHandle($player.MainWindowHandle)
-        }
-        Start-Sleep -Milliseconds 60
-    } while ($timer.ElapsedMilliseconds -lt 10000)
-    throw 'timed out waiting for main window'
-}
-
-function Wait-Id($root, $id, $timeoutMs = 10000) {
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    $cond = [System.Windows.Automation.PropertyCondition]::new($element::AutomationIdProperty, $id)
-    do {
-        if ($player.HasExited) { throw "player exited waiting for $id" }
-        $node = $root.FindFirst($scope, $cond)
-        if ($node -and $node.Current.ProcessId -eq $player.Id) { return $node }
-        Start-Sleep -Milliseconds 70
-    } while ($timer.ElapsedMilliseconds -lt $timeoutMs)
-    throw "timed out waiting for AutomationId: $id"
+function Wait-Id($root, $id) {
+    return Wait-Iris $id { Find-IrisNode $id $root }
 }
 
 function Wait-ButtonByPattern($root, $pattern, $timeoutMs = 10000) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     $cond = [System.Windows.Automation.PropertyCondition]::new($element::ControlTypeProperty, $types::Button)
     do {
-        if ($player.HasExited) { throw "player exited waiting for button $pattern" }
+        Assert-IrisOwner $root
         foreach ($btn in $root.FindAll($scope, $cond)) {
             try {
                 if ($btn.Current.ProcessId -eq $player.Id -and
                     $btn.Current.AutomationId -cmatch '^source-action-[0-9]+$' -and
                     $btn.Current.Name -cmatch $pattern) {
+                    Assert-IrisOwner $btn
                     return $btn
                 }
             } catch [System.Windows.Automation.ElementNotAvailableException] {}
@@ -1291,11 +1263,8 @@ function Wait-ButtonByPattern($root, $pattern, $timeoutMs = 10000) {
     throw "timed out waiting for source button matching: $pattern"
 }
 
-function Invoke-Btn($node) {
-    $node.GetCurrentPattern($invokePat).Invoke()
-}
-
 function Set-Text($node, $text, $waitExact = $true) {
+    Assert-IrisOwner $node
     $pat = $node.GetCurrentPattern($valuePat)
     $pat.SetValue($text)
     if ($waitExact) {
@@ -1309,20 +1278,22 @@ function Set-Text($node, $text, $waitExact = $true) {
     }
 }
 
-$win = Wait-Window
-$paletteBtn = Wait-Id $win 'open-palette'
-Invoke-Btn $paletteBtn
-$search = Wait-Id $win 'palette-search'
-Set-Text $search 'webdav'
-$sourcesRow = Wait-Id $win 'palette-sources'
-Invoke-Btn $sourcesRow
+$win = $window
+$pause = Get-IrisFocus 'transport' '暂停' $true
+Invoke-IrisButton $pause
+$null = Get-IrisFocus 'transport' '播放' $false
+Install-Source
+Invoke-IrisButton (Get-IrisFocus 'open-palette' '命令面板' $true)
+$page = Get-ProfileDialog '命令面板'
+Invoke-IrisButton (Get-ProfileResult $page 'webdav' 'palette-sources' '浏览来源')
+Invoke-IrisButton (Wait-ButtonByPattern $win ('^启用 ' + [regex]::Escape($env:IRIS_SOURCE_NAME) + '$'))
 
 $addr = Wait-Id $win 'source-address'
 Set-Text $addr $env:IRIS_WEBDAV_URL
 
 # Cycle auth mode from Anonymous -> Auto (Digest preferred)
 $authBtn = Wait-ButtonByPattern $win '^身份验证：|^Auth mode:'
-Invoke-Btn $authBtn
+Invoke-IrisButton $authBtn
 
 $userField = Wait-Id $win 'source-auth-username'
 $passField = Wait-Id $win 'source-auth-password'
@@ -1358,8 +1329,8 @@ if (-not $passField.Current.IsPassword) {
     throw 'CRITICAL: source-auth-password must report IsPassword=true in UIA'
 }
 
-Invoke-Btn (Wait-ButtonByPattern $win '^检查地址$|^Check address$')
-Invoke-Btn (Wait-ButtonByPattern $win '^同意只读浏览$|^Approve read-only browse$')
+Invoke-IrisButton (Wait-ButtonByPattern $win ('^检查地址 · ' + [regex]::Escape($env:IRIS_SOURCE_COMMAND) + '$'))
+Invoke-IrisButton (Wait-ButtonByPattern $win '^同意只读浏览$|^Approve read-only browse$')
 
 # Verify authenticated listing shows BOTH .pdf AND unknown format (zero suffix filtering)
 $null = Wait-ButtonByPattern $win 'manual\.pdf'
@@ -1367,9 +1338,14 @@ $null = Wait-ButtonByPattern $win ([regex]::Escape($env:IRIS_WEBDAV_UNKNOWN))
 $null = Wait-Id $win 'source-session-auth-status'
 
 # Disconnect cleanly and assert marker
-Invoke-Btn (Wait-ButtonByPattern $win '^断开$|^Disconnect$')
+Invoke-IrisButton (Wait-ButtonByPattern $win '^断开$|^Disconnect$')
 $null = Wait-Id $win 'source-address'
 [Console]::WriteLine('webdav-auth-uia-ok')
+} catch {
+    [Console]::Error.WriteLine(('UIA {0} line {1} {2}' -f $stage, $_.InvocationInfo.ScriptLineNumber,
+        $_.Exception.GetBaseException().GetType().Name))
+    exit 1
+}
 """
 
 
@@ -1418,21 +1394,32 @@ def run_webdav_windows_uia(
     username: str,
     password: str,
     unknown_filename: str,
+    webdav_package: Path,
+    development: bool = False,
     mpv_lib_dir: Path | None = None,
 ) -> dict:
     if sys.platform != "win32":
         raise RuntimeError("--windows-uia requires Windows")
 
+    if __package__:
+        from . import probe_source_install as install
+    else:
+        import probe_source_install as install
+
+    candidate = checked_webdav_candidate(webdav_package)
     with tempfile.TemporaryDirectory(prefix="iris-b4-uia-") as tmp:
         root = Path(tmp).resolve()
-        profile_dir = root / "profile"
-        profile_dir.mkdir(mode=0o700)
         env = isolated_env_with_mpv(root, mpv_lib_dir=mpv_lib_dir)
         shell = find_windows_powershell(env)
-        initialize_isolated_profile(iris_bin, profile_dir, env=env, cwd=root)
+        clip = root / "clip.y4m"
+        install.profile.base.write_clip(clip)
+        args, metadata, report = install.launch(
+            iris_bin, root, env, clip, candidate=candidate, development=development,
+            initialize=initialize_isolated_profile,
+        )
         proc = subprocess.Popen(
-            [str(iris_bin), "--profile-dir", str(profile_dir)],
-            cwd=profile_dir,
+            args,
+            cwd=root,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -1440,6 +1427,8 @@ def run_webdav_windows_uia(
         try:
             ps_env = dict(
                 env,
+                **metadata,
+                IRIS_UIA_M2="1",
                 IRIS_UIA_PID=str(proc.pid),
                 IRIS_WEBDAV_URL=webdav_url,
                 IRIS_WEBDAV_USER=username,
@@ -1447,7 +1436,8 @@ def run_webdav_windows_uia(
                 IRIS_WEBDAV_UNKNOWN=unknown_filename,
             )
             check = subprocess.run(
-                [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command", WINDOWS_WEBDAV_AUTH_UIA],
+                [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command",
+                 install.prefix() + WINDOWS_WEBDAV_AUTH_UIA],
                 env=ps_env,
                 capture_output=True,
                 text=True,
@@ -1455,13 +1445,12 @@ def run_webdav_windows_uia(
                 errors="replace",
                 timeout=45,
             )
-            if check.returncode != 0 or "webdav-auth-uia-ok" not in check.stdout:
-                raise RuntimeError(
-                    f"Windows UIA authenticated WebDAV check failed (exit {check.returncode}):\n"
-                    f"STDOUT:\n{check.stdout}\nSTDERR:\n{check.stderr}"
-                )
             if password in check.stdout or password in check.stderr:
                 raise RuntimeError("plaintext password leaked in Windows UIA output")
+            if check.returncode != 0 or "webdav-auth-uia-ok" not in check.stdout.splitlines():
+                if "source-distribution-approval-missing" in check.stderr:
+                    raise RuntimeError("WebDAV installation blocked: no matching distribution approval")
+                raise RuntimeError(f"Windows UIA authenticated WebDAV check failed (exit {check.returncode})")
         finally:
             proc.terminate()
             try:
@@ -1469,7 +1458,7 @@ def run_webdav_windows_uia(
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
-    return {"windows_uia_authenticated_webdav": True, "password_masked_in_uia": True}
+    return {**report, "windows_uia_authenticated_webdav": True, "password_masked_in_uia": True}
 
 
 # ---------------------------------------------------------------------------
@@ -1540,8 +1529,18 @@ def verify_webdav(
     external_expect: str | None = None,
     mpv_lib_dir: Path | None = None,
     windows_uia: bool = False,
+    webdav_package: Path | None = None,
+    dev_source_bin: Path | None = None,
 ) -> dict:
     """Exercise REAL loopback Basic + Digest WebDAV servers against ordinary desktop + pdf-worker."""
+    if windows_uia:
+        if webdav_package is None:
+            raise ValueError("--windows-uia requires --webdav-package")
+        checked_webdav_candidate(webdav_package)
+        if dev_source_bin is not None:
+            dev_source_bin = dev_source_bin.resolve(strict=True)
+    elif webdav_package is not None or dev_source_bin is not None:
+        raise ValueError("--webdav-package and --dev-source-bin require --windows-uia")
     iris_bin = iris_bin.resolve(strict=True)
     desktop_test = desktop_test.resolve(strict=True)
     pdf_worker = pdf_worker.resolve(strict=True)
@@ -1678,7 +1677,9 @@ def verify_webdav(
                     password=password,
                 ) as uia_srv:
                     uia_result = run_webdav_windows_uia(
-                        iris_bin,
+                        dev_source_bin or iris_bin,
+                        webdav_package=webdav_package,
+                        development=dev_source_bin is not None,
                         webdav_url=uia_srv.base_url,
                         username=username,
                         password=password,
@@ -1792,6 +1793,8 @@ def main(argv: list[str] | None = None) -> int:
     vw.add_argument("--external-expect", type=str, default=None)
     vw.add_argument("--mpv-lib-dir", type=Path, default=None)
     vw.add_argument("--windows-uia", action="store_true")
+    vw.add_argument("--webdav-package", type=Path, help="exact source candidate for --windows-uia")
+    vw.add_argument("--dev-source-bin", type=Path, help="separate devtools UI rehearsal with a third-party ID")
 
     srv = sub.add_parser("serve")
     srv.add_argument("--auth-mode", choices=("basic", "digest", "digest_md5", "multi"), default="digest")
@@ -1828,6 +1831,8 @@ def main(argv: list[str] | None = None) -> int:
                 external_expect=args.external_expect,
                 mpv_lib_dir=args.mpv_lib_dir,
                 windows_uia=args.windows_uia,
+                webdav_package=args.webdav_package,
+                dev_source_bin=args.dev_source_bin,
             )
         elif args.command == "serve":
             summary = _cmd_serve(args)

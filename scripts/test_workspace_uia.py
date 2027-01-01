@@ -44,7 +44,7 @@ workspace-toggle_pause ControlType.Button 播放 / 暂停 focus=True
 clock resumed playing 3.600/5.400/90.000 1600
 workspace-frame_forward ControlType.Button 下一帧 focus=True
 workspace-toggle_fullscreen ControlType.Button 切换全屏 focus=True
-workspace-source ControlType.Button 浏览 WebDAV 来源 focus=True
+workspace-source ControlType.Button 浏览来源 focus=True
 workspace-reference ControlType.Button 新建静音预览窗 focus=True
 workspace-edit ControlType.Button 调整预设 focus=True
 workspace-bar ControlType.Group 当前窗口工作区 · 调整预设 left
@@ -55,7 +55,7 @@ workspace-clock ControlType.Button 时间 · 显示 focus=True
 workspace-buttons ControlType.Button 切换按钮组 · 上一帧 · 播放 / 暂停 · 下一帧 · 切换全屏 focus=True
 workspace-buttons ControlType.Button 切换按钮组 · 快退 · 播放 / 暂停 · 快进 · 切换播放循环模式 focus=True
 retired buttons rejected
-workspace-source-choice ControlType.Button 来源 · 浏览 WebDAV 来源 focus=True
+workspace-source-choice ControlType.Button 来源 · 浏览来源 focus=True
 workspace-source-choice ControlType.Button 来源 · 隐藏 focus=True
 retired source-choice rejected
 workspace-reference-choice ControlType.Button 双窗 · 新建静音预览窗 focus=True
@@ -115,7 +115,7 @@ class WorkspaceUIA(unittest.TestCase):
             ("retired reference-choice rejected", "retired reference-choice accepted"),
             ("retired theme rejected", "retired theme accepted"),
             ("主题 · OLED 纯黑暗房", "主题 · 跟随本窗"),
-            ("来源 · 隐藏", "来源 · 浏览 WebDAV 来源"), ("双窗 · 隐藏", "双窗 · 新建静音预览窗"),
+            ("来源 · 隐藏", "来源 · 浏览来源"), ("双窗 · 隐藏", "双窗 · 新建静音预览窗"),
             ("2.700", "0.900"), ("2.700/3.600", "2.700/2.700"), ("3.600/3.600", "3.600/5.400"),
             ("compare paused 3.600/3.600", "compare paused 4.500/4.500"),
             ("resumed playing", "resumed paused"), ("10.800", "9.000"),

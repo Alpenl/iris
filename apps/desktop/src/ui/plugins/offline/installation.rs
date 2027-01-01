@@ -30,8 +30,7 @@ use super::super::{jobs, playback};
 mod tests;
 
 pub(super) const UNAVAILABLE: &str = "无法访问测试资料，请检查独立审批和离线测试包。";
-pub(super) const INSTALLED: &str =
-    "已安装测试包，未启用或授权。命令请查看“功能”，查看器请从所选文件进入。";
+pub(super) const INSTALLED: &str = "已安装测试包，未启用或授权。命令请查看“功能”，来源请在“浏览来源”启用，查看器请从所选文件进入。";
 
 pub(super) fn problem(error: InstallError) -> &'static str {
     match error {
@@ -42,7 +41,7 @@ pub(super) fn problem(error: InstallError) -> &'static str {
             "测试公钥、来源、版本、签名或包摘要无法核验。"
         }
         InstallError::ReadOnly => {
-            "开发测试入口只接收无依赖的通知、挑片、单文件只读查看器或已核对的学习面板测试包。"
+            "开发测试入口只接收无依赖的通知、挑片、单文件只读查看器、只读来源或已核对的学习面板测试包。"
         }
         InstallError::Pinned => "已固定此版本，未更新测试包。",
         InstallError::Conflict => "版本已安装或与保留的安装记录冲突，请使用独立的新测试资料。",
@@ -118,13 +117,39 @@ pub(in crate::ui::plugins) fn supported(manifest: &Manifest) -> bool {
     if manifest.entry.is_none() || !manifest.dependencies.is_empty() {
         return false;
     }
+    if let Some(provider) = &manifest.source_provider {
+        return iris_plugin_host::webdav::declares_provider(manifest)
+            && matches!(manifest.commands.as_slice(), [cmd] if cmd.id == provider.add_command_id)
+            && manifest.permissions.iter().all(|cap| {
+                matches!(
+                    cap,
+                    Capability::MediaSource | Capability::NetHttp | Capability::Secrets
+                )
+            })
+            && manifest.viewer.is_none()
+            && manifest.settings_command_id.is_none()
+            && manifest.local_files.is_empty()
+            && manifest.sources.is_empty()
+            && manifest.dock_panels.is_empty()
+            && manifest.preset.is_none()
+            && manifest.theme.is_none()
+            && manifest.workbench.is_none()
+            && manifest.subscribe_events.is_empty()
+            && manifest.sensitive_keys.is_empty()
+            && manifest.viewport_gestures.is_empty()
+            && manifest.delivery_contracts.is_empty()
+            && manifest.url_patterns.is_empty()
+            && manifest.auto_rules.is_empty()
+            && manifest.component_slots.is_empty()
+            && manifest.subtitle_transfer.is_none()
+            && manifest.network == Default::default();
+    }
     if manifest.permissions == [Capability::Notifications] {
         return !manifest.commands.is_empty() && manifest.viewer.is_none();
     }
     if manifest.settings_command_id.is_some()
         || !manifest.local_files.is_empty()
         || !manifest.sources.is_empty()
-        || manifest.source_provider.is_some()
         || !manifest.dock_panels.is_empty()
         || manifest.preset.is_some()
         || manifest.theme.is_some()
@@ -380,7 +405,13 @@ impl Review {
         } else {
             "安装离线测试包"
         };
-        let permissions = if manifest.permissions == [Capability::Notifications] {
+        let permissions = if manifest.source_provider.is_some() {
+            if manifest.permissions.contains(&Capability::Secrets) {
+                "声明媒体来源、网络访问和凭据权限。在“浏览来源”另行启用，确认目录和身份后才连接。"
+            } else {
+                "声明媒体来源和网络访问权限。在“浏览来源”另行启用，确认匿名只读目录后才连接。"
+            }
+        } else if manifest.permissions == [Capability::Notifications] {
             "声明权限仅限发送通知。请另行确认本窗的单次通知预览。"
         } else if supports_viewer(manifest) {
             "仅声明单文件只读权限。需从来源另行选择文件并逐次授权。"
