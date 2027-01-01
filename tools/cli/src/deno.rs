@@ -22,6 +22,8 @@ pub const TYPESCRIPT: &str = "6.0.3";
 pub enum Failure {
     Untrusted,
     Version,
+    ProjectTemp,
+    UnavailableTemp,
     Unavailable,
     Timeout,
 }
@@ -51,26 +53,28 @@ impl Drop for Deno {
     }
 }
 
-fn private_directory(project: &Path) -> io::Result<PathBuf> {
+fn private_directory(project: &Path) -> Result<PathBuf, Failure> {
     let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    let temp = std::env::temp_dir().canonicalize()?;
+    let temp = std::env::temp_dir()
+        .canonicalize()
+        .map_err(|_| Failure::UnavailableTemp)?;
     if temp.starts_with(project) {
-        return Err(io::ErrorKind::PermissionDenied.into());
+        return Err(Failure::ProjectTemp);
     }
     for _ in 0..16 {
         let dir = starter::temporary(&temp);
         match builder.create(&dir) {
             Ok(()) => return Ok(dir),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
+            Err(_) => return Err(Failure::UnavailableTemp),
         }
     }
-    Err(io::ErrorKind::AlreadyExists.into())
+    Err(Failure::UnavailableTemp)
 }
 
 pub fn compatible(stdout: &[u8]) -> bool {
@@ -275,8 +279,8 @@ mod tests {
     fn scratch_space_cannot_be_created_inside_the_project() {
         let project = std::env::temp_dir().canonicalize().unwrap();
         assert_eq!(
-            private_directory(&project).unwrap_err().kind(),
-            io::ErrorKind::PermissionDenied
+            private_directory(&project).unwrap_err(),
+            Failure::ProjectTemp
         );
     }
 

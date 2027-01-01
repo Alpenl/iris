@@ -35,19 +35,26 @@ fn ensure_prob(
 
 impl From<Failure> for Diagnostic {
     fn from(error: Failure) -> Self {
-        let reason = match error {
-            Failure::Version => "unsupported Deno or bundled TypeScript version",
-            Failure::Untrusted => "expected an absolute Deno installation outside the project",
-            Failure::Unavailable => "offline tool unavailable or output exceeds the limit",
-            Failure::Timeout => "offline tool exceeded the time limit",
+        let binary = "Pass --deno with a trusted absolute path matching iris-cli --version.";
+        let scratch = "Set TMPDIR (TMP or TEMP on Windows) to an existing writable directory outside the project. A single file's project is its parent directory.";
+        let (reason, hint) = match error {
+            Failure::Version => ("unsupported Deno or bundled TypeScript version", binary),
+            Failure::Untrusted => (
+                "expected an absolute Deno installation outside the project",
+                binary,
+            ),
+            Failure::ProjectTemp => ("temporary directory is inside the project", scratch),
+            Failure::UnavailableTemp => (
+                "cannot create a private workspace in the temporary directory",
+                scratch,
+            ),
+            Failure::Unavailable => (
+                "offline tool unavailable or output exceeds the limit",
+                binary,
+            ),
+            Failure::Timeout => ("offline tool exceeded the time limit", binary),
         };
-        Diagnostic::new(
-            "deno",
-            "toolchain",
-            "IRIS-PLUGIN-002",
-            reason,
-            "Pass --deno with a trusted absolute path matching iris-cli --version.",
-        )
+        Diagnostic::new("deno", "toolchain", "IRIS-PLUGIN-002", reason, hint)
     }
 }
 
@@ -74,6 +81,21 @@ fn lint(output: Output, file: &str, panel: bool) -> Result<Value, Diagnostic> {
                 "IRIS-PLUGIN-001",
                 "dependency or operation outside the offline starter",
                 "Remove imports, forbidden globals and unsupported commands.",
+            )
+        } else if let Some(rule) = first["code"].as_str().filter(|code| {
+            // Only return the pinned linter's plain rule identifier. Diagnostic
+            // messages, paths, hints and excerpts may contain submitted data.
+            report["version"] == 1
+                && (1..=64).contains(&code.len())
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        }) {
+            problem(
+                file,
+                &format!("source.lint.{rule}"),
+                "Deno lint rule failed",
+                "Formatting also checks lint. Inspect the rule at this location with the pinned deno lint --no-config.",
             )
         } else {
             invalid()
@@ -272,4 +294,38 @@ pub(crate) fn script(
         controls,
         compiled_js: Some(compiled.to_owned()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lint_only_exposes_bounded_rule_names_and_locations() {
+        let issue = |version: u64, rule: &str| {
+            let report = json!({
+                "version":version,
+                "diagnostics":[{
+                    "code":rule,"message":"private data","filename":"/private/project/mark.js",
+                    "range":{"start":{"line":4,"col":6}}
+                }],
+                "errors":[]
+            });
+            let output = Output {
+                success: false,
+                stdout: serde_json::to_vec(&report).unwrap(),
+                stderr: b"private data".to_vec(),
+            };
+            let err = lint(output, "mark.js", false).unwrap_err();
+            assert!(!serde_json::to_string(&err).unwrap().contains("private"));
+            assert_eq!(err.position, Some(Position { line: 4, column: 7 }));
+            err.field
+        };
+        assert_eq!(issue(1, "no-control-regex"), "source.lint.no-control-regex");
+        assert_eq!(issue(1, "iris/starter"), "capabilities");
+        assert_eq!(issue(2, "no-control-regex"), "source");
+        for bad in ["", "/private/path", "private\nvalue", &"a".repeat(65)] {
+            assert_eq!(issue(1, bad), "source");
+        }
+    }
 }

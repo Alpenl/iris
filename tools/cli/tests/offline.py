@@ -64,9 +64,9 @@ def verify(cli: Path, deno: Path, home: Path) -> None:
     scratch = str(home.parent)
     env.update(HOME=str(home), TMPDIR=scratch, TEMP=scratch, TMP=scratch)
 
-    def run(*args: str, status=0) -> dict:
+    def run(*args: str, status=0, environment=env) -> dict:
         result = subprocess.run(
-            [cli, *args], cwd=home, env=env, timeout=60, capture_output=True, check=False,
+            [cli, *args], cwd=home, env=environment, timeout=60, capture_output=True, check=False,
         )
         assert result.returncode == status, (args, result.returncode, result.stdout, result.stderr)
         assert not result.stderr
@@ -118,6 +118,39 @@ def verify(cli: Path, deno: Path, home: Path) -> None:
 
         run("fmt", "--check", *tool, target)
         assert source.read_bytes() == original
+
+        if kind == "viewer":
+            # Sandboxed authors may place all per-process data under HOME.
+            # Deno requires a private workspace outside the source directory.
+            local = home / ".tmp"
+            local.mkdir()
+            for folder in (home, local, home.parent / "missing"):
+                nested = env | dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(folder))
+                assert run("check", target, environment=nested)["experimental"]
+                for command in (("fmt", "--check"), ("fmt", "--write"), ("check",), ("dev",),
+                                ("pack", "--out", "blocked")):
+                    issue = run(*command, *tool, target, status=1, environment=nested)["diagnostics"][0]
+                    assert issue["code"] == "IRIS-PLUGIN-002" and issue["field"] == "toolchain"
+                    assert "temporary directory" in issue["reason"] and "outside" in issue["hint"], issue
+                    assert ("inside" in issue["reason"]) == folder.exists(), issue
+                assert not (home / "blocked").exists()
+                assert source.read_bytes() == original and not list(local.iterdir())
+            local.rmdir()
+            # A syntactically valid, already-formatted script may still violate
+            # a pinned Deno lint rule. Never rewrite it or echo the diagnostic.
+            flagged = original.replace(b"  const blocks", (
+                b'  if (/\\u0000/.test(text)) return { body: "private-source" };\n'
+                b"  const blocks"
+            ))
+            source.write_bytes(flagged)
+            assert run("check", target)["experimental"]
+            for command in (("fmt", "--check"), ("fmt", "--write"), ("lint",), ("check",)):
+                issue = run(*command, *tool, target, status=1)["diagnostics"][0]
+                assert issue["field"] == "source.lint.no-control-regex", issue
+                assert issue["code"] == "IRIS-PLUGIN-003" and issue["line"] == 4
+                assert source.read_bytes() == flagged
+            source.write_bytes(original)
+            run("fmt", "--check", *tool, target)
 
         dirty = original + b"\n  \n"
         source.write_bytes(dirty)
