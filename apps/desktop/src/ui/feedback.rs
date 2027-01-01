@@ -21,7 +21,7 @@ use gpui::{
 };
 use iris_app::{
     FeedbackError, FeedbackPreview, Phase,
-    diagnostics::{Diagnostics, LocalPreview},
+    diagnostics::{Diagnostics, LocalPreview, Scope},
 };
 use iris_base::rt::CancelToken;
 use picture::Picture;
@@ -61,7 +61,6 @@ pub(in crate::ui) struct LocalDiagnosticsSummary {
 pub(in crate::ui) fn inspect_local_diagnostics(
     mode: Mode,
     diagnostics: &Diagnostics,
-    _a: Appearance,
 ) -> LocalDiagnosticsSummary {
     let (recording, preview) = privacy::inspect(mode, diagnostics, |_| {});
     let count = super::account::local_status(mode, diagnostics)
@@ -91,15 +90,18 @@ pub(in crate::ui) fn clear_local_diagnostics(
     privacy::clear_reviewed(mode, diagnostics, reviewed, a)
 }
 
-pub(super) fn diagnostics(mode: Mode) -> Diagnostics {
-    use iris_app::diagnostics::Scope;
-    Diagnostics::new(match mode {
+fn scope(mode: Mode) -> Scope {
+    match mode {
         Mode::Normal => Scope::Normal,
         Mode::Safe => Scope::Safe,
         Mode::Private => Scope::Private,
         #[cfg(feature = "devtools")]
         Mode::Probe => Scope::Private,
-    })
+    }
+}
+
+pub(super) fn diagnostics(mode: Mode) -> Diagnostics {
+    Diagnostics::new(scope(mode))
 }
 
 /// Ordinary-build verification helper: exercises local diagnostics toggle,
@@ -366,6 +368,21 @@ impl Desktop {
     }
 
     pub(super) fn begin_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_feedback(None, window, cx);
+    }
+
+    pub(super) fn begin_diagnostics_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(review) = export::Review::diagnostics(self.mode, &self.diagnostics) {
+            self.show_feedback(Some(review), window, cx);
+        }
+    }
+
+    fn show_feedback(
+        &mut self,
+        diagnostics: Option<export::Review>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
             return;
         }
@@ -389,7 +406,12 @@ impl Desktop {
                 )
             }),
             drafts: jobs::Drafts::default(),
-            review: None,
+            page: if diagnostics.is_some() {
+                Page::Diagnostics
+            } else {
+                Page::Edit
+            },
+            review: diagnostics.map(Arc::new),
             picture: None,
             pending_picture: false,
             enlarged: false,
@@ -398,14 +420,13 @@ impl Desktop {
             counts: String::new(),
             #[cfg(feature = "devtools")]
             rehearsal: None,
-            page: Page::Edit,
             status: "",
             work: None,
             scroll: ScrollHandle::new(),
             document: cx.focus_handle(),
             buttons: Vec::new(),
         };
-        if dialog.owner.profile.is_some() {
+        if dialog.page == Page::Edit && dialog.owner.profile.is_some() {
             self.draft_job(&mut dialog, Command::Retry, window, cx);
         }
         dialog.mount(window, cx);
@@ -450,7 +471,9 @@ impl Desktop {
         let Some(mut dialog) = self.feedback.take() else {
             return;
         };
-        if dialog.owner != self.feedback_owner() || (command == Back && dialog.page == Page::Edit) {
+        if dialog.owner != self.feedback_owner()
+            || (command == Back && matches!(dialog.page, Page::Edit | Page::Diagnostics))
+        {
             self.close_feedback(dialog, window, cx);
             return;
         }
@@ -507,6 +530,23 @@ impl Desktop {
                     ),
                     _ => a.label("已取消。", "Cancelled."),
                 };
+            }
+            Save | Replace | Copy | Export
+                if dialog
+                    .review
+                    .as_ref()
+                    .is_none_or(|r| !r.current(&self.diagnostics)) =>
+            {
+                if dialog.page == Page::Diagnostics {
+                    preferred = Some(RefreshDiagnostics);
+                } else {
+                    dialog.edit(window);
+                    dialog.errors = None;
+                }
+                dialog.status = a.label(
+                    "错误摘要已失效，请重新预览。",
+                    "The error summary expired. Preview your feedback again.",
+                );
             }
             Retry | ShowDraft | Restore | Save | Replace | Delete => {
                 self.draft_job(&mut dialog, command, window, cx);
@@ -614,29 +654,17 @@ impl Desktop {
                 dialog.inspect_errors(&self.diagnostics);
             }
             Review => dialog.prepare_review(&self.diagnostics, cx),
-            Copy | Export => {
-                if dialog
-                    .review
-                    .as_ref()
-                    .is_none_or(|r| !r.report.current(&self.diagnostics))
-                {
-                    dialog.edit(window);
-                    dialog.errors = None;
-                    dialog.status = a.label(
-                        "错误摘要已失效，请重新预览。",
-                        "The error summary expired. Preview your feedback again.",
-                    );
-                } else if command == Copy {
-                    if let Some(review) = &dialog.review {
-                        cx.write_to_clipboard(ClipboardItem::new_string(
-                            review.report.text().to_owned(),
-                        ));
-                        dialog.status = a.label("已复制预览中的文字。", "Preview text copied.");
-                    }
-                } else {
-                    self.export_feedback(&mut dialog, window, cx);
+            RefreshDiagnostics => {
+                dialog.review =
+                    export::Review::diagnostics(self.mode, &self.diagnostics).map(Arc::new);
+            }
+            Copy => {
+                if let Some(review) = &dialog.review {
+                    cx.write_to_clipboard(ClipboardItem::new_string(review.text().to_owned()));
+                    dialog.status = a.label("已复制预览中的文字。", "Preview text copied.");
                 }
             }
+            Export => self.export_feedback(&mut dialog, window, cx),
         }
         dialog.mount_at(preferred, window, cx);
         self.feedback = Some(dialog);
@@ -698,7 +726,10 @@ impl Desktop {
             }
             "c" if current
                 && (modifiers.platform || modifiers.control)
-                && matches!(dialog.page, Page::Review | Page::Errors(_)) =>
+                && matches!(
+                    dialog.page,
+                    Page::Review | Page::Diagnostics | Page::Errors(_)
+                ) =>
             {
                 Some(if matches!(dialog.page, Page::Errors(_)) {
                     Command::CopyErrors

@@ -6,7 +6,10 @@ use gpui::{
     AnyElement, Context, Div, FocusHandle, ObjectFit, Role, SharedString, div, img, prelude::*, px,
     relative, rgba,
 };
-use iris_app::diagnostics::Status;
+use iris_app::{
+    FeedbackPreview,
+    diagnostics::{Diagnostics, ErrorCounts, Status},
+};
 
 /// Where the dialog shows a command. `flow::choices` lists them in the same
 /// order, so the keyboard walks the dialog from top to bottom.
@@ -56,7 +59,7 @@ fn button(
         view.feedback_action(&origin, window, cx)
     });
     if place(cmd, d) == Place::Header {
-        return if d.page == Page::Edit {
+        return if matches!(d.page, Page::Edit | Page::Diagnostics) {
             kit::style_icon_button(el, Glyph::Close, false, false, false, t)
         } else {
             kit::style_back_button(el, t)
@@ -191,29 +194,7 @@ fn service(
         .child(kit::toggle_indicator(on, true, t))
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct ErrorCountRow<'a> {
-    category: &'a str,
-    code: &'a str,
-    count: &'a str,
-}
-
-fn parse_error_count_row(line: &str) -> Option<ErrorCountRow<'_>> {
-    let mut parts = line.split_whitespace();
-    let category = parts.next()?;
-    let code = parts.next()?;
-    let count = parts.next()?;
-    if parts.next().is_some() || !count.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some(ErrorCountRow {
-        category,
-        code,
-        count,
-    })
-}
-
-fn render_error_counts_table(counts: &str, a: Appearance, t: ThemeTokens) -> Div {
+fn render_error_counts_table(counts: &ErrorCounts, a: Appearance, t: ThemeTokens) -> Div {
     let category = || div().w(px((76. * t.ui_scale.max(1.)).round())).flex_none();
     kit::vstack(4.)
         .w_full()
@@ -226,46 +207,41 @@ fn render_error_counts_table(counts: &str, a: Appearance, t: ThemeTokens) -> Div
                 .child(div().flex_1().child(a.label("代码", "Code")))
                 .child(a.label("次数", "Count")),
         )
-        .children(
-            counts
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(|line| {
-                    let row = kit::hstack(10.)
-                        .w_full()
-                        .py(px(3.))
-                        .font_family(t.font_mono)
-                        .text_size(t.text_sm)
-                        .text_color(t.text);
-                    let Some(fields) = parse_error_count_row(line) else {
-                        return row.child(line.to_owned());
-                    };
-                    row.child(
-                        category()
-                            .text_color(t.text_dim)
-                            .child(fields.category.to_owned()),
-                    )
-                    .child(kit::ellipsis_text(fields.code.to_owned()).flex_1())
-                    .child(fields.count.to_owned())
-                }),
-        )
+        .children(counts.iter().map(|(fault, count)| {
+            let row = kit::hstack(10.)
+                .w_full()
+                .py(px(3.))
+                .font_family(t.font_mono)
+                .text_size(t.text_sm)
+                .text_color(t.text);
+            row.child(category().text_color(t.text_dim).child(fault.category()))
+                .child(kit::ellipsis_text(fault.code()).flex_1())
+                .child(count.to_string())
+        }))
 }
 
-fn render_review_document(body: &str, a: Appearance, t: ThemeTokens) -> Div {
-    let marker = a.label("\n\n本机错误摘要\n", "\n\nLocal error summary\n");
-    let Some((author, summary)) = body.split_once(marker) else {
-        return div().w_full().child(body.to_owned());
+fn render_review_document(
+    report: &FeedbackPreview,
+    owner: &Diagnostics,
+    a: Appearance,
+    t: ThemeTokens,
+) -> Div {
+    let author = div().w_full().child(report.author().to_owned());
+    let Some(counts) = report
+        .errors()
+        .and_then(|ticket| owner.reviewed_counts(ticket))
+    else {
+        return author;
     };
     kit::vstack(10.)
         .w_full()
-        .child(div().w_full().child(author.to_owned()))
+        .child(author)
         .child(kit::divider_h(t))
         .child(kit::section_label(
             a.label("本机错误摘要", "Local error summary"),
             t,
         ))
-        .child(render_error_counts_table(summary, a, t))
+        .child(render_error_counts_table(counts, a, t))
 }
 
 /// The document a page is about. Text that leaves the window is framed like
@@ -489,14 +465,25 @@ impl Desktop {
                 )
             }
             Page::Errors(recording) => {
-                let (counts, visual) = if d.counts.is_empty() {
-                    let empty = a.label(
-                        "本窗口没有可附加的错误计数。",
-                        "This window has no error counts to attach.",
-                    );
-                    (empty.to_owned(), div().child(empty))
+                let (counts, visual) = if let Some(rows) = d
+                    .inspected
+                    .as_ref()
+                    .and_then(|ticket| self.diagnostics.reviewed_counts(ticket))
+                {
+                    (d.counts.clone(), render_error_counts_table(rows, a, t))
                 } else {
-                    (d.counts.clone(), render_error_counts_table(&d.counts, a, t))
+                    let empty = if d.inspected.is_some() {
+                        a.label(
+                            "错误计数已变更，返回后请重新查看。",
+                            "Counts changed. Go back and review them again.",
+                        )
+                    } else {
+                        a.label(
+                            "本窗口没有可附加的错误计数。",
+                            "This window has no error counts to attach.",
+                        )
+                    };
+                    (empty.to_owned(), div().child(empty))
                 };
                 let [usage, errors] =
                     privacy::services(self.mode, &self.diagnostics).map(|state| status(state, a));
@@ -594,12 +581,50 @@ impl Desktop {
                     ],
                 )
             }
-            Page::Review => {
+            Page::Diagnostics => {
                 let body = d
                     .review
                     .as_ref()
-                    .map_or_else(String::new, |review| review.report.text().to_owned());
-                let visual = render_review_document(&body, a, t);
+                    .filter(|r| r.current(&self.diagnostics))
+                    .map_or_else(
+                        || {
+                            a.label(
+                                "错误计数已变化，请重新预览。",
+                                "Error counts changed. Refresh the preview.",
+                            )
+                            .to_owned()
+                        },
+                        |r| r.text().to_owned(),
+                    );
+                (
+                    a.label("离线诊断预览", "Offline diagnostics preview"),
+                    vec![
+                        text_document(d, a.label("导出文字", "Text to export"), body, true, t),
+                        quiet("feedback-output", a.label(
+                            "导出到 iris-diagnostics.txt。仅含版本、平台和本窗口错误计数，不读取反馈草稿、截图或日志。不会上传。",
+                            "iris-diagnostics.txt includes only the version, platform and error counts for this window. No drafts, screenshots or logs are read. Nothing is uploaded.",
+                        )),
+                    ],
+                )
+            }
+            Page::Review => {
+                let (body, visual) = if let Some(report) = d
+                    .review
+                    .as_ref()
+                    .and_then(|review| review.feedback())
+                    .filter(|report| report.current(&self.diagnostics))
+                {
+                    (
+                        report.text().to_owned(),
+                        render_review_document(report, &self.diagnostics, a, t),
+                    )
+                } else {
+                    let expired = a.label(
+                        "错误摘要已失效，请返回修改后重新预览。",
+                        "Error summary expired. Go back and preview again.",
+                    );
+                    (expired.to_owned(), div().child(expired))
+                };
                 let mut parts = vec![document(
                     d,
                     a.label("导出文字", "Text to export"),
@@ -727,7 +752,7 @@ impl Desktop {
                 .collect::<Vec<_>>()
         };
         let mut header = buttons(Place::Header).into_iter();
-        let (back, close) = if d.page == Page::Edit {
+        let (back, close) = if matches!(d.page, Page::Edit | Page::Diagnostics) {
             (None, header.next())
         } else {
             (header.next(), None)
@@ -829,22 +854,25 @@ mod tests {
     }
 
     #[test]
-    fn error_count_rows_parse_three_column_diagnostics_and_reject_malformed_lines() {
-        for (line, exp) in [
-            ("player open 1", Some(("player", "open", "1"))),
-            ("video surface 12", Some(("video", "surface", "12"))),
-            ("player open", None),
-            ("player open abc", None),
-            ("player open 1 extra", None),
-        ] {
+    fn review_rows_use_the_selected_codes_and_counts_without_parsing_prose() {
+        use iris_app::diagnostics::{Fault, Scope};
+        let mut d = Diagnostics::new(Scope::Normal);
+        d.record_error(Fault::Open);
+        for _ in 0..12 {
+            d.record_error(Fault::Surface);
+        }
+        for english in [false, true] {
+            let author = "本机错误摘要 Local error summary player open abc extra";
+            let mut report = FeedbackPreview::new(author).unwrap();
+            assert!(report.errors().is_none());
+            assert!(report.include_errors_localized(&d, english));
+            assert_eq!(report.author(), author);
+            let ticket = report.errors().unwrap();
             assert_eq!(
-                parse_error_count_row(line),
-                exp.map(|(category, code, count)| ErrorCountRow {
-                    category,
-                    code,
-                    count
-                })
+                d.reviewed_counts(ticket),
+                Some(&[(Fault::Open, 1), (Fault::Surface, 12)].into())
             );
+            assert!(report.text().ends_with("player open 1\nvideo surface 12\n"));
         }
     }
 }

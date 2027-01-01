@@ -146,25 +146,48 @@ pub fn replace(
     })
 }
 
+/// A diagnostics-only export cannot accidentally include an image or draft.
+pub enum Document<'a> {
+    Feedback {
+        text: &'a str,
+        screenshot: Option<&'a [u8]>,
+    },
+    Diagnostics(&'a str),
+}
+
+impl Document<'_> {
+    pub fn filename(&self) -> &'static str {
+        match self {
+            Self::Feedback {
+                screenshot: Some(_),
+                ..
+            } => "iris-feedback.zip",
+            Self::Feedback {
+                screenshot: None, ..
+            } => "iris-feedback.txt",
+            Self::Diagnostics(_) => "iris-diagnostics.txt",
+        }
+    }
+}
+
 /// Write just the reviewed snapshot to a fresh file in the selected folder.
 /// No profile, receipt, attachment path or automatic report queue is involved.
 pub fn export(
     folder: &Path,
-    text: &str,
-    screenshot: Option<&[u8]>,
+    document: Document<'_>,
     mut allowed: impl FnMut() -> bool,
 ) -> io::Result<()> {
     if !allowed() {
         return Err(ErrorKind::Interrupted.into());
     }
+    let name = document.filename();
+    let (text, screenshot) = match document {
+        Document::Feedback { text, screenshot } => (text, screenshot),
+        Document::Diagnostics(text) => (text, None),
+    };
     if text.is_empty() || text.len() > MAX_DRAFT_BYTES {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let name = if screenshot.is_some() {
-        "iris-feedback.zip"
-    } else {
-        "iris-feedback.txt"
-    };
     let output = NewFile::selected(&folder.join(name))?;
     let bytes = match screenshot {
         Some(png) => Cow::Owned(archive(text, png)?),
@@ -303,7 +326,15 @@ mod tests {
     fn a_published_zip_contains_exactly_the_reviewed_files_and_no_source_names() {
         let destination = TempDir::new().unwrap();
         let text = "  测试内容 🎬  \n\n本机错误摘要\nplayer open 1\n";
-        export(destination.path(), text, Some(PIXEL), || true).unwrap();
+        export(
+            destination.path(),
+            Document::Feedback {
+                text,
+                screenshot: Some(PIXEL),
+            },
+            || true,
+        )
+        .unwrap();
         let target = destination.path().join("iris-feedback.zip");
         let mut zip = zip::ZipArchive::new(fs::File::open(&target).unwrap()).unwrap();
         assert_eq!(zip.len(), 2);
@@ -323,7 +354,15 @@ mod tests {
         }
         drop(zip);
         let before = fs::read(&target).unwrap();
-        let err = export(destination.path(), "其他窗口", Some(PIXEL), || true).unwrap_err();
+        let err = export(
+            destination.path(),
+            Document::Feedback {
+                text: "其他窗口",
+                screenshot: Some(PIXEL),
+            },
+            || true,
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert_eq!(before, fs::read(target).unwrap());
         assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 1);
@@ -335,9 +374,14 @@ mod tests {
         let mut excess = PIXEL.to_vec();
         excess.resize(SCREENSHOT_BYTES + 1, 0);
         for pic in [excess.as_slice(), b"synthetic", b""] {
-            let err = export(dir.path(), "仅随确认的截图导出", Some(pic), || {
-                true
-            })
+            let err = export(
+                dir.path(),
+                Document::Feedback {
+                    text: "仅随确认的截图导出",
+                    screenshot: Some(pic),
+                },
+                || true,
+            )
             .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
         }
@@ -346,14 +390,28 @@ mod tests {
 
     #[test]
     fn cancel_or_a_new_owner_after_staging_never_publishes_our_bytes() {
-        for (shot, file) in [
-            (None, "iris-feedback.txt"),
-            (Some(PIXEL), "iris-feedback.zip"),
-        ] {
-            for cancel in [true, false] {
+        let text = "等待发布的文字";
+        for cancel in [true, false] {
+            for (document, file) in [
+                (
+                    Document::Feedback {
+                        text,
+                        screenshot: None,
+                    },
+                    "iris-feedback.txt",
+                ),
+                (
+                    Document::Feedback {
+                        text,
+                        screenshot: Some(PIXEL),
+                    },
+                    "iris-feedback.zip",
+                ),
+                (Document::Diagnostics(text), "iris-diagnostics.txt"),
+            ] {
                 let dir = TempDir::new().unwrap();
                 let (target, mut staged) = (dir.path().join(file), false);
-                let err = export(dir.path(), "等待发布的文字", shot, || {
+                let err = export(dir.path(), document, || {
                     if !staged && fs::read_dir(dir.path()).unwrap().next().is_some() {
                         staged = true;
                         assert!(!target.exists());

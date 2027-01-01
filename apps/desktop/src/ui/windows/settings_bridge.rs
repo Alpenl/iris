@@ -177,7 +177,7 @@ fn with_target(
     cx: &mut App,
     f: impl FnOnce(&mut Desktop, &mut Window, &mut gpui::Context<Desktop>),
 ) -> bool {
-    let Some(handle) = find_target_window(mode, owner, cx) else {
+    let Some(handle) = owner_window(mode, owner, cx) else {
         return false;
     };
     let _ = handle.update(cx, f);
@@ -233,14 +233,13 @@ fn refresh_all_recent(cx: &mut App) {
     }
 }
 
-pub(super) fn find_target_window(
+pub(super) fn owner_window(
     mode: startup::Mode,
     owner: &WeakEntity<Desktop>,
     cx: &App,
 ) -> Option<WindowHandle<Desktop>> {
     let (owners, owner_id) = (&cx.global::<Windows>().owners, owner.entity_id());
-    let hit = cx
-        .windows()
+    cx.windows()
         .into_iter()
         .filter_map(|h| h.downcast::<Desktop>())
         .find(|h| {
@@ -249,16 +248,7 @@ pub(super) fn find_target_window(
                 .is_some_and(|e| e.entity_id() == owner_id)
                 && h.read(cx)
                     .is_ok_and(|v| v.mode == mode && v.player.phase() != Phase::Closed)
-        });
-    hit.or_else(|| {
-        (mode == startup::Mode::Normal).then(|| {
-            Windows::preferred_desktop(cx, |v| {
-                v.mode == startup::Mode::Normal
-                    && v.reference.is_none()
-                    && v.player.phase() != Phase::Closed
-            })
-        })?
-    })
+        })
 }
 
 fn build_gesture_rows(target: Option<&Desktop>) -> Vec<GestureRow> {
@@ -533,7 +523,7 @@ impl Windows {
         if mode != startup::Mode::Normal {
             return;
         }
-        let Some(source) = find_target_window(mode, owner, cx) else {
+        let Some(source) = owner_window(mode, owner, cx) else {
             return;
         };
         let encoded = source.read(cx).ok().and_then(|view| {
@@ -652,23 +642,23 @@ impl Windows {
         };
         let english = preferences::resolved_english(&prefs.language);
         let appearance = preferences::apply_appearance(base, &prefs);
-        let target_handle = owner.and_then(|o| find_target_window(mode, o, cx));
+        let target_handle = owner.and_then(|o| owner_window(mode, o, cx));
         let target_entity = target_handle.and_then(|h| {
             let id = h.window_id();
             cx.global::<Self>().owners.get(&id).cloned()
         });
         let target = target_entity.as_ref().map(|e| e.read(cx));
         let bridge = &cx.global::<Self>().bridge;
-        let (local_recording, error_count) = target
+        let (local_recording, error_count, error_preview) = target
             .map(|v| {
-                let summary =
-                    feedback::inspect_local_diagnostics(v.mode, &v.diagnostics, appearance);
-                (summary.recording, summary.count)
+                let summary = feedback::inspect_local_diagnostics(v.mode, &v.diagnostics);
+                (summary.recording, summary.count, summary.preview)
             })
-            .unwrap_or((None, 0));
+            .unwrap_or_default();
         let general = GeneralSnapshot {
             local_recording,
             error_count,
+            error_preview,
             profile_dir_label: bridge
                 .profile_root
                 .as_ref()
@@ -748,19 +738,22 @@ impl Windows {
         mode: startup::Mode,
         owner: WeakEntity<Desktop>,
         command: SettingsCommand,
-        window: &mut Window,
         cx: &mut App,
     ) {
         if cx.global::<Self>().quitting {
             return;
         }
-        let _ = window;
         match command {
             SettingsCommand::Save(change) => {
                 Self::save_changes(mode, Some(owner), vec![change], cx)
             }
             SettingsCommand::OpenHelp => raise_target(mode, &owner, cx, Desktop::begin_help),
-            SettingsCommand::OpenFeedback => raise_target(mode, &owner, cx, Desktop::begin_feedback),
+            SettingsCommand::OpenFeedback => {
+                raise_target(mode, &owner, cx, Desktop::begin_feedback)
+            }
+            SettingsCommand::ExportDiagnostics => {
+                raise_target(mode, &owner, cx, Desktop::begin_diagnostics_export);
+            }
             SettingsCommand::SetLocalRecording(enabled) => {
                 with_target_sync(mode, &owner, cx, |view, _, cx| {
                     view.message = Some(feedback::set_local_diagnostics_recording(
@@ -772,17 +765,12 @@ impl Windows {
                     cx.notify();
                 });
             }
-            SettingsCommand::ClearErrorCounts => {
+            SettingsCommand::ClearErrorCounts(reviewed) => {
                 with_target_sync(mode, &owner, cx, |view, _, cx| {
-                    let s = feedback::inspect_local_diagnostics(
-                        view.mode,
-                        &view.diagnostics,
-                        view.appearance,
-                    );
                     view.message = Some(feedback::clear_local_diagnostics(
                         view.mode,
                         &mut view.diagnostics,
-                        s.preview,
+                        reviewed,
                         view.appearance,
                     ));
                     cx.notify();
@@ -1043,7 +1031,7 @@ impl Windows {
                 });
             }
             SettingsCommand::PluginCopyDiagnostics(id) => {
-                let text = find_target_window(mode, &owner, cx).and_then(|h| {
+                let text = owner_window(mode, &owner, cx).and_then(|h| {
                     let v = h.read(cx).ok()?;
                     v.plugin_center.read(cx).format_plugin_diagnostics(
                         v.plugins_profile_mode(),
@@ -1080,9 +1068,6 @@ impl Windows {
                 if feedback::help_links().iter().any(|link| link.url == url) {
                     cx.open_url(&url);
                 }
-            }
-            SettingsCommand::ExportDiagnostics => {
-                raise_target(mode, &owner, cx, |v, w, cx| v.begin_feedback(w, cx));
             }
         }
     }
@@ -1280,7 +1265,7 @@ impl Windows {
             let Some(path) = picked.await else { return };
             let Some(handle) = cx.update(|cx| {
                 (!cx.global::<Self>().quitting)
-                    .then(|| find_target_window(mode, &owner, cx))
+                    .then(|| owner_window(mode, &owner, cx))
                     .flatten()
             }) else {
                 return;

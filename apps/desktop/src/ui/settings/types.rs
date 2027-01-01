@@ -3,6 +3,7 @@
 //! preserves a strict one-way edge: `windows -> settings -> {kit, input}`.
 
 use gpui::{App, SharedString, Window};
+use iris_app::diagnostics::LocalPreview;
 use iris_data::{
     backup::BackupSections,
     config::{Change, Preferences},
@@ -96,6 +97,7 @@ pub(in crate::ui) struct SnapshotConfig {
 pub(in crate::ui) struct GeneralSnapshot {
     pub local_recording: Option<bool>,
     pub error_count: usize,
+    pub error_preview: Option<LocalPreview>,
     pub profile_dir_label: Option<String>,
     pub associations_note: String,
     pub associations_supported: bool,
@@ -268,7 +270,7 @@ pub(in crate::ui) struct SettingsState {
 pub(in crate::ui) enum SettingsCommand {
     Save(Change),
     SetLocalRecording(bool),
-    ClearErrorCounts,
+    ClearErrorCounts(Option<LocalPreview>),
     RevealProfileDir,
     BackupExport(BackupSections),
     BackupRestore(BackupSections),

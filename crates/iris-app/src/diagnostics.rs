@@ -117,7 +117,16 @@ fn increment<K: Ord + Copy>(counts: &mut Arc<BTreeMap<K, u16>>, key: K) {
     *n = n.saturating_add(1);
 }
 
+#[derive(Clone, Debug)]
 pub struct LocalPreview(Weak<ErrorCounts>);
+
+impl PartialEq for LocalPreview {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+impl Eq for LocalPreview {}
 
 impl LocalPreview {
     /// Only Diagnostics owns the strong reference. A new error, a clear or
@@ -252,6 +261,27 @@ impl Diagnostics {
 
     pub fn current_local(&self, preview: &LocalPreview) -> bool {
         preview.0.ptr_eq(&Arc::downgrade(&self.local))
+    }
+
+    /// Render the same typed rows that produced the reviewed text. An old
+    /// ticket must not reveal new events, even if the total stayed the same.
+    pub fn reviewed_counts(&self, preview: &LocalPreview) -> Option<&ErrorCounts> {
+        self.current_local(preview).then_some(&self.local)
+    }
+
+    /// Standalone, local-only export. An empty counter set still belongs to
+    /// a particular window and revision. No paths, device IDs or logs.
+    pub fn local_report(&self, scope: Scope) -> Option<(String, LocalPreview)> {
+        self.local_status(scope)?;
+        Some((
+            format!(
+                "Iris {}\n{}\n{}",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS,
+                self.local_text()
+            ),
+            LocalPreview(Arc::downgrade(&self.local)),
+        ))
     }
 
     pub fn preview_local(&self, show: impl FnOnce(&str)) -> Option<LocalPreview> {
@@ -708,5 +738,48 @@ mod tests {
         assert_eq!(safe.local_status(Scope::Safe).unwrap().count, 0);
         assert_eq!(safe.status(Usage), Unavailable);
         assert_eq!(safe.status(Errors), Unavailable);
+    }
+
+    #[test]
+    fn a_standalone_export_is_window_bound_even_when_the_counts_are_empty() {
+        for scope in [Scope::Normal, Scope::Safe] {
+            let mut owner = configured(scope);
+            let mut peer = configured(scope);
+            let (text, empty) = owner.local_report(scope).unwrap();
+            let environment = format!(
+                "Iris {}\n{}\n",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS
+            );
+            assert_eq!(text, environment);
+            assert!(owner.current_local(&empty));
+            assert!(!peer.current_local(&empty));
+            assert!(owner.local_report(Scope::Private).is_none());
+            owner.record_open(&Err::<(), _>(
+                "synthetic://guest@example.invalid/movie?token=test",
+            ));
+            assert!(!empty.live());
+            let (text, reviewed) = owner.local_report(scope).unwrap();
+            assert_eq!(text, format!("{environment}player open 1\n"));
+            assert_eq!(
+                owner.reviewed_counts(&reviewed),
+                Some(&[(Fault::Open, 1)].into())
+            );
+            peer.record_error(Fault::Open);
+            assert!(peer.reviewed_counts(&reviewed).is_none());
+            let copied = reviewed.clone();
+            assert_eq!(copied, reviewed);
+            owner.clear_local();
+            owner.record_error(Fault::Open);
+            assert!(!copied.live());
+            assert!(owner.reviewed_counts(&reviewed).is_none());
+            assert_ne!(owner.local_report(scope).unwrap().1, reviewed);
+            owner.close();
+            assert!(owner.local_report(scope).is_none());
+        }
+        let private = configured(Scope::Private);
+        for scope in [Scope::Normal, Scope::Safe, Scope::Private] {
+            assert!(private.local_report(scope).is_none());
+        }
     }
 }

@@ -316,7 +316,7 @@ impl Desktop {
         let Some((profile, session)) = dialog.owner.profile else {
             return;
         };
-        let review = dialog.review.as_ref().map(|r| &r.report);
+        let review = dialog.review.as_ref().and_then(|r| r.feedback());
         let Some(request) = dialog.drafts.request(command, review) else {
             return;
         };
@@ -432,7 +432,7 @@ impl Desktop {
         let Some(review) = &dialog.review else {
             return;
         };
-        if dialog.pending_picture || dialog.page != Page::Review {
+        if dialog.pending_picture || !matches!(dialog.page, Page::Review | Page::Diagnostics) {
             return;
         }
         let Some(pending) = review.for_picker(&self.diagnostics) else {
@@ -476,11 +476,8 @@ impl Desktop {
                 let Some(dialog) = view.completed_feedback(&token) else {
                     return;
                 };
-                let expired = dialog
-                    .review
-                    .as_ref()
-                    .is_none_or(|review| !review.report.live());
-                if expired {
+                let expired = dialog.review.as_ref().is_none_or(|review| !review.live());
+                if expired && dialog.page != Page::Diagnostics {
                     dialog.edit(window);
                     dialog.errors = None;
                 }
@@ -494,7 +491,12 @@ impl Desktop {
                     Err(_) if expired => SaveError::Cancelled.message(a),
                     Err(error) => error.message(a),
                 };
-                dialog.mount_at(result.is_err().then_some(Command::Export), window, cx);
+                let retry = if expired {
+                    Some(Command::RefreshDiagnostics)
+                } else {
+                    result.is_err().then_some(Command::Export)
+                };
+                dialog.mount_at(retry, window, cx);
             });
         })
         .detach();

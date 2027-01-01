@@ -61,6 +61,10 @@ impl FeedbackPreview {
         &self.text[..self.author_bytes]
     }
 
+    pub fn errors(&self) -> Option<&LocalPreview> {
+        self.local.as_ref()
+    }
+
     pub fn include_errors(&mut self, diagnostics: &Diagnostics) -> bool {
         self.include_errors_localized(diagnostics, false)
     }

@@ -839,7 +839,9 @@ impl Windows {
                         || owner
                             .as_ref()
                             .is_some_and(|w| w.entity_id() == host.owner.entity_id()));
-                matches.then(|| (host.handle, owner.unwrap_or_else(|| host.owner.clone())))
+                // Profile-wide changes may originate in a peer, but this
+                // settings window still displays its own window's counters.
+                matches.then(|| (host.handle, host.owner.clone()))
             })
         }) else {
             return;
@@ -864,15 +866,16 @@ impl Windows {
     }
 
     fn open_settings_window(mode: startup::Mode, owner: WeakEntity<Desktop>, cx: &mut App) {
+        if settings_bridge::owner_window(mode, &owner, cx).is_none() {
+            return;
+        }
         let existing = {
             let windows = cx.global_mut::<Self>();
             if windows.quitting || windows.settings_opening {
                 return;
             }
             if let Some(host) = windows.settings.as_ref() {
-                let matches = host.mode == mode
-                    && (mode == startup::Mode::Normal
-                        || host.owner.entity_id() == owner.entity_id());
+                let matches = host.mode == mode && host.owner.entity_id() == owner.entity_id();
                 if matches {
                     Some(Ok(host.handle))
                 } else {
@@ -912,7 +915,21 @@ impl Windows {
         let cmd_owner = owner.clone();
         let actions = SettingsActions {
             on_command: Box::new(move |command, window, cx| {
-                Self::handle_settings_command(mode, cmd_owner.clone(), command, window, cx);
+                // A command can synchronously update the settings snapshot.
+                // Release the emitting view before returning to it and reject
+                // callbacks from a closed or replaced settings window.
+                let id = window.window_handle().window_id();
+                let owner = cmd_owner.clone();
+                cx.defer(move |cx| {
+                    if cx.global::<Self>().settings.as_ref().is_some_and(|host| {
+                        host.handle.window_id() == id
+                            && host.mode == mode
+                            && host.owner.entity_id() == owner.entity_id()
+                    }) && settings_bridge::owner_window(mode, &owner, cx).is_some()
+                    {
+                        Self::handle_settings_command(mode, owner, command, cx);
+                    }
+                });
             }),
         };
 
@@ -929,10 +946,11 @@ impl Windows {
         cx.spawn(async move |cx| {
             let result = task.await;
             cx.update(|cx| {
+                let live = settings_bridge::owner_window(mode, &owner, cx).is_some();
                 let windows = cx.global_mut::<Self>();
                 windows.settings_opening = false;
                 match result {
-                    Ok(handle) if windows.quitting || windows.owners.is_empty() => {
+                    Ok(handle) if windows.quitting || !live => {
                         Self::close_settings_handle(handle, cx);
                     }
                     Ok(handle) => {
@@ -974,6 +992,15 @@ impl Windows {
         let Some(owner) = cx.global::<Self>().owners.get(&id).cloned() else {
             return;
         };
+        if cx
+            .global::<Self>()
+            .settings
+            .as_ref()
+            .is_some_and(|host| host.owner.entity_id() == owner.entity_id())
+            && let Some(host) = cx.global_mut::<Self>().settings.take()
+        {
+            Self::close_settings_handle(host.handle, cx);
+        }
         let shutdown = owner.update(cx, Desktop::shutdown);
         cx.spawn(async move |cx| {
             let failed = match shutdown {

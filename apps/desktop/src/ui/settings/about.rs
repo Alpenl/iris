@@ -115,17 +115,20 @@ pub(super) fn render_about_page(
 
     items.push(view.render_section_heading(tr(english, "诊断", "Diagnostics"), false, t));
     let export = (
-        "导出本机摘要，不含账号凭据与文件名",
-        "Saves local summary without account credentials or filenames",
+        "先预览版本、平台与本窗口错误计数，再选择文件夹保存",
+        "Review the version, platform and error counts for this window before saving",
     );
     let rows = [
         (
             "settings-about-export-diag",
             "settings-about-export-diag-btn",
             ("导出离线诊断包", "Export offline diagnostics"),
-            true,
+            view.state.general.local_recording.is_some(),
             export,
-            export,
+            (
+                "此窗口不记录本机诊断，无法导出摘要",
+                "This window does not keep local diagnostics to export",
+            ),
             ("导出", "Export"),
             SettingsCommand::ExportDiagnostics,
         ),

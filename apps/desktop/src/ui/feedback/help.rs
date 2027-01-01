@@ -35,7 +35,7 @@ impl Command {
             Release => ("feedback-releases", "复制发行说明网址", "Copy release notes link");
             Security => ("feedback-security", "复制私密安全报告网址", "Copy private security report link");
             Plugins => ("feedback-plugin-source", "复制插件组织网址", "Copy plugin organization link");
-            Back if page == Page::Edit => ("feedback-cancel", "关闭", "Close");
+            Back if matches!(page, Page::Edit | Page::Diagnostics) => ("feedback-cancel", "关闭", "Close");
             Back if pending_picture => ("feedback-discard", "放弃截图", "Discard screenshot");
             Back if page == Page::Review => ("feedback-edit", "返回修改", "Back to editing");
             Back => ("feedback-back", "返回", "Back");
@@ -49,6 +49,7 @@ impl Command {
             Review => ("feedback-preview", "预览反馈", "Preview feedback");
             Copy => ("feedback-copy", "复制文字", "Copy text");
             Export => ("feedback-export", "选择文件夹并导出", "Choose folder and export");
+            RefreshDiagnostics => ("feedback-refresh-diagnostics", "重新预览", "Refresh preview");
             Pick => ("feedback-pick", "选择截图", "Choose screenshot");
             Inspect => ("feedback-inspect", "查看截图", "View screenshot");
             Remove => ("feedback-remove", "移除截图", "Remove screenshot");
@@ -116,10 +117,10 @@ pub(super) fn document(storage: Storage, a: Appearance, local_counts: bool) -> S
              Usage statistics and automatic error reports are off by default. Manual feedback leaves both settings unchanged.\n\
              {counts}\n\
              For older profiles and backups, open Settings > Getting started > Import and recovery.\n\n\
-             GitHub source and public issues\n{SOURCE}\n{SOURCE}/issues\n\
+             GitHub source and public issues\n{SOURCE}\n{ISSUES}\n\
              Release notes\n{RELEASES}\nPlugin organization\n{PLUGINS}\n\
              Report security issues privately\n{SECURITY}\n\
-             Contact the publisher for plugin problems. Keep private reports out of public issues."
+             For risks involving Iris or its permissions, use the private report link for Iris maintainers. For problems confined to a plugin, use its publisher’s private channel. Never post private reports in public issues. Iris never forwards your report."
         );
     }
     format!(
@@ -133,10 +134,10 @@ pub(super) fn document(storage: Storage, a: Appearance, local_counts: bool) -> S
          使用统计和自动错误摘要各自默认关闭。手动反馈不会打开它们。\n\
          {counts}\n\
          查看旧资料或备份说明，请前往“设置 > 帮助与入门 > 资料导入与恢复”。\n\n\
-         GitHub 源码与公开问题\n{SOURCE}\n{SOURCE}/issues\n\
+         GitHub 源码与公开问题\n{SOURCE}\n{ISSUES}\n\
          发行说明\n{RELEASES}\n插件组织\n{PLUGINS}\n\
          安全问题请私密报告\n{SECURITY}\n\
-         插件自身的问题请联系发布者。公开问题中请勿粘贴私密报告。"
+         涉及 Iris 本体或权限边界，请通过上方私密入口联系 Iris 维护者。仅涉及插件时，请使用发布者的私密渠道。公开问题中请勿粘贴私密报告。Iris 不会转交反馈。"
     )
 }
 
@@ -173,6 +174,16 @@ mod tests {
                 "设置 > 帮助与入门 > 资料导入与恢复",
                 "Settings > Getting started > Import and recovery"
             )));
+            for (zh, en) in [
+                (
+                    "私密入口联系 Iris 维护者",
+                    "private report link for Iris maintainers",
+                ),
+                ("发布者的私密渠道", "publisher’s private channel"),
+                ("不会转交反馈", "never forwards your report"),
+            ] {
+                assert!(text.contains(a.label(zh, en)));
+            }
             let private = document(Storage::Off, a, false);
             assert!(
                 private.contains(a.label("无法附加错误摘要", "No error summary can be attached"))

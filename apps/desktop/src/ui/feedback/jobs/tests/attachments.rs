@@ -42,7 +42,7 @@ fn cancelled_restore_and_picker_retry_keep_the_review_even_after_a_valid_image_s
     assert!(report.include_errors(&owner));
     let review = Arc::new(export::Review::new(report, Some(selected.png.clone())));
     let expected = "  播放暂停后画面变化 🎬  \n\n本机错误摘要\nvideo surface 1\n";
-    assert_eq!(review.report.text(), expected);
+    assert_eq!(review.text(), expected);
 
     let root = tempfile::tempdir().unwrap();
     let open = || {
@@ -69,7 +69,7 @@ fn cancelled_restore_and_picker_retry_keep_the_review_even_after_a_valid_image_s
     );
     let old = run(
         &client,
-        drafts.request(ShowDraft, Some(&review.report)).unwrap(),
+        drafts.request(ShowDraft, review.feedback()).unwrap(),
     );
     assert_eq!(drafts.accept(old, ShowDraft, false), Ok(Storage::Reviewed));
     assert_eq!(
@@ -89,7 +89,7 @@ fn cancelled_restore_and_picker_retry_keep_the_review_even_after_a_valid_image_s
         Err(DbError::Stale)
     ));
     assert_eq!(drafts.shown(), Some("较早的草稿"));
-    assert_eq!(review.report.text(), expected);
+    assert_eq!(review.text(), expected);
     assert_eq!(
         actions(Page::Review, drafts.storage(), false),
         [Back, Copy, Replace, Export]
@@ -140,10 +140,7 @@ fn cancelled_restore_and_picker_retry_keep_the_review_even_after_a_valid_image_s
 
     // A manual replacement may store only the authored line. A restart
     // cannot bring back the image, error ticket or authority of either picker.
-    let saved = run(
-        &client,
-        drafts.request(Replace, Some(&review.report)).unwrap(),
-    );
+    let saved = run(&client, drafts.request(Replace, review.feedback()).unwrap());
     assert_eq!(saved.text(), Some(author));
     let png = Arc::downgrade(&selected.png);
     owner.close();

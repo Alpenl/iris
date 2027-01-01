@@ -4,6 +4,7 @@
 pub(crate) enum Page {
     Edit,
     Review,
+    Diagnostics,
     Draft,
     Picture,
     /// None means the window cannot access local counters.
@@ -38,6 +39,7 @@ pub(crate) enum Command {
     Review,
     Copy,
     Export,
+    RefreshDiagnostics,
     Pick,
     Inspect,
     Remove,
@@ -101,6 +103,7 @@ pub(crate) fn choices(
             }
             controls.push(Export);
         }
+        Page::Diagnostics => controls.extend([RefreshDiagnostics, Copy, Export]),
         Page::Picture => controls.extend([Zoom, Keep]),
         Page::Errors(Some(recording)) => {
             controls.extend([Recording(!recording), Privacy]);
@@ -206,6 +209,25 @@ mod tests {
         assert_eq!(ch(Page::Review, true), [Back, Copy, Export]);
         assert_eq!(ch(Page::Draft, false), [Back]);
         assert_eq!(ch(Page::Errors(None), false), [Back]);
+    }
+
+    #[test]
+    fn diagnostics_review_never_offers_feedback_or_draft_operations() {
+        for storage in [
+            Storage::Off,
+            Storage::Empty,
+            Storage::Written,
+            Storage::Reviewed,
+        ] {
+            assert_eq!(
+                choices(Page::Diagnostics, storage, true, true, true, false),
+                [Back, RefreshDiagnostics, Copy, Export]
+            );
+            assert_eq!(
+                choices(Page::Diagnostics, storage, false, false, false, true),
+                [Cancel]
+            );
+        }
     }
 
     #[test]

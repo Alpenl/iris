@@ -2,6 +2,44 @@ use super::*;
 use iris_app::{FeedbackPreview, diagnostics::Scope};
 
 #[test]
+fn settings_clear_obeys_the_displayed_revision_after_a_peer_or_late_error() {
+    use crate::ui::{
+        feedback::{clear_local_diagnostics, inspect_local_diagnostics},
+        settings::SettingsCommand,
+    };
+    let mut owner = Diagnostics::new(Scope::Normal);
+    let mut peer = Diagnostics::new(Scope::Normal);
+    for item in [&mut owner, &mut peer] {
+        item.record_error(Fault::Audio);
+    }
+    let displayed = inspect_local_diagnostics(Mode::Normal, &owner);
+    assert_eq!(displayed.count, 1);
+    let clear = SettingsCommand::ClearErrorCounts(displayed.preview);
+    let submit = |d: &mut Diagnostics, command| {
+        let SettingsCommand::ClearErrorCounts(reviewed) = command else {
+            unreachable!()
+        };
+        clear_local_diagnostics(Mode::Normal, d, reviewed, Appearance::default())
+    };
+    assert!(submit(&mut peer, clear.clone()).contains("未清空"));
+    owner.record_error(Fault::Surface);
+    assert!(submit(&mut owner, clear.clone()).contains("未清空"));
+    let latest = inspect_local_diagnostics(Mode::Normal, &owner);
+    assert_eq!(latest.count, 2);
+    assert!(
+        submit(
+            &mut owner,
+            SettingsCommand::ClearErrorCounts(latest.preview)
+        )
+        .contains("已清空")
+    );
+    owner.record_error(Fault::Audio);
+    assert!(submit(&mut owner, clear).contains("未清空"));
+    assert_eq!(inspect_local_diagnostics(Mode::Normal, &owner).count, 1);
+    assert_eq!(inspect_local_diagnostics(Mode::Normal, &peer).count, 1);
+}
+
+#[test]
 fn privacy_explains_local_removal_with_the_controls_available_in_each_language() {
     use super::super::{Command, Page};
     for english in [false, true] {

@@ -130,8 +130,8 @@ pub(super) fn render_account(
         "settings-account-offline",
         tr(
             english,
-            "当前版本完全离线运行，不提供在线账号登录、云同步或遥测上传。",
-            "This build runs completely offline. Online accounts, cloud sync, and telemetry uploads are unavailable.",
+            "可离线使用本地功能。在线账号登录、云同步和遥测上传尚未启用。网络来源单独授权。",
+            "Local features work offline. Online sign-in, cloud sync and telemetry uploads are unavailable. Network sources require separate permission.",
         )
         .into(),
         16.,
@@ -187,8 +187,8 @@ pub(super) fn render_account(
         tr(english, "本机错误摘要", "Local error summary"),
         Some(count_desc.as_str()),
         tr(english, "清除", "Clear"),
-        g.error_count == 0,
-        SettingsCommand::ClearErrorCounts,
+        g.error_preview.is_none(),
+        SettingsCommand::ClearErrorCounts(g.error_preview.clone()),
         t,
         cx,
     ));

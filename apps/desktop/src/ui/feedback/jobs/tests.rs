@@ -365,14 +365,14 @@ fn a_real_draft_and_text_export_keep_different_approved_fields() {
         true,
         crate::ui::kit::Appearance::default(),
     );
-    assert!(review.report.current(&diagnostics));
+    assert!(review.current(&diagnostics));
     diagnostics.record_error(Fault::Worker);
     assert_eq!(
         review.save(revoked.path(), &CancelToken::new()),
         Err(export::SaveError::Cancelled)
     );
     assert_eq!(fs::read_dir(revoked.path()).unwrap().count(), 0);
-    assert_eq!(fs::read_to_string(body).unwrap(), review.report.text());
+    assert_eq!(fs::read_to_string(body).unwrap(), review.text());
     writer.shutdown().unwrap();
     let reopened = start_worker(&root);
     let draft = run(&reopened.client(), Request::Read(None));
