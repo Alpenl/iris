@@ -1,5 +1,5 @@
 //! Shortcuts tab: searchable keymap editor, scheme/scope switchers, modified
-//! filter, inline key recorder, conflict swap banner, reset-all
+//! filter, inline key recorder, change preview, individual and reset-all
 //! confirmation, and JSON import/export.
 
 use super::{
@@ -49,6 +49,7 @@ pub(super) fn handle_recorder_key(
     view.recording_shortcut = None;
     view.emit(
         SettingsCommand::ShortcutRecord {
+            scope: view.state.shortcuts.scope.clone(),
             id: target_id,
             ctrl: mods.control,
             alt: mods.alt,
@@ -75,6 +76,53 @@ pub(super) fn render_shortcuts_page(
     let snap = &view.state.shortcuts;
     let mut items = Vec::new();
 
+    if let Some(review) = &snap.review {
+        let heading = tr(english, "预览快捷键更改", "Review shortcut changes");
+        items.push(
+            div()
+                .w_full()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .mb(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(t.text)
+                        .text_size(t.text_md)
+                        .child(heading),
+                )
+                .child(cmd_button(
+                    SharedString::from(format!("settings-keys-cancel-{}", review.id)),
+                    tr(english, "取消", "Cancel"),
+                    ButtonVariant::Secondary,
+                    false,
+                    SettingsCommand::ShortcutCancel(review.id),
+                    t,
+                    cx,
+                ))
+                .child(cmd_button(
+                    SharedString::from(format!("settings-keys-apply-{}", review.id)),
+                    tr(english, "应用更改", "Apply changes"),
+                    ButtonVariant::Primary,
+                    false,
+                    SettingsCommand::ShortcutApply(review.id),
+                    t,
+                    cx,
+                ))
+                .into_any_element(),
+        );
+        items.push(status_box(
+            "settings-key-review",
+            review.text.clone(),
+            12.,
+            10.,
+            8.,
+            t,
+        ));
+        return items;
+    }
     if let Some(status) = &snap.status {
         items.push(status_box(
             "settings-shortcuts-status",
@@ -104,7 +152,7 @@ pub(super) fn render_shortcuts_page(
             ask_label: tr(english, "恢复全部默认", "Reset all"),
             confirm_label: tr(english, "确认恢复", "Confirm"),
             ask_variant: ButtonVariant::Secondary,
-            disabled: snap.modified_count == 0,
+            disabled: !snap.can_reset_all,
             gap: 6.,
             command: SettingsCommand::ShortcutResetAll,
         },
@@ -254,7 +302,7 @@ pub(super) fn render_shortcuts_page(
     let mut last_group: Option<&str> = None;
     let mut shown = 0usize;
 
-    for (idx, row) in snap.rows.iter().enumerate() {
+    for row in &snap.rows {
         if only_modified && !row.customized {
             continue;
         }
@@ -279,33 +327,8 @@ pub(super) fn render_shortcuts_page(
             row.label_zh.clone()
         };
         let is_rec = view.recording_shortcut.as_deref() == Some(row.id.as_str());
-        let conflict = snap.conflict.as_ref().filter(|c| c.target_id == row.id);
-
-        let right: AnyElement = if conflict.is_some() {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(cmd_button(
-                    SharedString::from(format!("settings-key-swap-{idx}")),
-                    tr(english, "改用到这里", "Use here"),
-                    ButtonVariant::Secondary,
-                    false,
-                    SettingsCommand::ShortcutApplyConflict,
-                    t,
-                    cx,
-                ))
-                .child(cmd_button(
-                    SharedString::from(format!("settings-key-cancel-{idx}")),
-                    tr(english, "取消", "Cancel"),
-                    ButtonVariant::Ghost,
-                    false,
-                    SettingsCommand::ShortcutCancelConflict,
-                    t,
-                    cx,
-                ))
-                .into_any_element()
-        } else {
+        let right = {
+            let rec_scope = snap.scope.clone();
             let rec_id = row.id.clone();
             let e_rec = cx.entity().downgrade();
             let kbd_text = if is_rec {
@@ -317,7 +340,7 @@ pub(super) fn render_shortcuts_page(
             };
             let key_btn = on_activate(
                 a11y_button(
-                    format!("settings-key-rec-{idx}"),
+                    format!("settings-key-rec-{}-{}", snap.scope, row.id),
                     if english {
                         format!("Change shortcut for {label}")
                     } else {
@@ -345,6 +368,17 @@ pub(super) fn render_shortcuts_page(
                 .hover(move |s| s.bg(t.hover)),
                 move |window, cx| {
                     let _ = e_rec.update(cx, |this, cx| {
+                        if this.state.shortcuts.scope != rec_scope
+                            || !super::valid_recording_target(
+                                &this.state,
+                                &this.nav,
+                                &this.shortcut_query,
+                                this.shortcuts_only_modified,
+                                &rec_id,
+                            )
+                        {
+                            return;
+                        }
                         let start = this.recording_shortcut.as_deref() != Some(rec_id.as_str());
                         this.recording_shortcut = start.then(|| rec_id.clone());
                         // Move focus off any text field so the next key reaches handle_recorder_key.
@@ -357,7 +391,36 @@ pub(super) fn render_shortcuts_page(
             )
             .child(kbd_text);
 
-            key_btn.into_any_element()
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(key_btn)
+                .when(row.customized, |el| {
+                    let accessible = if english {
+                        format!("Reset shortcut for {label}")
+                    } else {
+                        format!("恢复{label}的快捷键")
+                    };
+                    el.child(
+                        cmd_button(
+                            SharedString::from(format!(
+                                "settings-key-reset-{}-{}",
+                                snap.scope, row.id
+                            )),
+                            tr(english, "恢复", "Reset"),
+                            ButtonVariant::Ghost,
+                            false,
+                            SettingsCommand::ShortcutReset {
+                                scope: snap.scope.clone(),
+                                id: row.id.clone(),
+                            },
+                            t,
+                            cx,
+                        )
+                        .aria_label(accessible),
+                    )
+                })
         };
 
         items.push(
@@ -376,18 +439,7 @@ pub(super) fn render_shortcuts_page(
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(div().text_size(t.text_md).text_color(t.text).child(label))
-                        .when_some(conflict, |d, c| {
-                            let msg = if english {
-                                format!(
-                                    "{} is already used by \"{}\"",
-                                    c.conflict_key, c.displaced_label
-                                )
-                            } else {
-                                format!("{} 已用于「{}」", c.conflict_key, c.displaced_label)
-                            };
-                            d.child(div().text_size(t.text_sm).text_color(t.danger).child(msg))
-                        }),
+                        .child(div().text_size(t.text_md).text_color(t.text).child(label)),
                 )
                 .child(right)
                 .into_any_element(),

@@ -4,7 +4,10 @@ mod dispatch;
 mod hints;
 mod pointer;
 mod profile;
-pub(in crate::ui) use profile::{GestureRows, gesture_rows, recorded_gestures};
+pub(in crate::ui) use profile::{
+    GestureRows, gesture_rows, recorded_gestures, restore_keyboard, save_keyboard,
+    validate_keyboard,
+};
 
 use super::{Desktop, notes::Insert};
 pub(super) use dispatch::WindowKeys;

@@ -8,7 +8,7 @@ use super::{
     types::{
         AboutLink, AboutSnapshot, Category, GeneralSnapshot, GestureRow, PluginEntry,
         PluginsSnapshot, PresetEntry, PresetsSnapshot, SettingsCommand, SettingsState,
-        ShortcutConflict, ShortcutRow, ShortcutsSnapshot, Subpage,
+        ShortcutReview, ShortcutRow, ShortcutsSnapshot, Subpage,
     },
     valid_confirm_key, valid_recording_target,
 };
@@ -462,10 +462,9 @@ fn multi_term_search_and_ephemeral_recorder_confirm_reconciliation() {
             ok
         );
     }
-    state.shortcuts.conflict = Some(ShortcutConflict {
-        target_id: "toggle_pause".into(),
-        conflict_key: "Space".into(),
-        displaced_label: "Other".into(),
+    state.shortcuts.review = Some(ShortcutReview {
+        id: 1,
+        text: "Space → Other".into(),
     });
     assert!(!valid_recording_target(
         &state,
@@ -484,6 +483,7 @@ fn multi_term_search_and_ephemeral_recorder_confirm_reconciliation() {
         assert_eq!(valid_confirm_key(&state, key), ok);
     }
     state.shortcuts.modified_count = 2;
+    state.shortcuts.can_reset_all = true;
     state.general.recent_count = 3;
     state.presets.items.push(PresetEntry {
         id: "user-1".into(),

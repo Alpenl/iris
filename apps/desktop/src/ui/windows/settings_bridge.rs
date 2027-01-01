@@ -1,5 +1,8 @@
 //! Build owned DTO snapshots for `SettingsWindow` and dispatch user commands
 //! back to `Windows`, `Desktop`, `PluginCenter`, `Keymap`, and `iris-data`.
+mod keyboard;
+pub(in crate::ui) use keyboard::apply_saved_keymap;
+
 use super::{Desktop, Windows, preferences};
 use crate::{
     platform::file_associations,
@@ -9,7 +12,7 @@ use crate::{
         settings::{
             AboutLink, AboutSnapshot, BundledEntry, GeneralSnapshot, GestureRow, PermissionGroup,
             PluginEntry, PluginPermission, PluginThemeEntry, PluginsSnapshot, SettingsCommand,
-            SettingsState, ShortcutConflict, ShortcutRow, ShortcutsSnapshot,
+            SettingsState, ShortcutReview, ShortcutRow, ShortcutsSnapshot,
         },
         shortcuts,
     },
@@ -22,7 +25,7 @@ use iris_app::{
 use iris_base::rt::CancelToken;
 use iris_data::{
     backup::{self, BackupSections},
-    config::{DeviceFile, SavedKeymap, SavedPresets},
+    config::{DeviceFile, SavedPresets},
     db::Collection,
 };
 use std::{
@@ -35,7 +38,8 @@ use std::{
 pub(super) struct ShortcutEditor {
     scope: Content,
     status: Option<SharedString>,
-    pending_conflict: Option<(Command, String, Preview, String)>,
+    generation: u64,
+    pending_review: Option<(ShortcutReview, Preview)>,
 }
 
 impl Default for ShortcutEditor {
@@ -43,8 +47,30 @@ impl Default for ShortcutEditor {
         Self {
             scope: Content::Video,
             status: None,
-            pending_conflict: None,
+            generation: 0,
+            pending_review: None,
         }
+    }
+}
+
+impl ShortcutEditor {
+    fn begin(&mut self) -> u64 {
+        self.generation += 1;
+        self.pending_review = None;
+        self.status = None;
+        self.generation
+    }
+
+    fn stage(&mut self, text: SharedString, preview: Preview) {
+        let id = self.begin();
+        self.pending_review = Some((ShortcutReview { id, text }, preview));
+    }
+
+    fn take(&mut self, id: u64) -> Option<Preview> {
+        if id != self.generation {
+            return None;
+        }
+        self.pending_review.take().map(|(_, preview)| preview)
     }
 }
 
@@ -63,8 +89,7 @@ pub(super) struct BridgeState {
     pub(super) progress_count: usize,
     pub(super) bookmarks_count: usize,
     pub(super) favorites: BTreeSet<String>,
-    pub(super) saved_keymap: Option<SavedKeymap>,
-    pub(super) shortcuts_persisted: bool,
+    keyboard: keyboard::Store,
     pub(super) presets_persisted: bool,
     pub(super) profile_root: Option<PathBuf>,
     pub(super) counts_loaded: bool,
@@ -82,7 +107,7 @@ impl BridgeState {
             recent_count: self.recent_count,
             progress_count: self.progress_count,
             bookmarks_count: self.bookmarks_count,
-            shortcuts_persisted: self.shortcuts_persisted,
+            shortcuts_persisted: self.keyboard.saved().is_some(),
             presets_persisted: self.presets_persisted,
             ..Default::default()
         }
@@ -173,10 +198,6 @@ fn scheme_label(scheme: Scheme) -> &'static str {
 
 fn content_from_id(id: &str) -> Option<Content> {
     Content::ALL.into_iter().find(|&c| content_id(c) == id)
-}
-
-fn scope_changed(id: &str) -> bool {
-    content_from_id(id).is_some()
 }
 
 fn group_labels(group: Group) -> (&'static str, &'static str) {
@@ -396,22 +417,16 @@ fn build_shortcuts_snapshot(
             customized,
         });
     }
-    let conflict = editor
-        .pending_conflict
-        .as_ref()
-        .map(|(cmd, key, _, d)| ShortcutConflict {
-            target_id: cmd.id().into(),
-            conflict_key: key.clone(),
-            displaced_label: d.clone(),
-        });
+    let review = editor.pending_review.as_ref().map(|(info, _)| info.clone());
     ShortcutsSnapshot {
         scheme,
         scope: content_id(scope).into(),
         schemes,
         scopes,
         modified_count,
+        can_reset_all: map.is_some_and(|map| map.has_edits()),
         rows,
-        conflict,
+        review,
         status: editor.status.clone(),
         persisted,
     }
@@ -560,81 +575,7 @@ pub(in crate::ui) fn toggle_favorite(mode: startup::Mode, uri: String, cx: &mut 
     .detach();
 }
 
-pub(in crate::ui) fn apply_saved_keymap(keymap: &mut iris_app::shortcuts::Keymap, cx: &App) {
-    if let Some(saved) = cx
-        .try_global::<Windows>()
-        .and_then(|w| w.bridge.saved_keymap.as_ref())
-        && let Ok(preview) = shortcuts::preview_json(keymap, saved.payload.as_bytes())
-    {
-        let _ = keymap.confirm(preview);
-    }
-}
-
-fn broadcast_keymap(cx: &mut App, exclude: Option<gpui::WindowId>, payload: &str) {
-    let targets: Vec<_> = cx
-        .windows()
-        .into_iter()
-        .filter_map(|h| h.downcast::<Desktop>())
-        .filter(|h| {
-            Some(h.window_id()) != exclude
-                && h.read(cx).is_ok_and(|v| v.mode == startup::Mode::Normal)
-        })
-        .collect();
-    for handle in targets {
-        let _ = handle.update(cx, |view, _, cx| {
-            if let Ok(preview) = shortcuts::preview_json(&view.keymap, payload.as_bytes())
-                && view.confirm_keymap(preview)
-            {
-                cx.notify();
-            }
-        });
-    }
-}
-
 impl Windows {
-    fn persist_and_broadcast_keymap(
-        mode: startup::Mode,
-        owner: &WeakEntity<Desktop>,
-        cx: &mut App,
-    ) {
-        if mode != startup::Mode::Normal {
-            return;
-        }
-        let Some(source) = owner_window(mode, owner, cx) else {
-            return;
-        };
-        let encoded = source.read(cx).ok().and_then(|view| {
-            let bytes = shortcuts::export_json(&view.keymap).ok()?;
-            let payload = String::from_utf8(bytes).ok()?;
-            let scheme = view.keymap.scheme().id().to_owned();
-            let saved = SavedKeymap { scheme, payload };
-            saved.validate().ok()?;
-            Some(saved)
-        });
-        let Some(saved) = encoded else {
-            return;
-        };
-        broadcast_keymap(cx, Some(source.window_id()), &saved.payload);
-        let client = {
-            let windows = cx.global_mut::<Self>();
-            windows.bridge.saved_keymap = Some(saved.clone());
-            windows.bridge.shortcuts_persisted = windows.profile.is_some();
-            windows.profile.clone()
-        };
-        let Some(client) = client else {
-            return;
-        };
-        let saved_write = saved.clone();
-        let _ = client.submit(move |db| {
-            let Ok(mut file) = DeviceFile::keymap(db.profile()) else {
-                return;
-            };
-            if file.read::<SavedKeymap>().is_ok() {
-                let _ = file.commit(&saved_write);
-            }
-        });
-    }
-
     pub(super) fn refresh_settings_metadata(mode: startup::Mode, cx: &mut App) {
         if mode != startup::Mode::Normal {
             return;
@@ -660,10 +601,7 @@ impl Windows {
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
-            let km = DeviceFile::keymap(prof)
-                .and_then(|mut f| f.read::<SavedKeymap>())
-                .ok()
-                .flatten();
+            let km = keyboard::read(prof);
             let pr = DeviceFile::presets(prof)
                 .and_then(|mut f| f.read::<SavedPresets>())
                 .ok()
@@ -673,23 +611,35 @@ impl Windows {
         }) else {
             return;
         };
+        let ticket = cx.global_mut::<Self>().bridge.keyboard.begin_read();
         cx.spawn(async move |cx| {
             let Ok((root, recent, progress, favs, km, pr)) = reply.recv().await else {
                 return;
             };
             cx.update(|cx| {
                 let w = cx.global_mut::<Self>();
-                if w.quitting {
+                if w.quitting
+                    || !w.profile.as_ref().is_some_and(|current| {
+                        current.profile_id() == client.profile_id()
+                            && current.session_id() == client.session_id()
+                    })
+                {
                     return;
                 }
                 let b = &mut w.bridge;
+                let previous = b.keyboard.saved().cloned();
+                if !b.keyboard.loaded(&ticket, km) {
+                    return;
+                }
                 (b.profile_root, b.recent_count, b.progress_count) = (root, recent, progress);
                 (b.bookmarks_count, b.favorites) = (favs.len(), favs);
-                (b.shortcuts_persisted, b.presets_persisted, b.counts_loaded) =
-                    (persistent, pr, true);
-                if let Some(saved) = km {
-                    b.saved_keymap = Some(saved.clone());
-                    broadcast_keymap(cx, None, &saved.payload);
+                b.presets_persisted = pr;
+                b.counts_loaded = true;
+                if persistent
+                    && let Some(saved) = b.keyboard.saved().cloned()
+                    && previous.as_ref() != Some(&saved)
+                {
+                    keyboard::broadcast(cx, None, previous.as_ref(), &saved);
                 }
                 Self::sync_settings_for(mode, None, None, cx);
             });
@@ -748,7 +698,15 @@ impl Windows {
             .as_ref()
             .filter(|host| host.mode == mode && host.owner.entity_id() == owner.entity_id())
             .map_or(&initial, |host| &host.editor);
-        let shortcuts = build_shortcuts_snapshot(target, editor, general.shortcuts_persisted);
+        let shortcuts = build_shortcuts_snapshot(
+            target,
+            editor,
+            mode == startup::Mode::Normal
+                && windows
+                    .profile
+                    .as_ref()
+                    .is_some_and(|client| client.persistent()),
+        );
         let plugins = build_plugins_snapshot(target, bridge, english, cx);
         let plugin_themes = target
             .filter(|v| v.mode == startup::Mode::Normal)
@@ -785,22 +743,6 @@ impl Windows {
             plugin_themes,
             about,
         }
-    }
-
-    fn finish_keymap_cmd(
-        mode: startup::Mode,
-        owner: WeakEntity<Desktop>,
-        applied: bool,
-        clear_conflict: bool,
-        cx: &mut App,
-    ) {
-        if clear_conflict && let Some(state) = editor(cx) {
-            state.pending_conflict = None;
-        }
-        if applied {
-            Self::persist_and_broadcast_keymap(mode, &owner, cx);
-        }
-        Self::sync_settings_for(mode, Some(owner), None, cx);
     }
 
     pub(super) fn handle_settings_command(
@@ -921,30 +863,27 @@ impl Windows {
                 slot,
                 action,
             } => {
-                let mut applied = false;
-                if let (Some(content), Some(gesture)) =
+                let (Some(content), Some(gesture)) =
                     (content_from_id(&content), Gesture::from_id(&slot))
+                else {
+                    return;
+                };
+                let parsed = match action.as_deref() {
+                    Some(id) if !id.is_empty() => {
+                        let Some(action) = GestureAction::from_id(id) else {
+                            return;
+                        };
+                        Some(action)
+                    }
+                    _ => None,
+                };
+                if let Some(target) = settings_target(settings, mode, &owner, cx)
+                    && let Ok(view) = target.read(cx)
+                    && let Ok(preview) = view.keymap.edit_gesture(content, gesture, parsed)
                 {
-                    let parsed = action
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .and_then(GestureAction::from_id);
-                    with_target(mode, &owner, cx, |view, _, cx| {
-                        if let Ok(preview) = view.keymap.edit_gesture(content, gesture, parsed) {
-                            let changes = preview.gesture_changes().to_vec();
-                            if view.confirm_keymap(preview) {
-                                applied = true;
-                                if view.mode == startup::Mode::Normal
-                                    && let Some(controls) = &view.device_controls
-                                {
-                                    let _ = controls.gestures(&changes);
-                                }
-                            }
-                            cx.notify();
-                        }
-                    });
+                    keyboard::commit(settings, mode, &owner, preview, cx);
                 }
-                Self::finish_keymap_cmd(mode, owner, applied, false, cx);
+                Self::sync_settings_for(mode, Some(owner), None, cx);
             }
             SettingsCommand::PickScreenshotDir => {
                 let prompt = if english_pref(cx) {
@@ -982,24 +921,26 @@ impl Windows {
                 }
             }
             SettingsCommand::ShortcutScheme(id) => {
-                let mut applied = false;
-                if let Some(scheme) = Scheme::from_id(&id) {
-                    with_target(mode, &owner, cx, |view, _, cx| {
-                        applied = view.confirm_keymap(view.keymap.switch(scheme));
-                        cx.notify();
-                    });
+                if let Some(scheme) = Scheme::from_id(&id)
+                    && let Some(target) = settings_target(settings, mode, &owner, cx)
+                    && let Ok(view) = target.read(cx)
+                    && scheme != view.keymap.scheme()
+                {
+                    keyboard::propose(settings, mode, &owner, view.keymap.switch(scheme), None, cx);
                 }
-                Self::finish_keymap_cmd(mode, owner, applied, true, cx);
+                Self::sync_settings_for(mode, Some(owner), None, cx);
             }
             SettingsCommand::ShortcutScope(id) => {
                 if let Some(scope) = content_from_id(&id)
                     && let Some(state) = editor(cx)
                 {
+                    state.begin();
                     state.scope = scope;
                 }
-                Self::finish_keymap_cmd(mode, owner, false, scope_changed(&id), cx);
+                Self::sync_settings_for(mode, Some(owner), None, cx);
             }
             SettingsCommand::ShortcutRecord {
+                scope,
                 id,
                 ctrl,
                 alt,
@@ -1007,100 +948,76 @@ impl Windows {
                 platform,
                 key,
             } => {
-                let Some(scope) = editor(cx).map(|state| state.scope) else {
+                let Some(scope) = content_from_id(&scope)
+                    .filter(|scope| editor(cx).is_some_and(|e| e.scope == *scope))
+                else {
                     return;
                 };
-                let Some(&cmd) = Command::ALL.iter().find(|c| c.id() == id) else {
+                let Some(cmd) = Command::from_id(&id) else {
                     return;
                 };
-                let invalid = |en| {
-                    tr(
-                        en,
-                        "此按键不可用于该命令。",
-                        "That key cannot be assigned here.",
+                let Some(target) = settings_target(settings, mode, &owner, cx) else {
+                    return;
+                };
+                let Ok(view) = target.read(cx) else { return };
+                let edit = Chord::from_parts(&key, platform, ctrl, alt, shift).and_then(|chord| {
+                    view.keymap.edit(
+                        cmd,
+                        scope,
+                        Edit::Replace(&chord.portable(view.keymap.host())),
                     )
-                };
-                let Ok(chord) = Chord::from_parts(&key, platform, ctrl, alt, shift) else {
-                    let message = invalid(english_pref(cx));
-                    if let Some(state) = editor(cx) {
-                        state.status = Some(message.into());
-                        state.pending_conflict = None;
-                    }
-                    return Self::sync_settings_for(mode, Some(owner), None, cx);
-                };
-                let (mut status_msg, mut pending, mut applied) = (None, None, false);
-                with_target(mode, &owner, cx, |view, _, cx| {
-                    let (en, host) = (view.appearance.english(), view.keymap.host());
-                    let (spec, display) = (chord.portable(host), chord.display(host));
-                    match view.keymap.edit(cmd, scope, Edit::Replace(&spec)) {
-                        Ok(preview) if preview.conflicts().is_empty() => {
-                            if view.confirm_keymap(preview) {
-                                applied = true;
-                                let m = if en {
-                                    format!("Updated {} → {display}", cmd.en())
-                                } else {
-                                    format!("已修改「{}」→ {display}", cmd.zh())
-                                };
-                                status_msg = Some(m.into());
-                            }
-                            cx.notify();
-                        }
-                        Ok(preview) => {
-                            use iris_app::shortcuts::Blocker;
-                            let displaced = preview
-                                .conflicts()
-                                .iter()
-                                .map(|c| match c.with {
-                                    Blocker::Command(o) => tr(en, o.zh(), o.en()),
-                                    Blocker::Host(_) => {
-                                        tr(en, "系统或界面保留", "System/UI reserved")
-                                    }
-                                    Blocker::Ambiguous => tr(en, "重复绑定", "Duplicate binding"),
-                                })
-                                .collect::<Vec<_>>()
-                                .join(" / ");
-                            pending = Some((cmd, display, preview, displaced));
-                            cx.notify();
-                        }
-                        Err(_) => status_msg = Some(invalid(en).into()),
-                    }
                 });
+                match edit {
+                    Ok(preview) => keyboard::propose(settings, mode, &owner, preview, None, cx),
+                    Err(_) => keyboard::status(
+                        view.appearance.label(
+                            "此按键不可用于该命令。",
+                            "That key cannot be assigned here.",
+                        ),
+                        cx,
+                    ),
+                }
+                Self::sync_settings_for(mode, Some(owner), None, cx);
+            }
+            SettingsCommand::ShortcutApply(id) => {
+                if let Some(preview) = editor(cx).and_then(|state| state.take(id)) {
+                    keyboard::commit(settings, mode, &owner, preview, cx);
+                }
+                Self::sync_settings_for(mode, Some(owner), None, cx);
+            }
+            SettingsCommand::ShortcutCancel(id) => {
                 if let Some(state) = editor(cx) {
-                    state.pending_conflict = pending;
-                    state.status = status_msg;
+                    state.take(id);
                 }
-                Self::finish_keymap_cmd(mode, owner, applied, false, cx);
+                Self::sync_settings_for(mode, Some(owner), None, cx);
             }
-            SettingsCommand::ShortcutApplyConflict => {
-                let mut applied = false;
-                let had = editor(cx).and_then(|state| state.pending_conflict.take());
-                if let Some((_, _, preview, _)) = had {
-                    with_target(mode, &owner, cx, |view, _, cx| {
-                        applied = view.confirm_keymap(preview);
-                        cx.notify();
-                    });
-                    if !applied {
-                        let msg = if english_pref(cx) {
-                            "Conflict preview expired. Record the key again."
-                        } else {
-                            "快捷键冲突预览已过期，请重新录制。"
-                        };
-                        if let Some(state) = editor(cx) {
-                            state.status = Some(msg.into());
-                        }
-                    }
+            SettingsCommand::ShortcutReset { scope, id } => {
+                if let Some(scope) = content_from_id(&scope)
+                    && editor(cx).is_some_and(|e| e.scope == scope)
+                    && let Some(command) = Command::from_id(&id)
+                    && let Some(target) = settings_target(settings, mode, &owner, cx)
+                    && let Ok(view) = target.read(cx)
+                    && view.keymap.customized(command, scope)
+                    && let Ok(preview) = view.keymap.edit(command, scope, Edit::Reset)
+                {
+                    keyboard::propose(settings, mode, &owner, preview, None, cx);
                 }
-                Self::finish_keymap_cmd(mode, owner, applied, false, cx);
-            }
-            SettingsCommand::ShortcutCancelConflict => {
-                Self::finish_keymap_cmd(mode, owner, false, true, cx);
+                Self::sync_settings_for(mode, Some(owner), None, cx);
             }
             SettingsCommand::ShortcutResetAll => {
-                let applied = with_target(mode, &owner, cx, |view, _, cx| {
-                    view.reset_keymap();
-                    cx.notify();
-                });
-                Self::finish_keymap_cmd(mode, owner, applied, true, cx);
+                if let Some(target) = settings_target(settings, mode, &owner, cx)
+                    && let Ok(view) = target.read(cx)
+                {
+                    keyboard::propose(
+                        settings,
+                        mode,
+                        &owner,
+                        view.keymap.preview_reset_all(),
+                        None,
+                        cx,
+                    );
+                }
+                Self::sync_settings_for(mode, Some(owner), None, cx);
             }
             SettingsCommand::ShortcutImport | SettingsCommand::ShortcutExport => {
                 let export = matches!(command, SettingsCommand::ShortcutExport);
@@ -1388,7 +1305,7 @@ impl Windows {
         export: bool,
         cx: &mut App,
     ) {
-        let Some(scope) = editor(cx).map(|state| state.scope) else {
+        let Some((scope, generation)) = editor(cx).map(|state| (state.scope, state.begin())) else {
             return;
         };
         let en = english_pref(cx);
@@ -1404,71 +1321,34 @@ impl Windows {
         let picked = prompt_single_path(cx, !export, export, prompt);
         cx.spawn(async move |cx| {
             let Some(path) = picked.await else { return };
-            let Some(handle) = cx.update(|cx| {
-                settings_target(settings, mode, &owner, cx)
-                    .filter(|_| editor(cx).is_some_and(|state| state.scope == scope))
-            }) else {
-                return;
-            };
-            let (message, imported) = cx.update(|cx| {
-                handle
-                    .update(cx, |view, _, cx| {
-                        let (a, token) = (view.appearance, CancelToken::new());
-                        if export {
-                            let dest = path.join("iris-shortcuts.json");
-                            return match Desktop::export_keymap_file(
-                                &dest,
-                                &view.keymap,
-                                Some(scope),
-                                &token,
-                                a,
-                            ) {
-                                Ok(()) => (
-                                    a.label("已导出快捷键。", "Shortcuts exported.").into(),
-                                    false,
-                                ),
-                                Err(err) => (err.into(), false),
-                            };
-                        }
-                        match Desktop::import_keymap_file(
-                            &path,
-                            &view.keymap,
-                            Some(scope),
-                            &token,
-                            a,
-                        ) {
-                            Ok(preview) => {
-                                if view.confirm_keymap(preview) {
-                                    cx.notify();
-                                    (Desktop::keymap_import_message(Some(scope), a), true)
-                                } else {
-                                    (
-                                        a.label(
-                                            "快捷键预览已失效，请重新导入。",
-                                            "Shortcut preview expired. Please import again.",
-                                        )
-                                        .into(),
-                                        false,
-                                    )
-                                }
-                            }
-                            Err(err) => (err.into(), false),
-                        }
-                    })
-                    .unwrap_or_default()
-            });
             cx.update(|cx| {
-                if settings_target(settings, mode, &owner, cx).is_none() {
+                let Some(handle) = settings_target(settings, mode, &owner, cx).filter(|_| {
+                    editor(cx)
+                        .is_some_and(|state| state.scope == scope && state.generation == generation)
+                }) else {
                     return;
-                }
-                if let Some(state) = editor(cx) {
-                    state.status = Some(message.into());
-                    if imported {
-                        state.pending_conflict = None;
+                };
+                let Ok(view) = handle.read(cx) else { return };
+                let (a, token) = (view.appearance, CancelToken::new());
+                if export {
+                    let dest = path.join("iris-shortcuts.json");
+                    let message =
+                        Desktop::export_keymap_file(&dest, &view.keymap, Some(scope), &token, a)
+                            .err()
+                            .unwrap_or(a.label("已导出快捷键。", "Shortcuts exported."));
+                    keyboard::status(message, cx);
+                } else {
+                    match Desktop::import_keymap_file(&path, &view.keymap, Some(scope), &token, a) {
+                        Ok(preview) => keyboard::propose(
+                            settings,
+                            mode,
+                            &owner,
+                            preview,
+                            Some(Desktop::keymap_import_message(Some(scope), a)),
+                            cx,
+                        ),
+                        Err(err) => keyboard::status(err, cx),
                     }
-                }
-                if imported {
-                    Self::persist_and_broadcast_keymap(mode, &owner, cx);
                 }
                 Self::sync_settings_for(mode, Some(owner), None, cx);
             });
@@ -1519,7 +1399,9 @@ mod tests {
             backup_status: Some("synthetic backup".into()),
             history_status: Some("synthetic history".into()),
             plugin_status: Some("synthetic plugin".into()),
-            shortcuts_persisted: true,
+            keyboard: keyboard::Store::Ready(Some(
+                shortcuts::save_keyboard(&iris_app::shortcuts::Keymap::default()).unwrap(),
+            )),
             presets_persisted: true,
             counts_loaded: true,
             recent_count: 8,
@@ -1574,21 +1456,26 @@ mod tests {
     #[test]
     fn reopening_settings_does_not_inherit_another_editors_conflict() {
         let keymap = iris_app::shortcuts::Keymap::default();
-        let previous = ShortcutEditor {
+        let mut previous = ShortcutEditor {
             scope: Content::Audio,
-            status: Some("previous owner".into()),
-            pending_conflict: Some((
-                Command::OpenPalette,
-                "a".into(),
-                keymap.switch(Scheme::Mpv),
-                "synthetic".into(),
-            )),
+            ..Default::default()
         };
+        previous.stage("first".into(), keymap.switch(Scheme::Mpv));
+        let expired = previous.generation;
+        previous.stage("second".into(), keymap.switch(Scheme::PotPlayer));
+        assert!(previous.take(expired).is_none());
+        previous.status = Some("previous owner".into());
         let current = build_shortcuts_snapshot(None, &previous, true);
-        assert!(current.conflict.is_some() && current.status.is_some());
+        assert!(current.review.is_some() && current.status.is_some());
         assert_eq!(current.scope, "audio");
+        let id = current.review.unwrap().id;
+        assert_eq!(
+            previous.take(id).unwrap().candidate().scheme(),
+            Scheme::PotPlayer
+        );
+        assert!(previous.take(id).is_none());
         let fresh = build_shortcuts_snapshot(None, &ShortcutEditor::default(), false);
-        assert!(fresh.conflict.is_none() && fresh.status.is_none());
+        assert!(fresh.review.is_none() && fresh.status.is_none());
         assert_eq!(fresh.scope, "video");
         assert!(!fresh.persisted);
     }

@@ -1,9 +1,11 @@
 //! Byte conversion only. The profile owner or an authorized picker supplies
 //! the input and decides whether an approved change may be saved.
 use iris_app::shortcuts::{
-    Bindings, Content, Error, Gesture, GestureAction, Keymap, Preview, Scheme,
+    Bindings, Command, Content, Error, Gesture, GestureAction, Keyboard, Keymap, Preview, Scheme,
+    ScopedKeys,
 };
 use iris_base::bounded_json::{self, BoundedJsonError};
+use iris_data::config::{KEYMAP_MAX_BYTES, SavedKeymap};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -152,6 +154,89 @@ pub fn export_json(current: &Keymap) -> Result<Vec<u8>, FileError> {
     encode(current.export().map_err(FileError::Binding)?, None)
 }
 
+// SavedKeymap carries the scheme outside the payload. Gestures are stored
+// separately in playback-controls.json, including explicit disabled slots.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored {
+    overrides: BTreeMap<String, String>,
+    extra_bindings: BTreeMap<String, Vec<String>>,
+    edits: Vec<StoredEdit>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredEdit {
+    scope: String,
+    command: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    primary: Option<String>,
+    extras: Vec<String>,
+    selected: Vec<String>,
+}
+
+pub(in crate::ui) fn validate_keyboard(saved: &SavedKeymap) -> bool {
+    restore_keyboard(&Keymap::default(), saved)
+        .and_then(|preview| save_keyboard(preview.candidate()))
+        .is_ok()
+}
+
+pub(in crate::ui) fn save_keyboard(current: &Keymap) -> Result<SavedKeymap, FileError> {
+    let keys = current.keyboard();
+    let stored = Stored {
+        overrides: keys.overrides,
+        extra_bindings: keys.extra_bindings,
+        edits: keys
+            .edits
+            .into_iter()
+            .map(|((content, command), row)| StoredEdit {
+                scope: scope_id(content).into(),
+                command: command.id().into(),
+                primary: row.primary,
+                extras: row.extras,
+                selected: row.selected,
+            })
+            .collect(),
+    };
+    let encoded = bounded_json::encode(&stored, KEYMAP_MAX_BYTES)?;
+    Ok(SavedKeymap {
+        scheme: keys.scheme.id().into(),
+        payload: String::from_utf8(encoded).map_err(|_| FileError::Invalid)?,
+    })
+}
+
+pub(in crate::ui) fn restore_keyboard(
+    current: &Keymap,
+    saved: &SavedKeymap,
+) -> Result<Preview, FileError> {
+    let scheme = Scheme::from_id(&saved.scheme).ok_or(FileError::Invalid)?;
+    let stored: Stored = bounded_json::decode_exact(saved.payload.as_bytes(), KEYMAP_MAX_BYTES)?;
+    let mut edits = BTreeMap::new();
+    for row in stored.edits {
+        let content = Content::ALL
+            .into_iter()
+            .find(|&c| scope_id(c) == row.scope)
+            .ok_or(FileError::Invalid)?;
+        let command = Command::from_id(&row.command).ok_or(FileError::Invalid)?;
+        let keys = ScopedKeys {
+            primary: row.primary,
+            extras: row.extras,
+            selected: row.selected,
+        };
+        if edits.insert((content, command), keys).is_some() {
+            return Err(FileError::Invalid);
+        }
+    }
+    current
+        .restore_keyboard(Keyboard {
+            scheme,
+            overrides: stored.overrides,
+            extra_bindings: stored.extra_bindings,
+            edits,
+        })
+        .map_err(FileError::Binding)
+}
+
 pub fn export_for_json(current: &Keymap, content: Content) -> Result<Vec<u8>, FileError> {
     encode(
         current.export_for(content).map_err(FileError::Binding)?,
@@ -173,11 +258,92 @@ fn encode(profile: Bindings, scope: Option<Content>) -> Result<Vec<u8>, FileErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iris_app::shortcuts::Command;
+    use iris_app::shortcuts::Edit;
+
+    #[test]
+    fn invalid_scopes_owners_and_lossy_checkpoint_fields_block_a_profile_write() {
+        let original = Keymap::default();
+        let row = r#"{"scope":"video","command":"toggle_pause","primary":"f8","extras":[],"selected":["f8"]}"#;
+        let slot = |rows: &str| SavedKeymap {
+            scheme: Scheme::Iris.id().into(),
+            payload: format!(r#"{{"overrides":{{}},"extra_bindings":{{}},"edits":[{rows}]}}"#),
+        };
+        assert!(validate_keyboard(&slot(row)));
+        for bad in [
+            format!("{row},{row}"),
+            row.replace("video", "image"),
+            row.replace("video", "unknown"),
+            row.replace("toggle_pause", "not_a_command"),
+            row.replace("f8", "tab"),
+            row.replace("[\"f8\"]", "[\"f9\"]"),
+            row.replace("[\"f8\"]", "[\"f8\",\"f8\"]"),
+            row.replace("\"primary\":\"f8\",", ""),
+            row.replace("\"extras\":[]", "\"extras\":[\"x\",\"y\",\"z\",\"q\"]"),
+            row.replace("\"extras\":[]", "\"extras\":[\"alt-\"]"),
+            row.replace("\"extras\":[]", "\"extras\":[],\"future\":true"),
+        ] {
+            assert!(!validate_keyboard(&slot(&bad)), "{bad}");
+        }
+        let mut oversized = slot("");
+        oversized.payload.push_str(&" ".repeat(KEYMAP_MAX_BYTES));
+        assert_eq!(
+            restore_keyboard(&original, &oversized).err(),
+            Some(FileError::TooLarge)
+        );
+        let mut wrong_family = slot("");
+        wrong_family.scheme = "unknown".into();
+        assert!(!validate_keyboard(&wrong_family));
+        assert_eq!(original.export(), Ok(Bindings::default()));
+    }
+
+    #[test]
+    fn keyboard_checkpoint_keeps_different_scopes_and_winners_without_replacing_device_gestures() {
+        use Command::*;
+        use Content::*;
+        for scheme in Scheme::ALL {
+            let mut map = Keymap::default();
+            let mut base = Bindings {
+                scheme,
+                ..Default::default()
+            };
+            base.overrides.insert("volume_up".into(), "f8".into());
+            base.overrides.insert("volume_down".into(), "F8".into());
+            base.overrides
+                .insert("plugin:absent:open".into(), "f9".into());
+            map.confirm(map.import(base).unwrap()).unwrap();
+            for (scope, command, action) in [
+                (Video, TogglePause, Edit::Replace("f12")),
+                (Video, VolumeDown, Edit::Replace("f8")),
+                (Video, VolumeDown, Edit::Add("alt-g")),
+                (Audio, ToggleMute, Edit::Disable),
+                (Audio, VolumeUp, Edit::Reset),
+            ] {
+                map.confirm(map.edit(command, scope, action).unwrap())
+                    .unwrap();
+            }
+            assert_eq!(map.export(), Err(Error::Scoped));
+            let saved = save_keyboard(&map).unwrap();
+            let mut other = Keymap::default();
+            other
+                .confirm(other.edit_gesture(Video, Gesture::Click, None).unwrap())
+                .unwrap();
+            let proposal = restore_keyboard(&other, &saved).unwrap();
+            assert!(proposal.gesture_changes().is_empty());
+            other.confirm(proposal).unwrap();
+            assert_eq!(other.gesture(Video, Gesture::Click), None);
+            assert_eq!(other.keys(VolumeDown, Video), map.keys(VolumeDown, Video));
+            assert!(other.keys(VolumeUp, Video).is_empty());
+            assert!(other.keys(ToggleMute, Audio).is_empty());
+            assert_eq!(other.recorded(TogglePause, Video), ["f12"]);
+            assert_eq!(other.recorded(TogglePause, Audio), ["space"]);
+            assert_eq!(other.conflicts(), map.conflicts());
+            assert!(!other.customized(VolumeUp, Audio));
+            assert_eq!(save_keyboard(&other).unwrap(), saved);
+        }
+    }
 
     #[test]
     fn a_scoped_file_cannot_be_renamed_into_a_full_import_or_another_category() {
-        use iris_app::shortcuts::Edit;
         let mut map = Keymap::default();
         map.confirm(
             map.edit(Command::TogglePause, Content::Video, Edit::Replace("f8"))

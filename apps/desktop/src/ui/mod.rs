@@ -667,11 +667,6 @@ impl Desktop {
         ok
     }
 
-    pub(in crate::ui) fn reset_keymap(&mut self) {
-        self.keymap.reset_all();
-        self.shortcut_keys.clear();
-    }
-
     fn retire(&mut self, cx: &mut Context<Self>) {
         self.failure_feedback_focus = None;
         if !self

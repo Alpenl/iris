@@ -22,7 +22,7 @@ pub(in crate::ui) use types::SnapshotConfig;
 pub(in crate::ui) use types::{
     AboutLink, AboutSnapshot, BundledEntry, Category, GeneralSnapshot, GestureRow, PermissionGroup,
     PluginEntry, PluginPermission, PluginThemeEntry, PluginsSnapshot, PresetEntry, PresetsSnapshot,
-    SettingsActions, SettingsCommand, SettingsState, ShortcutConflict, ShortcutRow,
+    SettingsActions, SettingsCommand, SettingsState, ShortcutReview, ShortcutRow,
     ShortcutsSnapshot, Subpage,
 };
 
@@ -143,11 +143,7 @@ fn valid_recording_target(
 ) -> bool {
     nav.category == Category::Shortcuts
         && nav.subpage.is_none()
-        && !state
-            .shortcuts
-            .conflict
-            .as_ref()
-            .is_some_and(|c| c.target_id == target_id)
+        && state.shortcuts.review.is_none()
         && state.shortcuts.rows.iter().any(|row| {
             row.id == target_id
                 && (!only_modified || row.customized)
@@ -157,7 +153,7 @@ fn valid_recording_target(
 
 fn valid_confirm_key(state: &SettingsState, key: &str) -> bool {
     match key {
-        "shortcuts-reset-all" => state.shortcuts.modified_count > 0,
+        "shortcuts-reset-all" => state.shortcuts.can_reset_all,
         "prune-missing" => state.persisted,
         "clear-recent" => state.persisted && state.general.recent_count > 0,
         "clear-progress" => state.persisted && state.general.progress_count > 0,
@@ -309,7 +305,27 @@ impl SettingsWindow {
         if state.notice.is_some() && state.notice != self.state.notice {
             self.scroll.scroll_to_item(0);
         }
+        if state.shortcuts.scope != self.state.shortcuts.scope
+            || state.shortcuts.scheme != self.state.shortcuts.scheme
+            || state.shortcuts.rows != self.state.shortcuts.rows
+        {
+            self.recording_shortcut = None;
+            if self.confirm_key.as_deref() == Some("shortcuts-reset-all") {
+                self.confirm_key = None;
+            }
+        }
+        let review_changed = self.state.shortcuts.review != state.shortcuts.review;
         self.state = state;
+        if review_changed
+            && self.nav.category == Category::Shortcuts
+            && self.query.is_empty()
+            && self.state.notice.is_none()
+        {
+            let slot = usize::from(self.has_notice());
+            self.scroll.scroll_to_item(slot);
+            self.focus_after_jump = Some(slot);
+            window.focus(&self.page_focus, cx);
+        }
         self.appearance = appearance;
         sync_window_appearance(window, self.appearance, cx);
         crate::platform::window_placement::align_lights(
@@ -629,6 +645,10 @@ impl SettingsWindow {
             } else if !self.query.is_empty() {
                 self.clear_search(window, cx);
                 window.focus(&self.search.read(cx).focus.clone(), cx);
+            } else if self.nav.category == Category::Shortcuts
+                && let Some(review) = &self.state.shortcuts.review
+            {
+                self.emit(SettingsCommand::ShortcutCancel(review.id), window, cx);
             } else if let Some(subpage) = &self.nav.subpage {
                 self.select_category(subpage.parent(), cx);
                 self.focus_after_jump = Some(0);

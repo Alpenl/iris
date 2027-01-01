@@ -1,11 +1,13 @@
 //! Window-independent shortcut policy. Build a proposed map before publishing
 //! it. Persistence and the choice of the active window belong to the caller.
 mod catalog;
+mod checkpoint;
 mod chord;
 pub mod extension;
 mod gesture;
 
 pub use catalog::{Command, Content, Group, Scheme};
+pub use checkpoint::{Keyboard, ScopedKeys};
 use chord::FAST_SLOTS;
 pub use chord::{Chord, Focus, Host, HostKey};
 pub use gesture::{Gesture, GestureAction, GestureChange};
@@ -79,6 +81,10 @@ pub struct Preview {
 }
 
 impl Preview {
+    pub fn applies_to(&self, current: &Keymap) -> bool {
+        Arc::ptr_eq(&current.revision, &self.previous)
+    }
+
     pub fn conflicts(&self) -> &[Conflict] {
         &self.affected
     }
@@ -150,6 +156,20 @@ struct Row {
 impl Row {
     fn primary(&self, cmd: Command, scheme: Scheme) -> &str {
         self.primary.as_deref().unwrap_or(cmd.default_key(scheme))
+    }
+
+    fn validate(&self, cmd: Command, scheme: Scheme) -> Result<(), Error> {
+        let primary = self.primary(cmd, scheme);
+        if self.extras.len() + usize::from(!primary.is_empty()) > MAX_BINDINGS {
+            return Err(Error::TooMany);
+        }
+        if !primary.is_empty() {
+            Chord::parse(primary)?;
+        }
+        for key in &self.extras {
+            Chord::parse(key)?;
+        }
+        Ok(())
     }
 }
 
@@ -504,12 +524,12 @@ impl Keymap {
                 }
             }
         }
-        if row.extras.len() + usize::from(!row.primary(cmd, self.scheme()).is_empty())
-            > MAX_BINDINGS
-        {
-            return Err(Error::TooMany);
+        row.validate(cmd, self.scheme())?;
+        if matches!(edit, Edit::Reset) && row == self.source.row(cmd) {
+            next.edits.remove(&(content, cmd));
+        } else {
+            next.edits.insert((content, cmd), row);
         }
-        next.edits.insert((content, cmd), row);
         let keys = next.recorded(cmd, content);
         next.selected.retain(|(scope, key), command| {
             *scope != content
@@ -570,26 +590,36 @@ impl Keymap {
 
     /// Confirmation consumes the exact reviewed change.
     pub fn confirm(&mut self, preview: Preview) -> Result<(), Error> {
-        Arc::ptr_eq(&self.revision, &preview.previous)
+        preview
+            .applies_to(self)
             .then(|| *self = *preview.next)
             .ok_or(Error::Stale)
+    }
+
+    pub fn has_edits(&self) -> bool {
+        !self.source.overrides.is_empty()
+            || !self.source.extra_bindings.is_empty()
+            || !self.edits.is_empty()
+            || !self.selected.is_empty()
     }
 
     /// Clears all keyboard overrides, extras, per-content edits, and conflict
     /// selections while preserving the active scheme and pointer gestures.
     pub fn reset_all(&mut self) -> bool {
-        if self.source.overrides.is_empty()
-            && self.source.extra_bindings.is_empty()
-            && self.edits.is_empty()
-            && self.selected.is_empty()
-        {
+        if !self.has_edits() {
             return false;
         }
-        self.revision = Arc::new(());
-        (self.source.overrides, self.source.extra_bindings) = (BTreeMap::new(), BTreeMap::new());
-        (self.edits, self.selected) = (BTreeMap::new(), BTreeMap::new());
-        self.rebuild();
+        *self = *self.preview_reset_all().next;
         true
+    }
+
+    pub fn preview_reset_all(&self) -> Preview {
+        let mut next = self.clone();
+        next.source.overrides.clear();
+        next.source.extra_bindings.clear();
+        next.edits.clear();
+        next.selected.clear();
+        self.preview(next, false)
     }
 }
 

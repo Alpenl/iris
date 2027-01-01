@@ -149,10 +149,9 @@ pub(in crate::ui) struct ShortcutRow {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::ui) struct ShortcutConflict {
-    pub target_id: String,
-    pub conflict_key: String,
-    pub displaced_label: String,
+pub(in crate::ui) struct ShortcutReview {
+    pub id: u64,
+    pub text: SharedString,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -164,8 +163,9 @@ pub(in crate::ui) struct ShortcutsSnapshot {
     /// `(id, zh, en)`
     pub scopes: Vec<(String, String, String)>,
     pub modified_count: usize,
+    pub can_reset_all: bool,
     pub rows: Vec<ShortcutRow>,
-    pub conflict: Option<ShortcutConflict>,
+    pub review: Option<ShortcutReview>,
     pub status: Option<SharedString>,
     pub persisted: bool,
 }
@@ -295,6 +295,7 @@ pub(in crate::ui) enum SettingsCommand {
     ShortcutScheme(String),
     ShortcutScope(String),
     ShortcutRecord {
+        scope: String,
         id: String,
         ctrl: bool,
         alt: bool,
@@ -302,8 +303,12 @@ pub(in crate::ui) enum SettingsCommand {
         platform: bool,
         key: String,
     },
-    ShortcutApplyConflict,
-    ShortcutCancelConflict,
+    ShortcutApply(u64),
+    ShortcutCancel(u64),
+    ShortcutReset {
+        scope: String,
+        id: String,
+    },
     ShortcutResetAll,
     ShortcutImport,
     ShortcutExport,

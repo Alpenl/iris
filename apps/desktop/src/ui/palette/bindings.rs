@@ -6,7 +6,7 @@ use iris_app::shortcuts::{Blocker, Command, Content, GestureAction, Keymap, Prev
 
 /// What a proposed keymap changes. The prompt draws it, and assistive
 /// technology reads the same facts as text.
-pub(super) struct Review {
+pub(in crate::ui) struct Review {
     note: Option<String>,
     schemes: [Scheme; 2],
     conflicts: usize,
