@@ -605,3 +605,34 @@ fn an_expired_cursor_forces_a_complete_comparison_without_reviving_deletes() {
             .is_none()
     );
 }
+
+#[test]
+fn explicit_linking_adds_a_second_login_but_never_opens_the_repository_or_unlocks_data() {
+    let now = Instant::now();
+    let mut c = seeded(now);
+    let space = c.active.space(now).unwrap();
+    let old = c
+        .active
+        .access(&c.service, Authority::Iris(space), now)
+        .unwrap();
+    assert_eq!(c.act(Bind, now), Rejected(Error::OwnedElsewhere));
+    assert_eq!(c.act(LinkFree, now), SessionOnly);
+    assert!(!c.service.authorized(old, now));
+    assert!(c.active.account.identity(now).unwrap().methods == Methods::Both);
+    assert!(!c.allows(ReadRepo, now));
+    assert!(c.summary(true, now).contains("A · Google + GitHub"));
+    assert_eq!(c.act(SignOut, now), SignedOut);
+    assert_eq!(c.act(GitHub, now), SessionOnly);
+    assert!(c.active.space(now).unwrap() != space);
+    assert_eq!(c.act(SignOut, now), SignedOut);
+    assert_eq!(c.act(LinkedLogin, now), SessionOnly);
+    assert!(c.active.space(now).unwrap() == space);
+    assert!(c.active.key(now).is_err());
+    assert_eq!(c.act(Recover, now), Recovered);
+    assert_eq!(c.act(UnlinkFree, now), SessionOnly);
+    assert_eq!(c.act(Remove, now), Rejected(Error::LastProvider));
+    assert_eq!(c.act(SignOut, now), SignedOut);
+    assert_eq!(c.act(LinkedLogin, now), Rejected(Error::Stale));
+    assert_eq!(c.act(Google, now), SessionOnly);
+    assert!(c.active.space(now).unwrap() == space);
+}

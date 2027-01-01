@@ -24,7 +24,14 @@ fn s256(verifier: &str) -> String {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Subject {
+    Primary,
+    SecondGitHub,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Origin {
+    subject: Subject,
     local: Local,
     opening: Id,
     service: Id,
@@ -33,8 +40,9 @@ struct Origin {
 }
 
 impl Origin {
-    fn from_request(request: &Request) -> Result<Self, Error> {
+    fn from_request(request: &Request, subject: Subject) -> Result<Self, Error> {
         Ok(Self {
+            subject,
             local: request.local(),
             opening: request.profile_session(),
             service: request.service().ok_or(Error::Disabled)?,
@@ -138,29 +146,83 @@ pub(super) struct Exchange {
 }
 
 impl Service {
+    fn iris_grant(
+        &mut self,
+        request: &Request,
+        subject: Subject,
+        prior: Option<Slot>,
+        now: Instant,
+    ) -> Result<Identity, Error> {
+        let owner = request.origin();
+        if let Some(space) = owner {
+            let slot = prior.ok_or(Error::SignInRequired)?;
+            if slot.local != request.local()
+                || slot.authority != Authority::Iris(space)
+                || !self.authorized(slot, now)
+            {
+                return Err(Error::Stale);
+            }
+        }
+        let (space, primary) = match (subject, request.action()) {
+            (Subject::Primary, Action::Login(p) | Action::Bind(p)) => {
+                let space = self.subject(p)?;
+                if owner.is_some_and(|current| current != space) {
+                    return Err(Error::OwnedElsewhere);
+                }
+                (space, p)
+            }
+            (Subject::SecondGitHub, action) => {
+                // This second synthetic GitHub principal starts unowned.
+                // The existing B principal remains attached to account B.
+                let account = self.subject(Provider::Google)?;
+                match action {
+                    Action::Bind(Provider::GitHub) if owner == Some(account) => {
+                        if self.second_github_owner.is_some() {
+                            return Err(Error::AlreadyBound);
+                        }
+                        self.second_github_owner = Some(account.account);
+                    }
+                    Action::Login(Provider::GitHub)
+                        if self.second_github_owner == Some(account.account) => {}
+                    Action::Unbind(Provider::GitHub)
+                        if owner == Some(account)
+                            && self.second_github_owner == Some(account.account) =>
+                    {
+                        self.second_github_owner = None;
+                    }
+                    _ => return Err(Error::NotBound),
+                }
+                (account, Provider::Google)
+            }
+            _ => return Err(Error::WrongTarget),
+        };
+        let methods = if self.second_github_owner == Some(space.account) {
+            Methods::Both
+        } else {
+            Methods::Only(primary)
+        };
+        Ok(Identity { space, methods })
+    }
+
     fn answer(
         &mut self,
         request: &Request,
+        subject: Subject,
+        prior: Option<Slot>,
         token: &SecretString,
         now: Instant,
     ) -> Result<Reply, Error> {
         self.calls += 1;
+        self.grants.retain(|_, grant| grant.expires > now);
         let (grant, authority) = match request.action() {
-            Action::Login(provider) | Action::Bind(provider) => {
-                let space = self.subject(provider)?;
-                if request.origin().is_some_and(|origin| origin != space) {
-                    return Err(Error::OwnedElsewhere);
-                }
-                (
-                    Granted::Iris(Identity {
-                        space,
-                        methods: Methods::Only(provider),
-                    }),
-                    Authority::Iris(space),
-                )
-            }
             Action::Authorize(key) => (Granted::External(key), Authority::External(key)),
-            Action::Unbind(_) => return Err(Error::WrongTarget),
+            _ => {
+                let identity = self.iris_grant(request, subject, prior, now)?;
+                if let Some(slot) = prior {
+                    self.grants.remove(&slot.credential);
+                }
+                (Granted::Iris(identity), Authority::Iris(identity.space))
+            }
         };
         let credential = id(self.calls);
         let expires_at = now + LIFETIME;
@@ -203,13 +265,25 @@ impl Device {
         &mut self,
         service: &mut Service,
         action: Action,
+        subject: Subject,
         now: Instant,
     ) -> Result<Exchange, Error> {
         let token = random()?;
         let request = self.account.begin(action, now, now + LIFETIME)?;
+        let prior = if let Some(space) = request.origin() {
+            match self.access(service, Authority::Iris(space), now) {
+                Ok(slot) => Some(slot),
+                Err(error) => {
+                    self.account.cancel(&request);
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         if let Action::Login(provider) | Action::Bind(provider) = action {
             let proof = (|| {
-                let origin = Origin::from_request(&request)?;
+                let origin = Origin::from_request(&request, subject)?;
                 let browser = Browser::new(origin)?;
                 let callback = browser.open(service, now)?;
                 browser.redeem(service, callback, origin, now)?;
@@ -220,9 +294,9 @@ impl Device {
                 return Err(error);
             }
         }
-        let response = self
-            .account
-            .exchange(&request, now, |req| service.answer(req, &token, now))?;
+        let response = self.account.exchange(&request, now, |req| {
+            service.answer(req, subject, prior, &token, now)
+        })?;
         Ok(Exchange {
             request,
             response,
@@ -296,10 +370,12 @@ impl Device {
     ) -> Result<Space, Error> {
         let identity = self.account.identity(now).ok_or(Error::SignInRequired)?;
         self.access(service, Authority::Iris(identity.space), now)?;
-        let Methods::Only(provider) = identity.methods else {
-            return Err(Error::WrongTarget);
+        let provider = match identity.methods {
+            Methods::Only(provider) => provider,
+            Methods::Both => Provider::Google,
         };
         let origin = Origin {
+            subject: Subject::Primary,
             local: self.local,
             opening: self.opening,
             service: identity.space.service,
@@ -338,7 +414,7 @@ mod tests {
             .begin(Action::Login(Provider::Google), now, now + LIFETIME)
             .unwrap();
         let service = &mut client.service;
-        let origin = Origin::from_request(&request).unwrap();
+        let origin = Origin::from_request(&request, Subject::Primary).unwrap();
         let browser = Browser::new(origin).unwrap();
         let callback = browser.open(service, now).unwrap();
         let mut wrong_state = callback.clone();
@@ -347,6 +423,13 @@ mod tests {
         wrong_provider.provider = Provider::GitHub;
         for (bad, target) in [
             (wrong_state, origin),
+            (
+                callback.clone(),
+                Origin {
+                    subject: Subject::SecondGitHub,
+                    ..origin
+                },
+            ),
             (wrong_provider, origin),
             (
                 callback.clone(),

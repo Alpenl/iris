@@ -238,6 +238,9 @@ impl Service {
         let next = space.space.checked_add(1).ok_or(Error::Unavailable)?;
         self.revoke_in(space, None);
         self.spaces.remove(&space);
+        if close && self.second_github_owner == Some(space.account) {
+            self.second_github_owner = None;
+        }
         self.owners.insert(space.account, (!close).then_some(next));
         Ok(())
     }

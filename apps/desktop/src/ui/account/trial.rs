@@ -12,7 +12,7 @@ mod tests;
 
 use super::VaultAdapter;
 use crate::platform::credentials::CredentialVault;
-use auth::{Code, Exchange, Grant};
+use auth::{Code, Exchange, Grant, Subject};
 use devices::Recovery;
 use iris_app::account::{
     Account, Action, Authority, Error, External, Granted, Id, Identity, Local, Methods, Provider,
@@ -89,6 +89,7 @@ struct Service {
     code: Option<Code>,
     grants: BTreeMap<Id, Grant>,
     owners: BTreeMap<Id, Option<Id>>,
+    second_github_owner: Option<Id>,
     spaces: BTreeMap<Space, Store>,
 }
 
@@ -220,8 +221,21 @@ impl Client {
         }
         match choice {
             Google | GitHub => !signed,
+            LinkedLogin => !signed && self.service.second_github_owner.is_some(),
+            LinkFree => d
+                .account
+                .identity(now)
+                .is_some_and(|i| i.methods == Methods::Only(Provider::Google)),
+            UnlinkFree => d
+                .account
+                .identity(now)
+                .is_some_and(|i| i.methods == Methods::Both),
             SwitchDevice => true,
-            SignOut | Bind | Remove => signed,
+            SignOut => signed,
+            Bind | Remove => d
+                .account
+                .identity(now)
+                .is_some_and(|i| matches!(i.methods, Methods::Only(_))),
             CancelLogin => !signed && d.late.is_none(),
             ReturnLogin => d.late.is_some(),
             GrantRepo => !d.granted(repository(), now),
@@ -276,14 +290,21 @@ impl Client {
         let service = &mut self.service;
         let action = match choice {
             Google => Action::Login(Provider::Google),
-            GitHub => Action::Login(Provider::GitHub),
+            GitHub | LinkedLogin => Action::Login(Provider::GitHub),
+            LinkFree => Action::Bind(Provider::GitHub),
+            UnlinkFree => Action::Unbind(Provider::GitHub),
             SwitchDevice => {
                 std::mem::swap(d, &mut self.other);
                 d.clear_stale_access(service, now)?;
                 return Ok(Outcome::Switched);
             }
             CancelLogin => {
-                let login = d.exchange(service, Action::Login(Provider::Google), now)?;
+                let login = d.exchange(
+                    service,
+                    Action::Login(Provider::Google),
+                    Subject::Primary,
+                    now,
+                )?;
                 if !d.account.cancel(&login.request) {
                     return Err(Error::Stale);
                 }
@@ -387,7 +408,12 @@ impl Client {
         if matches!(action, Action::Login(_)) {
             d.clear_stale_access(service, now)?;
         }
-        let exchange = d.exchange(service, action, now)?;
+        let subject = if matches!(choice, LinkFree | LinkedLogin | UnlinkFree) {
+            Subject::SecondGitHub
+        } else {
+            Subject::Primary
+        };
+        let exchange = d.exchange(service, action, subject, now)?;
         d.finish(service, exchange, now)
     }
 }

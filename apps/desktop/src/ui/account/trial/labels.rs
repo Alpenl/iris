@@ -17,9 +17,12 @@ macro_rules! choices {
     };
 }
 
-choices! { 42;
+choices! { 45;
     Google => ("trial-google", "模拟登录 A · Google", "Simulate sign-in A · Google"),
     GitHub => ("trial-github", "模拟登录 B · GitHub", "Simulate sign-in B · GitHub"),
+    LinkedLogin => ("trial-linked-login", "用已绑定的另一 GitHub 身份登录", "Sign in with the linked GitHub identity"),
+    LinkFree => ("trial-bind-new", "绑定未使用的 GitHub 身份", "Link an unused GitHub identity"),
+    UnlinkFree => ("trial-unbind", "移除已绑定的 GitHub 身份", "Remove linked GitHub identity"),
     SwitchDevice => ("trial-switch", "切换模拟设备", "Switch simulated device"),
     CreateSpace => ("trial-create", "创建模拟空间并保管恢复码", "Create mock space and retain recovery code"),
     Recover => ("trial-recover", "使用模拟恢复码解锁并换码", "Unlock and rotate the mock recovery code"),
@@ -131,6 +134,7 @@ impl Client {
         let name = match d.account.identity(now).map(|identity| identity.methods) {
             Some(Methods::Only(Provider::Google)) => "A · Google",
             Some(Methods::Only(Provider::GitHub)) => "B · GitHub",
+            Some(Methods::Both) => "A · Google + GitHub",
             _ if english => "Guest",
             _ => "访客",
         };
