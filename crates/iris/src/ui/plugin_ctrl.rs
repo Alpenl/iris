@@ -963,20 +963,6 @@ impl WindowShell {
         {
             self.wake_cursor(cx);
         }
-        // Wait one frame after the loaded page has been rendered so GPUI has
-        // updated the virtual-list bounds before applying the previous scroll offset.
-        if d.catalog_changed && self.catalog_ui.pending_plugin_scroll_restore.is_some() {
-            let timer = cx.background_executor().timer(Duration::from_millis(32));
-            cx.spawn(async move |this, cx| {
-                timer.await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.restore_plugin_directory_scroll() {
-                        this.notify_ui(cx);
-                    }
-                });
-            })
-            .detach();
-        }
         self.sync_view_timer(cx);
         if flags.dirty {
             self.notify_ui(cx);
