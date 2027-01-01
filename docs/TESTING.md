@@ -752,7 +752,7 @@ M0-6a/b/c/f/g/h 在通用环境验证协议和状态，按风险增加真机、�
 
 先执行 `cargo test --locked -p iris-media --test photo_tiles -- --nocapture --test-threads=1`，再运行 `python3 -B scripts/probe_photo_tiles.py -v`。用同一 16384×256 BMP 比较普通预览与受限进程的原尺寸分块。核对每行交付、换件、撤权、回收和模拟的跨屏与设备丢失。实屏与 GPU 性能另测。
 
-[双路同步](../tests/probes/sync_group/README.md)用 `python3 -B tests/probes/sync_group/generate.py` 复核两路视频和骨架采样，再用 `cargo test --locked --offline -p iris-media --lib -- timeline::sync_group:: --nocapture` 读取实际画面时间，检验起始偏移、独立倍速、重对齐、缺口和提前结束。测试进程不接管普通桌面的媒体键和历史。
+[双路同步](../tests/probes/sync_group/README.md)用 `python3 -B tests/probes/sync_group/generate.py` 复核两路视频和骨架采样，再用 `cargo test --locked --offline -p iris-media --test sync_group -- --nocapture` 读取实际画面时间，检验起始偏移、独立倍速、重对齐、缺口和提前结束。独立测试进程隔开其他解码用例的并发负载，不接管普通桌面的媒体键和历史。
 
 ### 从用户操作到确定性回放
 

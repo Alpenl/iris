@@ -4,10 +4,10 @@
 
 ## 运行
 
-在仓库根目录运行下面的测试，使用已提交的输入。输出包含 `single`、`paired` 和 `gaps` 三行测量数据。
+在仓库根目录运行下面的测试，使用已提交的输入。[独立集成测试](../../../crates/iris-media/tests/sync_group.rs)把双路测量与同一库中并发运行的其他解码测试隔开。输出包含 `single`、`paired` 和 `gaps` 三行测量数据。稳定段判定失败时同时报告两路的丢帧计数。
 
 ```sh
-cargo test --locked --offline -p iris-media --lib -- timeline::sync_group:: --nocapture
+cargo test --locked --offline -p iris-media --test sync_group -- --nocapture
 ```
 
 有 FFmpeg、ffprobe 和 libx264rgb 时，还能用 Python 标准库重新生成小样。默认在临时目录生成一份，对两份视频逐帧核对 PTS 与无损 RGB 像素，对 C3D 核对全部字节。复建时可用 `--create 新目录`，已有目录会被拒绝。

@@ -1,17 +1,20 @@
 //! Explicit, test-only M3-2l exercise. A session's confirmed position is
 //! the clock. Only the observer reads the painted marker and joint locations.
+//! Keep this in a separate test binary. Other libmpv tests must not start
+//! decoders in the same harness while we sample both live outputs.
+#[path = "sync_group/capture.rs"]
 mod capture;
-use crate::{Frame, Playback, PlaybackStats};
 use iris_core::{Action, Command, Receipt, Session};
+use iris_media::{Frame, Playback, PlaybackStats};
 use std::{
     path::Path,
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
 };
 
-const FRONT: &[u8] = include_bytes!("../../../../tests/probes/sync_group/camera-a.mkv");
-const BACK: &[u8] = include_bytes!("../../../../tests/probes/sync_group/camera-b.mkv");
-const ARM: &[u8] = include_bytes!("../../../../tests/probes/sync_group/arm.c3d");
+const FRONT: &[u8] = include_bytes!("../../../tests/probes/sync_group/camera-a.mkv");
+const BACK: &[u8] = include_bytes!("../../../tests/probes/sync_group/camera-b.mkv");
+const ARM: &[u8] = include_bytes!("../../../tests/probes/sync_group/arm.c3d");
 const VIDEO_TOLERANCE: i64 = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,7 +334,9 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
                     .count()
                     * 2
                     >= stable.len(),
-            "{stable:?}"
+            "stable_drift_ms={stable:?} master_counters={} back_counters={}",
+            group.master.counters(),
+            group.back.counters()
         );
         group.back.speed(200);
         let (fast, _) = group.play_until(1600);
