@@ -509,7 +509,7 @@ pub fn launch(
                     });
                     #[cfg(feature = "devtools")]
                     if let Some((start, input)) = trial {
-                        if platform::simulate("two-windows") {
+                        if probe::requested() {
                             probe::start(root, window, cx, input);
                         } else {
                             start(root, window, cx, input);

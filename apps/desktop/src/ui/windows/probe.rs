@@ -15,6 +15,14 @@ type Handle = WindowHandle<Desktop>;
 type Result<T> = std::result::Result<T, &'static str>;
 const CLOSED: &str = "window closed too early";
 
+#[cfg(feature = "leak-check")]
+mod faults;
+
+pub(super) fn requested() -> bool {
+    platform::simulate("two-windows")
+        || (cfg!(feature = "leak-check") && platform::simulate("two-windows-faults"))
+}
+
 pub(super) fn start(root: &Entity<Desktop>, window: &mut Window, cx: &mut App, file: PathBuf) {
     let first = window.window_handle().downcast::<Desktop>().unwrap();
     let owner = root.downgrade();
@@ -173,6 +181,10 @@ async fn run(
         Ok(ready.then_some(at))
     })
     .await?;
+    #[cfg(feature = "leak-check")]
+    if platform::simulate("two-windows-faults") {
+        faults::replay(first.window_id().as_u64(), cx).await?;
+    }
     cx.update(|cx| {
         press(first, "tab", cx)?;
         press(first, "secondary-n", cx)

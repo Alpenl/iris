@@ -103,7 +103,7 @@ def weston(root):
                     raise RuntimeError("Weston did not exit on request") from None
 
 
-def validate(session, returncode, output, diagnostics, root, *, two_windows=False):
+def validate(session, returncode, output, diagnostics, root, *, two_windows=False, check_faults=False):
     if returncode or "iris-probe failed:" in diagnostics or "iris-next-dev:" in diagnostics:
         raise RuntimeError(f"native probe failed (exit {returncode})")
     if any(root.glob("iris-next-dev-*")):
@@ -114,6 +114,14 @@ def validate(session, returncode, output, diagnostics, root, *, two_windows=Fals
         backends = ("backend macos native",)
     if not rows or rows[0] not in backends:
         raise RuntimeError("wrong display, missing graphics device or incomplete evidence")
+    if check_faults:
+        if not two_windows or rows[1:4] != [
+            "seed 2530 retained entity detected and released",
+            "seed 2530 unnamed button rejected and restored",
+            "seed 2530 late click rejected and fresh click accepted",
+        ]:
+            raise RuntimeError("missing or out-of-order seed 2530 fault evidence (build with iris/leak-check)")
+        rows = rows[:1] + rows[4:]
     if two_windows:
         if rows[1:] != [
             "new window focused", "both clocks advanced", "second paused alone",
@@ -136,7 +144,9 @@ def validate(session, returncode, output, diagnostics, root, *, two_windows=Fals
             raise RuntimeError(f"incorrect {name} frame")
 
 
-def run(binary, session, nested, *, two_windows=False):
+def run(binary, session, nested, *, two_windows=False, check_faults=False):
+    if check_faults and not two_windows:
+        raise RuntimeError("--check-faults requires --two-windows")
     host = {"windows": "win32", "macos": "darwin"}.get(session, "linux")
     if sys.platform != host or (nested and session != "linux-wayland") or (host == "darwin" and not two_windows):
         raise RuntimeError("wrong host or session for requested native display")
@@ -150,13 +160,14 @@ def run(binary, session, nested, *, two_windows=False):
             if host == "linux":
                 env = linux_player_environment(binary, env, os.environ.get("MPV_LIB_DIR"))
             if two_windows:
-                env["IRIS_PROBE_OUTPUT"] = "two-windows"
+                env["IRIS_PROBE_OUTPUT"] = "two-windows-faults" if check_faults else "two-windows"
             result = subprocess.run([binary, "--probe-video", clip], env=env, cwd=root, timeout=35,
                                     text=True, encoding="utf-8", errors="replace", capture_output=True)
             for line in (result.stdout + "\n" + result.stderr).splitlines():
                 if line.startswith(("iris-probe:", "iris-probe failed:", "iris-next-dev:")):
                     print(line, flush=True)
-            validate(session, result.returncode, result.stdout, result.stderr, root, two_windows=two_windows)
+            validate(session, result.returncode, result.stdout, result.stderr, root,
+                     two_windows=two_windows, check_faults=check_faults)
         if two_windows:
             print(f"Verified {session} independent playback, focus, single-window closure and quit")
         else:
@@ -168,9 +179,11 @@ if __name__ == "__main__":
     parser.add_argument("--bin", type=Path, required=True, help="Iris built with --features iris/devtools")
     parser.add_argument("--session", choices=["linux-x11", "linux-wayland", "windows", "macos"], required=True)
     parser.add_argument("--two-windows", action="store_true", help="Check independent playback and close (required on macOS)")
+    parser.add_argument("--check-faults", action="store_true",
+                        help="Replay seed 2530 with --two-windows and an iris/leak-check build")
     parser.add_argument("--weston", action="store_true", help="launch a private Weston compositor on Xvfb")
     args = parser.parse_args()
     try:
-        run(args.bin, args.session, args.weston, two_windows=args.two_windows)
+        run(args.bin, args.session, args.weston, two_windows=args.two_windows, check_faults=args.check_faults)
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         sys.exit(str(exc))

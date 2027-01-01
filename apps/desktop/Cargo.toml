@@ -8,6 +8,7 @@ license.workspace = true
 
 [features]
 devtools = ["dep:block2"]
+leak-check = ["devtools", "gpui/leak-detection"]
 
 [dependencies]
 iris-app = { path = "../../crates/iris-app" }

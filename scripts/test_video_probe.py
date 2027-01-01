@@ -168,6 +168,29 @@ class NativeWindowTests(unittest.TestCase):
         with patch.object(probe_native_window.sys, "platform", "darwin"), self.assertRaises(RuntimeError):
             probe_native_window.run(Path("missing"), "macos", False)
 
+    def test_fault_trial_requires_the_detector_and_the_repairs_in_sequence(self):
+        checks = [
+            "seed 2530 retained entity detected and released",
+            "seed 2530 unnamed button rejected and restored",
+            "seed 2530 late click rejected and fresh click accepted",
+        ]
+        def evidence(events):
+            return sample("backend macos native", *events,
+                          "new window focused", "both clocks advanced", "second paused alone",
+                          "second advanced during first close", "first released, second advanced",
+                          "quit both windows", "shutdown finished")
+        def verify(events, **options):
+            probe_native_window.validate("macos", 0, evidence(events), "", self.root, **options)
+        verify(checks, two_windows=True, check_faults=True)
+        for wrong in [[], checks[::-1], checks * 2, [row.replace("2530", "0") for row in checks],
+                      *[checks[:i] + checks[i+1:] for i in range(len(checks))]]:
+            with self.subTest(events=wrong), self.assertRaises(RuntimeError):
+                verify(wrong, two_windows=True, check_faults=True)
+        with self.assertRaises(RuntimeError):
+            verify(checks, two_windows=True)
+        with self.assertRaises(RuntimeError):
+            verify(checks, check_faults=True)
+
     def test_wrong_backend_frame_focus_timeout_or_missing_shutdown_cannot_pass(self):
         rows = ["backend linux-wayland software", "red frame 253 46 0", "paused once", "blue frame 2 0 255",
                 "time field caret queried", "keyboard focus restored", "resumed once", "shutdown finished"]
