@@ -146,6 +146,19 @@ python3 -B scripts/iris_handoff.py --task M0-4g --base "$BASE_TREE" \
 - 有未完成的长测时，两次检查都带上 `--pending "$RUN_ID" "$PID"`，首次放在重定向前。仅查询点名的进程，关联第一棵树的身份、提交和输入。`observed` 只表示观察到启动时间，`unknown` 表示无法确认，`identity-mismatch` 表示身份或输入不符。回读时省略该参数不会查询旧 PID，仍保留 `check-result` 或原有的身份冲突。核对原始回执后另取新清单。
 - 退出 0 表示未发现交接冲突，1 表示有重叠、差异或待核项（包括仍在运行），2 表示参数或现场无法核实。单测模拟多树元数据和进程，实际并行工作树、活动进程及最终整合树仍须分别复核。
 
+### 在同一台机器认领和移交
+
+两位执行者用同一份仓外私有 SQLite 文件 `$LEDGER`，各用独立干净的工作树和分支。下面的编号和匿名身份仅用于演练。`$GEN` 每次从最新回执的 `current.generation` 读取，`$PROGRESS` 和 `$TRANSFER` 是本地进度及交接记录各自的 SHA-256。交接前在接手树准备同一份已提交补丁。
+
+```sh
+python3 -B scripts/dev.py maintain claim --ledger "$LEDGER" --repo Alpenl/iris --issue 7 --actor worker-a --area player --tree "$CANDIDATE"
+python3 -B scripts/dev.py maintain checkpoint --ledger "$LEDGER" --repo Alpenl/iris --issue 7 --actor worker-a --generation "$GEN" --tree "$CANDIDATE" --receipt "$PROGRESS" --stage handoff --file crates/iris-core/src/lib.rs
+python3 -B scripts/dev.py maintain status --ledger "$LEDGER" --repo Alpenl/iris --issue 7
+python3 -B scripts/dev.py maintain transfer --ledger "$LEDGER" --repo Alpenl/iris --issue 7 --actor worker-a --generation "$GEN" --tree "$CANDIDATE" --receipt "$TRANSFER" --to worker-b --peer "$PEER"
+```
+
+按认领基准到当前提交的完整差异逐个填 `--file`，包括删除项。进展用 `active`，长测用 `waiting --pending RUN PID`，另次核对原始结果后填 `--resolved RUN SHA256`。有未完成运行或未提交编辑时不能移交或登记 `delivered`。到达 `--hours` 约定的检查时间只提示核对，禁止抢占。交付后重开要显式加 `claim --after 交付代次`。账本保留匿名身份、提交、文件清单摘要和回执引用。仅协调使用同一账本的参与者，不限制本地 Git 操作，不认证人或外部权限，也不关闭问题。
+
 ## M0 目标与演练
 
 主仓保留 Python 标准库入口 `python3 -B scripts/dev.py`。现有 doctor、task、check、test 和 evidence 共用同一入口。[交接核对](#交接与续接)单独运行，沿用同一份任务和证据记录。外部作者使用独立 Rust CLI。四个 Skill 只路由到同一套工具，未形成重复流程前不增加入口。

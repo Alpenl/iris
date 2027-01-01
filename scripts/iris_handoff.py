@@ -215,6 +215,7 @@ def difference(previous, current):
     changed = [key for key in ("checkout", "branch", "head", "base", "index", "source")
                if previous[key] != current[key]]
     paths = set(previous["checkout_crlf"]) ^ set(current["checkout_crlf"])
+    paths.update(set(previous["untracked"]) ^ set(current["untracked"]))
     for key in ("staged", "working"):
         old, new = previous[key], current[key]
         paths.update(name for name in old.keys() | new.keys()
@@ -264,6 +265,7 @@ def outstanding(requests, old, source):
     for label, record in old.items():
         pid, start = record["pid"], record["started"]
         require(label_pattern.fullmatch(label) and type(pid) is int and 0 < pid <= 2**32 - 1
+                and record["status"] in ("observed", "unknown", "check-result", "identity-mismatch")
                 and DIGEST.fullmatch(record["input"])
                 and (start is None or datetime.fromisoformat(start).tzinfo is not None),
                 "invalid saved validation")
@@ -293,6 +295,11 @@ def outstanding(requests, old, source):
     return pending
 
 
+def validation_input(tree):
+    target = [tree[key] for key in ("checkout", "branch", "head", "base", "index", "source")]
+    return hashlib.sha256(json.dumps(target).encode()).hexdigest()
+
+
 def inspect(args):
     require(re.fullmatch(TASK, args.task), "invalid task ID")
     trees = [checkout(root, args.base) for root in args.tree]
@@ -305,8 +312,7 @@ def inspect(args):
         require(saved["task"] == args.task, "tested inventory belongs to another task")
         comparison = compare(saved["trees"], trees)
         pending = saved["outstanding"]
-    target = [main[key] for key in ("checkout", "head", "base", "index", "source")]
-    pending = outstanding(args.pending, pending, hashlib.sha256(json.dumps(target).encode()).hexdigest())
+    pending = outstanding(args.pending, pending, validation_input(main))
     shared = overlaps(trees)
     drift = [i for i, row in enumerate(trees, 1) if row["head"] != main["head"] or row["base"] != main["base"]]
     blocked = bool(pending or shared or drift or comparison)

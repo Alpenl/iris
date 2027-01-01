@@ -220,6 +220,17 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(handoff.process_start(423), "2026-01-02T03:04:05.123456+00:00")
             self.assertIn("Get-Process -Id 423 ", query.call_args.args[0][-1])
 
+    def test_validation_loses_identity_when_branch_changes_at_the_same_commit(self):
+        with patch.object(handoff, "process_start", return_value=self.start):
+            saved = self.save("--pending", "probe", 423, expected=1)
+            self.data[self.first] = (self.head, self.tree, "new-owner", dict(self.base), [])
+            result = self.command("--tested", saved, "--pending", "probe", 423, expected=1)
+            self.assertEqual(result["outstanding"]["probe"]["status"], "identity-mismatch")
+            broken = json.loads(saved.read_text())
+            broken["outstanding"]["probe"]["status"] = "passed"
+            saved.write_text(json.dumps(broken))
+            self.command("--tested", saved, expected=2)
+
     def test_stale_or_ambiguous_reports_and_linked_inputs_fail_closed(self):
         saved = self.save()
         content = saved.read_text()

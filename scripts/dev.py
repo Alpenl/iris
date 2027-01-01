@@ -386,9 +386,15 @@ def photo_desktop(args) -> int:
 
 
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="action", required=True)
     dev_disk.register(commands)
+    maintenance = commands.add_parser("maintain", allow_abbrev=False,
+                                      help="Coordinate worktrees and review local maintenance records offline")
+    if argv and argv[0] == "maintain":
+        from iris_maintenance import run
+        return run(maintenance, argv[1:])
     evidence = commands.add_parser("evidence", help="Audit history or prepare offline registration drafts")
     operations = evidence.add_subparsers(dest="operation", required=True)
     operations.add_parser("audit", help="Validate effective approvals against full Git history")
