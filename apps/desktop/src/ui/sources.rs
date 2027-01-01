@@ -310,6 +310,8 @@ impl Action {
             Self::Offline(action) => action.place(),
             #[cfg(feature = "devtools")]
             Self::Archive(Book::Play) => Place::Main,
+            #[cfg(feature = "devtools")]
+            Self::Archive(Book::Probe) => Place::Choice,
             Self::Back | Self::Up | Self::Archive(Book::Back) => Place::Back,
             Self::CycleAuthMode => Place::Field,
             Self::Row(_)
@@ -476,12 +478,13 @@ impl Panel {
         } else if self.direct_review.is_some() {
             add(Action::Back);
             #[cfg(feature = "devtools")]
-            if self
-                .direct_review
-                .as_ref()
-                .is_some_and(http_url::DirectReview::allows_archive)
+            if self.archive_profile().is_some()
+                && self
+                    .direct_review
+                    .as_ref()
+                    .is_some_and(http_url::DirectReview::allows_archive)
             {
-                add(Action::Archive(archive::Action::Browse));
+                add(Action::Archive(archive::Action::Probe));
             }
             add(Action::ApproveDirectUrl);
         } else if let Some(session) = &self.session {
@@ -523,7 +526,9 @@ impl Panel {
                             add(Action::Enqueue);
                         }
                     }
-                    add(Action::Archive(archive::Action::Browse));
+                    if self.archive_profile().is_some() {
+                        add(Action::Archive(archive::Action::Browse));
+                    }
                     add(Action::SaveAs);
                 } else {
                     let len = session.rows().len();
@@ -575,7 +580,9 @@ impl Panel {
                 add(Action::ManageSources);
             }
             add(Action::CheckDirectUrl);
-            add(Action::Archive(archive::Action::Pick));
+            if self.archive_profile().is_some() {
+                add(Action::Archive(archive::Action::Pick));
+            }
         }
         add(Action::Close);
         self.bind_controls(controls, cx)

@@ -187,6 +187,17 @@ fn webdav_index_never_fetches_pages_and_one_authorized_preview_leaves_siblings_u
 
 #[cfg(feature = "devtools")]
 #[test]
+fn online_head_and_browsing_a_previously_approved_selection_have_distinct_labels() {
+    for english in [false, true] {
+        let label = Action::Probe.label(None, english);
+        assert!(label.contains("HEAD"));
+        assert!(label.contains(if english { "online" } else { "联网" }));
+        assert!(!Action::Browse.label(None, english).contains("HEAD"));
+    }
+}
+
+#[cfg(feature = "devtools")]
+#[test]
 fn direct_archive_head_index_and_selected_page_are_separate_cancellable_reads() {
     use crate::ui::sources::http_url::{DirectReview, tests::read_http_request};
     use std::io::{ErrorKind, Write};

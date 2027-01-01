@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
     Pick,
+    #[cfg(feature = "devtools")]
+    Probe,
     Browse,
     Approve,
     Row(usize),
@@ -439,20 +441,31 @@ impl Browser {
 }
 
 impl Panel {
+    pub(super) fn archive_profile(&self) -> Option<u64> {
+        self.profile
+            .filter(|&(id, session)| id != 0 && session != 0)
+            .map(|(id, _)| id)
+    }
+
     pub(super) fn archive_action(
         &mut self,
         action: Action,
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) {
+        let Some(profile) = self.archive_profile() else {
+            self.archive = None;
+            self.mount(window, cx);
+            return;
+        };
         let restore = match (action, self.archive.as_ref().map(|b| &b.stage)) {
             (Action::Back, Some(Stage::Book(book))) => book
                 .selected
                 .or_else(|| book.page.anchor())
                 .map(Action::Row),
-            (Action::Exit, _) if self.session.is_some() || self.direct_review.is_some() => {
-                Some(Action::Browse)
-            }
+            #[cfg(feature = "devtools")]
+            (Action::Exit, _) if self.direct_review.is_some() => Some(Action::Probe),
+            (Action::Exit, _) if self.session.is_some() => Some(Action::Browse),
             (Action::Exit, _) => Some(Action::Pick),
             _ => None,
         };
@@ -460,19 +473,19 @@ impl Panel {
             Action::Pick if self.editing() => {
                 let expires = Instant::now() + Duration::from_secs(30 * 60);
                 let mut browser = Browser::new(expires, window, cx);
-                browser.pick(self.profile.map_or(0, |p| p.0), window, cx);
+                browser.pick(profile, window, cx);
                 self.archive = Some(browser);
                 Ok(())
             }
             #[cfg(feature = "devtools")]
-            Action::Browse if self.archive.is_none() && self.direct_review.is_some() => {
+            Action::Probe if self.archive.is_none() => {
                 let Some(review) = self.direct_review.as_ref().filter(|r| r.allows_archive())
                 else {
                     return;
                 };
                 let expires = Instant::now() + Duration::from_secs(30 * 60);
                 let mut browser = Browser::new(expires, window, cx);
-                browser.probe(review.clone(), self.profile.map_or(0, |p| p.0), window, cx);
+                browser.probe(review.clone(), profile, window, cx);
                 self.archive = Some(browser);
                 Ok(())
             }
@@ -530,7 +543,8 @@ impl Desktop {
         self.mode == Mode::Normal
             && self.player.phase() != Phase::Closed
             && self.sources.as_ref().is_some_and(|panel| {
-                panel.profile == self.source_profile()
+                panel.archive_profile().is_some()
+                    && panel.profile == self.source_profile()
                     && panel.archive.as_ref().is_some_and(|browser| {
                         browser.owner.same_token(owner)
                             && !browser.owner.is_cancelled()

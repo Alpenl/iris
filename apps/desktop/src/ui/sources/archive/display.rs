@@ -51,6 +51,11 @@ impl Action {
     pub(in crate::ui::sources) fn label(self, browser: Option<&Browser>, en: bool) -> String {
         let (zh, english) = match self {
             Self::Pick => ("选择本地 ZIP / CBZ", "Choose local ZIP / CBZ"),
+            #[cfg(feature = "devtools")]
+            Self::Probe => (
+                "联网核对 ZIP / CBZ 大小和版本（HEAD）",
+                "Check ZIP / CBZ size and version online (HEAD)",
+            ),
             Self::Browse => ("查看 ZIP / CBZ 权限", "Review ZIP / CBZ access"),
             Self::Approve => ("允许只读目录", "Allow read-only index"),
             Self::Preview => ("允许预览此项", "Allow item preview"),

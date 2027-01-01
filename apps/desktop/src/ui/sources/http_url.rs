@@ -160,7 +160,7 @@ impl DirectReview {
         cancel: CancelToken,
         expires: Instant,
     ) -> Result<super::session::Selection, ReadError> {
-        if !self.allows_archive() || Instant::now() >= expires {
+        if profile == 0 || !self.allows_archive() || Instant::now() >= expires {
             return Err(ReadError::Denied);
         }
         let title = self.canonical_origin_path();
@@ -559,6 +559,19 @@ pub(super) mod tests {
         assert!(!grant.cacheable());
         cancel.cancel();
         assert_eq!(grant.check(), Err(ReadError::Revoked));
+        assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[cfg(feature = "devtools")]
+    #[test]
+    fn no_profile_cannot_probe_an_archive_even_on_an_allowed_local_address() {
+        let (server, addr) = bind_loopback();
+        let review = DirectReview::new(&format!("http://{addr}/book.cbz")).unwrap();
+        let expires = Instant::now() + Duration::from_secs(60);
+        let result = super::super::session::tests::save::local(&server, || {
+            review.archive(0, CancelToken::new(), expires)
+        });
+        assert_eq!(result.err(), Some(ReadError::Denied));
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
 

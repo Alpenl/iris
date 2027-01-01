@@ -916,7 +916,7 @@ impl Panel {
         if let Some(direct) = &self.direct_review {
             let address = direct.canonical_origin_path();
             #[cfg(feature = "devtools")]
-            let body = body.when(direct.allows_archive(), |body| {
+            let body = body.when(self.archive_profile().is_some() && direct.allows_archive(), |body| {
                 body.child(hint_l(
                     "选择 ZIP / CBZ 时，先用 HEAD 核对大小和强版本标识。仅支持当前地址，不跟随重定向。查看目录和预览条目需分别确认。",
                     "For ZIP / CBZ, check size and strong ETag with HEAD at this exact address. No redirects. Index and item preview each require approval.",
