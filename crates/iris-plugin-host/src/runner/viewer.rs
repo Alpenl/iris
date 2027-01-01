@@ -2,14 +2,43 @@
 use super::{
     Action, Binding, Deadline, ErrorCode, HostCommand, Installation, Invocation, MAX_TIME,
     ManifestIndex, Pending, Ready, Runner, Scope, SelectedRelease, Session, ViewerResult,
+    ViewerSpec,
 };
 use crate::{
     catalog::viewers::{Input, Offer},
-    manifest::PackageEntry,
+    manifest::{Manifest, PackageEntry},
     script::ScriptViewerReader,
     wasm::ViewerWork,
 };
 use iris_core::resource::ReadError;
+
+pub(super) fn validate_viewer_request<'a>(
+    index: &'a ManifestIndex,
+    session: &Session,
+    selected: &SelectedRelease,
+    offer: &'a Offer,
+    input: &Input,
+    binding: &Binding,
+    extension: Option<&str>,
+) -> Result<(&'a ViewerSpec, &'a Manifest), ErrorCode> {
+    let spec = offer.viewer().ok_or(ErrorCode::Unsupported)?;
+    let manifest = index.get(offer.owner()).ok_or(ErrorCode::StaleHandle)?;
+    if !offer.current(index, selected, input)
+        || !matches!(input.scope(), Scope::Normal { profile, window, view, .. }
+            if profile == input.identity().profile && window != 0 && view != 0)
+        || !session.is_enabled(offer.owner())
+        || !session.holds(index, offer.access(), binding)
+    {
+        return Err(ErrorCode::Denied);
+    }
+    if input.size() == 0
+        || input.size() < spec.prefix_len() as u64
+        || (spec.prefix_len() == 0 && !spec.matches(extension, &[]))
+    {
+        return Err(ErrorCode::Unsupported);
+    }
+    Ok((spec, manifest))
+}
 
 /// The trusted application retains the source and must bind the closure to
 /// this exact selection and revision. Recheck the source before and after
@@ -43,23 +72,16 @@ impl Runner {
             read,
         } = request;
         session.expire();
-        let spec = offer.viewer().ok_or(ErrorCode::Unsupported)?;
-        let manifest = index.get(offer.owner()).ok_or(ErrorCode::StaleHandle)?;
+        let (spec, manifest) = validate_viewer_request(
+            index,
+            session,
+            &installation.1,
+            offer,
+            input,
+            binding,
+            extension.as_deref(),
+        )?;
         let entry = PackageEntry::from_manifest(manifest).map_err(|_| ErrorCode::Unsupported)?;
-        if !offer.current(index, &installation.1, input)
-            || !matches!(input.scope(), Scope::Normal { profile,window,view,.. }
-                if profile == input.identity().profile && window != 0 && view != 0)
-            || !session.is_enabled(offer.owner())
-            || !session.holds(index, offer.access(), binding)
-        {
-            return Err(ErrorCode::Denied);
-        }
-        if input.size() == 0
-            || input.size() < spec.prefix_len() as u64
-            || (spec.prefix_len() == 0 && !spec.matches(extension.as_deref(), &[]))
-        {
-            return Err(ErrorCode::Unsupported);
-        }
         let existing = self.route(index, session, &installation, offer.owner())?;
         let deadline = Deadline::at(input.expires())
             .min_duration(MAX_TIME)

@@ -18,10 +18,35 @@ use zip::{CompressionMethod, ZipArchive};
 
 type Files = BTreeMap<String, Vec<u8>>;
 
+const ZIP_PREALLOC_CAP: usize = 64 * 1024;
+
 pub(super) struct Inspected {
     pub(super) manifest: Manifest,
     pub(super) raw_manifest: Vec<u8>,
     pub(super) workspace: Option<Box<WorkbenchViewDoc>>,
+    pub(super) compiled_script: Option<(CompiledModule, usize)>,
+}
+
+/// Read an exact ZIP entry bounded by `max_bytes` without trusting the header's
+/// declared uncompressed size for upfront allocation (prevents forged-size OOM DoS).
+pub(crate) fn read_zip_entry_exact<R: Read>(
+    entry: &mut zip::read::ZipFile<'_, R>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, InstallError> {
+    let expected = entry.size();
+    if expected > max_bytes as u64 {
+        return Err(InstallError::Limit);
+    }
+    let expected_usize = expected as usize;
+    let mut data = Vec::with_capacity(expected_usize.min(ZIP_PREALLOC_CAP));
+    entry
+        .take(expected.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|_| InstallError::Archive)?;
+    if data.len() != expected_usize {
+        return Err(InstallError::Archive);
+    }
+    Ok(data)
 }
 
 pub(super) fn inspect(bytes: &[u8]) -> Result<Inspected, InstallError> {
@@ -73,15 +98,7 @@ pub(super) fn unpack(bytes: &[u8], entry_limit: usize) -> Result<Files, InstallE
             SCRIPT_ENTRY => script_limit,
             _ => EXPANDED_LIMIT,
         };
-        if entry.size() > limit.min(remaining) as u64 {
-            return Err(Limit);
-        }
-        let mut data = vec![0; entry.size() as usize];
-        entry.read_exact(&mut data).map_err(|_| Archive)?;
-        // Force the CRC and EOF check without growing on a false size.
-        if entry.read(&mut [0]).map_err(|_| Archive)? != 0 {
-            return Err(Archive);
-        }
+        let data = read_zip_entry_exact(&mut entry, limit.min(remaining))?;
         remaining -= data.len();
         if directory {
             continue;
@@ -89,13 +106,10 @@ pub(super) fn unpack(bytes: &[u8], entry_limit: usize) -> Result<Files, InstallE
         if name == WASM_ENTRY && !data.starts_with(b"\0asm\x01\0\0\0") {
             return Err(Archive);
         }
-        if name == SCRIPT_ENTRY {
-            if data.starts_with(b"\0asm") {
-                return Err(Archive);
-            }
-            if std::str::from_utf8(&data).is_err() {
-                return Err(Archive);
-            }
+        if name == SCRIPT_ENTRY
+            && (data.starts_with(b"\0asm") || std::str::from_utf8(&data).is_err())
+        {
+            return Err(Archive);
         }
         if name.starts_with("assets/") {
             check_asset(&name, &data)?;
@@ -119,6 +133,7 @@ pub(super) fn inspect_files(mut files: Files) -> Result<Inspected, InstallError>
     let entry = PackageEntry::from_manifest(&manifest).map_err(InstallError::Manifest)?;
     let has_wasm = files.contains_key(WASM_ENTRY);
     let has_script = files.contains_key(SCRIPT_ENTRY);
+    let mut compiled_script = None;
     match entry {
         PackageEntry::Declarative => {
             if has_wasm || has_script {
@@ -148,6 +163,7 @@ pub(super) fn inspect_files(mut files: Files) -> Result<Inspected, InstallError>
             if compiled.entry_exports().is_empty() {
                 return Err(Archive);
             }
+            compiled_script = Some((compiled, script_bytes.len()));
         }
     }
     let workspace = validate_assets(&manifest, &files)?;
@@ -155,24 +171,29 @@ pub(super) fn inspect_files(mut files: Files) -> Result<Inspected, InstallError>
         manifest,
         raw_manifest: raw,
         workspace,
+        compiled_script,
     })
 }
 
 fn check_asset(name: &str, bytes: &[u8]) -> Result<(), InstallError> {
     let lower = name.to_ascii_lowercase();
-    if [".exe", ".dll", ".so", ".dylib"]
+    if [".exe", ".dll", ".so", ".dylib", ".wasm"]
         .iter()
         .any(|suffix| lower.ends_with(suffix))
         || bytes.starts_with(b"MZ")
-        || bytes.starts_with(b"\x7fELF")
         || matches!(
             bytes.get(..4),
             Some(
-                b"\xcf\xfa\xed\xfe"
+                b"\x7fELF"
+                    | b"\0asm"
+                    | b"\xcf\xfa\xed\xfe"
                     | b"\xfe\xed\xfa\xcf"
                     | b"\xce\xfa\xed\xfe"
                     | b"\xfe\xed\xfa\xce"
                     | b"\xca\xfe\xba\xbe"
+                    | b"\xbe\xba\xfe\xca"
+                    | b"\xca\xfe\xba\xbf"
+                    | b"\xbf\xba\xfe\xca"
             )
         )
     {

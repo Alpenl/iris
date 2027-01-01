@@ -2,12 +2,14 @@
 use super::Vm;
 use crate::{
     error::{ScriptError, SourceSpan},
+    heap::Heap,
+    limits::Limits,
     types::HostBridge,
     validate::is_forbidden_property,
     value::{ArrId, JsObject, ObjId, Value},
 };
 use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
-use std::{collections::HashSet, io};
+use std::{collections::HashSet, io, sync::Arc, time::Instant};
 
 const MAX_JSON_DEPTH: usize = 64;
 
@@ -84,10 +86,7 @@ impl Vm {
     ) -> Result<Value, ScriptError> {
         self.step(host)?;
         if depth > MAX_JSON_DEPTH {
-            return Err(ScriptError::Runtime {
-                message: "JSON nesting depth exceeded".into(),
-                span,
-            });
+            return Err(ScriptError::runtime("JSON nesting depth exceeded", span));
         }
         match json {
             JsonValue::Null => Ok(Value::Null),
@@ -95,11 +94,7 @@ impl Vm {
             JsonValue::Number(n) => Ok(Value::Number(n.as_f64().unwrap_or(f64::NAN))),
             JsonValue::String(s) => Ok(Value::String(self.heap.alloc_string(s.clone())?)),
             JsonValue::Array(items) => {
-                if items.len() > self.limits.max_collection_len {
-                    return Err(ScriptError::CollectionLimitExceeded {
-                        limit: self.limits.max_collection_len,
-                    });
-                }
+                self.check_collection_len(items.len())?;
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     out.push(self.json_to_value(item, depth + 1, span, host)?);
@@ -107,18 +102,11 @@ impl Vm {
                 Ok(Value::Array(self.heap.alloc_array(out)?))
             }
             JsonValue::Object(map) => {
-                if map.len() > self.limits.max_collection_len {
-                    return Err(ScriptError::CollectionLimitExceeded {
-                        limit: self.limits.max_collection_len,
-                    });
-                }
-                let mut obj = JsObject::new();
+                self.check_collection_len(map.len())?;
+                let mut obj = JsObject::with_capacity(map.len());
                 for (k, v) in map {
                     if is_forbidden_property(k) {
-                        return Err(ScriptError::ForbiddenProperty {
-                            name: k.clone(),
-                            span,
-                        });
+                        return Err(ScriptError::forbidden_prop(k, span));
                     }
                     if k.len() > self.limits.max_string_bytes {
                         return Err(ScriptError::StringLimitExceeded {
@@ -126,12 +114,7 @@ impl Vm {
                         });
                     }
                     let val = self.json_to_value(v, depth + 1, span, host)?;
-                    obj.set(k.clone(), val, span)?;
-                    if obj.key_bytes() > self.limits.max_heap_bytes {
-                        return Err(ScriptError::HeapLimitExceeded {
-                            limit: self.limits.max_heap_bytes,
-                        });
-                    }
+                    self.insert_obj_prop(&mut obj, Arc::from(k.as_str()), val, span)?;
                 }
                 Ok(Value::Object(self.heap.alloc_object(obj)?))
             }
@@ -169,7 +152,11 @@ impl Vm {
             limit: byte_limit,
             error,
         };
-        self.value_to_json_inner(
+        value_to_json_inner(
+            &self.heap,
+            &self.limits,
+            &mut self.steps,
+            self.started,
             val,
             0,
             &mut seen_objs,
@@ -180,151 +167,23 @@ impl Vm {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn value_to_json_inner(
-        &mut self,
-        val: &Value,
-        depth: usize,
-        seen_objs: &mut HashSet<ObjId>,
-        seen_arrs: &mut HashSet<ArrId>,
-        budget: &mut JsonBudget,
-        span: Option<SourceSpan>,
-        host: &mut dyn HostBridge,
-    ) -> Result<JsonValue, ScriptError> {
-        self.step(host)?;
-        if depth > MAX_JSON_DEPTH {
-            return Err(ScriptError::Runtime {
-                message: "JSON serialization depth exceeded".into(),
-                span,
-            });
-        }
-        match val {
-            Value::Undefined | Value::Null => {
-                budget.charge(4)?;
-                Ok(JsonValue::Null)
-            }
-            Value::Bool(b) => {
-                budget.charge(if *b { 4 } else { 5 })?;
-                Ok(JsonValue::Bool(*b))
-            }
-            Value::Number(n) => {
-                budget.charge(8)?;
-                if !n.is_finite() {
-                    Ok(JsonValue::Null)
-                } else if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 {
-                    Ok(JsonValue::Number(JsonNumber::from(*n as i64)))
-                } else {
-                    Ok(JsonNumber::from_f64(*n)
-                        .map(JsonValue::Number)
-                        .unwrap_or(JsonValue::Null))
-                }
-            }
-            Value::String(s) => {
-                budget.charge(s.len().saturating_add(2))?;
-                Ok(JsonValue::String(s.to_string()))
-            }
-            Value::Array(arr_id) => {
-                if !seen_arrs.insert(*arr_id) {
-                    return Err(ScriptError::Runtime {
-                        message: "cannot serialize cyclic array to JSON".into(),
-                        span,
-                    });
-                }
-                let items: Vec<Value> = self.heap.arr(*arr_id).to_vec();
-                budget.charge(2usize.saturating_add(items.len().saturating_sub(1)))?;
-                let mut out = Vec::with_capacity(items.len());
-                for item in &items {
-                    if matches!(
-                        item,
-                        Value::Undefined | Value::Closure(_) | Value::Native(_)
-                    ) {
-                        budget.charge(4)?;
-                        out.push(JsonValue::Null);
-                    } else {
-                        out.push(self.value_to_json_inner(
-                            item,
-                            depth + 1,
-                            seen_objs,
-                            seen_arrs,
-                            budget,
-                            span,
-                            host,
-                        )?);
-                    }
-                }
-                seen_arrs.remove(arr_id);
-                Ok(JsonValue::Array(out))
-            }
-            Value::Object(obj_id) => {
-                if !seen_objs.insert(*obj_id) {
-                    return Err(ScriptError::Runtime {
-                        message: "cannot serialize cyclic object to JSON".into(),
-                        span,
-                    });
-                }
-                let entries: Vec<(String, Value)> = self
-                    .heap
-                    .obj(*obj_id)
-                    .iter()
-                    .map(|(k, v)| (k.to_owned(), v.clone()))
-                    .collect();
-                budget.charge(2)?;
-                let mut map = JsonMap::with_capacity(entries.len());
-                for (k, v) in &entries {
-                    if matches!(v, Value::Undefined | Value::Closure(_) | Value::Native(_)) {
-                        continue;
-                    }
-                    budget.charge(k.len().saturating_add(4))?;
-                    let jv = self.value_to_json_inner(
-                        v,
-                        depth + 1,
-                        seen_objs,
-                        seen_arrs,
-                        budget,
-                        span,
-                        host,
-                    )?;
-                    map.insert(k.clone(), jv);
-                }
-                seen_objs.remove(obj_id);
-                Ok(JsonValue::Object(map))
-            }
-            Value::Closure(_)
-            | Value::Native(_)
-            | Value::Namespace(_)
-            | Value::Regex(_)
-            | Value::Element(_) => {
-                budget.charge(2)?;
-                Ok(JsonValue::Object(JsonMap::new()))
-            }
-        }
-    }
-
     pub(super) fn native_json_parse(
         &mut self,
         args: &[Value],
         span: Option<SourceSpan>,
         host: &mut dyn HostBridge,
     ) -> Result<Value, ScriptError> {
-        let input = match args.first() {
-            Some(v) => self.value_to_string(v, host)?,
-            None => {
-                return Err(ScriptError::Runtime {
-                    message: "JSON.parse requires a string argument".into(),
-                    span,
-                });
-            }
-        };
+        let first = args
+            .first()
+            .ok_or_else(|| ScriptError::runtime("JSON.parse requires a string argument", span))?;
+        let input = self.value_to_string(first, host)?;
         if input.len() > self.limits.max_string_bytes {
             return Err(ScriptError::StringLimitExceeded {
                 limit: self.limits.max_string_bytes,
             });
         }
-        let parsed: JsonValue =
-            serde_json::from_str(&input).map_err(|err| ScriptError::Runtime {
-                message: format!("JSON.parse failed: {err}"),
-                span,
-            })?;
+        let parsed: JsonValue = serde_json::from_str(&input)
+            .map_err(|err| ScriptError::runtime(format!("JSON.parse failed: {err}"), span))?;
         self.json_to_value(&parsed, 0, span, host)
     }
 
@@ -353,32 +212,151 @@ impl Vm {
         )?;
         let indent = match args.get(2) {
             Some(Value::Number(n)) if n.is_finite() && *n > 0.0 => {
-                let count = (*n as usize).min(10);
-                Some(" ".repeat(count))
+                Some(" ".repeat((*n as usize).min(10)))
             }
-            Some(Value::String(s)) if !s.is_empty() => Some(s.chars().take(10).collect::<String>()),
+            Some(Value::String(s)) if !s.is_empty() => Some(s.chars().take(10).collect()),
             _ => None,
         };
         let mut writer = BoundedWriter::new(max_bytes);
         let ser_res = if let Some(indent) = indent {
             let formatter = serde_json::ser::PrettyFormatter::with_indent(indent.as_bytes());
-            let mut ser = serde_json::Serializer::with_formatter(&mut writer, formatter);
-            serde::Serialize::serialize(&json, &mut ser)
+            serde::Serialize::serialize(
+                &json,
+                &mut serde_json::Serializer::with_formatter(&mut writer, formatter),
+            )
         } else {
-            let mut ser = serde_json::Serializer::new(&mut writer);
-            serde::Serialize::serialize(&json, &mut ser)
+            serde::Serialize::serialize(&json, &mut serde_json::Serializer::new(&mut writer))
         };
         if writer.exceeded {
             return Err(ScriptError::StringLimitExceeded { limit: max_bytes });
         }
-        ser_res.map_err(|err| ScriptError::Runtime {
-            message: format!("JSON.stringify failed: {err}"),
-            span,
-        })?;
-        let raw = String::from_utf8(writer.buf).map_err(|_| ScriptError::Runtime {
-            message: "JSON.stringify produced invalid UTF-8".into(),
-            span,
-        })?;
+        ser_res
+            .map_err(|err| ScriptError::runtime(format!("JSON.stringify failed: {err}"), span))?;
+        let raw = String::from_utf8(writer.buf)
+            .map_err(|_| ScriptError::runtime("JSON.stringify produced invalid UTF-8", span))?;
         Ok(Value::String(self.heap.alloc_string(raw)?))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn value_to_json_inner(
+    heap: &Heap,
+    limits: &Limits,
+    steps: &mut u64,
+    started: Instant,
+    val: &Value,
+    depth: usize,
+    seen_objs: &mut HashSet<ObjId>,
+    seen_arrs: &mut HashSet<ArrId>,
+    budget: &mut JsonBudget,
+    span: Option<SourceSpan>,
+    host: &dyn HostBridge,
+) -> Result<JsonValue, ScriptError> {
+    Vm::step_parts(steps, limits, started, host)?;
+    if depth > MAX_JSON_DEPTH {
+        return Err(ScriptError::runtime(
+            "JSON serialization depth exceeded",
+            span,
+        ));
+    }
+    match val {
+        Value::Undefined | Value::Null => {
+            budget.charge(4)?;
+            Ok(JsonValue::Null)
+        }
+        Value::Bool(b) => {
+            budget.charge(if *b { 4 } else { 5 })?;
+            Ok(JsonValue::Bool(*b))
+        }
+        Value::Number(n) => {
+            budget.charge(8)?;
+            // `i64::MAX as f64` rounds up to 2^63; use strict `< 9_223_372_036_854_775_808.0`
+            // so `2**63` does not saturate to `i64::MAX` (off by 1).
+            const I64_UPPER_BOUND: f64 = 9_223_372_036_854_775_808.0;
+            if !n.is_finite() {
+                Ok(JsonValue::Null)
+            } else if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n < I64_UPPER_BOUND {
+                Ok(JsonValue::Number(JsonNumber::from(*n as i64)))
+            } else {
+                Ok(JsonNumber::from_f64(*n).map_or(JsonValue::Null, JsonValue::Number))
+            }
+        }
+        Value::String(s) => {
+            budget.charge(s.len().saturating_add(2))?;
+            Ok(JsonValue::String(s.to_string()))
+        }
+        Value::Array(arr_id) => {
+            if !seen_arrs.insert(*arr_id) {
+                return Err(ScriptError::runtime(
+                    "cannot serialize cyclic array to JSON",
+                    span,
+                ));
+            }
+            let items = heap.arr(*arr_id);
+            budget.charge(2usize.saturating_add(items.len().saturating_sub(1)))?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                if matches!(
+                    item,
+                    Value::Undefined | Value::Closure(_) | Value::Native(_)
+                ) {
+                    budget.charge(4)?;
+                    out.push(JsonValue::Null);
+                } else {
+                    out.push(value_to_json_inner(
+                        heap,
+                        limits,
+                        steps,
+                        started,
+                        item,
+                        depth + 1,
+                        seen_objs,
+                        seen_arrs,
+                        budget,
+                        span,
+                        host,
+                    )?);
+                }
+            }
+            seen_arrs.remove(arr_id);
+            Ok(JsonValue::Array(out))
+        }
+        Value::Object(obj_id) => {
+            if !seen_objs.insert(*obj_id) {
+                return Err(ScriptError::runtime(
+                    "cannot serialize cyclic object to JSON",
+                    span,
+                ));
+            }
+            let obj = heap.obj(*obj_id);
+            budget.charge(2)?;
+            let mut map = JsonMap::with_capacity(obj.len());
+            for (k, v) in obj.iter() {
+                if matches!(v, Value::Undefined | Value::Closure(_) | Value::Native(_)) {
+                    continue;
+                }
+                budget.charge(k.len().saturating_add(4))?;
+                let jv = value_to_json_inner(
+                    heap,
+                    limits,
+                    steps,
+                    started,
+                    v,
+                    depth + 1,
+                    seen_objs,
+                    seen_arrs,
+                    budget,
+                    span,
+                    host,
+                )?;
+                map.insert(k.to_owned(), jv);
+            }
+            seen_objs.remove(obj_id);
+            Ok(JsonValue::Object(map))
+        }
+        _ => {
+            budget.charge(2)?;
+            Ok(JsonValue::Object(JsonMap::new()))
+        }
     }
 }

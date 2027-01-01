@@ -9,16 +9,16 @@ mod schedule;
 
 use crate::{
     grants::{Access, Binding, Requester, Scope},
-    install::{InstallStore, ReleaseVerifier, SelectedRelease, verified_release},
+    install::{InstallStore, ReleaseVerifier, SelectedRelease},
     manifest::{ManifestIndex, Registration},
     session::{Call, Session},
 };
 pub use control::Control;
 use iris_api::v2::{
-    COMMAND_LIMIT, Capability, MESSAGE_LIMIT,
+    COMMAND_LIMIT, Capability,
     task::{MEDIA_AUDIO_MAX_MS, MEDIA_AUDIO_SAMPLE_RATE},
 };
-use iris_base::{bounded_json, rt::CancelToken};
+use iris_base::rt::CancelToken;
 use iris_core::ProfileMode;
 pub use iris_core::resource::{ReadPurpose, ReadScope, ResourceId};
 use journal::Record;
@@ -44,6 +44,19 @@ pub enum Error {
     Unknown,
 }
 
+const MAX_AUDIO_BYTES: usize = (MEDIA_AUDIO_MAX_MS * MEDIA_AUDIO_SAMPLE_RATE / 1000 * 2) as usize;
+
+pub(crate) const fn resource_identity(id: ResourceId) -> [u64; 6] {
+    [
+        id.profile,
+        id.account,
+        id.source,
+        id.object,
+        id.revision,
+        id.representation,
+    ]
+}
+
 fn sha256(data: &[u8]) -> [u8; 32] {
     let mut sha = [0; 32];
     sha.copy_from_slice(digest(&SHA256, data).as_ref());
@@ -58,7 +71,10 @@ pub struct Host<'a, T> {
 
 impl<T: ReleaseVerifier> Host<'_, T> {
     fn current(&self, owner: &Registration) -> Result<SelectedRelease, Error> {
-        let manifest = self.index.get(owner).ok_or(Error::Denied)?;
+        let (manifest, fp) = self
+            .index
+            .get_with_fingerprint(owner)
+            .ok_or(Error::Denied)?;
         let selected = self
             .store
             .selected(owner.id())
@@ -73,8 +89,9 @@ impl<T: ReleaseVerifier> Host<'_, T> {
         if !installed.matches_registration(owner)
             || !installed.matches_selection(&selected)
             || !manifest.permissions.contains(&Capability::ReadMediaAudio)
-            || bounded_json::encode(manifest, MESSAGE_LIMIT).map_err(|_| Error::Denied)?
-                != bounded_json::encode(installed.manifest(), MESSAGE_LIMIT)
+            || fp.map_err(|_| Error::Denied)?
+                != installed
+                    .manifest_fingerprint()
                     .map_err(|_| Error::Denied)?
         {
             return Err(Error::Denied);
@@ -85,13 +102,7 @@ impl<T: ReleaseVerifier> Host<'_, T> {
     fn trusted(&self, selection: &Selection) -> bool {
         let release = &selection.release;
         self.index.get(&selection.owner).is_some()
-            && verified_release(
-                self.trust,
-                release.id(),
-                release.version(),
-                release.sha256(),
-            )
-            .is_ok_and(|r| &r.source == release.source())
+            && release.verify(self.trust).is_ok()
             && self
                 .store
                 .selected(release.id())
@@ -179,9 +190,7 @@ struct Work {
 
 impl Work {
     fn live(&self) -> bool {
-        !self.call.cancel_token().is_cancelled()
-            && !self.call.worker().is_cancelled()
-            && !self.call.deadline().is_expired()
+        self.call.is_live()
     }
 
     fn check(
@@ -286,7 +295,7 @@ impl Jobs {
         {
             return Err(Error::Pending);
         }
-        input.check((MEDIA_AUDIO_MAX_MS * MEDIA_AUDIO_SAMPLE_RATE / 1000 * 2) as usize)?;
+        input.check(MAX_AUDIO_BYTES)?;
         if !input.data.len().is_multiple_of(linear::FRAME_BYTES) {
             return Err(Error::InvalidInput);
         }

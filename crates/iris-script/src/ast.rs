@@ -1,10 +1,11 @@
 //! Abstract syntax tree for the sandboxed ES JavaScript subset.
-use crate::error::SourceSpan;
+use crate::{error::SourceSpan, regex::CompiledRegex};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Program {
     pub body: Vec<ModuleItem>,
+    pub hoisted_vars: Box<[Arc<str>]>,
     pub iris_header: Option<String>,
 }
 
@@ -18,8 +19,8 @@ pub(crate) enum ModuleItem {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ExportSpecifier {
-    pub local: String,
-    pub exported: String,
+    pub local: Arc<str>,
+    pub exported: Arc<str>,
     pub span: SourceSpan,
 }
 
@@ -50,11 +51,121 @@ pub(crate) struct VarDeclarator {
 
 #[derive(Clone, Debug)]
 pub(crate) struct FnDecl {
-    pub name: Option<String>,
+    pub name: Option<Arc<str>>,
     pub is_arrow: bool,
+    pub hoisted_vars: Box<[Arc<str>]>,
     pub params: Vec<Param>,
     pub body: FnBody,
     pub span: SourceSpan,
+}
+
+pub(crate) fn collect_pat_names(pat: &Pattern, out: &mut Vec<Arc<str>>) {
+    match pat {
+        Pattern::Ident(name, _) => out.push(name.clone()),
+        Pattern::Array { elements, rest, .. } => {
+            for elem in elements.iter().flatten() {
+                collect_pat_names(&elem.pattern, out);
+            }
+            if let Some(rest_pair) = rest {
+                collect_pat_names(&rest_pair.0, out);
+            }
+        }
+        Pattern::Object { props, rest, .. } => {
+            for prop in props {
+                collect_pat_names(&prop.value, out);
+            }
+            if let Some(rest_pair) = rest {
+                out.push(rest_pair.0.clone());
+            }
+        }
+    }
+}
+
+pub(crate) fn collect_body_vars(body: &FnBody) -> Box<[Arc<str>]> {
+    let FnBody::Block(stmts) = body else {
+        return Box::new([]);
+    };
+    let mut vars = Vec::new();
+    for s in stmts {
+        collect_stmt_vars(s, &mut vars);
+    }
+    dedup_vars(vars)
+}
+
+pub(crate) fn collect_program_vars(items: &[ModuleItem]) -> Box<[Arc<str>]> {
+    let mut vars = Vec::new();
+    for item in items {
+        match item {
+            ModuleItem::Stmt(s) => collect_stmt_vars(s, &mut vars),
+            ModuleItem::ExportDecl(ExportDecl::Var(VarKind::Var, decls)) => {
+                for d in decls {
+                    collect_pat_names(&d.pattern, &mut vars);
+                }
+            }
+            _ => {}
+        }
+    }
+    dedup_vars(vars)
+}
+
+fn dedup_vars(vars: Vec<Arc<str>>) -> Box<[Arc<str>]> {
+    let mut out: Vec<Arc<str>> = Vec::with_capacity(vars.len());
+    for v in vars {
+        if !out.iter().any(|existing| existing.as_ref() == v.as_ref()) {
+            out.push(v);
+        }
+    }
+    out.into_boxed_slice()
+}
+
+fn collect_stmt_vars(stmt: &Stmt, out: &mut Vec<Arc<str>>) {
+    match stmt {
+        Stmt::Var(VarKind::Var, decls) => {
+            for d in decls {
+                collect_pat_names(&d.pattern, out);
+            }
+        }
+        Stmt::Block(stmts) => stmts.iter().for_each(|s| collect_stmt_vars(s, out)),
+        Stmt::If(i) => {
+            collect_stmt_vars(&i.then_branch, out);
+            if let Some(e) = &i.else_branch {
+                collect_stmt_vars(e, out);
+            }
+        }
+        Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Labeled { body, .. } => {
+            collect_stmt_vars(body, out);
+        }
+        Stmt::For(f) => {
+            if let Some(ForInit::Var(VarKind::Var, decls)) = &f.init {
+                for d in decls {
+                    collect_pat_names(&d.pattern, out);
+                }
+            }
+            collect_stmt_vars(&f.body, out);
+        }
+        Stmt::ForOf(f) | Stmt::ForIn(f) => {
+            if let ForEachLeft::Var(VarKind::Var, pat) = &f.left {
+                collect_pat_names(pat, out);
+            }
+            collect_stmt_vars(&f.body, out);
+        }
+        Stmt::Switch(sw) => {
+            for s in sw.cases.iter().flat_map(|c| &c.body) {
+                collect_stmt_vars(s, out);
+            }
+        }
+        Stmt::Try(t) => {
+            for s in t
+                .block
+                .iter()
+                .chain(t.catch_block.iter().flatten())
+                .chain(t.finally_block.iter().flatten())
+            {
+                collect_stmt_vars(s, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -72,7 +183,7 @@ pub(crate) enum FnBody {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Pattern {
-    Ident(String, SourceSpan),
+    Ident(Arc<str>, SourceSpan),
     Array {
         elements: Vec<Option<ArrayPatElem>>,
         rest: Option<Box<(Pattern, SourceSpan)>>,
@@ -80,7 +191,7 @@ pub(crate) enum Pattern {
     },
     Object {
         props: Vec<ObjectPatProp>,
-        rest: Option<Box<(String, SourceSpan)>>,
+        rest: Option<Box<(Arc<str>, SourceSpan)>>,
         span: SourceSpan,
     },
 }
@@ -101,8 +212,8 @@ pub(crate) struct ObjectPatProp {
 
 #[derive(Clone, Debug)]
 pub(crate) enum PropKey {
-    Ident(String, SourceSpan),
-    Str(String, SourceSpan),
+    Ident(Arc<str>, SourceSpan),
+    Str(Arc<str>, SourceSpan),
     Num(f64, SourceSpan),
     Computed(Box<Expr>, SourceSpan),
 }
@@ -190,16 +301,16 @@ pub(crate) enum Expr {
     Null(SourceSpan),
     Bool(bool, SourceSpan),
     Number(f64, SourceSpan),
-    String(String, SourceSpan),
+    String(Arc<str>, SourceSpan),
     Regex {
-        spec: Box<(String, String)>,
+        regex: Arc<CompiledRegex>,
         span: SourceSpan,
     },
     Template {
         parts: Vec<TemplatePart>,
         span: SourceSpan,
     },
-    Ident(String, SourceSpan),
+    Ident(Arc<str>, SourceSpan),
     This(SourceSpan),
     Array {
         elements: Vec<ArrayElem>,
@@ -252,13 +363,11 @@ pub(crate) enum Expr {
     Member {
         object: Box<Expr>,
         property: Box<MemberProp>,
-        optional: bool,
         span: SourceSpan,
     },
     Call {
         callee: Box<Expr>,
         args: Vec<CallArg>,
-        optional: bool,
         span: SourceSpan,
     },
     New {
@@ -324,13 +433,13 @@ pub(crate) enum ChainStep {
 
 #[derive(Clone, Debug)]
 pub(crate) enum MemberProp {
-    Ident(String, SourceSpan),
+    Ident(Arc<str>, SourceSpan),
     Computed(Box<Expr>),
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum AssignTarget {
-    Ident(String, SourceSpan),
+    Ident(Arc<str>, SourceSpan),
     Member {
         object: Box<Expr>,
         property: MemberProp,

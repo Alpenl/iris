@@ -1,6 +1,6 @@
 //! One fresh guest and one execution budget for a complete user action.
 //! Continuations stay inside the same checked installation and input.
-use super::{Executor, Guest, Mode, guest::Gate, window};
+use super::{Executor, Guest, Mode, decode_reply_commands, guest::Gate, window};
 use crate::{
     Capability,
     catalog::{LocalTrust, viewers::trusted},
@@ -8,10 +8,9 @@ use crate::{
     runtime::{Completion, Invocation},
 };
 use iris_api::v2::{
-    CHUNK_LIMIT, ErrorCode, HostCommand, HostEvent, Id, MESSAGE_LIMIT, Reply, VIEWER_MAX_BYTES,
-    VIEWER_MAX_READS, ViewerInput, ViewerResult, WireU64,
+    CHUNK_LIMIT, ErrorCode, HostCommand, HostEvent, Id, VIEWER_MAX_BYTES, VIEWER_MAX_READS,
+    ViewerInput, ViewerResult, WireU64,
 };
-use iris_base::bounded_json;
 use iris_core::resource::{ReadError, ReadPurpose, ReadScope};
 use std::{
     sync::atomic::{AtomicU64, Ordering},
@@ -20,6 +19,10 @@ use std::{
 
 type Reader = Box<dyn FnMut(u64, usize) -> Result<Vec<u8>, ReadError> + Send>;
 
+#[cfg(test)]
+use iris_api::v2::{MESSAGE_LIMIT, Reply};
+#[cfg(test)]
+use iris_base::bounded_json;
 #[cfg(test)]
 mod tests;
 
@@ -172,7 +175,7 @@ impl Executor {
         if auth.job.capability() != Capability::ReadSelectedResource
             || !manifest.supports_viewer()
             || !auth.package.matches_registration(auth.job.registration())
-            || !auth.job.manifest_matches(manifest)
+            || !auth.job.manifest_matches(auth.package)
         {
             return Err(ErrorCode::Denied);
         }
@@ -234,16 +237,8 @@ impl Executor {
 /// Keep the original, validated terminal reply for the common completion
 /// decoder. A guest error cannot request another read or fault a transport.
 fn continuation(bytes: &[u8], input: &ViewerInput) -> Result<Option<(WireU64, u32)>, ErrorCode> {
-    let reply: Reply<HostCommand> =
-        bounded_json::decode_exact(bytes, MESSAGE_LIMIT).map_err(|_| ErrorCode::InvalidArgument)?;
-    let commands = match reply {
-        Reply::Error { error } => {
-            if error.message.len() > 1024 || ErrorCode::from_i32(error.code).is_none() {
-                return Err(ErrorCode::InvalidArgument);
-            }
-            return Ok(None);
-        }
-        Reply::Ok { ok } => ok,
+    let Some(commands) = decode_reply_commands(bytes)? else {
+        return Ok(None);
     };
     let [HostCommand::ViewerResult { request_id, result }] = commands.as_slice() else {
         return Err(ErrorCode::Denied);

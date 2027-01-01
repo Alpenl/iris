@@ -513,3 +513,34 @@ fn webdav_redirect_is_denied_and_never_forwards_credentials() {
     assert_eq!(err.err(), Some(Error::Denied));
     assert_eq!(other.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
+
+#[test]
+fn webdav_cancellation_during_body_read_returns_cancelled_not_response() {
+    use std::io::Write;
+    use std::net::{Ipv4Addr, TcpListener};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel = HttpCancel::new();
+    let expiry = Instant::now() + Duration::from_secs(5);
+    let (dir, scope) = loopback_folder_and_scope(addr);
+
+    let err = std::thread::scope(|s| {
+        let cancel_client = cancel.clone();
+        let task = s.spawn(move || dir.list(&scope, &cancel_client, expiry));
+        let (mut sock, _) = accept_propfind(&listener, expiry, &|| task.is_finished());
+        // Send 207 headers and a partial body, then trigger cancellation before completing body.
+        sock.write_all(
+            b"HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: 4096\r\n\r\n<d:multistatus>",
+        )
+        .unwrap();
+        sock.flush().unwrap();
+        cancel.cancel();
+        // Close socket after cancelling so the reader wakes promptly if blocked in read().
+        std::thread::sleep(Duration::from_millis(20));
+        drop(sock);
+        task.join().unwrap()
+    });
+    assert_eq!(err.err(), Some(Error::Cancelled));
+}

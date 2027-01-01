@@ -39,6 +39,10 @@ pub(super) fn linker(engine: &Engine) -> Result<Linker<State>, ErrorCode> {
     Ok(linker)
 }
 
+fn guest_memory(caller: &mut Caller<'_, State>) -> Option<wasmtime::Memory> {
+    caller.get_export("memory").and_then(|e| e.into_memory())
+}
+
 /// A preview can report that its private settings were unavailable. Preserve
 /// the SDK's negative result for that case only. Nothing is read or written.
 fn submit(mut caller: Caller<'_, State>, ptr: i32, len: i32) -> wasmtime::Result<i64> {
@@ -53,7 +57,7 @@ fn submit(mut caller: Caller<'_, State>, ptr: i32, len: i32) -> wasmtime::Result
         return Err(state.reject(ErrorCode::QuotaExceeded));
     };
     state.remaining = remaining;
-    let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+    let Some(memory) = guest_memory(&mut caller) else {
         return Err(caller.data_mut().reject(ErrorCode::InvalidArgument));
     };
     let Some(range) = memory::region(ptr as u32, len as u32, memory.data_size(&caller)) else {
@@ -116,10 +120,7 @@ fn blob_read(
         if !(1..=CHUNK_LIMIT).contains(&(cap as usize)) || start > block.bytes.len() {
             return Err(ErrorCode::RangeInvalid);
         }
-        let mem = caller
-            .get_export("memory")
-            .and_then(|e| e.into_memory())
-            .ok_or(ErrorCode::InvalidArgument)?;
+        let mem = guest_memory(caller).ok_or(ErrorCode::InvalidArgument)?;
         let range = memory::region(dst as u32, cap as u32, mem.data_size(&*caller))
             .ok_or(ErrorCode::RangeInvalid)?;
         if caller

@@ -121,9 +121,7 @@ impl Invocation {
 
     /// A queued local operation must check again inside the profile writer.
     pub fn active(&self) -> bool {
-        !self.call.cancel_token().is_cancelled()
-            && !self.call.worker().is_cancelled()
-            && !self.call.deadline().is_expired()
+        self.call.is_live()
     }
 
     fn matches(&self, host: &Host<'_>, caps: &[Capability]) -> bool {
@@ -270,6 +268,23 @@ impl Highlights {
         self.clips = None;
     }
 
+    fn replace_analysis(
+        &mut self,
+        source: Origin,
+        scene: Scene,
+        next: Option<curve::Curve>,
+        audio: bool,
+    ) {
+        self.clips = None;
+        self.analysis = next.map(|curve| Analysis {
+            source,
+            reader: None,
+            scene,
+            curve,
+            audio,
+        });
+    }
+
     /// Called from the existing SetTimelineMeta branch after the host has
     /// validated the chapter/skip fields. They never enter the peak detector.
     pub fn timeline(
@@ -316,14 +331,7 @@ impl Highlights {
                 return Ok(());
             }
             let next = curve::Curve::audience(scene.duration_ms, heat, activity)?;
-            self.clips = None;
-            self.analysis = next.map(|curve| Analysis {
-                source: origin,
-                reader: None,
-                scene,
-                curve,
-                audio: false,
-            });
+            self.replace_analysis(origin, scene, next, false);
             Ok(())
         })?
     }
@@ -350,14 +358,7 @@ impl Highlights {
                 return Ok(());
             }
             let next = curve::Curve::audio(scene.duration_ms, levels)?;
-            self.clips = None;
-            self.analysis = next.map(|curve| Analysis {
-                source,
-                reader: None,
-                scene,
-                curve,
-                audio: true,
-            });
+            self.replace_analysis(source, scene, next, true);
             Ok(())
         })?
     }

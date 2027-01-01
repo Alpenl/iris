@@ -4,13 +4,12 @@ use super::{
     Access, Capability, ErrorCode, Host, Id, Invocation, Origin, Requester, Scene, SourceClock,
     TIMED_TEXT_MAX_SEGMENTS, TimedTextSegment, Track, Transcript, bounded_json, ticket,
 };
-use crate::jobs::{Error, Journal};
+use crate::jobs::{Error, Journal, resource_identity};
 use iris_api::v2::{
     MESSAGE_LIMIT,
     task::{MEDIA_AUDIO_MAX_MS, MEDIA_AUDIO_SAMPLE_RATE},
 };
 use iris_core::resource::ResourceId;
-use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -67,17 +66,6 @@ struct Definition {
     time_base: [u32; 2],
 }
 
-fn identity(resource: ResourceId) -> [u64; 6] {
-    [
-        resource.profile,
-        resource.account,
-        resource.source,
-        resource.object,
-        resource.revision,
-        resource.representation,
-    ]
-}
-
 impl Definition {
     fn resolve(host: &Host<'_>, plan: LocalPlan<'_>) -> Result<Self, ErrorCode> {
         let scene = plan.track.scene;
@@ -99,19 +87,12 @@ impl Definition {
         {
             return Err(ErrorCode::InvalidArgument);
         }
-        let manifest = host
-            .index
-            .get(host.registration)
-            .ok_or(ErrorCode::StaleHandle)?;
-        let bytes =
-            bounded_json::encode(manifest, MESSAGE_LIMIT).map_err(|_| ErrorCode::QuotaExceeded)?;
-        let mut fingerprint = [0; 32];
-        fingerprint.copy_from_slice(digest(&SHA256, &bytes).as_ref());
+        let fingerprint = host.index.fingerprint(host.registration)?;
         Ok(Self {
             job: plan.job,
             plugin: host.registration.id().to_owned(),
             manifest: fingerprint,
-            resource: identity(resource),
+            resource: resource_identity(resource),
             content: [scene.key.content.0, scene.key.revision.0],
             audio: plan.audio_sha256,
             recognizer: plan.recognizer_sha256,
@@ -327,7 +308,7 @@ impl LocalTranscription {
             || self.track_revision != current.track.revision
             || fixed.track != current.track.name
             || fixed.job != current.job
-            || fixed.resource != identity(current.resource)
+            || fixed.resource != resource_identity(current.resource)
             || fixed.audio != current.audio_sha256
             || fixed.recognizer != current.recognizer_sha256
             || self.clock != current.clock

@@ -252,7 +252,7 @@ impl Runtime {
 pub struct Invocation {
     registration: Registration,
     scope: Scope,
-    declaration: ring::digest::Digest,
+    declaration: [u8; 32],
     binding: Binding,
     call: Call,
     command: Option<String>,
@@ -262,13 +262,32 @@ pub struct Invocation {
     opened_chunks: bool,
 }
 
-fn fingerprint(manifest: &iris_api::v2::Manifest) -> Result<ring::digest::Digest, ErrorCode> {
-    let bytes =
-        bounded_json::encode(manifest, MESSAGE_LIMIT).map_err(|_| ErrorCode::QuotaExceeded)?;
-    Ok(ring::digest::digest(&ring::digest::SHA256, &bytes))
-}
-
 impl Invocation {
+    fn start(
+        session: &mut Session,
+        index: &ManifestIndex,
+        target: (&Registration, Option<String>),
+        grant: (&Binding, Scope, Access),
+        deadline: Instant,
+        declaration: [u8; 32],
+    ) -> Result<Self, ErrorCode> {
+        let (owner, command) = target;
+        let (binding, current, actual) = grant;
+        let call = session.begin(index, binding, current, actual, deadline)?;
+        Ok(Self {
+            registration: owner.clone(),
+            scope: current,
+            declaration,
+            binding: binding.clone(),
+            call,
+            command,
+            capability: actual.capability,
+            assigned: false,
+            dispatched: false,
+            opened_chunks: false,
+        })
+    }
+
     // Both Runtime and the desktop use the caller's existing grant holder.
     pub(crate) fn begin(
         session: &mut Session,
@@ -283,7 +302,9 @@ impl Invocation {
         if actual.requester != Requester::User {
             return Err(ErrorCode::Denied);
         }
-        let manifest = index.get(registration).ok_or(ErrorCode::StaleHandle)?;
+        let (manifest, declaration) = index
+            .get_with_fingerprint(registration)
+            .ok_or(ErrorCode::StaleHandle)?;
         match actual.capability {
             Capability::ReadState | Capability::Notifications | Capability::MediaEnhance => {}
             Capability::UiModal if id == PHOTO_COMPARE => {}
@@ -298,20 +319,14 @@ impl Invocation {
             .iter()
             .find(|c| c.id == id)
             .ok_or(ErrorCode::Unsupported)?;
-        let declaration = fingerprint(manifest)?;
-        let call = session.begin(index, binding, current, actual, deadline)?;
-        Ok(Self {
-            registration: registration.clone(),
-            scope: current,
-            declaration,
-            binding: binding.clone(),
-            call,
-            command: Some(command.id.clone()),
-            capability: actual.capability,
-            assigned: false,
-            dispatched: false,
-            opened_chunks: false,
-        })
+        Self::start(
+            session,
+            index,
+            (registration, Some(command.id.clone())),
+            (binding, current, actual),
+            deadline,
+            declaration?,
+        )
     }
 
     /// Reserved for the installed viewer runner. Never synthesize a command
@@ -325,7 +340,9 @@ impl Invocation {
         actual: Access,
         deadline: Instant,
     ) -> Result<Self, ErrorCode> {
-        let manifest = index.get(owner).ok_or(ErrorCode::StaleHandle)?;
+        let (manifest, declaration) = index
+            .get_with_fingerprint(owner)
+            .ok_or(ErrorCode::StaleHandle)?;
         if !supports_viewer(manifest)
             || !session.is_enabled(owner)
             || actual.capability != Capability::ReadSelectedResource
@@ -333,20 +350,14 @@ impl Invocation {
         {
             return Err(ErrorCode::Denied);
         }
-        let declaration = fingerprint(manifest)?;
-        let call = session.begin(index, binding, current, actual, deadline)?;
-        Ok(Self {
-            registration: owner.clone(),
-            scope: current,
-            declaration,
-            binding: binding.clone(),
-            call,
-            command: None,
-            capability: actual.capability,
-            assigned: false,
-            dispatched: false,
-            opened_chunks: false,
-        })
+        Self::start(
+            session,
+            index,
+            (owner, None),
+            (binding, current, actual),
+            deadline,
+            declaration?,
+        )
     }
 
     /// A managed worker has accepted this invocation. Dropping the first
@@ -375,8 +386,10 @@ impl Invocation {
         self.command.as_deref()
     }
 
-    pub(crate) fn manifest_matches(&self, manifest: &iris_api::v2::Manifest) -> bool {
-        fingerprint(manifest).is_ok_and(|digest| digest.as_ref() == self.declaration.as_ref())
+    pub(crate) fn manifest_matches(&self, package: &crate::install::InstalledPackage) -> bool {
+        package
+            .manifest_fingerprint()
+            .is_ok_and(|digest| digest == self.declaration)
     }
 
     pub fn call(&self) -> &Call {
@@ -384,13 +397,7 @@ impl Invocation {
     }
 
     pub fn check(&self) -> Result<(), ErrorCode> {
-        if self.call.cancel_token().is_cancelled() || self.call.worker().is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
-        if self.call.deadline().is_expired() {
-            return Err(ErrorCode::Timeout);
-        }
-        Ok(())
+        self.call.check_live()
     }
 
     /// A trusted transport must obey both cancellation tokens and the absolute

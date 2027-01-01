@@ -282,3 +282,173 @@ fn cli_results_are_machine_readable_with_distinct_usage_and_validation_status() 
         assert!(report["diagnostics"][0][key].is_string(), "{key}");
     }
 }
+
+#[test]
+fn hardening_regressions_cover_optional_headers_viewer_outputs_media_keys_and_icon_dedup() {
+    // 1. optional_header rejects hidden or duplicate // @iris declarations in JSX/TSX bodies.
+    assert!(
+        samples::optional_header(
+            "panel.tsx",
+            "export function panel() {}\n// @iris {\"id\":\"demo.hidden\"}\n"
+        )
+        .is_err()
+    );
+    assert!(
+        samples::optional_header(
+            "panel.tsx",
+            "// @iris {\"id\":\"demo.one\"}\n// @iris {\"id\":\"demo.two\"}\nexport function panel() {}\n"
+        )
+        .is_err()
+    );
+
+    // 2. Viewer script sandbox test enforces read_selected_resource AND passes when declared.
+    let viewer_manifest = json!({
+        "id": "demo.viewer", "name": "Viewer", "version": "0.0.1", "protocol": 2, "abi": 2,
+        "api_version": "0.0.10", "entry": "plugin.js", "permissions": ["read_selected_resource"],
+        "viewer": { "experiment": 1, "extensions": ["srt"] }
+    });
+    let viewer_ok = r#"export function open() { return { title: "SRT", blocks: [{ kind: "text", text: "line 1\nline 2" }], controls: [] }; }"#;
+    assert_eq!(
+        sandbox::run_script_tests("plugin.js", &viewer_manifest, viewer_ok, None).unwrap()["ok"],
+        true
+    );
+    let mut no_perm_viewer = viewer_manifest.clone();
+    no_perm_viewer["permissions"] = json!([]);
+    assert_eq!(
+        sandbox::run_script_tests("plugin.js", &no_perm_viewer, viewer_ok, None)
+            .unwrap_err()
+            .field,
+        "permissions"
+    );
+
+    // 3. Viewer blocks reject Bidi RLO (\u{202E}) and NUL (\0); panel rejects Bidi title & dup layout.
+    for bad_viewer in [
+        r#"export function open() { return { title: "Ok", blocks: [{ kind: "text", text: "a\u202Eb" }], controls: [] }; }"#,
+        r#"export function open() { return { title: "Ok", blocks: [{ kind: "text", text: "a\u0000b" }], controls: [] }; }"#,
+        r#"export function open() { return { title: "Bad\u202E", blocks: [{ kind: "text", text: "ok" }], controls: [] }; }"#,
+    ] {
+        assert!(
+            sandbox::run_script_tests("plugin.js", &viewer_manifest, bad_viewer, None).is_err()
+        );
+    }
+    let panel_manifest = json!({
+        "id": "demo.panel", "name": "Panel", "version": "0.0.1", "protocol": 2, "abi": 2,
+        "api_version": "0.0.10", "entry": "plugin.js", "permissions": ["ui_sidebar"]
+    });
+    for bad_panel in [
+        r#"export function panel() { return { title: "Bad\u202E", controls: [{ id: "ok", role: "button", label: "Ok" }] }; }"#,
+        r#"export function panel() { return { layout: ["ok", "ok"], controls: [{ id: "ok", role: "button", label: "Ok" }] }; }"#,
+    ] {
+        assert!(sandbox::run_script_tests("plugin.js", &panel_manifest, bad_panel, None).is_err());
+    }
+
+    // 4. CliHostBridge rejects control/bidi media keys consistently instead of silent mismatch.
+    let state_manifest = json!({
+        "id": "demo.state", "name": "State", "version": "0.0.1", "protocol": 2, "abi": 2,
+        "api_version": "0.0.10", "entry": "plugin.js", "permissions": ["read_state"]
+    });
+    let bad_key = r#"export function run(iris) { iris.state.media.set("bad\nkey", 1); }"#;
+    assert_eq!(
+        sandbox::run_script_tests("plugin.js", &state_manifest, bad_key, None)
+            .unwrap_err()
+            .field,
+        "runtime"
+    );
+
+    // 5. Workbench icons referencing the same SVG deduplicate cleanly without double-reading.
+    let dir = starter::temporary(&std::env::temp_dir());
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M1 1h14v14H1z"/></svg>"#;
+    starter::write_new(&dir.join("assets/shared.svg"), svg).unwrap();
+    starter::write_new(
+        &dir.join("assets/main.json"),
+        br#"{"kind":"flow","id":"desk","direction":"row","children":[{"kind":"text","value":"Hi"}]}"#,
+    )
+    .unwrap();
+    let cfg = json!({
+        "id": "demo.icons", "name": "Icons", "version": "0.0.1", "protocol": 2, "abi": 2,
+        "api_version": "0.0.10", "entry": null,
+        "workbench": { "view": "assets/main.json", "icons": { "a": "assets/shared.svg", "b": "assets/shared.svg" } }
+    });
+    assert!(package::inspect(&dir, &serde_json::to_vec(&cfg).unwrap(), Mode::Check).is_ok());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[ignore = "perf benchmark: run with --ignored --nocapture"]
+fn perf_bench_iris_cli() {
+    use std::time::Instant;
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let plugins_dir = manifest_dir.join("../../Resources/Plugins");
+    let extract_wasm = |name: &str| {
+        let raw = std::fs::read(plugins_dir.join(name)).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(raw)).unwrap();
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut zip.by_name("plugin.wasm").unwrap(), &mut out).unwrap();
+        out
+    };
+    let guides_wasm = extract_wasm("iris.guides.irisplugin");
+    let webdav_wasm = extract_wasm("iris.webdav.irisplugin");
+
+    // 1. Wasm structural validator on official bundled modules (400x)
+    let t0 = Instant::now();
+    for _ in 0..200 {
+        crate::wasm::validate(&guides_wasm).unwrap();
+        crate::wasm::validate(&webdav_wasm).unwrap();
+    }
+    let wasm_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 2. Archive encode + decode + verify (Wasm + SVG assets, 100x)
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M2 2h12v12H2z"/></svg>"#;
+    let archive_manifest = serde_json::to_vec(&json!({
+        "id": "demo.bench",
+        "name": "Bench",
+        "version": "0.0.1",
+        "protocol": 2,
+        "abi": 2,
+        "api_version": "0.0.10",
+        "entry": "plugin.wasm",
+        "permissions": ["read_state"]
+    }))
+    .unwrap();
+    let files = package::Files::from([
+        (MANIFEST.to_owned(), archive_manifest),
+        (package::WASM_ENTRY.to_owned(), guides_wasm.clone()),
+        ("assets/icon1.svg".to_owned(), svg.to_vec()),
+        ("assets/icon2.svg".to_owned(), svg.to_vec()),
+    ]);
+    let t1 = Instant::now();
+    for _ in 0..100 {
+        let zip_bytes = archive::encode(&files).unwrap();
+        let hash = archive::sha256(&zip_bytes);
+        let checked = archive::verify(&zip_bytes, Some(&hash), None).unwrap();
+        assert_eq!(checked.report["ok"], true);
+    }
+    let archive_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    // 3. Manifest + workbench view + locale + repeated icon inspection (500x)
+    let board_dir = fixtures().join("board");
+    let board_bytes = std::fs::read(board_dir.join(MANIFEST)).unwrap();
+    let t2 = Instant::now();
+    for _ in 0..500 {
+        let (scope, _) = package::inspect(&board_dir, &board_bytes, Mode::Check).unwrap();
+        assert_eq!(scope, "unpacked_declarations_and_wasm");
+    }
+    let inspect_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+    // 4. Full sandbox script test suite on counter template (50x)
+    let counter_manifest: Value = serde_json::from_str(starter::COUNTER_MANIFEST).unwrap();
+    let counter_js = input::Template::Counter.source().1;
+    let t3 = Instant::now();
+    for _ in 0..50 {
+        let report =
+            sandbox::run_script_tests(package::SCRIPT_ENTRY, &counter_manifest, counter_js, None)
+                .unwrap();
+        assert_eq!(report["ok"], true);
+    }
+    let sandbox_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "BENCH iris-cli: wasm_validate_x400={wasm_ms:.2}ms archive_wasm_x100={archive_ms:.2}ms inspect_board_x500={inspect_ms:.2}ms sandbox_counter_x50={sandbox_ms:.2}ms"
+    );
+}

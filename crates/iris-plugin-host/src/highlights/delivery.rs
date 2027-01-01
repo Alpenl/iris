@@ -10,7 +10,7 @@ use iris_api::{
     ApiVersion, PLUGIN_API_VERSION,
     v2::{
         Capability, DeliveryContract, DeliveryOutcome as Outcome, ErrorCode, HostCommand,
-        HostEvent, Id, MESSAGE_LIMIT, Manifest,
+        HostEvent, Id, Manifest,
     },
 };
 use iris_core::annotations::{Addition, AppendTarget, MINUTES_BYTES};
@@ -83,20 +83,20 @@ impl Destination {
         trust: &impl ReleaseVerifier,
         binding: &Binding,
     ) -> Result<Self, ErrorCode> {
-        let manifest = host
+        let (manifest, fp) = host
             .index
-            .get(host.registration)
+            .get_with_fingerprint(host.registration)
             .ok_or(ErrorCode::StaleHandle)?;
         let package = store
             .current(host.registration.id(), trust)
             .map_err(|_| ErrorCode::Denied)?
             .ok_or(ErrorCode::StaleHandle)?;
-        let bytes = |m: &Manifest| {
-            iris_base::bounded_json::encode(m, MESSAGE_LIMIT).map_err(|_| ErrorCode::Denied)
-        };
         if host.instance == 0
             || !package.matches_selection(registered)
-            || bytes(manifest)? != bytes(package.manifest())?
+            || fp.map_err(|_| ErrorCode::Denied)?
+                != package
+                    .manifest_fingerprint()
+                    .map_err(|_| ErrorCode::Denied)?
             || !supports_delivery(manifest)
             || manifest.entry.is_none()
             || !manifest.delivery_contracts.contains(&contract())
@@ -187,6 +187,15 @@ pub struct Receipt {
 }
 
 impl Receipt {
+    fn new(id: Id, request: Option<Id>, origin: Origin, outcome: Outcome) -> Self {
+        Self {
+            id,
+            outcome,
+            origin,
+            request,
+        }
+    }
+
     /// Move, never clone the receipt. Replacement sessions cannot receive it.
     pub fn into_event(self, sender: &Host<'_>) -> Option<HostEvent<()>> {
         if sender.registration != &self.origin.registration || !self.origin.valid(sender) {
@@ -424,12 +433,12 @@ impl Deliveries {
             .review
             .take_if(|p| p.id == id)
             .ok_or(ErrorCode::StaleHandle)?;
-        Ok(Receipt {
+        Ok(Receipt::new(
             id,
-            origin: p.event.origin.clone(),
-            request: p.request,
-            outcome: Outcome::Rejected,
-        })
+            p.request,
+            p.event.origin.clone(),
+            Outcome::Rejected,
+        ))
     }
 
     /// Invoke only after explicit user confirmation. Supply the current
@@ -466,12 +475,7 @@ impl Deliveries {
                 .finish(host, caps, || append(target, item))
                 .unwrap_or(Outcome::Rejected)
         };
-        Ok(Receipt {
-            id,
-            origin,
-            request: p.request,
-            outcome,
-        })
+        Ok(Receipt::new(id, p.request, origin, outcome))
     }
 
     pub fn dispatch(
@@ -488,14 +492,7 @@ impl Deliveries {
             return Err(ErrorCode::BadState);
         };
         let origin = p.event.origin.clone();
-        let fail = || {
-            Dispatch::Done(Receipt {
-                id,
-                request: p.request,
-                origin: origin.clone(),
-                outcome: Outcome::Failed,
-            })
-        };
+        let fail = || Dispatch::Done(Receipt::new(id, p.request, origin.clone(), Outcome::Failed));
         if receiver.registration != &target.origin.registration
             || !target.origin.valid(receiver)
             || receiver.access != target.origin.binding.access()
@@ -540,12 +537,12 @@ impl Deliveries {
             &sent.receiver.call,
             event,
         ) {
-            return Ok(Dispatch::Done(Receipt {
+            return Ok(Dispatch::Done(Receipt::new(
                 id,
-                request: sent.request,
-                origin: sent.sender,
-                outcome: Outcome::Unknown,
-            }));
+                sent.request,
+                sent.sender,
+                Outcome::Unknown,
+            )));
         }
         self.sent = Some(sent);
         Ok(Dispatch::Sent)
@@ -578,20 +575,14 @@ impl Deliveries {
             .receiver
             .finish(receiver, &[cap], || *outcome)
             .unwrap_or(Outcome::Unknown);
-        Ok(Receipt {
-            id: p.id,
-            request: p.request,
-            origin: p.sender,
-            outcome,
-        })
+        Ok(Receipt::new(p.id, p.request, p.sender, outcome))
     }
 
     /// Run on a timer and whenever a source is detached, revoked or exits.
     pub fn reconcile(&mut self, sender: &Host<'_>, receiver: Option<&Host<'_>>) -> Option<Receipt> {
         if let Some(p) = self.review.take_if(|p| {
             !p.event.origin.valid(sender)
-                || p.event.call.deadline().is_expired()
-                || p.event.call.cancel_token().is_cancelled()
+                || !p.event.active()
                 || match &p.payload {
                     Payload::Guest { target, .. } => {
                         receiver.is_none_or(|h| !target.origin.valid(h))
@@ -601,12 +592,12 @@ impl Deliveries {
                     }
                 }
         }) {
-            return Some(Receipt {
-                id: p.id,
-                request: p.request,
-                origin: p.event.origin.clone(),
-                outcome: Outcome::Rejected,
-            });
+            return Some(Receipt::new(
+                p.id,
+                p.request,
+                p.event.origin.clone(),
+                Outcome::Rejected,
+            ));
         }
         let p = self.sent.take_if(|p| {
             !p.sender.valid(sender)
@@ -615,12 +606,7 @@ impl Deliveries {
                         .matches(host, &[p.receiver.origin.binding.access().capability])
                 })
         })?;
-        Some(Receipt {
-            id: p.id,
-            request: p.request,
-            origin: p.sender,
-            outcome: Outcome::Unknown,
-        })
+        Some(Receipt::new(p.id, p.request, p.sender, Outcome::Unknown))
     }
 }
 

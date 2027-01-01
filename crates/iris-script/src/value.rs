@@ -179,7 +179,6 @@ pub(crate) enum NativeFn {
     UiComponent(UiKind),
     UiListHelper,
     UiTextHelper,
-    UiButtonHelper,
     // Host bridge methods
     CommandsRun,
     MediaGet,
@@ -261,29 +260,18 @@ impl Value {
             Self::Bool(b) => *b,
             Self::Number(n) => *n != 0.0 && !n.is_nan(),
             Self::String(s) => !s.is_empty(),
-            Self::Object(_)
-            | Self::Array(_)
-            | Self::Closure(_)
-            | Self::Native(_)
-            | Self::Namespace(_)
-            | Self::Regex(_)
-            | Self::Element(_) => true,
+            _ => true,
         }
     }
 
     pub(crate) fn type_of(&self) -> &'static str {
         match self {
             Self::Undefined => "undefined",
-            Self::Null => "object",
             Self::Bool(_) => "boolean",
             Self::Number(_) => "number",
             Self::String(_) => "string",
             Self::Closure(_) | Self::Native(_) => "function",
-            Self::Object(_)
-            | Self::Array(_)
-            | Self::Namespace(_)
-            | Self::Regex(_)
-            | Self::Element(_) => "object",
+            _ => "object",
         }
     }
 
@@ -293,19 +281,11 @@ impl Value {
 
     pub(crate) fn to_number(&self) -> f64 {
         match self {
-            Self::Undefined => f64::NAN,
-            Self::Null => 0.0,
+            Self::Null | Self::Bool(false) => 0.0,
             Self::Bool(true) => 1.0,
-            Self::Bool(false) => 0.0,
             Self::Number(n) => *n,
             Self::String(s) => parse_js_number_string(s),
-            Self::Object(_)
-            | Self::Array(_)
-            | Self::Closure(_)
-            | Self::Native(_)
-            | Self::Namespace(_)
-            | Self::Regex(_)
-            | Self::Element(_) => f64::NAN,
+            _ => f64::NAN,
         }
     }
 
@@ -349,29 +329,13 @@ pub(crate) fn parse_js_number_string(s: &str) -> f64 {
     if trimmed == "-Infinity" {
         return f64::NEG_INFINITY;
     }
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        return u64::from_str_radix(hex, 16)
-            .map(|v| v as f64)
-            .unwrap_or(f64::NAN);
-    }
-    if let Some(bin) = trimmed
-        .strip_prefix("0b")
-        .or_else(|| trimmed.strip_prefix("0B"))
-    {
-        return u64::from_str_radix(bin, 2)
-            .map(|v| v as f64)
-            .unwrap_or(f64::NAN);
-    }
-    if let Some(oct) = trimmed
-        .strip_prefix("0o")
-        .or_else(|| trimmed.strip_prefix("0O"))
-    {
-        return u64::from_str_radix(oct, 8)
-            .map(|v| v as f64)
-            .unwrap_or(f64::NAN);
+    for (lo, hi, radix) in [("0x", "0X", 16), ("0b", "0B", 2), ("0o", "0O", 8)] {
+        if let Some(digits) = trimmed
+            .strip_prefix(lo)
+            .or_else(|| trimmed.strip_prefix(hi))
+        {
+            return u64::from_str_radix(digits, radix).map_or(f64::NAN, |v| v as f64);
+        }
     }
     trimmed.parse::<f64>().unwrap_or(f64::NAN)
 }
@@ -416,11 +380,15 @@ pub(crate) fn to_uint32(n: f64) -> u32 {
     to_int32(n) as u32
 }
 
-/// Deterministic insertion-ordered JS object with O(1) lookup and zero hash-order nondeterminism.
+/// Threshold above which `JsObject` builds a `HashMap` index for O(1) lookup.
+const SMALL_OBJ_LIMIT: usize = 24;
+
+/// Deterministic insertion-ordered JS object with zero-HashMap fast path for small objects
+/// and automatic O(1) index promotion for larger objects.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct JsObject {
     entries: Vec<Option<(Arc<str>, Value)>>,
-    index: HashMap<Arc<str>, usize>,
+    index: Option<HashMap<Arc<str>, usize>>,
     live_len: usize,
     key_bytes: usize,
     pub(crate) error_tag: bool,
@@ -431,6 +399,13 @@ impl JsObject {
         Self::default()
     }
 
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(cap),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.live_len
     }
@@ -439,38 +414,72 @@ impl JsObject {
         self.key_bytes
     }
 
+    #[inline]
+    fn find_slot(&self, key: &str) -> Option<usize> {
+        if let Some(index) = &self.index {
+            return index.get(key).copied();
+        }
+        self.entries
+            .iter()
+            .position(|slot| matches!(slot, Some((k, _)) if k.as_ref() == key))
+    }
+
     pub(crate) fn contains_key(&self, key: &str) -> bool {
-        self.index.contains_key(key)
+        self.find_slot(key).is_some()
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<&Value> {
-        let &idx = self.index.get(key)?;
+        let idx = self.find_slot(key)?;
         self.entries[idx].as_ref().map(|(_, v)| v)
     }
 
-    /// Insert or update a property. Returns `true` if a new key was inserted.
+    /// Insert or update a property using an owned `String` key.
     pub(crate) fn set(
         &mut self,
         key: String,
         value: Value,
         span: Option<SourceSpan>,
     ) -> Result<bool, ScriptError> {
+        self.set_arc(Arc::from(key), value, span)
+    }
+
+    /// Insert or update a property using a shared `Arc<str>` key with zero string copy.
+    pub(crate) fn set_arc(
+        &mut self,
+        key: Arc<str>,
+        value: Value,
+        span: Option<SourceSpan>,
+    ) -> Result<bool, ScriptError> {
         if is_forbidden_property(&key) {
-            return Err(ScriptError::ForbiddenProperty { name: key, span });
+            return Err(ScriptError::forbidden_prop(key.as_ref(), span));
         }
-        if let Some(&idx) = self.index.get(key.as_str()) {
+        if let Some(idx) = self.find_slot(key.as_ref()) {
             if let Some((_, slot)) = &mut self.entries[idx] {
                 *slot = value;
             }
             return Ok(false);
         }
-        let shared: Arc<str> = Arc::from(key);
+        self.insert_new(key, value);
+        Ok(true)
+    }
+
+    fn insert_new(&mut self, shared: Arc<str>, value: Value) {
         let idx = self.entries.len();
         self.key_bytes = self.key_bytes.saturating_add(shared.len());
-        self.index.insert(shared.clone(), idx);
+        if let Some(index) = &mut self.index {
+            index.insert(shared.clone(), idx);
+        }
         self.entries.push(Some((shared, value)));
         self.live_len += 1;
-        Ok(true)
+        if self.index.is_none() && self.entries.len() > SMALL_OBJ_LIMIT {
+            self.index = Some(
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, slot)| slot.as_ref().map(|(k, _)| (k.clone(), i)))
+                    .collect(),
+            );
+        }
     }
 
     pub(crate) fn delete(
@@ -479,19 +488,21 @@ impl JsObject {
         span: Option<SourceSpan>,
     ) -> Result<bool, ScriptError> {
         if is_forbidden_property(key) {
-            return Err(ScriptError::ForbiddenProperty {
-                name: key.to_owned(),
-                span,
-            });
+            return Err(ScriptError::forbidden_prop(key, span));
         }
-        let Some(idx) = self.index.remove(key) else {
+        let Some(idx) = self.find_slot(key) else {
             return Ok(false);
         };
+        if let Some(index) = &mut self.index {
+            index.remove(key);
+        }
         if let Some((removed_key, _)) = self.entries[idx].take() {
             self.key_bytes = self.key_bytes.saturating_sub(removed_key.len());
         }
         self.live_len -= 1;
-        if self.entries.len() > 32 && self.live_len * 2 < self.entries.len() {
+        if self.index.is_none() {
+            self.entries.remove(idx);
+        } else if self.entries.len() > 32 && self.live_len * 2 < self.entries.len() {
             self.compact();
         }
         Ok(true)
@@ -499,10 +510,14 @@ impl JsObject {
 
     fn compact(&mut self) {
         let old = std::mem::take(&mut self.entries);
-        self.index.clear();
+        if let Some(index) = &mut self.index {
+            index.clear();
+        }
         for item in old.into_iter().flatten() {
             let idx = self.entries.len();
-            self.index.insert(item.0.clone(), idx);
+            if let Some(index) = &mut self.index {
+                index.insert(item.0.clone(), idx);
+            }
             self.entries.push(Some(item));
         }
     }
@@ -511,6 +526,12 @@ impl JsObject {
         self.entries
             .iter()
             .filter_map(|e| e.as_ref().map(|(k, v)| (k.as_ref(), v)))
+    }
+
+    pub(crate) fn iter_arc(&self) -> impl Iterator<Item = (&Arc<str>, &Value)> {
+        self.entries
+            .iter()
+            .filter_map(|e| e.as_ref().map(|(k, v)| (k, v)))
     }
 }
 
@@ -534,23 +555,96 @@ pub(crate) struct Binding {
     pub(crate) mutable: bool,
 }
 
+const SMALL_ENV_LIMIT: usize = 12;
+
+#[derive(Clone, Debug)]
+pub(crate) enum EnvBindings {
+    Small(Vec<(Arc<str>, Binding)>),
+    Map(HashMap<Arc<str>, Binding>),
+}
+
+impl EnvBindings {
+    pub(crate) fn new() -> Self {
+        Self::Small(Vec::new())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        match self {
+            Self::Small(items) => items.clear(),
+            Self::Map(_) => *self = Self::Small(Vec::new()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains_key(&self, name: &str) -> bool {
+        match self {
+            Self::Small(items) => items.iter().any(|(k, _)| k.as_ref() == name),
+            Self::Map(map) => map.contains_key(name),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, name: &str) -> Option<&Binding> {
+        match self {
+            Self::Small(items) => items
+                .iter()
+                .find_map(|(k, b)| (k.as_ref() == name).then_some(b)),
+            Self::Map(map) => map.get(name),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, name: &str) -> Option<&mut Binding> {
+        match self {
+            Self::Small(items) => items
+                .iter_mut()
+                .find_map(|(k, b)| (k.as_ref() == name).then_some(b)),
+            Self::Map(map) => map.get_mut(name),
+        }
+    }
+
+    pub(crate) fn insert_new(&mut self, name: Arc<str>, binding: Binding) {
+        match self {
+            Self::Small(items) => {
+                if items.len() >= SMALL_ENV_LIMIT {
+                    let mut map = HashMap::with_capacity(items.len() * 2 + 2);
+                    for (k, v) in items.drain(..) {
+                        map.insert(k, v);
+                    }
+                    map.insert(name, binding);
+                    *self = Self::Map(map);
+                } else {
+                    items.push((name, binding));
+                }
+            }
+            Self::Map(map) => {
+                map.insert(name, binding);
+            }
+        }
+    }
+
+    pub(crate) fn for_each_entry(&self, mut f: impl FnMut(&str, &Binding)) {
+        match self {
+            Self::Small(items) => {
+                for (k, b) in items {
+                    f(k.as_ref(), b);
+                }
+            }
+            Self::Map(map) => {
+                for (k, b) in map {
+                    f(k.as_ref(), b);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Env {
     pub(crate) parent: Option<EnvId>,
     pub(crate) is_function_scope: bool,
-    pub(crate) bindings: HashMap<String, Binding>,
+    pub(crate) bindings: EnvBindings,
     /// True once any closure captures this environment or a descendant environment,
     /// or for permanently rooted environments (`global_env`, `module_env`).
     pub(crate) escaped: bool,
-}
-
-impl Env {
-    pub(crate) fn new(parent: Option<EnvId>, is_function_scope: bool) -> Self {
-        Self {
-            parent,
-            is_function_scope,
-            bindings: HashMap::new(),
-            escaped: false,
-        }
-    }
 }

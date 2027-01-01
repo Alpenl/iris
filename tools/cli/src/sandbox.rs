@@ -5,30 +5,29 @@ use crate::{
     Diagnostic, PLUGIN_API_VERSION,
     input::Deadline,
     samples::{self, capability_name},
-    screen,
+    screen::{self, sanitize_text},
 };
-use iris_api::v2::Capability;
+use iris_api::{v2::Capability, validate_single_line};
 use iris_script::{
-    CallbackId, CompiledModule, ControlAction, EntryExport, HostBridge, HostError, Limits,
-    PanelOutput, ScriptError, ScriptInstance, ViewerBlock, ViewerOutput,
+    CallbackId, CompiledModule, ControlAction, ControlDescriptor, EntryExport, HostBridge,
+    HostError, Limits, PanelOutput, ScriptError, ScriptInstance, ViewerBlock, ViewerOutput,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 const SAMPLE_VIEWER_TEXT: &str = "1\n00:00:01,000 --> 00:00:02,000\nFirst caption\n\n2\n00:00:03,000 --> 00:00:04,000\nSecond caption\n";
+const MAX_MEDIA_KEYS: usize = 256;
+const MAX_MEDIA_VALUE_BYTES: usize = 64 * 1024;
+const MAX_RECORDED_ITEMS: usize = 256;
+const MAX_TOAST_BYTES: usize = 1024;
 
-fn sanitize_text(value: &str) -> String {
-    value
-        .chars()
-        .filter(|&c| !c.is_control() && !iris_api::is_bidi_control(c))
-        .collect()
-}
-
-/// Exact command -> capability mapping matching `iris-plugin-host`.
 fn required_command_capability(id: &str) -> Option<Capability> {
     match id {
         "bookmark.add" => Some(Capability::Annotations),
@@ -62,26 +61,35 @@ pub(crate) fn declared_capabilities(manifest: &Value) -> BTreeSet<Capability> {
         .collect()
 }
 
+fn invalid_arg(msg: &str) -> HostError {
+    HostError::InvalidArgument(msg.into())
+}
+
+fn validate_media_key(key: &str) -> Result<(), HostError> {
+    if key.trim().is_empty() || validate_single_line(key, 128).is_err() {
+        return Err(invalid_arg(
+            "media state key must be a non-empty single-line string within 128 bytes",
+        ));
+    }
+    Ok(())
+}
+
 /// Sandboxed CLI host bridge enforcing capability grants and per-(window, load_gen) state.
-pub(crate) struct CliHostBridge {
-    pub window_id: u64,
-    pub load_gen: u64,
-    pub position_secs: f64,
+struct CliHostBridge {
+    window_id: u64,
+    load_gen: u64,
+    position_secs: f64,
     grants: BTreeSet<Capability>,
     media_state: BTreeMap<String, Value>,
     commands: Vec<String>,
     toasts: Vec<String>,
-    resource_text: String,
+    resource_text: &'static str,
     deadline: Option<Deadline>,
     host_calls: AtomicUsize,
 }
 
 impl CliHostBridge {
-    pub(crate) fn new(
-        window_id: u64,
-        grants: BTreeSet<Capability>,
-        deadline: Option<Deadline>,
-    ) -> Self {
+    fn new(window_id: u64, grants: BTreeSet<Capability>, deadline: Option<Deadline>) -> Self {
         Self {
             window_id,
             load_gen: 1,
@@ -90,53 +98,38 @@ impl CliHostBridge {
             media_state: BTreeMap::new(),
             commands: Vec::new(),
             toasts: Vec::new(),
-            resource_text: SAMPLE_VIEWER_TEXT.to_owned(),
+            resource_text: SAMPLE_VIEWER_TEXT,
             deadline,
             host_calls: AtomicUsize::new(0),
         }
     }
 
-    pub(crate) fn has_panel_grant(&self) -> bool {
+    fn has_panel_grant(&self) -> bool {
         self.grants.iter().copied().any(is_ui_surface_capability)
     }
 
-    pub(crate) fn has_grant(&self, cap: Capability) -> bool {
-        self.grants.contains(&cap)
+    fn require(&self, cap: Capability, op: &str) -> Result<(), HostError> {
+        if self.grants.contains(&cap) {
+            Ok(())
+        } else {
+            Err(HostError::PermissionDenied(format!(
+                "missing permission `{}` for {op}",
+                capability_name(cap)
+            )))
+        }
     }
 
-    /// Seeking on the same media load preserves per-load media state.
-    pub(crate) fn seek(&mut self, seconds: f64) {
-        self.position_secs = seconds;
-    }
-
-    /// Reopening media starts a fresh load generation and resets per-load media state.
-    pub(crate) fn reopen(&mut self) {
+    fn reopen(&mut self) {
         self.load_gen = self.load_gen.saturating_add(1);
         self.position_secs = 0.0;
         self.media_state.clear();
     }
 
-    pub(crate) fn host_calls(&self) -> usize {
-        self.host_calls.load(Ordering::SeqCst)
-    }
-
-    pub(crate) fn side_effect_count(&self) -> usize {
+    fn side_effects(&self) -> usize {
         self.commands.len() + self.toasts.len() + self.media_state.len()
     }
 
-    pub(crate) fn media_state(&self) -> &BTreeMap<String, Value> {
-        &self.media_state
-    }
-
-    pub(crate) fn commands(&self) -> &[String] {
-        &self.commands
-    }
-
-    pub(crate) fn toasts(&self) -> &[String] {
-        &self.toasts
-    }
-
-    pub(crate) fn grant_names(&self) -> Vec<String> {
+    fn grant_names(&self) -> Vec<String> {
         self.grants
             .iter()
             .map(|c| capability_name(*c).to_owned())
@@ -147,16 +140,12 @@ impl CliHostBridge {
 impl HostBridge for CliHostBridge {
     fn run_command(&mut self, id: &str) -> Result<(), HostError> {
         self.host_calls.fetch_add(1, Ordering::SeqCst);
-        let Some(required) = required_command_capability(id) else {
-            return Err(HostError::PermissionDenied(format!(
-                "command `{id}` is not permitted"
-            )));
-        };
-        if !self.grants.contains(&required) {
-            return Err(HostError::PermissionDenied(format!(
-                "missing permission `{}` for command `{id}`",
-                capability_name(required)
-            )));
+        let required = required_command_capability(id).ok_or_else(|| {
+            HostError::PermissionDenied(format!("command `{id}` is not permitted"))
+        })?;
+        self.require(required, &format!("command `{id}`"))?;
+        if self.commands.len() >= MAX_RECORDED_ITEMS {
+            return Err(invalid_arg("command log exceeds sandbox limit"));
         }
         self.commands.push(sanitize_text(id));
         Ok(())
@@ -164,31 +153,33 @@ impl HostBridge for CliHostBridge {
 
     fn media_get(&mut self, key: &str) -> Result<Option<Value>, HostError> {
         self.host_calls.fetch_add(1, Ordering::SeqCst);
-        if !self.grants.contains(&Capability::ReadState) {
-            return Err(HostError::PermissionDenied(
-                "missing permission `read_state` for state.media.get".into(),
-            ));
-        }
+        self.require(Capability::ReadState, "state.media.get")?;
+        validate_media_key(key)?;
         Ok(self.media_state.get(key).cloned())
     }
 
     fn media_set(&mut self, key: &str, value: Value) -> Result<(), HostError> {
         self.host_calls.fetch_add(1, Ordering::SeqCst);
-        if !self.grants.contains(&Capability::ReadState) {
-            return Err(HostError::PermissionDenied(
-                "missing permission `read_state` for state.media.set".into(),
-            ));
+        self.require(Capability::ReadState, "state.media.set")?;
+        validate_media_key(key)?;
+        if !self.media_state.contains_key(key) && self.media_state.len() >= MAX_MEDIA_KEYS {
+            return Err(invalid_arg("media state exceeds key limit"));
         }
-        self.media_state.insert(sanitize_text(key), value);
+        let encoded_len = serde_json::to_vec(&value)
+            .map_err(|_| invalid_arg("unserializable media state value"))?
+            .len();
+        if encoded_len > MAX_MEDIA_VALUE_BYTES {
+            return Err(invalid_arg("media state value exceeds byte limit"));
+        }
+        self.media_state.insert(key.to_owned(), value);
         Ok(())
     }
 
     fn toast(&mut self, text: &str) -> Result<(), HostError> {
         self.host_calls.fetch_add(1, Ordering::SeqCst);
-        if !self.grants.contains(&Capability::Notifications) {
-            return Err(HostError::PermissionDenied(
-                "missing permission `notifications` for ui.toast".into(),
-            ));
+        self.require(Capability::Notifications, "ui.toast")?;
+        if text.len() > MAX_TOAST_BYTES || self.toasts.len() >= MAX_RECORDED_ITEMS {
+            return Err(invalid_arg("toast exceeds sandbox limit"));
         }
         self.toasts.push(sanitize_text(text));
         Ok(())
@@ -196,20 +187,12 @@ impl HostBridge for CliHostBridge {
 
     fn read_text(&mut self, max_bytes: usize) -> Result<String, HostError> {
         self.host_calls.fetch_add(1, Ordering::SeqCst);
-        if !self.grants.contains(&Capability::ReadSelectedResource) {
-            return Err(HostError::PermissionDenied(
-                "missing permission `read_selected_resource` for resource.readText".into(),
-            ));
+        self.require(Capability::ReadSelectedResource, "resource.readText")?;
+        let mut end = max_bytes.min(self.resource_text.len());
+        while end > 0 && !self.resource_text.is_char_boundary(end) {
+            end -= 1;
         }
-        if self.resource_text.len() <= max_bytes {
-            Ok(self.resource_text.clone())
-        } else {
-            let mut end = max_bytes;
-            while end > 0 && !self.resource_text.is_char_boundary(end) {
-                end -= 1;
-            }
-            Ok(self.resource_text[..end].to_owned())
-        }
+        Ok(self.resource_text[..end].to_owned())
     }
 
     fn check_cancelled(&self) -> Result<(), HostError> {
@@ -226,17 +209,15 @@ impl HostBridge for CliHostBridge {
     }
 }
 
-pub(crate) fn runtime_diagnostic(file: &str, err: &ScriptError) -> Diagnostic {
-    match err {
-        ScriptError::Host(HostError::PermissionDenied(_)) => Diagnostic::new(
-            file,
+fn runtime_diagnostic(file: &str, err: &ScriptError) -> Diagnostic {
+    let (field, code, reason, hint) = match err {
+        ScriptError::Host(HostError::PermissionDenied(_)) => (
             "permissions",
             "IRIS-PLUGIN-001",
             "permission denied during sandboxed script execution",
             "Grant the required declared permission before invoking this operation.",
         ),
-        ScriptError::Host(HostError::Cancelled) | ScriptError::Cancelled => Diagnostic::new(
-            file,
+        ScriptError::Host(HostError::Cancelled) | ScriptError::Cancelled => (
             "runtime",
             "IRIS-PLUGIN-004",
             "script execution cancelled",
@@ -249,36 +230,49 @@ pub(crate) fn runtime_diagnostic(file: &str, err: &ScriptError) -> Diagnostic {
         | ScriptError::CollectionLimitExceeded { .. }
         | ScriptError::CommandLimitExceeded { .. }
         | ScriptError::CallbackLimitExceeded { .. }
-        | ScriptError::Timeout { .. } => Diagnostic::new(
-            file,
+        | ScriptError::Timeout { .. } => (
             "sandbox",
             "IRIS-PLUGIN-004",
             "script exceeded sandbox execution budget",
             "Reduce loop iterations, recursion depth, memory usage or host calls.",
         ),
-        ScriptError::InvalidControl { .. } => Diagnostic::new(
-            file,
+        ScriptError::InvalidControl { .. } => (
             "button.label",
             "IRIS-UI-002",
             "emitted control failed semantic validation",
             "Ensure every control has a unique id, valid role and non-empty accessible label.",
         ),
-        ScriptError::Closed => Diagnostic::new(
-            file,
+        ScriptError::Closed => (
             "runtime",
             "IRIS-PLUGIN-004",
             "script instance is closed",
             "Re-render or start a new session before invoking callbacks.",
         ),
-        ScriptError::Thrown { .. } | ScriptError::Runtime { .. } => Diagnostic::new(
-            file,
+        ScriptError::Thrown { .. }
+        | ScriptError::Runtime { .. }
+        | ScriptError::Host(HostError::InvalidArgument(_)) => (
             "runtime",
             "IRIS-PLUGIN-003",
             "script threw an uncaught runtime error",
             "Fix the runtime exception in the script and retry.",
         ),
-        _ => samples::compile_error(file, err),
-    }
+        _ => return samples::compile_error(file, err),
+    };
+    Diagnostic::new(file, field, code, reason, hint)
+}
+
+fn perm_err(file: &str, reason: &'static str, hint: &'static str) -> Diagnostic {
+    Diagnostic::new(file, "permissions", "IRIS-PLUGIN-001", reason, hint)
+}
+
+fn missing_entry_diag(file: &str) -> Diagnostic {
+    Diagnostic::new(
+        file,
+        "entry",
+        "IRIS-PLUGIN-001",
+        "script exports no recognized entry function",
+        "Export activate, run, panel or open from the script.",
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -332,13 +326,7 @@ impl LiveScript {
             .map_err(|err| samples::compile_error(file, &err))?;
         let entries = module.entry_exports().to_vec();
         if entries.is_empty() {
-            return Err(Diagnostic::new(
-                file,
-                "entry",
-                "IRIS-PLUGIN-001",
-                "script exports no recognized entry function",
-                "Export activate, run, panel or open from the script.",
-            ));
+            return Err(missing_entry_diag(file));
         }
         let command_ids = manifest["commands"]
             .as_array()
@@ -370,11 +358,9 @@ impl LiveScript {
                 live.invoke(file, "activate")?;
             }
         }
-
         for target in invocations {
             live.invoke(file, target)?;
         }
-
         Ok(live)
     }
 
@@ -383,40 +369,20 @@ impl LiveScript {
     }
 
     fn render_panel(&mut self, file: &str) -> Result<(), Diagnostic> {
-        if !self.host.has_panel_grant() {
-            return Err(Diagnostic::new(
-                file,
-                "permissions",
-                "IRIS-PLUGIN-001",
-                "permission denied: panel rendering requires a granted UI surface capability",
-                "Declare and grant a UI surface capability such as ui_sidebar.",
-            ));
-        }
-        let output = self
-            .instance
-            .render_panel_output(&mut self.host)
-            .map_err(|err| runtime_diagnostic(file, &err))?;
-        screen::validate_control_set(file, &output.controls)?;
-        self.panel = Some(output);
+        self.panel = Some(render_checked_panel(
+            file,
+            &mut self.instance,
+            &mut self.host,
+        )?);
         Ok(())
     }
 
     fn open_viewer(&mut self, file: &str) -> Result<(), Diagnostic> {
-        if !self.host.has_grant(Capability::ReadSelectedResource) {
-            return Err(Diagnostic::new(
-                file,
-                "permissions",
-                "IRIS-PLUGIN-001",
-                "permission denied: viewer requires read_selected_resource",
-                "Declare and grant read_selected_resource for viewer scripts.",
-            ));
-        }
-        let output = self
-            .instance
-            .open_viewer(&mut self.host)
-            .map_err(|err| runtime_diagnostic(file, &err))?;
-        screen::validate_control_set(file, &output.controls)?;
-        self.viewer = Some(output);
+        self.viewer = Some(open_checked_viewer(
+            file,
+            &mut self.instance,
+            &mut self.host,
+        )?);
         Ok(())
     }
 
@@ -432,7 +398,7 @@ impl LiveScript {
             })
             .map(|c| (c.disabled, c.action.clone()));
 
-        if let Some((disabled, action)) = control_action {
+        let kind = if let Some((disabled, action)) = control_action {
             if disabled {
                 return Err(Diagnostic::new(
                     file,
@@ -447,19 +413,13 @@ impl LiveScript {
                     self.instance
                         .invoke_callback(cb_id, &mut self.host)
                         .map_err(|err| runtime_diagnostic(file, &err))?;
-                    self.invocations.push(InvocationRecord {
-                        target: target.to_owned(),
-                        kind: "callback",
-                    });
+                    "callback"
                 }
                 ControlAction::Command(cmd) => {
                     self.host
                         .run_command(&cmd)
                         .map_err(|err| runtime_diagnostic(file, &ScriptError::Host(err)))?;
-                    self.invocations.push(InvocationRecord {
-                        target: target.to_owned(),
-                        kind: "command",
-                    });
+                    "command"
                 }
                 ControlAction::None => {
                     return Err(Diagnostic::new(
@@ -471,55 +431,43 @@ impl LiveScript {
                     ));
                 }
             }
-            if self.has_entry(EntryExport::Panel) {
-                self.render_panel(file)?;
+        } else {
+            let is_cmd = self.command_ids.iter().any(|id| id == target);
+            if (target == "run" || is_cmd) && self.has_entry(EntryExport::Run) {
+                self.instance
+                    .run(&mut self.host)
+                    .map_err(|err| runtime_diagnostic(file, &err))?;
+                "run"
+            } else if (target == "activate" || is_cmd) && self.has_entry(EntryExport::Activate) {
+                self.instance
+                    .activate(&mut self.host)
+                    .map_err(|err| runtime_diagnostic(file, &err))?;
+                "activate"
+            } else if target == "open" && self.has_entry(EntryExport::Open) {
+                self.open_viewer(file)?;
+                self.invocations.push(InvocationRecord {
+                    target: target.to_owned(),
+                    kind: "open",
+                });
+                return Ok(());
+            } else {
+                return Err(Diagnostic::new(
+                    file,
+                    "invoke",
+                    "IRIS-PLUGIN-003",
+                    "unknown control or script entry target",
+                    "Pass a rendered control id, declared command id, or entry name (activate, run, open).",
+                ));
             }
-            return Ok(());
+        };
+        self.invocations.push(InvocationRecord {
+            target: target.to_owned(),
+            kind,
+        });
+        if self.has_entry(EntryExport::Panel) {
+            self.render_panel(file)?;
         }
-
-        let is_declared_command = self.command_ids.iter().any(|id| id == target);
-        if (target == "run" || is_declared_command) && self.has_entry(EntryExport::Run) {
-            self.instance
-                .run(&mut self.host)
-                .map_err(|err| runtime_diagnostic(file, &err))?;
-            self.invocations.push(InvocationRecord {
-                target: target.to_owned(),
-                kind: "run",
-            });
-            if self.has_entry(EntryExport::Panel) {
-                self.render_panel(file)?;
-            }
-            return Ok(());
-        }
-        if (target == "activate" || is_declared_command) && self.has_entry(EntryExport::Activate) {
-            self.instance
-                .activate(&mut self.host)
-                .map_err(|err| runtime_diagnostic(file, &err))?;
-            self.invocations.push(InvocationRecord {
-                target: target.to_owned(),
-                kind: "activate",
-            });
-            if self.has_entry(EntryExport::Panel) {
-                self.render_panel(file)?;
-            }
-            return Ok(());
-        }
-        if target == "open" && self.has_entry(EntryExport::Open) {
-            self.open_viewer(file)?;
-            self.invocations.push(InvocationRecord {
-                target: target.to_owned(),
-                kind: "open",
-            });
-            return Ok(());
-        }
-
-        Err(Diagnostic::new(
-            file,
-            "invoke",
-            "IRIS-PLUGIN-003",
-            "unknown control or script entry target",
-            "Pass a rendered control id, declared command id, or entry name (activate, run, open).",
-        ))
+        Ok(())
     }
 
     pub(crate) fn panel(&self) -> Option<&PanelOutput> {
@@ -535,9 +483,9 @@ impl LiveScript {
             window_id: self.host.window_id,
             entries: self.entries.iter().map(|e| e.as_str().to_owned()).collect(),
             grants: self.host.grant_names(),
-            commands: self.host.commands().to_vec(),
-            toasts: self.host.toasts().to_vec(),
-            media_state: self.host.media_state().clone(),
+            commands: self.host.commands.clone(),
+            toasts: self.host.toasts.clone(),
+            media_state: self.host.media_state.clone(),
             invocations: self.invocations.clone(),
             viewer_blocks: self
                 .viewer
@@ -553,85 +501,99 @@ impl LiveScript {
     }
 }
 
-/// Drive one primary interactive or command step on an instance and return the captured controls.
-fn drive_primary_step(
+fn render_checked_panel(
+    file: &str,
+    inst: &mut ScriptInstance,
+    host: &mut CliHostBridge,
+) -> Result<PanelOutput, Diagnostic> {
+    if !host.has_panel_grant() {
+        return Err(perm_err(
+            file,
+            "permission denied: panel rendering requires a granted UI surface capability",
+            "Declare and grant a UI surface capability such as ui_sidebar.",
+        ));
+    }
+    let output = inst
+        .render_panel_output(host)
+        .map_err(|err| runtime_diagnostic(file, &err))?;
+    screen::validate_panel_output(file, &output)?;
+    Ok(output)
+}
+
+fn open_checked_viewer(
+    file: &str,
+    inst: &mut ScriptInstance,
+    host: &mut CliHostBridge,
+) -> Result<ViewerOutput, Diagnostic> {
+    if !host.grants.contains(&Capability::ReadSelectedResource) {
+        return Err(perm_err(
+            file,
+            "permission denied: viewer requires read_selected_resource",
+            "Declare and grant read_selected_resource for viewer scripts.",
+        ));
+    }
+    let output = inst
+        .open_viewer(host)
+        .map_err(|err| runtime_diagnostic(file, &err))?;
+    screen::validate_viewer_output(file, &output)?;
+    Ok(output)
+}
+
+fn execute_primary(
     file: &str,
     module: &CompiledModule,
     inst: &mut ScriptInstance,
     host: &mut CliHostBridge,
-) -> Result<Vec<CallbackId>, Diagnostic> {
-    let mut callbacks = Vec::new();
-    if module.has_entry(EntryExport::Run) {
-        inst.run(host)
-            .map_err(|err| runtime_diagnostic(file, &err))?;
-        if module.has_entry(EntryExport::Panel) {
-            let panel = inst
-                .render_panel_output(host)
-                .map_err(|err| runtime_diagnostic(file, &err))?;
-            screen::validate_control_set(file, &panel.controls)?;
-            for ctrl in &panel.controls {
-                if let ControlAction::Callback(cb) = ctrl.action {
-                    callbacks.push(cb);
-                }
-            }
-        }
-        return Ok(callbacks);
+    prefer_panel: bool,
+) -> Result<Vec<ControlDescriptor>, Diagnostic> {
+    let map_err = |err| runtime_diagnostic(file, &err);
+    if !prefer_panel && module.has_entry(EntryExport::Run) {
+        inst.run(host).map_err(map_err)?;
+        return if module.has_entry(EntryExport::Panel) {
+            Ok(render_checked_panel(file, inst, host)?.controls)
+        } else {
+            Ok(Vec::new())
+        };
     }
     if module.has_entry(EntryExport::Panel) {
-        let panel = inst
-            .render_panel_output(host)
-            .map_err(|err| runtime_diagnostic(file, &err))?;
-        screen::validate_control_set(file, &panel.controls)?;
+        let panel = render_checked_panel(file, inst, host)?;
         for ctrl in &panel.controls {
             match &ctrl.action {
-                ControlAction::Callback(cb) => {
-                    callbacks.push(*cb);
-                    inst.invoke_callback(*cb, host)
-                        .map_err(|err| runtime_diagnostic(file, &err))?;
-                }
-                ControlAction::Command(cmd) => {
-                    host.run_command(cmd)
-                        .map_err(|err| runtime_diagnostic(file, &ScriptError::Host(err)))?;
-                }
+                ControlAction::Callback(cb) => inst.invoke_callback(*cb, host).map_err(map_err)?,
+                ControlAction::Command(cmd) => host
+                    .run_command(cmd)
+                    .map_err(|e| map_err(ScriptError::Host(e)))?,
                 ControlAction::None => {}
             }
         }
-        let refreshed = inst
-            .render_panel_output(host)
-            .map_err(|err| runtime_diagnostic(file, &err))?;
-        screen::validate_control_set(file, &refreshed.controls)?;
-        callbacks.clear();
-        for ctrl in &refreshed.controls {
-            if let ControlAction::Callback(cb) = ctrl.action {
-                callbacks.push(cb);
-            }
-        }
-        return Ok(callbacks);
-    }
-    if module.has_entry(EntryExport::Activate) {
-        inst.activate(host)
-            .map_err(|err| runtime_diagnostic(file, &err))?;
-        return Ok(callbacks);
+        return Ok(render_checked_panel(file, inst, host)?.controls);
     }
     if module.has_entry(EntryExport::Open) {
-        let output = inst
-            .open_viewer(host)
-            .map_err(|err| runtime_diagnostic(file, &err))?;
-        screen::validate_control_set(file, &output.controls)?;
-        for ctrl in &output.controls {
-            if let ControlAction::Callback(cb) = ctrl.action {
-                callbacks.push(cb);
-            }
-        }
-        return Ok(callbacks);
+        return Ok(open_checked_viewer(file, inst, host)?.controls);
     }
-    Err(Diagnostic::new(
-        file,
-        "entry",
-        "IRIS-PLUGIN-001",
-        "script exports no recognized entry function",
-        "Export activate, run, panel or open from the script.",
-    ))
+    if module.has_entry(EntryExport::Run) {
+        inst.run(host).map_err(map_err)?;
+    } else if module.has_entry(EntryExport::Activate) {
+        inst.activate(host).map_err(map_err)?;
+    } else {
+        return Err(missing_entry_diag(file));
+    }
+    Ok(Vec::new())
+}
+
+fn check_denied<T>(
+    file: &str,
+    result: Result<T, ScriptError>,
+    denied: &mut bool,
+) -> Result<Option<T>, Diagnostic> {
+    match result {
+        Err(ScriptError::Host(HostError::PermissionDenied(_))) => {
+            *denied = true;
+            Ok(None)
+        }
+        Ok(val) => Ok(Some(val)),
+        Err(err) => Err(runtime_diagnostic(file, &err)),
+    }
 }
 
 fn check_permission_refusal(
@@ -646,72 +608,47 @@ fn check_permission_refusal(
     let mut denied = false;
 
     if module.has_entry(EntryExport::Run) {
-        match inst.run(&mut host) {
-            Err(ScriptError::Host(HostError::PermissionDenied(_))) => denied = true,
-            Ok(()) => {}
-            Err(err) => return Err(runtime_diagnostic(file, &err)),
-        }
+        check_denied(file, inst.run(&mut host), &mut denied)?;
     }
     if module.has_entry(EntryExport::Activate) {
-        match inst.activate(&mut host) {
-            Err(ScriptError::Host(HostError::PermissionDenied(_))) => denied = true,
-            Ok(()) => {}
-            Err(err) => return Err(runtime_diagnostic(file, &err)),
-        }
+        check_denied(file, inst.activate(&mut host), &mut denied)?;
     }
     if module.has_entry(EntryExport::Panel) {
-        if !host.has_panel_grant() && declared.iter().copied().any(is_ui_surface_capability) {
-            denied = true;
-        }
-        match inst.render_panel_output(&mut host) {
-            Err(ScriptError::Host(HostError::PermissionDenied(_))) => denied = true,
-            Ok(panel) => {
-                for ctrl in &panel.controls {
-                    match &ctrl.action {
-                        ControlAction::Callback(cb) => match inst.invoke_callback(*cb, &mut host) {
-                            Err(ScriptError::Host(HostError::PermissionDenied(_))) => {
-                                denied = true;
-                            }
-                            Ok(()) => {}
-                            Err(err) => return Err(runtime_diagnostic(file, &err)),
-                        },
-                        ControlAction::Command(cmd) => match host.run_command(cmd) {
-                            Err(HostError::PermissionDenied(_)) => denied = true,
-                            Ok(()) => {}
-                            Err(err) => {
-                                return Err(runtime_diagnostic(file, &ScriptError::Host(err)));
-                            }
-                        },
-                        ControlAction::None => {}
+        denied |= declared.iter().copied().any(is_ui_surface_capability);
+        if let Some(panel) = check_denied(file, inst.render_panel_output(&mut host), &mut denied)? {
+            for ctrl in &panel.controls {
+                match &ctrl.action {
+                    ControlAction::Callback(cb) => {
+                        check_denied(file, inst.invoke_callback(*cb, &mut host), &mut denied)?;
                     }
+                    ControlAction::Command(cmd) => {
+                        check_denied(
+                            file,
+                            host.run_command(cmd).map_err(ScriptError::Host),
+                            &mut denied,
+                        )?;
+                    }
+                    ControlAction::None => {}
                 }
             }
-            Err(err) => return Err(runtime_diagnostic(file, &err)),
         }
     }
     if module.has_entry(EntryExport::Open) {
-        match inst.open_viewer(&mut host) {
-            Err(ScriptError::Host(HostError::PermissionDenied(_))) => denied = true,
-            Ok(_) => {}
-            Err(err) => return Err(runtime_diagnostic(file, &err)),
-        }
+        denied |= declared.contains(&Capability::ReadSelectedResource);
+        check_denied(file, inst.open_viewer(&mut host), &mut denied)?;
     }
 
     inst.close();
-    if host.side_effect_count() != 0 {
-        return Err(Diagnostic::new(
+    if host.side_effects() != 0 {
+        return Err(perm_err(
             file,
-            "permissions",
-            "IRIS-PLUGIN-001",
             "ungranted script execution produced host side effects",
             "Ensure every host mutation requires an explicit granted capability.",
         ));
     }
     if !declared.is_empty() && !denied {
-        return Err(Diagnostic::new(
+        return Err(perm_err(
             file,
-            "permissions",
-            "IRIS-PLUGIN-001",
             "declared permissions were not enforced prior to grant",
             "Ensure script actions fail closed when permissions are not granted.",
         ));
@@ -719,95 +656,94 @@ fn check_permission_refusal(
     Ok(json!({
         "passed": true,
         "denied_without_grant": denied,
-        "side_effects": host.side_effect_count()
+        "side_effects": host.side_effects()
     }))
 }
 
-fn first_numeric_state(state: &BTreeMap<String, Value>) -> Option<(String, i64)> {
-    state
-        .iter()
-        .find_map(|(k, v)| v.as_i64().map(|n| (k.clone(), n)))
-}
-
 fn check_sandbox_isolation(file: &str) -> Result<Value, Diagnostic> {
-    // 1. Fuel / infinite-loop trap (uncatchable even inside try/catch).
-    let fuel_limits = Limits {
-        max_steps: 500,
-        ..Limits::default()
-    };
-    let loop_mod = CompiledModule::compile(
-        "export function run() { try { while (true) {} } catch (_) {} }",
-        &fuel_limits,
-    )
-    .map_err(|e| runtime_diagnostic(file, &e))?;
+    static PROBES: OnceLock<(
+        Limits,
+        CompiledModule,
+        Limits,
+        CompiledModule,
+        CompiledModule,
+    )> = OnceLock::new();
+    let (fuel_limits, loop_mod, heap_limits, oom_mod, proto_dynamic_mod) = PROBES.get_or_init(|| {
+        let fuel = Limits {
+            max_steps: 500,
+            ..Limits::default()
+        };
+        let heap = Limits {
+            max_heap_bytes: 16 * 1024,
+            max_string_bytes: 1024,
+            max_collection_len: 256,
+            ..Limits::default()
+        };
+        (
+            fuel,
+            CompiledModule::compile(
+                "export function run() { try { while (true) {} } catch (_) {} }",
+                &fuel,
+            )
+            .expect("valid probe"),
+            heap,
+            CompiledModule::compile(
+                r#"export function run() { const c = []; const b = "x".repeat(512); for (let i = 0; i < 64; i++) { c.push(b + i); } }"#,
+                &heap,
+            )
+            .expect("valid probe"),
+            CompiledModule::compile(
+                r#"export function run() { const k = "__pro" + "to__"; return ({})[k]; }"#,
+                &Limits::default(),
+            )
+            .expect("valid probe"),
+        )
+    });
+
+    let std_limits = Limits::default();
     let mut host = CliHostBridge::new(1, BTreeSet::new(), None);
-    let mut loop_inst = ScriptInstance::new(&loop_mod, fuel_limits, &mut host)
-        .map_err(|e| runtime_diagnostic(file, &e))?;
+    let mut run_probe =
+        |module: &CompiledModule, limits: Limits| -> Result<Result<(), ScriptError>, Diagnostic> {
+            let mut inst = ScriptInstance::new(module, limits, &mut host)
+                .map_err(|e| runtime_diagnostic(file, &e))?;
+            let res = inst.run(&mut host);
+            inst.close();
+            Ok(res)
+        };
+
     let fuel_trapped = matches!(
-        loop_inst.run(&mut host),
+        run_probe(loop_mod, *fuel_limits)?,
         Err(ScriptError::StepLimitExceeded { .. })
     );
-    loop_inst.close();
-
-    // 2. Heap / OOM trap under bounded memory budget.
-    let heap_limits = Limits {
-        max_heap_bytes: 16 * 1024,
-        max_string_bytes: 1024,
-        max_collection_len: 256,
-        ..Limits::default()
-    };
-    let oom_mod = CompiledModule::compile(
-        r#"export function run() { const chunks = []; const block = "x".repeat(512); for (let i = 0; i < 64; i++) { chunks.push(block + i); } }"#,
-        &heap_limits,
-    )
-    .map_err(|e| runtime_diagnostic(file, &e))?;
-    let mut oom_inst = ScriptInstance::new(&oom_mod, heap_limits, &mut host)
-        .map_err(|e| runtime_diagnostic(file, &e))?;
     let oom_trapped = matches!(
-        oom_inst.run(&mut host),
+        run_probe(oom_mod, *heap_limits)?,
         Err(ScriptError::HeapLimitExceeded { .. }
             | ScriptError::StringLimitExceeded { .. }
             | ScriptError::CollectionLimitExceeded { .. })
     );
-    oom_inst.close();
-
-    // 3. Forbidden globals (`Deno`, `fetch`) and prototype escapes (`__proto__` static & dynamic).
-    let std_limits = Limits::default();
-    let deno_blocked = matches!(
-        CompiledModule::compile("export function run() { return Deno; }", &std_limits),
-        Err(ScriptError::ForbiddenGlobal { ref name, .. }) if name == "Deno"
-    );
-    let fetch_blocked = matches!(
-        CompiledModule::compile(
+    let globals_blocked = [
+        ("export function run() { return Deno; }", "Deno"),
+        (
             r#"export function run() { return fetch("https://example.invalid"); }"#,
-            &std_limits
+            "fetch",
         ),
-        Err(ScriptError::ForbiddenGlobal { ref name, .. }) if name == "fetch"
-    );
-    let proto_static_blocked = matches!(
+    ]
+    .into_iter()
+    .all(|(src, expected)| {
+        matches!(
+            CompiledModule::compile(src, &std_limits),
+            Err(ScriptError::ForbiddenGlobal { ref name, .. }) if name == expected
+        )
+    });
+    let proto_blocked = matches!(
         CompiledModule::compile("export function run(o) { return o.__proto__; }", &std_limits),
         Err(ScriptError::ForbiddenProperty { ref name, .. }) if name == "__proto__"
-    );
-    let proto_dynamic_mod = CompiledModule::compile(
-        r#"export function run() { const k = "__pro" + "to__"; return ({})[k]; }"#,
-        &std_limits,
-    )
-    .map_err(|e| runtime_diagnostic(file, &e))?;
-    let mut proto_inst = ScriptInstance::new(&proto_dynamic_mod, std_limits, &mut host)
-        .map_err(|e| runtime_diagnostic(file, &e))?;
-    let proto_dynamic_blocked = matches!(
-        proto_inst.run(&mut host),
+    ) && matches!(
+        run_probe(proto_dynamic_mod, std_limits)?,
         Err(ScriptError::ForbiddenProperty { ref name, .. }) if name == "__proto__"
     );
-    proto_inst.close();
 
-    if !(fuel_trapped
-        && oom_trapped
-        && deno_blocked
-        && fetch_blocked
-        && proto_static_blocked
-        && proto_dynamic_blocked)
-    {
+    if !(fuel_trapped && oom_trapped && globals_blocked && proto_blocked) {
         return Err(Diagnostic::new(
             file,
             "sandbox",
@@ -816,13 +752,12 @@ fn check_sandbox_isolation(file: &str) -> Result<Value, Diagnostic> {
             "Verify iris-script fuel, heap, global and prototype guards.",
         ));
     }
-
     Ok(json!({
         "passed": true,
         "fuel_trap": fuel_trapped,
         "oom_trap": oom_trapped,
         "forbidden_globals_blocked": ["Deno", "fetch"],
-        "prototype_escape_blocked": proto_static_blocked && proto_dynamic_blocked
+        "prototype_escape_blocked": proto_blocked
     }))
 }
 
@@ -837,15 +772,8 @@ pub(crate) fn run_script_tests(
     let module = CompiledModule::compile(js_source, &limits)
         .map_err(|err| samples::compile_error(file, &err))?;
     if module.entry_exports().is_empty() {
-        return Err(Diagnostic::new(
-            file,
-            "entry",
-            "IRIS-PLUGIN-001",
-            "script exports no recognized entry function",
-            "Export activate, run, panel or open from the script.",
-        ));
+        return Err(missing_entry_diag(file));
     }
-
     let declared = declared_capabilities(manifest);
 
     // 1. Permission refusal before grant (zero host side effects).
@@ -855,108 +783,41 @@ pub(crate) fn run_script_tests(
     let mut exec_host = CliHostBridge::new(1, declared.clone(), None);
     let mut exec_inst = ScriptInstance::new(&module, limits, &mut exec_host)
         .map_err(|err| runtime_diagnostic(file, &err))?;
-    let mut validated_controls = Vec::new();
-    if module.has_entry(EntryExport::Panel) {
-        if !exec_host.has_panel_grant() {
-            return Err(Diagnostic::new(
-                file,
-                "permissions",
-                "IRIS-PLUGIN-001",
-                "panel script missing UI surface capability declaration",
-                "Declare ui_sidebar (or another UI surface capability) in plugin.json.",
-            ));
-        }
-        let panel = exec_inst
-            .render_panel_output(&mut exec_host)
-            .map_err(|err| runtime_diagnostic(file, &err))?;
-        screen::validate_control_set(file, &panel.controls)?;
-        for ctrl in &panel.controls {
-            match &ctrl.action {
-                ControlAction::Callback(cb) => {
-                    exec_inst
-                        .invoke_callback(*cb, &mut exec_host)
-                        .map_err(|err| runtime_diagnostic(file, &err))?;
-                }
-                ControlAction::Command(cmd) => {
-                    exec_host
-                        .run_command(cmd)
-                        .map_err(|err| runtime_diagnostic(file, &ScriptError::Host(err)))?;
-                }
-                ControlAction::None => {}
-            }
-        }
-        let updated = exec_inst
-            .render_panel_output(&mut exec_host)
-            .map_err(|err| runtime_diagnostic(file, &err))?;
-        screen::validate_control_set(file, &updated.controls)?;
-        validated_controls = updated.controls;
-    } else if module.has_entry(EntryExport::Open) {
-        let viewer = exec_inst
-            .open_viewer(&mut exec_host)
-            .map_err(|err| runtime_diagnostic(file, &err))?;
-        screen::validate_control_set(file, &viewer.controls)?;
-        validated_controls = viewer.controls;
-    } else if module.has_entry(EntryExport::Run) {
-        exec_inst
-            .run(&mut exec_host)
-            .map_err(|err| runtime_diagnostic(file, &err))?;
-    } else if module.has_entry(EntryExport::Activate) {
-        exec_inst
-            .activate(&mut exec_host)
-            .map_err(|err| runtime_diagnostic(file, &err))?;
-    }
+    let validated_controls = execute_primary(file, &module, &mut exec_inst, &mut exec_host, true)?;
     exec_inst.close();
 
-    // 3. Dual-window independent media state (start at 1, survive seek, reset on reopen)
-    //    + 4. Late callback after window close rejected (`ScriptError::Closed`, zero side effects).
+    // 3. Dual-window independent media state (start at 1, survive seek, reset on reopen).
     let mut win1_host = CliHostBridge::new(1, declared.clone(), None);
-    let mut win2_host = CliHostBridge::new(2, declared.clone(), None);
+    let mut win2_host = CliHostBridge::new(2, declared, None);
     let mut win1_inst = ScriptInstance::new(&module, limits, &mut win1_host)
         .map_err(|err| runtime_diagnostic(file, &err))?;
     let mut win2_inst = ScriptInstance::new(&module, limits, &mut win2_host)
         .map_err(|err| runtime_diagnostic(file, &err))?;
 
-    // Window 1 action #1 (load_gen 1, position 0.0)
-    let _ = drive_primary_step(file, &module, &mut win1_inst, &mut win1_host)?;
-    let win1_first_state = win1_host.media_state().clone();
-    let win1_first_num = first_numeric_state(&win1_first_state);
+    let _ = execute_primary(file, &module, &mut win1_inst, &mut win1_host, false)?;
+    let win1_first_state = win1_host.media_state.clone();
 
-    // Seek Window 1 on same load (load_gen stays 1) -> state MUST survive seek!
-    win1_host.seek(42.5);
-    let _ = drive_primary_step(file, &module, &mut win1_inst, &mut win1_host)?;
-    let win1_seek_state = win1_host.media_state().clone();
-    let win1_seek_num = first_numeric_state(&win1_seek_state);
+    win1_host.position_secs = 42.5;
+    let _ = execute_primary(file, &module, &mut win1_inst, &mut win1_host, false)?;
+    let win1_seek_state = win1_host.media_state.clone();
 
-    // Window 2 action #1 (independent load_gen 1) -> MUST start fresh without Window 1 leakage!
-    let _ = drive_primary_step(file, &module, &mut win2_inst, &mut win2_host)?;
-    let win2_first_state = win2_host.media_state().clone();
-    let win2_first_num = first_numeric_state(&win2_first_state);
+    let _ = execute_primary(file, &module, &mut win2_inst, &mut win2_host, false)?;
+    let win2_first_state = win2_host.media_state.clone();
 
-    // Reopen Window 1 (load_gen increments to 2, media state resets) -> MUST reset to 1!
     win1_host.reopen();
-    let win1_callbacks = drive_primary_step(file, &module, &mut win1_inst, &mut win1_host)?;
-    let win1_reopen_state = win1_host.media_state().clone();
-    let win1_reopen_num = first_numeric_state(&win1_reopen_state);
+    let win1_controls = execute_primary(file, &module, &mut win1_inst, &mut win1_host, false)?;
+    let win1_reopen_state = win1_host.media_state.clone();
 
-    if let Some((key, first_val)) = &win1_first_num {
-        let seek_val = win1_seek_num
-            .as_ref()
-            .filter(|(k, _)| k == key)
-            .map(|(_, v)| *v);
-        let win2_val = win2_first_num
-            .as_ref()
-            .filter(|(k, _)| k == key)
-            .map(|(_, v)| *v);
-        let reopen_val = win1_reopen_num
-            .as_ref()
-            .filter(|(k, _)| k == key)
-            .map(|(_, v)| *v);
-        let win2_still = win2_host.media_state().get(key).and_then(Value::as_i64);
-        if *first_val != 1
-            || seek_val != Some(2)
-            || win2_val != Some(1)
-            || reopen_val != Some(1)
-            || win2_still != Some(1)
+    if let Some((key, first_val)) = win1_first_state
+        .iter()
+        .find_map(|(k, v)| v.as_i64().map(|n| (k, n)))
+    {
+        let num = |state: &BTreeMap<String, Value>| state.get(key).and_then(Value::as_i64);
+        if first_val != 1
+            || num(&win1_seek_state) != Some(2)
+            || num(&win2_first_state) != Some(1)
+            || num(&win1_reopen_state) != Some(1)
+            || num(&win2_host.media_state) != Some(1)
         {
             return Err(Diagnostic::new(
                 file,
@@ -971,15 +832,21 @@ pub(crate) fn run_script_tests(
     // 4. Close Window 1 and assert late callback / invocation returns ScriptError::Closed
     //    with ZERO host calls and ZERO effect on Window 2.
     win1_inst.close();
-    let win1_calls_before = win1_host.host_calls();
-    let win1_toasts_before = win1_host.toasts().len();
-    let win1_cmds_before = win1_host.commands().len();
-    let win2_state_before = win2_host.media_state().clone();
-    let win2_toasts_before = win2_host.toasts().len();
-
-    let late_cb = win1_callbacks.first().copied().unwrap_or(CallbackId(1));
-    let late_cb_err = win1_inst.invoke_callback(late_cb, &mut win1_host);
-    let late_entry_err = if module.has_entry(EntryExport::Panel) {
+    let snap = (
+        win1_host.host_calls.load(Ordering::SeqCst),
+        win1_host.toasts.len(),
+        win1_host.commands.len(),
+        win2_host.media_state.clone(),
+        win2_host.toasts.len(),
+    );
+    let late_cb = win1_controls
+        .iter()
+        .find_map(|c| match c.action {
+            ControlAction::Callback(cb) => Some(cb),
+            _ => None,
+        })
+        .unwrap_or(CallbackId(1));
+    let late_entry = if module.has_entry(EntryExport::Panel) {
         win1_inst.render_panel(&mut win1_host).map(|_| ())
     } else if module.has_entry(EntryExport::Run) {
         win1_inst.run(&mut win1_host)
@@ -988,14 +855,15 @@ pub(crate) fn run_script_tests(
     } else {
         win1_inst.open_viewer(&mut win1_host).map(|_| ())
     };
-
-    if late_cb_err != Err(ScriptError::Closed)
-        || late_entry_err != Err(ScriptError::Closed)
-        || win1_host.host_calls() != win1_calls_before
-        || win1_host.toasts().len() != win1_toasts_before
-        || win1_host.commands().len() != win1_cmds_before
-        || win2_host.media_state() != &win2_state_before
-        || win2_host.toasts().len() != win2_toasts_before
+    if win1_inst.invoke_callback(late_cb, &mut win1_host) != Err(ScriptError::Closed)
+        || late_entry != Err(ScriptError::Closed)
+        || (
+            win1_host.host_calls.load(Ordering::SeqCst),
+            win1_host.toasts.len(),
+            win1_host.commands.len(),
+            win2_host.media_state.clone(),
+            win2_host.toasts.len(),
+        ) != snap
     {
         return Err(Diagnostic::new(
             file,
@@ -1006,8 +874,7 @@ pub(crate) fn run_script_tests(
         ));
     }
 
-    // Confirm Window 2 is STILL open and functional after Window 1 closed.
-    let _ = drive_primary_step(file, &module, &mut win2_inst, &mut win2_host)?;
+    let _ = execute_primary(file, &module, &mut win2_inst, &mut win2_host, false)?;
     win2_inst.close();
 
     // 5. Sandbox isolation probes (fuel, OOM, forbidden globals, prototype escapes).
@@ -1026,9 +893,9 @@ pub(crate) fn run_script_tests(
             "semantic_controls_and_execution": {
                 "passed": true,
                 "controls": validated_controls,
-                "commands": exec_host.commands(),
-                "toasts": exec_host.toasts(),
-                "media_state": exec_host.media_state(),
+                "commands": exec_host.commands,
+                "toasts": exec_host.toasts,
+                "media_state": exec_host.media_state,
             },
             "dual_window_media_state": {
                 "passed": true,

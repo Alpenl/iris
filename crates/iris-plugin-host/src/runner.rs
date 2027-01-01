@@ -17,7 +17,7 @@ use crate::{
     Capability,
     catalog::LocalTrust,
     grants::{Access, Binding, Requester, Scope},
-    install::{InstallStore, SelectedRelease, verified_release},
+    install::{InstallStore, SelectedRelease},
     manifest::{ManifestIndex, Registration},
     runtime::{Completion, Invocation},
     script::{
@@ -97,17 +97,7 @@ pub struct Command<'a> {
 }
 
 fn trusted(selection: &SelectedRelease, trust: &LocalTrust) -> Result<(), ErrorCode> {
-    let release = verified_release(
-        trust,
-        selection.id(),
-        selection.version(),
-        selection.sha256(),
-    )
-    .map_err(|_| ErrorCode::Denied)?;
-    if &release.source != selection.source() {
-        return Err(ErrorCode::Denied);
-    }
-    Ok(())
+    selection.verify(trust).map_err(|_| ErrorCode::Denied)
 }
 
 #[derive(Default)]
@@ -213,6 +203,32 @@ impl Runner {
         }
     }
 
+    fn acquire_slot(
+        &mut self,
+        session: &Session,
+        selected: &SelectedRelease,
+        scope: Scope,
+        worker: &CancelToken,
+        existing: Option<lane::Reservation>,
+    ) -> Result<lane::Reservation, ErrorCode> {
+        if let Some(slot) = existing {
+            return Ok(slot);
+        }
+        let window_id = match scope {
+            Scope::Normal { window, .. } => window,
+            _ => 0,
+        };
+        let lane = Lane::start(
+            session.identity(),
+            selected.clone(),
+            window_id,
+            worker.clone(),
+        )?;
+        let slot = lane.reserve(session, selected)?;
+        self.lanes.push(lane);
+        slot.ok_or(ErrorCode::Cancelled)
+    }
+
     fn enqueue(
         &mut self,
         session: &Session,
@@ -224,33 +240,21 @@ impl Runner {
         let identity = session.identity();
         let worker = invocation.call().worker().clone();
         let cancel = invocation.call().cancel_token().clone();
-        let window_id = match invocation.scope() {
-            Scope::Normal { window, .. } => window,
-            _ => 0,
-        };
-        let slot = match existing {
-            Some(slot) => slot,
-            None => {
-                let lane = Lane::start(
-                    identity.clone(),
-                    installation.1.clone(),
-                    window_id,
-                    worker.clone(),
-                )?;
-                let slot = lane.reserve(session, &installation.1)?;
-                self.lanes.push(lane);
-                slot.ok_or(ErrorCode::Cancelled)?
-            }
-        };
+        let slot = self.acquire_slot(
+            session,
+            &installation.1,
+            invocation.scope(),
+            &worker,
+            existing,
+        )?;
         invocation.assigned();
         let (send, recv) = async_channel::bounded(1);
-        let ticket = Arc::new(Ticket {
-            deadline: invocation.call().deadline(),
+        let ticket = Ticket::new(
+            invocation.call().deadline(),
             worker,
-            cancel: cancel.clone(),
-            returned: AtomicBool::new(false),
-            send: Mutex::new(Some(ReplySlot::Wasm(send))),
-        });
+            cancel.clone(),
+            ReplySlot::Wasm(send),
+        );
         slot.push(Job::Wasm(Box::new(WasmJob {
             identity,
             installation,
@@ -300,24 +304,7 @@ enum ReplySlot {
 }
 
 impl ReplySlot {
-    fn send_error(self, error: ErrorCode) {
-        match self {
-            Self::Wasm(send) => {
-                let _ = send.try_send(Err(error));
-            }
-            Self::ScriptCommand(send) => {
-                let _ = send.try_send(Err(ScriptRuntimeError::Host(error)));
-            }
-            Self::ScriptPanel(send) => {
-                let _ = send.try_send(Err(ScriptRuntimeError::Host(error)));
-            }
-            Self::ScriptViewer(send) => {
-                let _ = send.try_send(Err(ScriptRuntimeError::Host(error)));
-            }
-        }
-    }
-
-    fn send_script_error(self, error: ScriptRuntimeError) {
+    fn send_error(self, error: ScriptRuntimeError) {
         match self {
             Self::Wasm(send) => {
                 let _ = send.try_send(Err(error.error_code()));
@@ -346,83 +333,42 @@ struct Ticket {
 }
 
 impl Ticket {
-    fn respond_wasm(&self, reply: Receipt) {
-        let send = self
-            .send
+    fn new(
+        deadline: Deadline,
+        worker: CancelToken,
+        cancel: CancelToken,
+        reply: ReplySlot,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            deadline,
+            worker,
+            cancel,
+            returned: AtomicBool::new(false),
+            send: Mutex::new(Some(reply)),
+        })
+    }
+
+    fn take_slot(&self) -> Option<ReplySlot> {
+        self.send
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(ReplySlot::Wasm(send)) = send {
-            let _ = send.try_send(reply);
+            .take()
+    }
+
+    fn send_with(&self, f: impl FnOnce(ReplySlot)) {
+        if let Some(slot) = self.take_slot() {
+            f(slot);
         }
     }
 
-    fn respond_script_command(&self, reply: script::ScriptReceipt<ScriptEffects>) {
-        let send = self
-            .send
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(ReplySlot::ScriptCommand(send)) = send {
-            let _ = send.try_send(reply);
-        }
-    }
-
-    fn respond_script_panel(&self, reply: script::ScriptReceipt<ScriptPanelRender>) {
-        let send = self
-            .send
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(ReplySlot::ScriptPanel(send)) = send {
-            let _ = send.try_send(reply);
-        }
-    }
-
-    fn respond_script_viewer(&self, reply: script::ScriptReceipt<ScriptViewerResult>) {
-        let send = self
-            .send
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(ReplySlot::ScriptViewer(send)) = send {
-            let _ = send.try_send(reply);
-        }
-    }
-
-    fn respond_error(&self, error: ErrorCode) {
-        let send = self
-            .send
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(send) = send {
-            send.send_error(error);
-        }
-    }
-
-    fn fault(&self, error: ErrorCode) {
+    fn fail(&self, error: impl Into<ScriptRuntimeError>, fault: bool) {
         // Reserve this receipt before cancellation wakes other waiters.
-        let send = self
-            .send
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        self.worker.cancel();
-        if let Some(send) = send {
-            send.send_error(error);
+        let send = self.take_slot();
+        if fault {
+            self.worker.cancel();
         }
-    }
-
-    fn fault_script(&self, error: ScriptRuntimeError) {
-        let send = self
-            .send
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        self.worker.cancel();
         if let Some(send) = send {
-            send.send_script_error(error);
+            send.send_error(error.into());
         }
     }
 

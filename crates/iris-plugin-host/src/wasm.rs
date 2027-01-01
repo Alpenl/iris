@@ -9,7 +9,9 @@ pub(crate) use viewer::ViewerWork;
 
 use crate::{
     grants::{Binding, Scope},
-    install::{InstalledPackage, ReleaseVerifier, VerifiedSource},
+    install::{
+        InstallError, InstalledPackage, ReleaseVerifier, VerifiedSource, read_zip_entry_exact,
+    },
     manifest::{ManifestIndex, Registration},
     runtime::{
         Completion, Invocation, PHOTO_COMPARE, Runtime, Subscription, declares_panel,
@@ -25,11 +27,8 @@ use iris_api::{
     },
 };
 use iris_base::{bounded_json, rt::CancelToken};
-use std::{
-    collections::BTreeSet,
-    io::{Cursor, Read},
-};
-use wasmtime::{Config, Engine, InstancePre, OptLevel};
+use std::{collections::BTreeSet, io::Cursor};
+use wasmtime::{Config, Engine, InstancePre, Linker, OptLevel};
 use zip::ZipArchive;
 
 /// Call tick from the existing timer, including while the guest is busy.
@@ -71,8 +70,15 @@ struct Active {
     control: Option<(Binding, Guest)>,
 }
 
+impl Active {
+    fn matches(&self, package: &InstalledPackage, scope: Scope) -> bool {
+        self.scope == scope && self.source == *package.source() && self.digest == package.sha256()
+    }
+}
+
 pub struct Executor {
     timer: Ticker,
+    linker: Linker<State>,
     active: Option<Active>,
 }
 
@@ -95,11 +101,13 @@ impl Executor {
         if !engine.is_pulley() {
             return Err(ErrorCode::Unsupported);
         }
+        let linker = imports::linker(&engine)?;
         Ok(Self {
             timer: Ticker {
                 engine,
                 stop: CancelToken::new(),
             },
+            linker,
             active: None,
         })
     }
@@ -135,11 +143,7 @@ impl Executor {
         subscription: &Subscription,
     ) -> Result<bool, ErrorCode> {
         let active = self.active.as_mut().ok_or(ErrorCode::Denied)?;
-        if active.scope != current
-            || !package.matches_registration(&active.owner)
-            || active.source != *package.source()
-            || active.digest != package.sha256()
-        {
+        if !active.matches(package, current) || !package.matches_registration(&active.owner) {
             return Err(ErrorCode::StaleHandle);
         }
         let (binding, guest) = active.control.as_mut().ok_or(ErrorCode::Denied)?;
@@ -254,11 +258,7 @@ impl Executor {
             self.active = None;
         }
         if let Some(active) = &self.active {
-            if active.owner != *job.registration()
-                || active.scope != job.scope()
-                || active.source != *package.source()
-                || active.digest != package.sha256()
-            {
+            if active.owner != *job.registration() || !active.matches(package, job.scope()) {
                 return Err(ErrorCode::StaleHandle);
             }
         } else {
@@ -266,7 +266,7 @@ impl Executor {
             self.check(package, trust, job)?;
             // Compilation is synchronous and cannot be interrupted by epochs.
             // Recheck both tokens, absolute deadline and release before use.
-            let code = guest::compile(&self.timer.engine, &wasm)?;
+            let code = guest::compile_with_linker(&self.linker, &self.timer.engine, &wasm)?;
             self.check(package, trust, job)?;
             self.active = Some(Active {
                 worker: worker.clone(),
@@ -308,7 +308,7 @@ fn request(
     mode: Mode,
 ) -> Result<Vec<u8>, ErrorCode> {
     let manifest = package.manifest();
-    if !package.matches_registration(job.registration()) || !job.manifest_matches(manifest) {
+    if !package.matches_registration(job.registration()) || !job.manifest_matches(package) {
         return Err(ErrorCode::StaleHandle);
     }
     let HostEvent::Command { id, snapshot: None } = &event else {
@@ -407,20 +407,24 @@ fn entry(package: &InstalledPackage) -> Result<Vec<u8>, ErrorCode> {
     let mut file = archive
         .by_name("plugin.wasm")
         .map_err(|_| ErrorCode::InvalidArgument)?;
-    if file.size() > WASM_LIMIT as u64 {
-        return Err(ErrorCode::QuotaExceeded);
+    read_zip_entry_exact(&mut file, WASM_LIMIT).map_err(|err| match err {
+        InstallError::Limit => ErrorCode::QuotaExceeded,
+        _ => ErrorCode::InvalidArgument,
+    })
+}
+
+pub(super) fn decode_reply_commands(bytes: &[u8]) -> Result<Option<Vec<HostCommand>>, ErrorCode> {
+    let reply: Reply<HostCommand> =
+        bounded_json::decode_exact(bytes, MESSAGE_LIMIT).map_err(|_| ErrorCode::InvalidArgument)?;
+    match reply {
+        Reply::Error { error } => {
+            if error.message.len() > 1024 || ErrorCode::from_i32(error.code).is_none() {
+                return Err(ErrorCode::InvalidArgument);
+            }
+            Ok(None)
+        }
+        Reply::Ok { ok } => Ok(Some(ok)),
     }
-    let mut bytes = vec![0; file.size() as usize];
-    file.read_exact(&mut bytes)
-        .map_err(|_| ErrorCode::InvalidArgument)?;
-    if file
-        .read(&mut [0])
-        .map_err(|_| ErrorCode::InvalidArgument)?
-        != 0
-    {
-        return Err(ErrorCode::InvalidArgument);
-    }
-    Ok(bytes)
 }
 
 fn response(
@@ -430,17 +434,9 @@ fn response(
     authority: Capability,
     command_id: Option<&str>,
 ) -> Result<(Vec<u8>, bool), ErrorCode> {
-    let reply: Reply<HostCommand> = bounded_json::decode_exact(&bytes, MESSAGE_LIMIT)
-        .map_err(|_| ErrorCode::InvalidArgument)?;
-    let commands = match reply {
-        Reply::Error { error } => {
-            if error.message.len() > 1024 || ErrorCode::from_i32(error.code).is_none() {
-                return Err(ErrorCode::InvalidArgument);
-            }
-            // Preserve the wire error. Guest errors cannot claim transport failure.
-            return Ok((bytes, false));
-        }
-        Reply::Ok { ok } => ok,
+    let Some(commands) = decode_reply_commands(&bytes)? else {
+        // Preserve the wire error. Guest errors cannot claim transport failure.
+        return Ok((bytes, false));
     };
     if commands.len() > COMMAND_LIMIT {
         return Err(ErrorCode::QuotaExceeded);

@@ -8,12 +8,11 @@ use crate::{
         ArrayElem, AssignOp, AssignTarget, BinOp, CallArg, ChainStep, ExportDecl, ExportDefault,
         Expr, FnBody, FnDecl, ForEachLeft, ForInit, LogicalOp, MemberProp, ModuleItem, ObjProp,
         Pattern, Program, PropKey, Stmt, SwitchStmt, TemplatePart, UnaryOp, UpdateOp,
-        VarDeclarator, VarKind,
+        VarDeclarator, VarKind, collect_pat_names,
     },
     error::{CallbackId, ScriptError, SourceSpan},
     heap::Heap,
     limits::Limits,
-    regex::CompiledRegex,
     types::{HostBridge, PanelOutput, ViewerOutput},
     validate::{is_forbidden_global, is_forbidden_property},
     value::{
@@ -21,13 +20,72 @@ use crate::{
         ObjectOp, RegexOp, StringOp, UiKind, Value, format_js_number, to_int32, to_uint32,
     },
 };
-use std::{collections::BTreeMap, time::Instant};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc, time::Instant};
 
 enum Flow {
     Normal(Value),
     Return(Value),
     Break(Option<String>),
     Continue(Option<String>),
+}
+
+enum LoopFlow {
+    Continue,
+    Break,
+    Return(Flow),
+}
+
+#[inline]
+fn classify_loop_flow(flow: Flow, label: Option<&str>) -> LoopFlow {
+    match flow {
+        Flow::Normal(_) | Flow::Continue(None) => LoopFlow::Continue,
+        Flow::Continue(Some(ref l)) if label == Some(l.as_str()) => LoopFlow::Continue,
+        Flow::Break(None) => LoopFlow::Break,
+        Flow::Break(Some(ref l)) if label == Some(l.as_str()) => LoopFlow::Break,
+        other => LoopFlow::Return(other),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PatternMode {
+    Define(VarKind),
+    Assign,
+}
+
+#[derive(Clone, Copy)]
+struct Frame<'a> {
+    env: EnvId,
+    this: &'a Value,
+}
+
+impl<'a> Frame<'a> {
+    #[inline]
+    const fn new(env: EnvId, this: &'a Value) -> Self {
+        Self { env, this }
+    }
+
+    #[inline]
+    const fn with_env(self, env: EnvId) -> Self {
+        Self {
+            env,
+            this: self.this,
+        }
+    }
+}
+
+enum CallArgsBuf {
+    Stack([Value; 4], usize),
+    Heap(Vec<Value>),
+}
+
+impl CallArgsBuf {
+    #[inline]
+    fn as_slice(&self) -> &[Value] {
+        match self {
+            Self::Stack(arr, len) => &arr[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
 }
 
 pub(crate) struct Vm {
@@ -38,10 +96,10 @@ pub(crate) struct Vm {
     exports: BTreeMap<String, Value>,
     pub(super) callbacks: BTreeMap<CallbackId, ClosureId>,
     pub(super) next_callback_id: u64,
-    steps: u64,
+    pub(super) steps: u64,
     call_depth: usize,
     commands: usize,
-    started: Instant,
+    pub(super) started: Instant,
     closed: bool,
     pending_throw: Option<Value>,
 }
@@ -95,20 +153,18 @@ impl Vm {
     }
 
     pub(crate) fn invoke_activate(&mut self, host: &mut dyn HostBridge) -> Result<(), ScriptError> {
-        self.ensure_open()?;
-        self.reset_invocation_budget(host)?;
-        let entry = self.require_export("activate")?;
-        let ctx = self.build_context_object()?;
-        let res = self.call_value(entry, Value::Undefined, &[ctx], None, host);
-        self.gc();
-        res.map(|_| ())
+        self.invoke_simple("activate", host)
     }
 
     pub(crate) fn invoke_run(&mut self, host: &mut dyn HostBridge) -> Result<(), ScriptError> {
+        self.invoke_simple("run", host)
+    }
+
+    fn invoke_simple(&mut self, name: &str, host: &mut dyn HostBridge) -> Result<(), ScriptError> {
         self.ensure_open()?;
         self.reset_invocation_budget(host)?;
-        let entry = self.require_export("run")?;
-        let ctx = self.build_context_object()?;
+        let entry = self.require_export(name)?;
+        let ctx = self.build_host_context(false)?;
         let res = self.call_value(entry, Value::Undefined, &[ctx], None, host);
         self.gc();
         res.map(|_| ())
@@ -122,28 +178,13 @@ impl Vm {
         self.reset_invocation_budget(host)?;
         let entry = self.require_export("panel")?;
         let ui_id = self.build_ui_object(true)?;
-        let ctx = self.build_context_object()?;
-        // Replace stale callbacks from any previous panel render.
-        self.callbacks.clear();
-        let value = match self.call_value(
+        let ctx = self.build_host_context(false)?;
+        self.invoke_extract(
             entry,
-            Value::Undefined,
             &[Value::Object(ui_id), ctx],
-            None,
             host,
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                self.gc();
-                return Err(err);
-            }
-        };
-        let output = self.extract_panel_output(&value, host);
-        if output.is_err() {
-            self.callbacks.clear();
-        }
-        self.gc();
-        output
+            |vm, val, host| vm.extract_panel_output(val, host),
+        )
     }
 
     pub(crate) fn invoke_callback(
@@ -168,21 +209,28 @@ impl Vm {
         self.ensure_open()?;
         self.reset_invocation_budget(host)?;
         let entry = self.require_export("open")?;
-        let view = self.build_view_object()?;
+        let view = self.build_host_context(true)?;
+        self.invoke_extract(entry, &[view], host, |vm, val, host| {
+            vm.extract_viewer_output(val, host)
+        })
+    }
+
+    fn invoke_extract<T>(
+        &mut self,
+        entry: Value,
+        args: &[Value],
+        host: &mut dyn HostBridge,
+        extract: impl FnOnce(&mut Self, &Value, &mut dyn HostBridge) -> Result<T, ScriptError>,
+    ) -> Result<T, ScriptError> {
         self.callbacks.clear();
-        let value = match self.call_value(entry, Value::Undefined, &[view], None, host) {
-            Ok(v) => v,
-            Err(err) => {
-                self.gc();
-                return Err(err);
-            }
-        };
-        let output = self.extract_viewer_output(&value, host);
-        if output.is_err() {
+        let res = self
+            .call_value(entry, Value::Undefined, args, None, host)
+            .and_then(|val| extract(self, &val, host));
+        if res.is_err() {
             self.callbacks.clear();
         }
         self.gc();
-        output
+        res
     }
 
     fn ensure_open(&self) -> Result<(), ScriptError> {
@@ -221,17 +269,32 @@ impl Vm {
             .map_err(|e| ScriptError::from_host(e, self.limits.timeout))
     }
 
-    pub(super) fn step(&mut self, host: &dyn HostBridge) -> Result<(), ScriptError> {
-        self.steps = self.steps.saturating_add(1);
-        if self.steps > self.limits.max_steps {
+    pub(super) fn step_parts(
+        steps: &mut u64,
+        limits: &Limits,
+        started: Instant,
+        host: &dyn HostBridge,
+    ) -> Result<(), ScriptError> {
+        *steps = steps.saturating_add(1);
+        if *steps > limits.max_steps {
             return Err(ScriptError::StepLimitExceeded {
-                limit: self.limits.max_steps,
+                limit: limits.max_steps,
             });
         }
-        if (self.steps & 0xFF) == 0 {
-            self.check_budget(host)?;
+        if (*steps & 0xFF) == 0 {
+            if started.elapsed() >= limits.timeout {
+                return Err(ScriptError::Timeout {
+                    limit: limits.timeout,
+                });
+            }
+            host.check_cancelled()
+                .map_err(|e| ScriptError::from_host(e, limits.timeout))?;
         }
         Ok(())
+    }
+
+    pub(super) fn step(&mut self, host: &dyn HostBridge) -> Result<(), ScriptError> {
+        Self::step_parts(&mut self.steps, &self.limits, self.started, host)
     }
 
     pub(super) fn charge_command(&mut self) -> Result<(), ScriptError> {
@@ -257,49 +320,58 @@ impl Vm {
     }
 
     fn install_globals(&mut self) -> Result<(), ScriptError> {
-        let g = self.global_env;
+        use NativeFn::*;
         let bindings: [(&str, Value); 23] = [
             ("undefined", Value::Undefined),
             ("NaN", Value::Number(f64::NAN)),
             ("Infinity", Value::Number(f64::INFINITY)),
-            ("createElement", Value::Native(NativeFn::CreateElement)),
-            (
-                "Fragment",
-                Value::Native(NativeFn::UiComponent(UiKind::Fragment)),
-            ),
-            ("Array", Value::Native(NativeFn::ArrayCtor)),
-            ("Object", Value::Native(NativeFn::ObjectCtor)),
-            ("String", Value::Native(NativeFn::StringCtor)),
-            ("Number", Value::Native(NativeFn::NumberCtor)),
-            ("Boolean", Value::Native(NativeFn::BooleanCtor)),
-            ("Error", Value::Native(NativeFn::ErrorCtor("Error"))),
-            ("TypeError", Value::Native(NativeFn::ErrorCtor("TypeError"))),
-            (
-                "RangeError",
-                Value::Native(NativeFn::ErrorCtor("RangeError")),
-            ),
-            (
-                "SyntaxError",
-                Value::Native(NativeFn::ErrorCtor("SyntaxError")),
-            ),
-            ("RegExp", Value::Native(NativeFn::RegExpCtor)),
-            ("parseInt", Value::Native(NativeFn::ParseInt)),
-            ("parseFloat", Value::Native(NativeFn::ParseFloat)),
-            ("isNaN", Value::Native(NativeFn::IsNaN)),
-            ("isFinite", Value::Native(NativeFn::IsFinite)),
-            (
-                "encodeURIComponent",
-                Value::Native(NativeFn::EncodeUriComponent),
-            ),
-            (
-                "decodeURIComponent",
-                Value::Native(NativeFn::DecodeUriComponent),
-            ),
+            ("createElement", Value::Native(CreateElement)),
+            ("Fragment", Value::Native(UiComponent(UiKind::Fragment))),
+            ("Array", Value::Native(ArrayCtor)),
+            ("Object", Value::Native(ObjectCtor)),
+            ("String", Value::Native(StringCtor)),
+            ("Number", Value::Native(NumberCtor)),
+            ("Boolean", Value::Native(BooleanCtor)),
+            ("Error", Value::Native(ErrorCtor("Error"))),
+            ("TypeError", Value::Native(ErrorCtor("TypeError"))),
+            ("RangeError", Value::Native(ErrorCtor("RangeError"))),
+            ("SyntaxError", Value::Native(ErrorCtor("SyntaxError"))),
+            ("RegExp", Value::Native(RegExpCtor)),
+            ("parseInt", Value::Native(ParseInt)),
+            ("parseFloat", Value::Native(ParseFloat)),
+            ("isNaN", Value::Native(IsNaN)),
+            ("isFinite", Value::Native(IsFinite)),
+            ("encodeURIComponent", Value::Native(EncodeUriComponent)),
+            ("decodeURIComponent", Value::Native(DecodeUriComponent)),
             ("Math", Value::Namespace(BuiltinNamespace::Math)),
             ("JSON", Value::Namespace(BuiltinNamespace::Json)),
         ];
         for (name, val) in bindings {
-            self.heap.env_define(g, name.into(), val, false)?;
+            self.heap
+                .env_define(self.global_env, Arc::from(name), val, false)?;
+        }
+        Ok(())
+    }
+
+    fn define_fn_closure(&mut self, func: &Arc<FnDecl>, env: EnvId) -> Result<(), ScriptError> {
+        if let Some(name) = &func.name {
+            let cid = self.heap.alloc_closure(Closure {
+                decl: func.clone(),
+                env,
+                captured_this: None,
+            })?;
+            self.heap
+                .env_define(env, name.clone(), Value::Closure(cid), true)?;
+        }
+        Ok(())
+    }
+
+    fn hoist_vars(&mut self, names: &[Arc<str>], env: EnvId) -> Result<(), ScriptError> {
+        for name in names {
+            if !self.heap.env_contains_own(env, name) {
+                self.heap
+                    .env_define(env, name.clone(), Value::Undefined, true)?;
+            }
         }
         Ok(())
     }
@@ -309,86 +381,47 @@ impl Vm {
         program: &Program,
         host: &mut dyn HostBridge,
     ) -> Result<(), ScriptError> {
-        // Hoist top-level function declarations & var declarations.
+        // Hoist var declarations first, then top-level functions (functions win over var).
+        self.hoist_vars(&program.hoisted_vars, self.module_env)?;
         for item in &program.body {
-            match item {
-                ModuleItem::Stmt(stmt) => match stmt.as_ref() {
-                    Stmt::Fn(func) => {
-                        if let Some(name) = &func.name {
-                            let cid = self.heap.alloc_closure(Closure {
-                                decl: func.clone(),
-                                env: self.module_env,
-                                captured_this: None,
-                            })?;
-                            self.heap.env_define(
-                                self.module_env,
-                                name.clone(),
-                                Value::Closure(cid),
-                                true,
-                            )?;
-                        }
-                    }
-                    Stmt::Var(VarKind::Var, decls) => {
-                        for d in decls {
-                            self.hoist_pattern(&d.pattern, self.module_env)?;
-                        }
-                    }
-                    _ => {}
-                },
-                ModuleItem::ExportDecl(ExportDecl::Fn(func)) => {
-                    if let Some(name) = &func.name {
-                        let cid = self.heap.alloc_closure(Closure {
-                            decl: func.clone(),
-                            env: self.module_env,
-                            captured_this: None,
-                        })?;
-                        self.heap.env_define(
-                            self.module_env,
-                            name.clone(),
-                            Value::Closure(cid),
-                            true,
-                        )?;
-                    }
-                }
-                ModuleItem::ExportDecl(ExportDecl::Var(VarKind::Var, decls)) => {
-                    for d in decls {
-                        self.hoist_pattern(&d.pattern, self.module_env)?;
-                    }
-                }
-                _ => {}
+            if let ModuleItem::Stmt(stmt) = item
+                && let Stmt::Fn(func) = stmt.as_ref()
+            {
+                self.define_fn_closure(func, self.module_env)?;
+            } else if let ModuleItem::ExportDecl(ExportDecl::Fn(func)) = item {
+                self.define_fn_closure(func, self.module_env)?;
             }
         }
 
         let mut pending_named_exports = Vec::new();
+        let mod_frame = Frame::new(self.module_env, &Value::Undefined);
         for item in &program.body {
             self.step(host)?;
             match item {
                 ModuleItem::Stmt(stmt) => {
-                    if let Flow::Return(_) | Flow::Break(_) | Flow::Continue(_) =
-                        self.eval_stmt(stmt, self.module_env, Value::Undefined, host)?
-                    {
-                        return Err(ScriptError::Runtime {
-                            message: "illegal control flow at top level".into(),
-                            span: None,
-                        });
+                    if !matches!(self.eval_stmt(stmt, mod_frame, host)?, Flow::Normal(_)) {
+                        return Err(ScriptError::runtime(
+                            "illegal control flow at top level",
+                            None,
+                        ));
                     }
                 }
                 ModuleItem::ExportDecl(ExportDecl::Fn(func)) => {
                     if let Some(name) = &func.name
                         && let Some(val) = self.heap.env_get(self.module_env, name)
                     {
-                        self.exports.insert(name.clone(), val);
+                        self.exports.insert(name.to_string(), val);
                     }
                 }
                 ModuleItem::ExportDecl(ExportDecl::Var(kind, decls)) => {
-                    self.eval_var_decls(*kind, decls, self.module_env, Value::Undefined, host)?;
+                    self.eval_var_decls(*kind, decls, mod_frame, host)?;
+                    let mut names = Vec::new();
                     for decl in decls {
-                        let mut names = Vec::new();
                         collect_pat_names(&decl.pattern, &mut names);
-                        for name in names {
-                            if let Some(val) = self.heap.env_get(self.module_env, &name) {
-                                self.exports.insert(name, val);
-                            }
+                    }
+                    for name in names {
+                        if let Some(val) = self.heap.env_get(self.module_env, &name) {
+                            self.exports.insert(name.to_string(), val);
                         }
                     }
                 }
@@ -406,7 +439,7 @@ impl Vm {
                     self.exports.insert("default".into(), val);
                 }
                 ModuleItem::ExportDefault(ExportDefault::Expr(expr, _)) => {
-                    let val = self.eval_expr(expr, self.module_env, Value::Undefined, host)?;
+                    let val = self.eval_expr(expr, mod_frame, host)?;
                     self.exports.insert("default".into(), val);
                 }
                 ModuleItem::ExportNamed(specs) => {
@@ -418,52 +451,21 @@ impl Vm {
             let val = self
                 .heap
                 .env_get(self.module_env, &spec.local)
-                .ok_or_else(|| ScriptError::Runtime {
-                    message: format!("exported binding `{}` is not defined", spec.local),
-                    span: Some(spec.span),
+                .ok_or_else(|| {
+                    ScriptError::runtime(
+                        format!("exported binding `{}` is not defined", spec.local),
+                        Some(spec.span),
+                    )
                 })?;
-            self.exports.insert(spec.exported, val);
+            self.exports.insert(spec.exported.to_string(), val);
         }
         Ok(())
     }
 
     fn hoist_block_stmts(&mut self, stmts: &[Stmt], env: EnvId) -> Result<(), ScriptError> {
-        if stmts.is_empty() {
-            return Ok(());
-        }
-        let mut fn_scope = None;
         for stmt in stmts {
-            match stmt {
-                Stmt::Fn(func) => {
-                    if let Some(name) = &func.name {
-                        let cid = self.heap.alloc_closure(Closure {
-                            decl: func.clone(),
-                            env,
-                            captured_this: None,
-                        })?;
-                        self.heap
-                            .env_define(env, name.clone(), Value::Closure(cid), true)?;
-                    }
-                }
-                Stmt::Var(VarKind::Var, decls) => {
-                    let target =
-                        *fn_scope.get_or_insert_with(|| self.heap.env_find_function_scope(env));
-                    for d in decls {
-                        self.hoist_pattern(&d.pattern, target)?;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
-    }
-
-    fn hoist_pattern(&mut self, pat: &Pattern, env: EnvId) -> Result<(), ScriptError> {
-        let mut names = Vec::new();
-        collect_pat_names(pat, &mut names);
-        for name in names {
-            if self.heap.env_get(env, &name).is_none() {
-                self.heap.env_define(env, name, Value::Undefined, true)?;
+            if let Stmt::Fn(func) = stmt {
+                self.define_fn_closure(func, env)?;
             }
         }
         Ok(())
@@ -472,15 +474,14 @@ impl Vm {
     fn eval_lexical_stmts(
         &mut self,
         stmts: &[Stmt],
-        parent_env: EnvId,
-        this_val: Value,
+        frame: Frame<'_>,
         host: &mut dyn HostBridge,
     ) -> Result<Flow, ScriptError> {
         if !stmts_need_lexical_env(stmts) {
-            return self.eval_stmts(stmts, parent_env, this_val, host);
+            return self.eval_stmts(stmts, frame, host);
         }
-        let block_env = self.heap.alloc_env(Some(parent_env), false)?;
-        let res = self.eval_stmts(stmts, block_env, this_val, host);
+        let block_env = self.heap.alloc_env(Some(frame.env), false)?;
+        let res = self.eval_stmts(stmts, frame.with_env(block_env), host);
         self.heap.release_env_if_unescaped(block_env);
         res
     }
@@ -488,17 +489,16 @@ impl Vm {
     fn eval_stmts(
         &mut self,
         stmts: &[Stmt],
-        env: EnvId,
-        this_val: Value,
+        frame: Frame<'_>,
         host: &mut dyn HostBridge,
     ) -> Result<Flow, ScriptError> {
         if stmts.is_empty() {
             return Ok(Flow::Normal(Value::Undefined));
         }
-        self.hoist_block_stmts(stmts, env)?;
+        self.hoist_block_stmts(stmts, frame.env)?;
         let mut last = Value::Undefined;
         for stmt in stmts {
-            match self.eval_stmt(stmt, env, this_val.clone(), host)? {
+            match self.eval_stmt(stmt, frame, host)? {
                 Flow::Normal(v) => last = v,
                 other => return Ok(other),
             }
@@ -509,108 +509,78 @@ impl Vm {
     fn eval_stmt(
         &mut self,
         stmt: &Stmt,
-        env: EnvId,
-        this_val: Value,
+        frame: Frame<'_>,
         host: &mut dyn HostBridge,
     ) -> Result<Flow, ScriptError> {
         self.step(host)?;
         match stmt {
             Stmt::Empty | Stmt::Fn(_) => Ok(Flow::Normal(Value::Undefined)),
-            Stmt::Block(stmts) => self.eval_lexical_stmts(stmts, env, this_val, host),
+            Stmt::Block(stmts) => self.eval_lexical_stmts(stmts, frame, host),
             Stmt::Var(kind, decls) => {
-                self.eval_var_decls(*kind, decls, env, this_val, host)?;
+                self.eval_var_decls(*kind, decls, frame, host)?;
                 Ok(Flow::Normal(Value::Undefined))
             }
-            Stmt::Expr(expr) => {
-                let v = self.eval_expr(expr, env, this_val, host)?;
-                Ok(Flow::Normal(v))
-            }
+            Stmt::Expr(expr) => Ok(Flow::Normal(self.eval_expr(expr, frame, host)?)),
             Stmt::If(if_stmt) => {
-                let c = self.eval_expr(&if_stmt.cond, env, this_val.clone(), host)?;
-                if c.is_truthy() {
-                    self.eval_stmt(&if_stmt.then_branch, env, this_val, host)
+                if self.eval_expr(&if_stmt.cond, frame, host)?.is_truthy() {
+                    self.eval_stmt(&if_stmt.then_branch, frame, host)
                 } else if let Some(else_stmt) = &if_stmt.else_branch {
-                    self.eval_stmt(else_stmt, env, this_val, host)
+                    self.eval_stmt(else_stmt, frame, host)
                 } else {
                     Ok(Flow::Normal(Value::Undefined))
                 }
             }
-            Stmt::While { cond, body, .. } => {
-                self.eval_while(cond, body, None, env, this_val, host)
-            }
-            Stmt::DoWhile { body, cond, .. } => {
-                self.eval_do_while(body, cond, None, env, this_val, host)
-            }
-            Stmt::For(for_stmt) => self.eval_for(
-                for_stmt.init.as_ref(),
-                for_stmt.cond.as_ref(),
-                for_stmt.update.as_ref(),
-                &for_stmt.body,
-                None,
-                env,
-                this_val,
-                host,
-            ),
-            Stmt::ForOf(fe) => self.eval_for_of(
-                &fe.left, &fe.right, &fe.body, None, fe.span, env, this_val, host,
-            ),
-            Stmt::ForIn(fe) => self.eval_for_in(
-                &fe.left, &fe.right, &fe.body, None, fe.span, env, this_val, host,
-            ),
-            Stmt::Switch(sw) => self.eval_switch(sw, env, this_val, host),
+            Stmt::While { .. }
+            | Stmt::DoWhile { .. }
+            | Stmt::For(_)
+            | Stmt::ForOf(_)
+            | Stmt::ForIn(_) => self.eval_loop_stmt(stmt, None, frame, host),
+            Stmt::Switch(sw) => self.eval_switch(sw, frame, host),
             Stmt::Break(label) => Ok(Flow::Break(label.clone())),
             Stmt::Continue(label) => Ok(Flow::Continue(label.clone())),
-            Stmt::Return(expr) => {
-                let v = match expr {
-                    Some(e) => self.eval_expr(e, env, this_val, host)?,
-                    None => Value::Undefined,
-                };
-                Ok(Flow::Return(v))
-            }
+            Stmt::Return(expr) => Ok(Flow::Return(match expr {
+                Some(e) => self.eval_expr(e, frame, host)?,
+                None => Value::Undefined,
+            })),
             Stmt::Throw(expr) => {
-                let val = self.eval_expr(expr, env, this_val, host)?;
-                let msg = self.format_thrown_value(&val, host)?;
+                let val = self.eval_expr(expr, frame, host)?;
+                let msg = self.value_to_string(&val, host)?;
                 self.pending_throw = Some(val);
                 Err(ScriptError::Thrown { message: msg })
             }
             Stmt::Try(tr) => {
-                let mut outcome = self.eval_lexical_stmts(&tr.block, env, this_val.clone(), host);
+                let mut outcome = self.eval_lexical_stmts(&tr.block, frame, host);
                 if let Err(err) = outcome {
-                    if err.is_catchable() {
-                        if let Some(cblock) = &tr.catch_block {
-                            let thrown_val = self.pending_throw.take();
-                            if let Some(pat) = &tr.catch_param {
-                                let err_val = match thrown_val {
-                                    Some(v) => v,
-                                    None => self.error_to_js_value(&err)?,
-                                };
-                                let catch_env = self.heap.alloc_env(Some(env), false)?;
-                                let catch_res = (|| {
-                                    self.bind_pattern(
-                                        pat,
-                                        err_val,
-                                        VarKind::Let,
-                                        catch_env,
-                                        this_val.clone(),
-                                        host,
-                                    )?;
-                                    self.eval_stmts(cblock, catch_env, this_val.clone(), host)
-                                })();
-                                self.heap.release_env_if_unescaped(catch_env);
-                                outcome = catch_res;
-                            } else {
-                                outcome =
-                                    self.eval_lexical_stmts(cblock, env, this_val.clone(), host);
-                            }
-                        } else {
-                            outcome = Err(err);
-                        }
-                    } else {
-                        // Sandbox limits, cancellation, timeouts, forbidden globals/properties,
-                        // and host errors unwind IMMEDIATELY without entering catch or finally.
+                    if !err.is_catchable() {
                         self.pending_throw = None;
                         return Err(err);
                     }
+                    outcome = if let Some(cblock) = &tr.catch_block {
+                        let thrown_val = self.pending_throw.take();
+                        if let Some(pat) = &tr.catch_param {
+                            let err_val = match thrown_val {
+                                Some(v) => v,
+                                None => self.error_to_js_value(&err)?,
+                            };
+                            let catch_env = self.heap.alloc_env(Some(frame.env), false)?;
+                            let cframe = frame.with_env(catch_env);
+                            let res = self
+                                .apply_pattern(
+                                    pat,
+                                    err_val,
+                                    PatternMode::Define(VarKind::Let),
+                                    cframe,
+                                    host,
+                                )
+                                .and_then(|()| self.eval_stmts(cblock, cframe, host));
+                            self.heap.release_env_if_unescaped(catch_env);
+                            res
+                        } else {
+                            self.eval_lexical_stmts(cblock, frame, host)
+                        }
+                    } else {
+                        Err(err)
+                    };
                 }
                 if let Err(ref err) = outcome
                     && !err.is_catchable()
@@ -619,8 +589,9 @@ impl Vm {
                     return outcome;
                 }
                 if let Some(fblock) = &tr.finally_block {
-                    match self.eval_lexical_stmts(fblock, env, this_val, host) {
-                        Ok(Flow::Normal(_)) => {}
+                    let saved_throw = self.pending_throw.take();
+                    match self.eval_lexical_stmts(fblock, frame, host) {
+                        Ok(Flow::Normal(_)) => self.pending_throw = saved_throw,
                         Err(err) if !err.is_catchable() => {
                             self.pending_throw = None;
                             return Err(err);
@@ -631,43 +602,12 @@ impl Vm {
                 outcome
             }
             Stmt::Labeled { label, body, .. } => match body.as_ref() {
-                Stmt::While { cond, body, .. } => {
-                    self.eval_while(cond, body, Some(label), env, this_val, host)
-                }
-                Stmt::DoWhile { body, cond, .. } => {
-                    self.eval_do_while(body, cond, Some(label), env, this_val, host)
-                }
-                Stmt::For(for_stmt) => self.eval_for(
-                    for_stmt.init.as_ref(),
-                    for_stmt.cond.as_ref(),
-                    for_stmt.update.as_ref(),
-                    &for_stmt.body,
-                    Some(label),
-                    env,
-                    this_val,
-                    host,
-                ),
-                Stmt::ForOf(fe) => self.eval_for_of(
-                    &fe.left,
-                    &fe.right,
-                    &fe.body,
-                    Some(label),
-                    fe.span,
-                    env,
-                    this_val,
-                    host,
-                ),
-                Stmt::ForIn(fe) => self.eval_for_in(
-                    &fe.left,
-                    &fe.right,
-                    &fe.body,
-                    Some(label),
-                    fe.span,
-                    env,
-                    this_val,
-                    host,
-                ),
-                other => match self.eval_stmt(other, env, this_val, host)? {
+                Stmt::While { .. }
+                | Stmt::DoWhile { .. }
+                | Stmt::For(_)
+                | Stmt::ForOf(_)
+                | Stmt::ForIn(_) => self.eval_loop_stmt(body, Some(label), frame, host),
+                other => match self.eval_stmt(other, frame, host)? {
                     Flow::Break(Some(ref l)) if l == label => Ok(Flow::Normal(Value::Undefined)),
                     flow => Ok(flow),
                 },
@@ -675,362 +615,226 @@ impl Vm {
         }
     }
 
-    fn eval_while(
+    fn eval_loop_stmt(
         &mut self,
-        cond: &Expr,
-        body: &Stmt,
+        stmt: &Stmt,
         label: Option<&str>,
-        env: EnvId,
-        this_val: Value,
+        frame: Frame<'_>,
         host: &mut dyn HostBridge,
     ) -> Result<Flow, ScriptError> {
-        loop {
-            self.step(host)?;
-            let c = self.eval_expr(cond, env, this_val.clone(), host)?;
-            if !c.is_truthy() {
-                break;
+        match stmt {
+            Stmt::While { cond, body } => {
+                loop {
+                    self.step(host)?;
+                    if !self.eval_expr(cond, frame, host)?.is_truthy() {
+                        break;
+                    }
+                    match classify_loop_flow(self.eval_stmt(body, frame, host)?, label) {
+                        LoopFlow::Continue => continue,
+                        LoopFlow::Break => break,
+                        LoopFlow::Return(other) => return Ok(other),
+                    }
+                }
+                Ok(Flow::Normal(Value::Undefined))
             }
-            match self.eval_stmt(body, env, this_val.clone(), host)? {
-                Flow::Normal(_) => {}
-                Flow::Continue(None) => continue,
-                Flow::Continue(Some(ref l)) if label == Some(l.as_str()) => continue,
-                Flow::Break(None) => break,
-                Flow::Break(Some(ref l)) if label == Some(l.as_str()) => break,
-                other => return Ok(other),
+            Stmt::DoWhile { body, cond } => {
+                loop {
+                    self.step(host)?;
+                    match classify_loop_flow(self.eval_stmt(body, frame, host)?, label) {
+                        LoopFlow::Continue => {}
+                        LoopFlow::Break => break,
+                        LoopFlow::Return(other) => return Ok(other),
+                    }
+                    if !self.eval_expr(cond, frame, host)?.is_truthy() {
+                        break;
+                    }
+                }
+                Ok(Flow::Normal(Value::Undefined))
             }
+            Stmt::For(f) => self.eval_for(f, label, frame, host),
+            Stmt::ForOf(fe) => {
+                let iterable = self.eval_expr(&fe.right, frame, host)?;
+                let items = self.value_to_iterable(&iterable, Some(fe.span), host)?;
+                self.eval_for_each_items(&fe.left, items, &fe.body, label, frame, host)
+            }
+            Stmt::ForIn(fe) => {
+                let target = self.eval_expr(&fe.right, frame, host)?;
+                if target.is_nullish() {
+                    return Ok(Flow::Normal(Value::Undefined));
+                }
+                let entries = self.own_entries(Some(&target), Some(fe.span))?;
+                let mut items = Vec::with_capacity(entries.len());
+                for (k, _) in entries {
+                    self.step(host)?;
+                    items.push(Value::String(self.heap.alloc_arc_str(k)?));
+                }
+                self.eval_for_each_items(&fe.left, items, &fe.body, label, frame, host)
+            }
+            _ => unreachable!(),
         }
-        Ok(Flow::Normal(Value::Undefined))
-    }
-
-    fn eval_do_while(
-        &mut self,
-        body: &Stmt,
-        cond: &Expr,
-        label: Option<&str>,
-        env: EnvId,
-        this_val: Value,
-        host: &mut dyn HostBridge,
-    ) -> Result<Flow, ScriptError> {
-        loop {
-            self.step(host)?;
-            match self.eval_stmt(body, env, this_val.clone(), host)? {
-                Flow::Normal(_) => {}
-                Flow::Continue(None) => {}
-                Flow::Continue(Some(ref l)) if label == Some(l.as_str()) => {}
-                Flow::Break(None) => break,
-                Flow::Break(Some(ref l)) if label == Some(l.as_str()) => break,
-                other => return Ok(other),
-            }
-            let c = self.eval_expr(cond, env, this_val.clone(), host)?;
-            if !c.is_truthy() {
-                break;
-            }
-        }
-        Ok(Flow::Normal(Value::Undefined))
     }
 
     fn eval_switch(
         &mut self,
         sw: &SwitchStmt,
-        env: EnvId,
-        this_val: Value,
+        frame: Frame<'_>,
         host: &mut dyn HostBridge,
     ) -> Result<Flow, ScriptError> {
-        let disc = self.eval_expr(&sw.discriminant, env, this_val.clone(), host)?;
-        let need_switch_env = sw
-            .cases
-            .iter()
-            .any(|case| stmts_need_lexical_env(&case.body));
-        let switch_env = if need_switch_env {
-            self.heap.alloc_env(Some(env), false)?
+        let disc = self.eval_expr(&sw.discriminant, frame, host)?;
+        let need_env = sw.cases.iter().any(|c| stmts_need_lexical_env(&c.body));
+        let switch_env = if need_env {
+            self.heap.alloc_env(Some(frame.env), false)?
         } else {
-            env
+            frame.env
         };
-        let res = self.eval_switch_cases(sw, &disc, switch_env, this_val, host);
-        if need_switch_env {
+        let sframe = frame.with_env(switch_env);
+        let res = (|| {
+            let mut matched = None;
+            let mut default_idx = None;
+            for (i, case) in sw.cases.iter().enumerate() {
+                if let Some(test) = &case.test {
+                    if disc.strict_eq(&self.eval_expr(test, sframe, host)?) {
+                        matched = Some(i);
+                        break;
+                    }
+                } else if default_idx.is_none() {
+                    default_idx = Some(i);
+                }
+            }
+            if let Some(start) = matched.or(default_idx) {
+                for case in &sw.cases[start..] {
+                    match self.eval_stmts(&case.body, sframe, host)? {
+                        Flow::Normal(_) => {}
+                        Flow::Break(None) => break,
+                        other => return Ok(other),
+                    }
+                }
+            }
+            Ok(Flow::Normal(Value::Undefined))
+        })();
+        if need_env {
             self.heap.release_env_if_unescaped(switch_env);
         }
         res
     }
 
-    fn eval_switch_cases(
-        &mut self,
-        sw: &SwitchStmt,
-        disc: &Value,
-        switch_env: EnvId,
-        this_val: Value,
-        host: &mut dyn HostBridge,
-    ) -> Result<Flow, ScriptError> {
-        let mut matched_idx = None;
-        let mut default_idx = None;
-        for (i, case) in sw.cases.iter().enumerate() {
-            if let Some(test) = &case.test {
-                let tv = self.eval_expr(test, switch_env, this_val.clone(), host)?;
-                if disc.strict_eq(&tv) {
-                    matched_idx = Some(i);
-                    break;
-                }
-            } else if default_idx.is_none() {
-                default_idx = Some(i);
-            }
-        }
-        if let Some(start) = matched_idx.or(default_idx) {
-            for case in &sw.cases[start..] {
-                match self.eval_stmts(&case.body, switch_env, this_val.clone(), host)? {
-                    Flow::Normal(_) => {}
-                    Flow::Break(None) => break,
-                    other => return Ok(other),
-                }
-            }
-        }
-        Ok(Flow::Normal(Value::Undefined))
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn eval_for(
         &mut self,
-        init: Option<&ForInit>,
-        cond: Option<&Expr>,
-        update: Option<&Expr>,
-        body: &Stmt,
+        f: &crate::ast::ForStmt,
         label: Option<&str>,
-        env: EnvId,
-        this_val: Value,
+        frame: Frame<'_>,
         host: &mut dyn HostBridge,
     ) -> Result<Flow, ScriptError> {
-        let body_has_lexical_decls = stmt_needs_lexical_env(body);
-        let need_loop_env = matches!(init, Some(ForInit::Var(VarKind::Let | VarKind::Const, _)))
+        let body_has_lexical_decls = stmt_needs_lexical_env(&f.body);
+        let need_loop_env = matches!(f.init, Some(ForInit::Var(VarKind::Let | VarKind::Const, _)))
             || body_has_lexical_decls;
-        let mut current_env = if need_loop_env {
-            self.heap.alloc_env(Some(env), false)?
+        let mut cur = if need_loop_env {
+            frame.with_env(self.heap.alloc_env(Some(frame.env), false)?)
         } else {
-            env
+            frame
         };
-        let res = self.eval_for_loop(
-            init,
-            cond,
-            update,
-            body,
-            label,
-            env,
-            &mut current_env,
-            body_has_lexical_decls,
-            this_val,
-            host,
-        );
+        let res = (|| {
+            let mut per_iter_names = Vec::new();
+            let mut per_iter_mutable = true;
+            if let Some(init) = &f.init {
+                match init {
+                    ForInit::Var(kind, decls) => {
+                        self.eval_var_decls(*kind, decls, cur, host)?;
+                        if matches!(kind, VarKind::Let | VarKind::Const) {
+                            per_iter_mutable = *kind == VarKind::Let;
+                            for d in decls {
+                                collect_pat_names(&d.pattern, &mut per_iter_names);
+                            }
+                        }
+                    }
+                    ForInit::Expr(e) => {
+                        self.eval_expr(e, cur, host)?;
+                    }
+                }
+            }
+            loop {
+                self.step(host)?;
+                if let Some(c) = &f.cond
+                    && !self.eval_expr(c, cur, host)?.is_truthy()
+                {
+                    break;
+                }
+                match classify_loop_flow(self.eval_stmt(&f.body, cur, host)?, label) {
+                    LoopFlow::Continue => {}
+                    LoopFlow::Break => break,
+                    LoopFlow::Return(other) => return Ok(other),
+                }
+                if !per_iter_names.is_empty()
+                    && (body_has_lexical_decls || self.heap.env_is_escaped(cur.env))
+                {
+                    let next_env = self.heap.alloc_env(Some(frame.env), false)?;
+                    for name in &per_iter_names {
+                        let val = self.heap.env_get(cur.env, name).unwrap_or(Value::Undefined);
+                        if let Err(err) =
+                            self.heap
+                                .env_define(next_env, name.clone(), val, per_iter_mutable)
+                        {
+                            self.heap.release_env_if_unescaped(next_env);
+                            return Err(err);
+                        }
+                    }
+                    self.heap.release_env_if_unescaped(cur.env);
+                    cur = frame.with_env(next_env);
+                }
+                if let Some(u) = &f.update {
+                    self.eval_expr(u, cur, host)?;
+                }
+            }
+            Ok(Flow::Normal(Value::Undefined))
+        })();
         if need_loop_env {
-            self.heap.release_env_if_unescaped(current_env);
+            self.heap.release_env_if_unescaped(cur.env);
         }
         res
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn eval_for_loop(
-        &mut self,
-        init: Option<&ForInit>,
-        cond: Option<&Expr>,
-        update: Option<&Expr>,
-        body: &Stmt,
-        label: Option<&str>,
-        parent_env: EnvId,
-        current_env: &mut EnvId,
-        body_has_lexical_decls: bool,
-        this_val: Value,
-        host: &mut dyn HostBridge,
-    ) -> Result<Flow, ScriptError> {
-        let mut per_iter_names = Vec::new();
-        let mut per_iter_mutable = true;
-        if let Some(init) = init {
-            match init {
-                ForInit::Var(kind, decls) => {
-                    self.eval_var_decls(*kind, decls, *current_env, this_val.clone(), host)?;
-                    if matches!(kind, VarKind::Let | VarKind::Const) {
-                        per_iter_mutable = *kind == VarKind::Let;
-                        for d in decls {
-                            collect_pat_names(&d.pattern, &mut per_iter_names);
-                        }
-                    }
-                }
-                ForInit::Expr(e) => {
-                    self.eval_expr(e, *current_env, this_val.clone(), host)?;
-                }
-            }
-        }
-
-        loop {
-            self.step(host)?;
-            if let Some(c) = cond {
-                let cv = self.eval_expr(c, *current_env, this_val.clone(), host)?;
-                if !cv.is_truthy() {
-                    break;
-                }
-            }
-            match self.eval_stmt(body, *current_env, this_val.clone(), host)? {
-                Flow::Normal(_) => {}
-                Flow::Continue(None) => {}
-                Flow::Continue(Some(ref l)) if label == Some(l.as_str()) => {}
-                Flow::Break(None) => break,
-                Flow::Break(Some(ref l)) if label == Some(l.as_str()) => break,
-                other => return Ok(other),
-            }
-            if !per_iter_names.is_empty()
-                && (body_has_lexical_decls || self.heap.env_is_escaped(*current_env))
-            {
-                let next_env = self.heap.alloc_env(Some(parent_env), false)?;
-                for name in &per_iter_names {
-                    let val = self
-                        .heap
-                        .env_get(*current_env, name)
-                        .unwrap_or(Value::Undefined);
-                    if let Err(err) =
-                        self.heap
-                            .env_define(next_env, name.clone(), val, per_iter_mutable)
-                    {
-                        self.heap.release_env_if_unescaped(next_env);
-                        return Err(err);
-                    }
-                }
-                self.heap.release_env_if_unescaped(*current_env);
-                *current_env = next_env;
-            }
-            if let Some(u) = update {
-                self.eval_expr(u, *current_env, this_val.clone(), host)?;
-            }
-        }
-        Ok(Flow::Normal(Value::Undefined))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval_for_each_iteration(
+    fn eval_for_each_items(
         &mut self,
         left: &ForEachLeft,
-        item: Value,
-        body: &Stmt,
-        outer_env: EnvId,
-        iter_env: EnvId,
-        this_val: Value,
-        host: &mut dyn HostBridge,
-    ) -> Result<Flow, ScriptError> {
-        match left {
-            ForEachLeft::Var(kind, pat) => {
-                self.bind_pattern(pat, item, *kind, iter_env, this_val.clone(), host)?;
-            }
-            ForEachLeft::Target(pat) => {
-                self.assign_pattern(pat, item, outer_env, this_val.clone(), host)?;
-            }
-        }
-        self.eval_stmt(body, iter_env, this_val, host)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval_for_of(
-        &mut self,
-        left: &ForEachLeft,
-        right: &Expr,
+        items: Vec<Value>,
         body: &Stmt,
         label: Option<&str>,
-        span: SourceSpan,
-        env: EnvId,
-        this_val: Value,
+        frame: Frame<'_>,
         host: &mut dyn HostBridge,
     ) -> Result<Flow, ScriptError> {
-        let iterable = self.eval_expr(right, env, this_val.clone(), host)?;
-        let items: Vec<Value> = match iterable {
-            Value::Array(aid) => self.heap.arr(aid).to_vec(),
-            Value::String(s) => {
-                let mut out = Vec::new();
-                for ch in s.chars() {
-                    self.step(host)?;
-                    out.push(Value::String(self.heap.alloc_string(ch.to_string())?));
-                }
-                out
-            }
-            _ => {
-                return Err(ScriptError::Runtime {
-                    message: "value is not iterable in for..of".into(),
-                    span: Some(span),
-                });
-            }
-        };
         let need_iter_env = matches!(left, ForEachLeft::Var(VarKind::Let | VarKind::Const, _))
             || stmt_needs_lexical_env(body);
         for item in items {
             self.step(host)?;
-            let iter_env = if need_iter_env {
-                self.heap.alloc_env(Some(env), false)?
+            let iter_frame = if need_iter_env {
+                frame.with_env(self.heap.alloc_env(Some(frame.env), false)?)
             } else {
-                env
+                frame
             };
-            let iter_res = self.eval_for_each_iteration(
-                left,
-                item,
-                body,
-                env,
-                iter_env,
-                this_val.clone(),
-                host,
-            );
+            let iter_res = (|| {
+                match left {
+                    ForEachLeft::Var(kind, pat) => {
+                        self.apply_pattern(
+                            pat,
+                            item,
+                            PatternMode::Define(*kind),
+                            iter_frame,
+                            host,
+                        )?;
+                    }
+                    ForEachLeft::Target(pat) => {
+                        self.apply_pattern(pat, item, PatternMode::Assign, frame, host)?;
+                    }
+                }
+                self.eval_stmt(body, iter_frame, host)
+            })();
             if need_iter_env {
-                self.heap.release_env_if_unescaped(iter_env);
+                self.heap.release_env_if_unescaped(iter_frame.env);
             }
-            match iter_res? {
-                Flow::Normal(_) => {}
-                Flow::Continue(None) => continue,
-                Flow::Continue(Some(ref l)) if label == Some(l.as_str()) => continue,
-                Flow::Break(None) => break,
-                Flow::Break(Some(ref l)) if label == Some(l.as_str()) => break,
-                other => return Ok(other),
-            }
-        }
-        Ok(Flow::Normal(Value::Undefined))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn eval_for_in(
-        &mut self,
-        left: &ForEachLeft,
-        right: &Expr,
-        body: &Stmt,
-        label: Option<&str>,
-        span: SourceSpan,
-        env: EnvId,
-        this_val: Value,
-        host: &mut dyn HostBridge,
-    ) -> Result<Flow, ScriptError> {
-        let target = self.eval_expr(right, env, this_val.clone(), host)?;
-        if target.is_nullish() {
-            return Ok(Flow::Normal(Value::Undefined));
-        }
-        let keys = self.own_keys(Some(&target), Some(span))?;
-        let need_iter_env = matches!(left, ForEachLeft::Var(VarKind::Let | VarKind::Const, _))
-            || stmt_needs_lexical_env(body);
-        for k in keys {
-            self.step(host)?;
-            let val = Value::String(self.heap.alloc_string(k)?);
-            let iter_env = if need_iter_env {
-                self.heap.alloc_env(Some(env), false)?
-            } else {
-                env
-            };
-            let iter_res = self.eval_for_each_iteration(
-                left,
-                val,
-                body,
-                env,
-                iter_env,
-                this_val.clone(),
-                host,
-            );
-            if need_iter_env {
-                self.heap.release_env_if_unescaped(iter_env);
-            }
-            match iter_res? {
-                Flow::Normal(_) => {}
-                Flow::Continue(None) => continue,
-                Flow::Continue(Some(ref l)) if label == Some(l.as_str()) => continue,
-                Flow::Break(None) => break,
-                Flow::Break(Some(ref l)) if label == Some(l.as_str()) => break,
-                other => return Ok(other),
+            match classify_loop_flow(iter_res?, label) {
+                LoopFlow::Continue => continue,
+                LoopFlow::Break => break,
+                LoopFlow::Return(other) => return Ok(other),
             }
         }
         Ok(Flow::Normal(Value::Undefined))
@@ -1040,140 +844,55 @@ impl Vm {
         &mut self,
         kind: VarKind,
         decls: &[VarDeclarator],
-        env: EnvId,
-        this_val: Value,
+        frame: Frame<'_>,
         host: &mut dyn HostBridge,
     ) -> Result<(), ScriptError> {
         for decl in decls {
             let val = match &decl.init {
-                Some(expr) => self.eval_expr(expr, env, this_val.clone(), host)?,
+                Some(expr) => self.eval_expr(expr, frame, host)?,
                 None => Value::Undefined,
             };
-            self.bind_pattern(&decl.pattern, val, kind, env, this_val.clone(), host)?;
+            self.apply_pattern(&decl.pattern, val, PatternMode::Define(kind), frame, host)?;
         }
         Ok(())
     }
 
-    fn bind_pattern(
+    fn bind_ident(
         &mut self,
-        pattern: &Pattern,
+        name: &Arc<str>,
+        span: SourceSpan,
         value: Value,
-        kind: VarKind,
+        mode: PatternMode,
         env: EnvId,
-        this_val: Value,
-        host: &mut dyn HostBridge,
     ) -> Result<(), ScriptError> {
-        let target_env = if kind == VarKind::Var {
-            self.heap.env_find_function_scope(env)
-        } else {
-            env
-        };
-        let mutable = kind != VarKind::Const;
-        match pattern {
-            Pattern::Ident(name, span) => {
-                if is_forbidden_global(name) {
-                    return Err(ScriptError::ForbiddenGlobal {
-                        name: name.clone(),
-                        span: Some(*span),
-                    });
-                }
-                if is_forbidden_property(name) {
-                    return Err(ScriptError::ForbiddenProperty {
-                        name: name.clone(),
-                        span: Some(*span),
-                    });
-                }
+        if is_forbidden_global(name) {
+            return Err(ScriptError::forbidden_global(name.as_ref(), Some(span)));
+        }
+        check_forbidden_prop(name, Some(span))?;
+        match mode {
+            PatternMode::Define(kind) => {
+                let target_env = if kind == VarKind::Var {
+                    self.heap.env_find_function_scope(env)
+                } else {
+                    env
+                };
                 self.heap
-                    .env_define(target_env, name.clone(), value, mutable)
+                    .env_define(target_env, name.clone(), value, kind != VarKind::Const)
             }
-            Pattern::Array {
-                elements,
-                rest,
-                span,
-            } => {
-                let items = self.value_to_iterable(&value, Some(*span), host)?;
-                for (idx, elem_opt) in elements.iter().enumerate() {
-                    let Some(elem) = elem_opt else { continue };
-                    let mut v = items.get(idx).cloned().unwrap_or(Value::Undefined);
-                    if matches!(v, Value::Undefined)
-                        && let Some(def) = &elem.default
-                    {
-                        v = self.eval_expr(def, env, this_val.clone(), host)?;
-                    }
-                    self.bind_pattern(&elem.pattern, v, kind, env, this_val.clone(), host)?;
-                }
-                if let Some(rest_pair) = rest {
-                    let tail = if elements.len() < items.len() {
-                        items[elements.len()..].to_vec()
-                    } else {
-                        Vec::new()
-                    };
-                    let arr = Value::Array(self.heap.alloc_array(tail)?);
-                    self.bind_pattern(&rest_pair.0, arr, kind, env, this_val, host)?;
-                }
-                Ok(())
-            }
-            Pattern::Object { props, rest, span } => {
-                if value.is_nullish() {
-                    return Err(ScriptError::Runtime {
-                        message: "Cannot destructure property of null or undefined".into(),
-                        span: Some(*span),
-                    });
-                }
-                let mut used_keys = Vec::new();
-                for prop in props {
-                    let key = self.eval_prop_key(&prop.key, env, this_val.clone(), host)?;
-                    used_keys.push(key.clone());
-                    let mut v = self.get_property(&value, &key, Some(prop.span))?;
-                    if matches!(v, Value::Undefined)
-                        && let Some(def) = &prop.default
-                    {
-                        v = self.eval_expr(def, env, this_val.clone(), host)?;
-                    }
-                    self.bind_pattern(&prop.value, v, kind, env, this_val.clone(), host)?;
-                }
-                if let Some(rest_pair) = rest {
-                    let (rest_name, rspan) = (&rest_pair.0, &rest_pair.1);
-                    let mut rest_obj = JsObject::new();
-                    if let Value::Object(oid) = value {
-                        let entries: Vec<(String, Value)> = self
-                            .heap
-                            .obj(oid)
-                            .iter()
-                            .filter(|(k, _)| !used_keys.iter().any(|u| u == k))
-                            .map(|(k, v)| (k.to_owned(), v.clone()))
-                            .collect();
-                        for (k, v) in entries {
-                            rest_obj.set(k, v, Some(*rspan))?;
-                        }
-                    }
-                    let rest_val = Value::Object(self.heap.alloc_object(rest_obj)?);
-                    self.heap
-                        .env_define(target_env, rest_name.clone(), rest_val, mutable)?;
-                }
-                Ok(())
-            }
+            PatternMode::Assign => self.heap.env_assign(env, name, value, Some(span)),
         }
     }
 
-    fn assign_pattern(
+    fn apply_pattern(
         &mut self,
         pattern: &Pattern,
         value: Value,
-        env: EnvId,
-        this_val: Value,
+        mode: PatternMode,
+        frame: Frame<'_>,
         host: &mut dyn HostBridge,
     ) -> Result<(), ScriptError> {
         match pattern {
-            Pattern::Ident(name, span) => {
-                if is_forbidden_global(name) {
-                    return Err(ScriptError::ForbiddenGlobal {
-                        name: name.clone(),
-                        span: Some(*span),
-                    });
-                }
-                self.heap.env_assign(env, name, value, Some(*span))
-            }
+            Pattern::Ident(name, span) => self.bind_ident(name, *span, value, mode, frame.env),
             Pattern::Array {
                 elements,
                 rest,
@@ -1186,58 +905,56 @@ impl Vm {
                     if matches!(v, Value::Undefined)
                         && let Some(def) = &elem.default
                     {
-                        v = self.eval_expr(def, env, this_val.clone(), host)?;
+                        v = self.eval_expr(def, frame, host)?;
                     }
-                    self.assign_pattern(&elem.pattern, v, env, this_val.clone(), host)?;
+                    self.apply_pattern(&elem.pattern, v, mode, frame, host)?;
                 }
                 if let Some(rest_pair) = rest {
-                    let tail = if elements.len() < items.len() {
-                        items[elements.len()..].to_vec()
-                    } else {
-                        Vec::new()
-                    };
+                    let tail = items.get(elements.len()..).unwrap_or(&[]).to_vec();
                     let arr = Value::Array(self.heap.alloc_array(tail)?);
-                    self.assign_pattern(&rest_pair.0, arr, env, this_val, host)?;
+                    self.apply_pattern(&rest_pair.0, arr, mode, frame, host)?;
                 }
                 Ok(())
             }
             Pattern::Object { props, rest, span } => {
                 if value.is_nullish() {
-                    return Err(ScriptError::Runtime {
-                        message: "Cannot destructure property of null or undefined".into(),
-                        span: Some(*span),
-                    });
+                    return Err(ScriptError::runtime(
+                        "Cannot destructure property of null or undefined",
+                        Some(*span),
+                    ));
                 }
-                let mut used_keys = Vec::new();
+                let mut used_keys: Vec<Arc<str>> = Vec::with_capacity(props.len());
                 for prop in props {
-                    let key = self.eval_prop_key(&prop.key, env, this_val.clone(), host)?;
-                    used_keys.push(key.clone());
+                    let key = self.eval_prop_key(&prop.key, frame, host)?;
+                    if rest.is_some() {
+                        used_keys.push(key.clone());
+                    }
                     let mut v = self.get_property(&value, &key, Some(prop.span))?;
                     if matches!(v, Value::Undefined)
                         && let Some(def) = &prop.default
                     {
-                        v = self.eval_expr(def, env, this_val.clone(), host)?;
+                        v = self.eval_expr(def, frame, host)?;
                     }
-                    self.assign_pattern(&prop.value, v, env, this_val.clone(), host)?;
+                    self.apply_pattern(&prop.value, v, mode, frame, host)?;
                 }
                 if let Some(rest_pair) = rest {
-                    let (rest_name, rspan) = (&rest_pair.0, &rest_pair.1);
+                    let (rest_name, rspan) = (&rest_pair.0, rest_pair.1);
                     let mut rest_obj = JsObject::new();
                     if let Value::Object(oid) = value {
-                        let entries: Vec<(String, Value)> = self
-                            .heap
-                            .obj(oid)
-                            .iter()
-                            .filter(|(k, _)| !used_keys.iter().any(|u| u == k))
-                            .map(|(k, v)| (k.to_owned(), v.clone()))
-                            .collect();
-                        for (k, v) in entries {
-                            rest_obj.set(k, v, Some(*rspan))?;
+                        for (k, v) in self.heap.obj(oid).iter_arc() {
+                            Self::step_parts(&mut self.steps, &self.limits, self.started, host)?;
+                            if !used_keys.iter().any(|u| u.as_ref() == k.as_ref()) {
+                                self.insert_obj_prop(
+                                    &mut rest_obj,
+                                    k.clone(),
+                                    v.clone(),
+                                    Some(rspan),
+                                )?;
+                            }
                         }
                     }
                     let rest_val = Value::Object(self.heap.alloc_object(rest_obj)?);
-                    self.heap
-                        .env_assign(env, rest_name, rest_val, Some(*rspan))?;
+                    self.bind_ident(rest_name, rspan, rest_val, mode, frame.env)?;
                 }
                 Ok(())
             }
@@ -1253,73 +970,98 @@ impl Vm {
         match value {
             Value::Array(aid) => Ok(self.heap.arr(*aid).to_vec()),
             Value::String(s) => {
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(s.len().min(64));
+                let mut buf = [0u8; 4];
                 for ch in s.chars() {
                     self.step(host)?;
-                    out.push(Value::String(self.heap.alloc_string(ch.to_string())?));
+                    self.check_collection_len(out.len().saturating_add(1))?;
+                    out.push(Value::String(
+                        self.heap.alloc_str(ch.encode_utf8(&mut buf))?,
+                    ));
                 }
                 Ok(out)
             }
-            _ => Err(ScriptError::Runtime {
-                message: "value is not iterable".into(),
-                span,
-            }),
+            _ => Err(ScriptError::runtime("value is not iterable", span)),
         }
     }
 
     fn eval_prop_key(
         &mut self,
         key: &PropKey,
-        env: EnvId,
-        this_val: Value,
+        frame: Frame<'_>,
         host: &mut dyn HostBridge,
-    ) -> Result<String, ScriptError> {
-        let (k, span) = match key {
+    ) -> Result<Arc<str>, ScriptError> {
+        let (k, span): (Arc<str>, SourceSpan) = match key {
             PropKey::Ident(s, sp) | PropKey::Str(s, sp) => (s.clone(), *sp),
-            PropKey::Num(n, sp) => (format_js_number(*n), *sp),
+            PropKey::Num(n, sp) => (Arc::from(format_js_number(*n)), *sp),
             PropKey::Computed(expr, sp) => {
-                let v = self.eval_expr(expr, env, this_val, host)?;
-                (self.value_to_string(&v, host)?, *sp)
+                let v = self.eval_expr(expr, frame, host)?;
+                (Arc::from(self.value_to_string(&v, host)?), *sp)
             }
         };
-        if is_forbidden_property(&k) {
-            return Err(ScriptError::ForbiddenProperty {
-                name: k,
-                span: Some(span),
-            });
-        }
+        check_forbidden_prop(&k, Some(span))?;
         Ok(k)
     }
 
-    fn eval_member_prop(
+    fn eval_member_prop<'a>(
         &mut self,
-        prop: &MemberProp,
-        env: EnvId,
-        this_val: Value,
+        prop: &'a MemberProp,
+        frame: Frame<'_>,
         span: SourceSpan,
         host: &mut dyn HostBridge,
-    ) -> Result<String, ScriptError> {
-        let key = match prop {
-            MemberProp::Ident(name, _) => name.clone(),
+    ) -> Result<Cow<'a, str>, ScriptError> {
+        let key: Cow<'a, str> = match prop {
+            MemberProp::Ident(name, _) => Cow::Borrowed(name.as_ref()),
             MemberProp::Computed(expr) => {
-                let v = self.eval_expr(expr, env, this_val, host)?;
-                self.value_to_string(&v, host)?
+                let v = self.eval_expr(expr, frame, host)?;
+                Cow::Owned(self.value_to_string(&v, host)?)
             }
         };
-        if is_forbidden_property(&key) {
-            return Err(ScriptError::ForbiddenProperty {
-                name: key,
-                span: Some(span),
+        check_forbidden_prop(&key, Some(span))?;
+        Ok(key)
+    }
+
+    fn eval_member_prop_arc(
+        &mut self,
+        prop: &MemberProp,
+        frame: Frame<'_>,
+        span: SourceSpan,
+        host: &mut dyn HostBridge,
+    ) -> Result<Arc<str>, ScriptError> {
+        let key: Arc<str> = match prop {
+            MemberProp::Ident(name, _) => name.clone(),
+            MemberProp::Computed(expr) => {
+                let v = self.eval_expr(expr, frame, host)?;
+                Arc::from(self.value_to_string(&v, host)?)
+            }
+        };
+        check_forbidden_prop(&key, Some(span))?;
+        Ok(key)
+    }
+
+    pub(super) fn insert_obj_prop(
+        &self,
+        obj: &mut JsObject,
+        key: Arc<str>,
+        value: Value,
+        span: Option<SourceSpan>,
+    ) -> Result<(), ScriptError> {
+        if !obj.contains_key(&key) {
+            self.check_collection_len(obj.len().saturating_add(1))?;
+        }
+        obj.set_arc(key, value, span)?;
+        if obj.key_bytes() > self.limits.max_heap_bytes {
+            return Err(ScriptError::HeapLimitExceeded {
+                limit: self.limits.max_heap_bytes,
             });
         }
-        Ok(key)
+        Ok(())
     }
 
     fn eval_expr(
         &mut self,
         expr: &Expr,
-        env: EnvId,
-        this_val: Value,
+        frame: Frame<'_>,
         host: &mut dyn HostBridge,
     ) -> Result<Value, ScriptError> {
         self.step(host)?;
@@ -1328,81 +1070,51 @@ impl Vm {
             Expr::Null(_) => Ok(Value::Null),
             Expr::Bool(b, _) => Ok(Value::Bool(*b)),
             Expr::Number(n, _) => Ok(Value::Number(*n)),
-            Expr::String(s, _) => Ok(Value::String(self.heap.alloc_string(s.clone())?)),
-            Expr::Regex { spec, span } => {
-                let compiled = CompiledRegex::compile(&spec.0, &spec.1, Some(*span))?;
-                Ok(Value::Regex(self.heap.alloc_regex(compiled)?))
+            Expr::String(s, _) => Ok(Value::String(self.heap.alloc_arc_str(s.clone())?)),
+            Expr::Regex { regex, .. } => {
+                self.heap.charge_regex(regex)?;
+                Ok(Value::Regex(regex.clone()))
             }
             Expr::Template { parts, .. } => {
                 let mut out = String::new();
                 for part in parts {
                     match part {
-                        TemplatePart::Literal(s) => out.push_str(s),
+                        TemplatePart::Literal(s) => self.push_bounded(&mut out, s)?,
                         TemplatePart::Expr(e) => {
-                            let v = self.eval_expr(e, env, this_val.clone(), host)?;
-                            out.push_str(&self.value_to_string(&v, host)?);
+                            let v = self.eval_expr(e, frame, host)?;
+                            let piece = self.value_to_string(&v, host)?;
+                            self.push_bounded(&mut out, &piece)?;
                         }
-                    }
-                    if out.len() > self.limits.max_string_bytes {
-                        return Err(ScriptError::StringLimitExceeded {
-                            limit: self.limits.max_string_bytes,
-                        });
                     }
                 }
                 Ok(Value::String(self.heap.alloc_string(out)?))
             }
             Expr::Ident(name, span) => {
-                if is_forbidden_global(name) {
-                    return Err(ScriptError::ForbiddenGlobal {
-                        name: name.clone(),
-                        span: Some(*span),
-                    });
-                }
-                if is_forbidden_property(name) {
-                    return Err(ScriptError::ForbiddenProperty {
-                        name: name.clone(),
-                        span: Some(*span),
-                    });
-                }
-                self.heap
-                    .env_get(env, name)
-                    .ok_or_else(|| ScriptError::Runtime {
-                        message: format!("ReferenceError: `{name}` is not defined"),
-                        span: Some(*span),
-                    })
+                debug_assert!(!is_forbidden_global(name) && !is_forbidden_property(name));
+                self.heap.env_get(frame.env, name).ok_or_else(|| {
+                    ScriptError::runtime(
+                        format!("ReferenceError: `{name}` is not defined"),
+                        Some(*span),
+                    )
+                })
             }
-            Expr::This(_) => Ok(this_val),
+            Expr::This(_) => Ok(frame.this.clone()),
             Expr::Array { elements, span } => {
-                let mut items = Vec::new();
+                let mut items = Vec::with_capacity(elements.len());
                 for elem in elements {
                     match elem {
-                        ArrayElem::Hole => {
-                            if items.len() >= self.limits.max_collection_len {
-                                return Err(ScriptError::CollectionLimitExceeded {
-                                    limit: self.limits.max_collection_len,
-                                });
-                            }
-                            items.push(Value::Undefined);
-                        }
-                        ArrayElem::Expr(e) => {
-                            let v = self.eval_expr(e, env, this_val.clone(), host)?;
-                            if items.len() >= self.limits.max_collection_len {
-                                return Err(ScriptError::CollectionLimitExceeded {
-                                    limit: self.limits.max_collection_len,
-                                });
-                            }
+                        ArrayElem::Hole | ArrayElem::Expr(_) => {
+                            let v = match elem {
+                                ArrayElem::Expr(e) => self.eval_expr(e, frame, host)?,
+                                _ => Value::Undefined,
+                            };
+                            self.check_collection_len(items.len().saturating_add(1))?;
                             items.push(v);
                         }
                         ArrayElem::Spread(e) => {
-                            let v = self.eval_expr(e, env, this_val.clone(), host)?;
+                            let v = self.eval_expr(e, frame, host)?;
                             let spread = self.value_to_iterable(&v, Some(*span), host)?;
-                            if items.len().saturating_add(spread.len())
-                                > self.limits.max_collection_len
-                            {
-                                return Err(ScriptError::CollectionLimitExceeded {
-                                    limit: self.limits.max_collection_len,
-                                });
-                            }
+                            self.check_collection_len(items.len().saturating_add(spread.len()))?;
                             items.extend(spread);
                         }
                     }
@@ -1410,48 +1122,29 @@ impl Vm {
                 Ok(Value::Array(self.heap.alloc_array(items)?))
             }
             Expr::Object { props, .. } => {
-                let mut obj = JsObject::new();
+                let mut obj = JsObject::with_capacity(props.len());
                 for prop in props {
                     match prop {
                         ObjProp::KeyValue { key, value, span } => {
-                            let k = self.eval_prop_key(key, env, this_val.clone(), host)?;
-                            let v = self.eval_expr(value, env, this_val.clone(), host)?;
-                            if obj.len() >= self.limits.max_collection_len && !obj.contains_key(&k)
-                            {
-                                return Err(ScriptError::CollectionLimitExceeded {
-                                    limit: self.limits.max_collection_len,
-                                });
-                            }
-                            obj.set(k, v, Some(*span))?;
-                            if obj.key_bytes() > self.limits.max_heap_bytes {
-                                return Err(ScriptError::HeapLimitExceeded {
-                                    limit: self.limits.max_heap_bytes,
-                                });
-                            }
+                            let k = self.eval_prop_key(key, frame, host)?;
+                            let v = self.eval_expr(value, frame, host)?;
+                            self.insert_obj_prop(&mut obj, k, v, Some(*span))?;
                         }
                         ObjProp::Spread(e, span) => {
-                            let v = self.eval_expr(e, env, this_val.clone(), host)?;
-                            if let Value::Object(src_id) = v {
-                                let entries: Vec<(String, Value)> = self
-                                    .heap
-                                    .obj(src_id)
-                                    .iter()
-                                    .map(|(k, v)| (k.to_owned(), v.clone()))
-                                    .collect();
-                                for (k, val) in entries {
-                                    if obj.len() >= self.limits.max_collection_len
-                                        && !obj.contains_key(&k)
-                                    {
-                                        return Err(ScriptError::CollectionLimitExceeded {
-                                            limit: self.limits.max_collection_len,
-                                        });
-                                    }
-                                    obj.set(k, val, Some(*span))?;
-                                    if obj.key_bytes() > self.limits.max_heap_bytes {
-                                        return Err(ScriptError::HeapLimitExceeded {
-                                            limit: self.limits.max_heap_bytes,
-                                        });
-                                    }
+                            if let Value::Object(src_id) = self.eval_expr(e, frame, host)? {
+                                for (k, val) in self.heap.obj(src_id).iter_arc() {
+                                    Self::step_parts(
+                                        &mut self.steps,
+                                        &self.limits,
+                                        self.started,
+                                        host,
+                                    )?;
+                                    self.insert_obj_prop(
+                                        &mut obj,
+                                        k.clone(),
+                                        val.clone(),
+                                        Some(*span),
+                                    )?;
                                 }
                             }
                         }
@@ -1462,41 +1155,38 @@ impl Vm {
             Expr::Fn(decl) => {
                 let cid = self.heap.alloc_closure(Closure {
                     decl: decl.clone(),
-                    env,
-                    captured_this: if decl.is_arrow { Some(this_val) } else { None },
+                    env: frame.env,
+                    captured_this: decl.is_arrow.then(|| frame.this.clone()),
                 })?;
                 Ok(Value::Closure(cid))
             }
-            Expr::Await { expr, .. } => self.eval_expr(expr, env, this_val, host),
+            Expr::Await { expr, .. } => self.eval_expr(expr, frame, host),
             Expr::Unary { op, expr, span } => {
                 if *op == UnaryOp::Typeof
                     && let Expr::Ident(name, ispan) = expr.as_ref()
                 {
                     if is_forbidden_global(name) {
-                        return Err(ScriptError::ForbiddenGlobal {
-                            name: name.clone(),
-                            span: Some(*ispan),
-                        });
+                        return Err(ScriptError::forbidden_global(name.as_ref(), Some(*ispan)));
                     }
                     let ty = self
                         .heap
-                        .env_get(env, name)
+                        .env_get(frame.env, name)
                         .map_or("undefined", |v| v.type_of());
                     return Ok(Value::String(self.heap.alloc_string(ty)?));
                 }
                 if *op == UnaryOp::Delete {
-                    if let Expr::Member {
+                    let ok = if let Expr::Member {
                         object, property, ..
                     } = expr.as_ref()
                     {
-                        let obj_val = self.eval_expr(object, env, this_val.clone(), host)?;
-                        let key = self.eval_member_prop(property, env, this_val, *span, host)?;
-                        let ok = match obj_val {
+                        let obj_val = self.eval_expr(object, frame, host)?;
+                        let key = self.eval_member_prop(property, frame, *span, host)?;
+                        match obj_val {
                             Value::Object(oid) => {
                                 self.heap.obj_mut(oid).delete(&key, Some(*span))?
                             }
                             Value::Array(aid) => {
-                                if let Ok(idx) = key.parse::<usize>()
+                                if let Some(idx) = parse_array_index(&key)
                                     && idx < self.heap.arr(aid).len()
                                 {
                                     self.heap.arr_mut(aid)[idx] = Value::Undefined;
@@ -1504,21 +1194,22 @@ impl Vm {
                                 true
                             }
                             _ => true,
-                        };
-                        return Ok(Value::Bool(ok));
-                    }
-                    return Ok(Value::Bool(true));
+                        }
+                    } else {
+                        true
+                    };
+                    return Ok(Value::Bool(ok));
                 }
-                let val = self.eval_expr(expr, env, this_val, host)?;
-                match op {
-                    UnaryOp::Neg => Ok(Value::Number(-val.to_number())),
-                    UnaryOp::Pos => Ok(Value::Number(val.to_number())),
-                    UnaryOp::Not => Ok(Value::Bool(!val.is_truthy())),
-                    UnaryOp::BitNot => Ok(Value::Number(f64::from(!to_int32(val.to_number())))),
-                    UnaryOp::Typeof => Ok(Value::String(self.heap.alloc_string(val.type_of())?)),
-                    UnaryOp::Void => Ok(Value::Undefined),
+                let val = self.eval_expr(expr, frame, host)?;
+                Ok(match op {
+                    UnaryOp::Neg => Value::Number(-val.to_number()),
+                    UnaryOp::Pos => Value::Number(val.to_number()),
+                    UnaryOp::Not => Value::Bool(!val.is_truthy()),
+                    UnaryOp::BitNot => Value::Number(f64::from(!to_int32(val.to_number()))),
+                    UnaryOp::Typeof => Value::String(self.heap.alloc_string(val.type_of())?),
+                    UnaryOp::Void => Value::Undefined,
                     UnaryOp::Delete => unreachable!(),
-                }
+                })
             }
             Expr::Update {
                 op,
@@ -1528,35 +1219,21 @@ impl Vm {
             } => {
                 let delta = if *op == UpdateOp::Inc { 1.0 } else { -1.0 };
                 match target.as_ref() {
-                    Expr::Ident(name, ispan) => {
-                        let old =
-                            self.heap
-                                .env_get(env, name)
-                                .ok_or_else(|| ScriptError::Runtime {
-                                    message: format!("ReferenceError: `{name}` is not defined"),
-                                    span: Some(*ispan),
-                                })?;
-                        let old_n = old.to_number();
-                        let new_n = old_n + delta;
+                    Expr::Ident(name, ispan) => Ok(Value::Number(
                         self.heap
-                            .env_assign(env, name, Value::Number(new_n), Some(*span))?;
-                        Ok(Value::Number(if *prefix { new_n } else { old_n }))
-                    }
+                            .env_update_number(frame.env, name, delta, *prefix, *ispan, *span)?,
+                    )),
                     Expr::Member {
                         object, property, ..
                     } => {
-                        let obj = self.eval_expr(object, env, this_val.clone(), host)?;
-                        let key = self.eval_member_prop(property, env, this_val, *span, host)?;
-                        let old = self.get_property(&obj, &key, Some(*span))?;
-                        let old_n = old.to_number();
+                        let obj = self.eval_expr(object, frame, host)?;
+                        let key = self.eval_member_prop_arc(property, frame, *span, host)?;
+                        let old_n = self.get_property(&obj, &key, Some(*span))?.to_number();
                         let new_n = old_n + delta;
-                        self.set_property(&obj, key, Value::Number(new_n), Some(*span))?;
+                        self.set_property_arc(&obj, key, Value::Number(new_n), Some(*span))?;
                         Ok(Value::Number(if *prefix { new_n } else { old_n }))
                     }
-                    _ => Err(ScriptError::Runtime {
-                        message: "invalid update target".into(),
-                        span: Some(*span),
-                    }),
+                    _ => Err(ScriptError::runtime("invalid update target", Some(*span))),
                 }
             }
             Expr::Binary {
@@ -1565,36 +1242,23 @@ impl Vm {
                 right,
                 span,
             } => {
-                let lv = self.eval_expr(left, env, this_val.clone(), host)?;
-                let rv = self.eval_expr(right, env, this_val, host)?;
+                let lv = self.eval_expr(left, frame, host)?;
+                let rv = self.eval_expr(right, frame, host)?;
                 self.eval_binary(*op, lv, rv, Some(*span), host)
             }
             Expr::Logical {
                 op, left, right, ..
             } => {
-                let lv = self.eval_expr(left, env, this_val.clone(), host)?;
-                match op {
-                    LogicalOp::And => {
-                        if lv.is_truthy() {
-                            self.eval_expr(right, env, this_val, host)
-                        } else {
-                            Ok(lv)
-                        }
-                    }
-                    LogicalOp::Or => {
-                        if lv.is_truthy() {
-                            Ok(lv)
-                        } else {
-                            self.eval_expr(right, env, this_val, host)
-                        }
-                    }
-                    LogicalOp::Nullish => {
-                        if lv.is_nullish() {
-                            self.eval_expr(right, env, this_val, host)
-                        } else {
-                            Ok(lv)
-                        }
-                    }
+                let lv = self.eval_expr(left, frame, host)?;
+                let eval_right = match op {
+                    LogicalOp::And => lv.is_truthy(),
+                    LogicalOp::Or => !lv.is_truthy(),
+                    LogicalOp::Nullish => lv.is_nullish(),
+                };
+                if eval_right {
+                    self.eval_expr(right, frame, host)
+                } else {
+                    Ok(lv)
                 }
             }
             Expr::Conditional {
@@ -1603,11 +1267,10 @@ impl Vm {
                 else_expr,
                 ..
             } => {
-                let cv = self.eval_expr(cond, env, this_val.clone(), host)?;
-                if cv.is_truthy() {
-                    self.eval_expr(then_expr, env, this_val, host)
+                if self.eval_expr(cond, frame, host)?.is_truthy() {
+                    self.eval_expr(then_expr, frame, host)
                 } else {
-                    self.eval_expr(else_expr, env, this_val, host)
+                    self.eval_expr(else_expr, frame, host)
                 }
             }
             Expr::Assign {
@@ -1615,43 +1278,31 @@ impl Vm {
                 target,
                 value,
                 span,
-            } => self.eval_assign(*op, target, value, *span, env, this_val, host),
+            } => self.eval_assign(*op, target, value, *span, frame, host),
             Expr::Sequence { exprs, .. } => {
                 let mut out = Value::Undefined;
                 for e in exprs {
-                    out = self.eval_expr(e, env, this_val.clone(), host)?;
+                    out = self.eval_expr(e, frame, host)?;
                 }
                 Ok(out)
             }
             Expr::Member {
                 object,
                 property,
-                optional,
                 span,
             } => {
-                let obj = self.eval_expr(object, env, this_val.clone(), host)?;
-                if *optional && obj.is_nullish() {
-                    return Ok(Value::Undefined);
-                }
-                let key = self.eval_member_prop(property, env, this_val, *span, host)?;
+                let obj = self.eval_expr(object, frame, host)?;
+                let key = self.eval_member_prop(property, frame, *span, host)?;
                 self.get_property(&obj, &key, Some(*span))
             }
-            Expr::Call {
-                callee,
-                args,
-                optional,
-                span,
-            } => {
-                let (recv, func) = self.eval_callee(callee, env, this_val.clone(), host)?;
-                if *optional && func.is_nullish() {
-                    return Ok(Value::Undefined);
-                }
-                let evaluated_args = self.eval_call_args(args, env, this_val, *span, host)?;
-                self.call_value(func, recv, &evaluated_args, Some(*span), host)
+            Expr::Call { callee, args, span } => {
+                let (recv, func) = self.eval_callee(callee, frame, host)?;
+                let evaluated_args = self.eval_call_args(args, frame, *span, host)?;
+                self.call_value(func, recv, evaluated_args.as_slice(), Some(*span), host)
             }
             Expr::New { callee, args, span } => {
-                let func = self.eval_expr(callee, env, this_val.clone(), host)?;
-                let evaluated_args = self.eval_call_args(args, env, this_val, *span, host)?;
+                let func = self.eval_expr(callee, frame, host)?;
+                let evaluated_args = self.eval_call_args(args, frame, *span, host)?;
                 match func {
                     Value::Native(
                         nf @ (NativeFn::ErrorCtor(_)
@@ -1661,13 +1312,19 @@ impl Vm {
                         | NativeFn::StringCtor
                         | NativeFn::NumberCtor
                         | NativeFn::BooleanCtor),
-                    ) => self.call_native(nf, Value::Undefined, &evaluated_args, Some(*span), host),
-                    Value::Closure(cid) => {
+                    ) => self.call_native(
+                        nf,
+                        Value::Undefined,
+                        evaluated_args.as_slice(),
+                        Some(*span),
+                        host,
+                    ),
+                    Value::Closure(cid) if !self.heap.closure(cid).decl.is_arrow => {
                         let instance = Value::Object(self.heap.alloc_object(JsObject::new())?);
                         let ret = self.call_closure(
                             cid,
                             instance.clone(),
-                            &evaluated_args,
+                            evaluated_args.as_slice(),
                             Some(*span),
                             host,
                         )?;
@@ -1677,58 +1334,46 @@ impl Vm {
                             Ok(instance)
                         }
                     }
-                    _ => Err(ScriptError::Runtime {
-                        message: "target is not a constructor".into(),
-                        span: Some(*span),
-                    }),
+                    _ => Err(ScriptError::runtime(
+                        "target is not a constructor",
+                        Some(*span),
+                    )),
                 }
             }
             Expr::OptionalChain { base, steps, .. } => {
-                let mut cur = self.eval_expr(base, env, this_val.clone(), host)?;
-                let mut recv = Value::Undefined;
+                let (mut recv, mut cur) = if matches!(steps.first(), Some(ChainStep::Call { .. })) {
+                    self.eval_callee(base, frame, host)?
+                } else {
+                    (Value::Undefined, self.eval_expr(base, frame, host)?)
+                };
                 for step in steps {
-                    match step {
-                        ChainStep::Member {
-                            property,
-                            optional,
-                            span,
-                        } => {
-                            if cur.is_nullish() {
-                                if *optional {
-                                    return Ok(Value::Undefined);
-                                }
-                                return Err(ScriptError::Runtime {
-                                    message: "Cannot read properties of null or undefined".into(),
-                                    span: Some(*span),
-                                });
-                            }
-                            let key = self.eval_member_prop(
-                                property,
-                                env,
-                                this_val.clone(),
-                                *span,
-                                host,
-                            )?;
-                            recv = cur.clone();
-                            cur = self.get_property(&cur, &key, Some(*span))?;
+                    let (optional, span, null_msg) = match step {
+                        ChainStep::Member { optional, span, .. } => (
+                            *optional,
+                            *span,
+                            "Cannot read properties of null or undefined",
+                        ),
+                        ChainStep::Call { optional, span, .. } => {
+                            (*optional, *span, "value is not a function")
                         }
-                        ChainStep::Call {
-                            args,
-                            optional,
-                            span,
-                        } => {
-                            if cur.is_nullish() {
-                                if *optional {
-                                    return Ok(Value::Undefined);
-                                }
-                                return Err(ScriptError::Runtime {
-                                    message: "value is not a function".into(),
-                                    span: Some(*span),
-                                });
-                            }
-                            let evaluated =
-                                self.eval_call_args(args, env, this_val.clone(), *span, host)?;
-                            cur = self.call_value(cur, recv, &evaluated, Some(*span), host)?;
+                    };
+                    if cur.is_nullish() {
+                        return if optional {
+                            Ok(Value::Undefined)
+                        } else {
+                            Err(ScriptError::runtime(null_msg, Some(span)))
+                        };
+                    }
+                    match step {
+                        ChainStep::Member { property, .. } => {
+                            let key = self.eval_member_prop(property, frame, span, host)?;
+                            recv = cur.clone();
+                            cur = self.get_property(&cur, &key, Some(span))?;
+                        }
+                        ChainStep::Call { args, .. } => {
+                            let evaluated = self.eval_call_args(args, frame, span, host)?;
+                            cur =
+                                self.call_value(cur, recv, evaluated.as_slice(), Some(span), host)?;
                             recv = Value::Undefined;
                         }
                     }
@@ -1741,113 +1386,126 @@ impl Vm {
     fn eval_callee(
         &mut self,
         callee: &Expr,
-        env: EnvId,
-        this_val: Value,
+        frame: Frame<'_>,
         host: &mut dyn HostBridge,
     ) -> Result<(Value, Value), ScriptError> {
         if let Expr::Member {
             object,
             property,
-            optional,
             span,
         } = callee
         {
-            let obj = self.eval_expr(object, env, this_val.clone(), host)?;
-            if *optional && obj.is_nullish() {
-                return Ok((Value::Undefined, Value::Undefined));
-            }
-            let key = self.eval_member_prop(property, env, this_val, *span, host)?;
+            let obj = self.eval_expr(object, frame, host)?;
+            let key = self.eval_member_prop(property, frame, *span, host)?;
             let func = self.get_property(&obj, &key, Some(*span))?;
             Ok((obj, func))
         } else {
-            let func = self.eval_expr(callee, env, this_val, host)?;
-            Ok((Value::Undefined, func))
+            Ok((Value::Undefined, self.eval_expr(callee, frame, host)?))
         }
     }
 
     fn eval_call_args(
         &mut self,
         args: &[CallArg],
-        env: EnvId,
-        this_val: Value,
+        frame: Frame<'_>,
         span: SourceSpan,
         host: &mut dyn HostBridge,
-    ) -> Result<Vec<Value>, ScriptError> {
+    ) -> Result<CallArgsBuf, ScriptError> {
+        if args.len() <= 4 && args.iter().all(|a| matches!(a, CallArg::Expr(_))) {
+            let mut stack = [
+                Value::Undefined,
+                Value::Undefined,
+                Value::Undefined,
+                Value::Undefined,
+            ];
+            for (slot, arg) in stack.iter_mut().zip(args.iter()) {
+                let CallArg::Expr(e) = arg else {
+                    unreachable!();
+                };
+                *slot = self.eval_expr(e, frame, host)?;
+            }
+            return Ok(CallArgsBuf::Stack(stack, args.len()));
+        }
         let mut out = Vec::with_capacity(args.len());
         for arg in args {
             match arg {
-                CallArg::Expr(e) => out.push(self.eval_expr(e, env, this_val.clone(), host)?),
+                CallArg::Expr(e) => out.push(self.eval_expr(e, frame, host)?),
                 CallArg::Spread(e) => {
-                    let v = self.eval_expr(e, env, this_val.clone(), host)?;
+                    let v = self.eval_expr(e, frame, host)?;
                     let spread = self.value_to_iterable(&v, Some(span), host)?;
-                    if out.len().saturating_add(spread.len()) > self.limits.max_collection_len {
-                        return Err(ScriptError::CollectionLimitExceeded {
-                            limit: self.limits.max_collection_len,
-                        });
-                    }
+                    self.check_collection_len(out.len().saturating_add(spread.len()))?;
                     out.extend(spread);
                 }
             }
         }
-        Ok(out)
+        Ok(CallArgsBuf::Heap(out))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn eval_compound_rhs(
+        &mut self,
+        op: AssignOp,
+        old: Value,
+        value_expr: &Expr,
+        span: SourceSpan,
+        frame: Frame<'_>,
+        host: &mut dyn HostBridge,
+    ) -> Result<Option<Value>, ScriptError> {
+        let short_circuit = match op {
+            AssignOp::AndAssign => !old.is_truthy(),
+            AssignOp::OrAssign => old.is_truthy(),
+            AssignOp::NullishAssign => !old.is_nullish(),
+            other => {
+                let rv = self.eval_expr(value_expr, frame, host)?;
+                return Ok(Some(self.eval_binary(
+                    assign_to_binop(other),
+                    old,
+                    rv,
+                    Some(span),
+                    host,
+                )?));
+            }
+        };
+        if short_circuit {
+            Ok(None)
+        } else {
+            Ok(Some(self.eval_expr(value_expr, frame, host)?))
+        }
+    }
+
     fn eval_assign(
         &mut self,
         op: AssignOp,
         target: &AssignTarget,
         value_expr: &Expr,
         span: SourceSpan,
-        env: EnvId,
-        this_val: Value,
+        frame: Frame<'_>,
         host: &mut dyn HostBridge,
     ) -> Result<Value, ScriptError> {
         match target {
             AssignTarget::Pattern(pat) => {
-                let val = self.eval_expr(value_expr, env, this_val.clone(), host)?;
-                self.assign_pattern(pat, val.clone(), env, this_val, host)?;
+                let val = self.eval_expr(value_expr, frame, host)?;
+                self.apply_pattern(pat, val.clone(), PatternMode::Assign, frame, host)?;
                 Ok(val)
             }
             AssignTarget::Ident(name, ispan) => {
-                if op == AssignOp::Assign {
-                    let val = self.eval_expr(value_expr, env, this_val, host)?;
-                    self.heap.env_assign(env, name, val.clone(), Some(*ispan))?;
-                    return Ok(val);
-                }
-                let old = self
-                    .heap
-                    .env_get(env, name)
-                    .ok_or_else(|| ScriptError::Runtime {
-                        message: format!("ReferenceError: `{name}` is not defined"),
-                        span: Some(*ispan),
+                let next = if op == AssignOp::Assign {
+                    self.eval_expr(value_expr, frame, host)?
+                } else {
+                    let old = self.heap.env_get(frame.env, name).ok_or_else(|| {
+                        ScriptError::runtime(
+                            format!("ReferenceError: `{name}` is not defined"),
+                            Some(*ispan),
+                        )
                     })?;
-                let next = match op {
-                    AssignOp::AndAssign => {
-                        if !old.is_truthy() {
-                            return Ok(old);
-                        }
-                        self.eval_expr(value_expr, env, this_val, host)?
-                    }
-                    AssignOp::OrAssign => {
-                        if old.is_truthy() {
-                            return Ok(old);
-                        }
-                        self.eval_expr(value_expr, env, this_val, host)?
-                    }
-                    AssignOp::NullishAssign => {
-                        if !old.is_nullish() {
-                            return Ok(old);
-                        }
-                        self.eval_expr(value_expr, env, this_val, host)?
-                    }
-                    other => {
-                        let rv = self.eval_expr(value_expr, env, this_val, host)?;
-                        self.eval_binary(assign_to_binop(other), old, rv, Some(span), host)?
-                    }
+                    let Some(v) =
+                        self.eval_compound_rhs(op, old.clone(), value_expr, span, frame, host)?
+                    else {
+                        return Ok(old);
+                    };
+                    v
                 };
                 self.heap
-                    .env_assign(env, name, next.clone(), Some(*ispan))?;
+                    .env_assign(frame.env, name, next.clone(), Some(*ispan))?;
                 Ok(next)
             }
             AssignTarget::Member {
@@ -1855,39 +1513,20 @@ impl Vm {
                 property,
                 span: mspan,
             } => {
-                let obj = self.eval_expr(object, env, this_val.clone(), host)?;
-                let key = self.eval_member_prop(property, env, this_val.clone(), *mspan, host)?;
-                if op == AssignOp::Assign {
-                    let val = self.eval_expr(value_expr, env, this_val, host)?;
-                    self.set_property(&obj, key, val.clone(), Some(span))?;
-                    return Ok(val);
-                }
-                let old = self.get_property(&obj, &key, Some(span))?;
-                let next = match op {
-                    AssignOp::AndAssign => {
-                        if !old.is_truthy() {
-                            return Ok(old);
-                        }
-                        self.eval_expr(value_expr, env, this_val, host)?
-                    }
-                    AssignOp::OrAssign => {
-                        if old.is_truthy() {
-                            return Ok(old);
-                        }
-                        self.eval_expr(value_expr, env, this_val, host)?
-                    }
-                    AssignOp::NullishAssign => {
-                        if !old.is_nullish() {
-                            return Ok(old);
-                        }
-                        self.eval_expr(value_expr, env, this_val, host)?
-                    }
-                    other => {
-                        let rv = self.eval_expr(value_expr, env, this_val, host)?;
-                        self.eval_binary(assign_to_binop(other), old, rv, Some(span), host)?
-                    }
+                let obj = self.eval_expr(object, frame, host)?;
+                let key = self.eval_member_prop_arc(property, frame, *mspan, host)?;
+                let next = if op == AssignOp::Assign {
+                    self.eval_expr(value_expr, frame, host)?
+                } else {
+                    let old = self.get_property(&obj, &key, Some(span))?;
+                    let Some(v) =
+                        self.eval_compound_rhs(op, old.clone(), value_expr, span, frame, host)?
+                    else {
+                        return Ok(old);
+                    };
+                    v
                 };
-                self.set_property(&obj, key, next.clone(), Some(span))?;
+                self.set_property_arc(&obj, key, next.clone(), Some(span))?;
                 Ok(next)
             }
         }
@@ -1919,100 +1558,67 @@ impl Vm {
                     Ok(Value::Number(left.to_number() + right.to_number()))
                 }
             }
-            BinOp::Sub => Ok(Value::Number(left.to_number() - right.to_number())),
-            BinOp::Mul => Ok(Value::Number(left.to_number() * right.to_number())),
-            BinOp::Div => Ok(Value::Number(left.to_number() / right.to_number())),
-            BinOp::Mod => Ok(Value::Number(left.to_number() % right.to_number())),
-            BinOp::Pow => Ok(Value::Number(left.to_number().powf(right.to_number()))),
+            BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => {
+                let (l, r) = (left.to_number(), right.to_number());
+                Ok(Value::Number(match op {
+                    BinOp::Sub => l - r,
+                    BinOp::Mul => l * r,
+                    BinOp::Div => l / r,
+                    BinOp::Mod => l % r,
+                    _ => l.powf(r),
+                }))
+            }
             BinOp::StrictEq => Ok(Value::Bool(left.strict_eq(&right))),
             BinOp::StrictNeq => Ok(Value::Bool(!left.strict_eq(&right))),
             BinOp::Eq => Ok(Value::Bool(left.abstract_eq(&right))),
             BinOp::Neq => Ok(Value::Bool(!left.abstract_eq(&right))),
-            BinOp::Lt => Ok(Value::Bool(compare_values(
-                &left,
-                &right,
-                |a, b| a < b,
-                |a, b| a < b,
-            ))),
-            BinOp::Lte => Ok(Value::Bool(compare_values(
-                &left,
-                &right,
-                |a, b| a <= b,
-                |a, b| a <= b,
-            ))),
-            BinOp::Gt => Ok(Value::Bool(compare_values(
-                &left,
-                &right,
-                |a, b| a > b,
-                |a, b| a > b,
-            ))),
-            BinOp::Gte => Ok(Value::Bool(compare_values(
-                &left,
-                &right,
-                |a, b| a >= b,
-                |a, b| a >= b,
-            ))),
-            BinOp::BitAnd => Ok(Value::Number(f64::from(
-                to_int32(left.to_number()) & to_int32(right.to_number()),
-            ))),
-            BinOp::BitOr => Ok(Value::Number(f64::from(
-                to_int32(left.to_number()) | to_int32(right.to_number()),
-            ))),
-            BinOp::BitXor => Ok(Value::Number(f64::from(
-                to_int32(left.to_number()) ^ to_int32(right.to_number()),
-            ))),
-            BinOp::Shl => {
-                let shift = to_uint32(right.to_number()) & 0x1F;
-                Ok(Value::Number(f64::from(
-                    to_int32(left.to_number()).wrapping_shl(shift),
-                )))
+            BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => {
+                Ok(Value::Bool(compare_values(op, &left, &right)))
             }
-            BinOp::Shr => {
-                let shift = to_uint32(right.to_number()) & 0x1F;
-                Ok(Value::Number(f64::from(
-                    to_int32(left.to_number()).wrapping_shr(shift),
-                )))
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                let (l, r) = (to_int32(left.to_number()), to_int32(right.to_number()));
+                let shift = (r as u32) & 0x1F;
+                Ok(Value::Number(f64::from(match op {
+                    BinOp::BitAnd => l & r,
+                    BinOp::BitOr => l | r,
+                    BinOp::BitXor => l ^ r,
+                    BinOp::Shl => l.wrapping_shl(shift),
+                    _ => l.wrapping_shr(shift),
+                })))
             }
-            BinOp::Ushr => {
-                let shift = to_uint32(right.to_number()) & 0x1F;
-                Ok(Value::Number(f64::from(
-                    to_uint32(left.to_number()).wrapping_shr(shift),
-                )))
-            }
+            BinOp::Ushr => Ok(Value::Number(f64::from(
+                to_uint32(left.to_number()).wrapping_shr(to_uint32(right.to_number()) & 0x1F),
+            ))),
             BinOp::In => {
                 let key = self.value_to_string(&left, host)?;
-                if is_forbidden_property(&key) {
-                    return Err(ScriptError::ForbiddenProperty { name: key, span });
-                }
+                check_forbidden_prop(&key, span)?;
                 let hit = match right {
                     Value::Object(oid) => self.heap.obj(oid).contains_key(&key),
                     Value::Array(aid) => {
                         key == "length"
-                            || key
-                                .parse::<usize>()
-                                .is_ok_and(|i| i < self.heap.arr(aid).len())
+                            || parse_array_index(&key).is_some_and(|i| i < self.heap.arr(aid).len())
                     }
                     _ => {
-                        return Err(ScriptError::Runtime {
-                            message: "right-hand side of `in` must be an object".into(),
+                        return Err(ScriptError::runtime(
+                            "right-hand side of `in` must be an object",
                             span,
-                        });
+                        ));
                     }
                 };
                 Ok(Value::Bool(hit))
             }
             BinOp::Instanceof => {
                 let hit = match (&left, &right) {
-                    (Value::Array(_), Value::Native(NativeFn::ArrayCtor)) => true,
-                    (Value::Regex(_), Value::Native(NativeFn::RegExpCtor)) => true,
+                    (Value::Array(_), Value::Native(NativeFn::ArrayCtor))
+                    | (Value::Regex(_), Value::Native(NativeFn::RegExpCtor))
+                    | (Value::Object(_) | Value::Array(_), Value::Native(NativeFn::ObjectCtor)) => {
+                        true
+                    }
                     (Value::Object(oid), Value::Native(NativeFn::ErrorCtor(kind))) => {
                         let obj = self.heap.obj(*oid);
                         obj.error_tag
                             && (*kind == "Error"
                                 || matches!(obj.get("name"), Some(Value::String(s)) if s.as_ref() == *kind))
-                    }
-                    (Value::Object(_) | Value::Array(_), Value::Native(NativeFn::ObjectCtor)) => {
-                        true
                     }
                     _ => false,
                 };
@@ -2032,10 +1638,7 @@ impl Vm {
         match callee {
             Value::Closure(cid) => self.call_closure(cid, this_val, args, span, host),
             Value::Native(nf) => self.call_native(nf, this_val, args, span, host),
-            _ => Err(ScriptError::Runtime {
-                message: "value is not a function".into(),
-                span,
-            }),
+            _ => Err(ScriptError::runtime("value is not a function", span)),
         }
     }
 
@@ -2044,7 +1647,7 @@ impl Vm {
         cid: ClosureId,
         this_val: Value,
         args: &[Value],
-        span: Option<SourceSpan>,
+        _span: Option<SourceSpan>,
         host: &mut dyn HostBridge,
     ) -> Result<Value, ScriptError> {
         self.call_depth += 1;
@@ -2054,29 +1657,23 @@ impl Vm {
                 limit: self.limits.max_call_depth,
             });
         }
-        let result = self.call_closure_inner(cid, this_val, args, span, host);
-        self.call_depth -= 1;
-        result
-    }
-
-    fn call_closure_inner(
-        &mut self,
-        cid: ClosureId,
-        this_val: Value,
-        args: &[Value],
-        _span: Option<SourceSpan>,
-        host: &mut dyn HostBridge,
-    ) -> Result<Value, ScriptError> {
         let closure = self.heap.closure(cid).clone();
         let effective_this = if closure.decl.is_arrow {
             closure.captured_this.unwrap_or(Value::Undefined)
         } else {
             this_val
         };
-        let fn_env = self.heap.alloc_env(Some(closure.env), true)?;
-        let res = self.eval_closure_body(cid, &closure.decl, fn_env, effective_this, args, host);
-        self.heap.release_env_if_unescaped(fn_env);
-        res
+        let result = self
+            .heap
+            .alloc_env(Some(closure.env), true)
+            .and_then(|fn_env| {
+                let res =
+                    self.eval_closure_body(cid, &closure.decl, fn_env, &effective_this, args, host);
+                self.heap.release_env_if_unescaped(fn_env);
+                res
+            });
+        self.call_depth -= 1;
+        result
     }
 
     fn eval_closure_body(
@@ -2084,7 +1681,7 @@ impl Vm {
         cid: ClosureId,
         decl: &FnDecl,
         fn_env: EnvId,
-        effective_this: Value,
+        effective_this: &Value,
         args: &[Value],
         host: &mut dyn HostBridge,
     ) -> Result<Value, ScriptError> {
@@ -2095,20 +1692,16 @@ impl Vm {
                 .env_define(fn_env, name.clone(), Value::Closure(cid), false)?;
         }
 
+        let frame = Frame::new(fn_env, effective_this);
         for (i, param) in decl.params.iter().enumerate() {
             if param.is_rest {
-                let rest_slice = if i < args.len() {
-                    args[i..].to_vec()
-                } else {
-                    Vec::new()
-                };
+                let rest_slice = args.get(i..).unwrap_or(&[]).to_vec();
                 let arr = Value::Array(self.heap.alloc_array(rest_slice)?);
-                self.bind_pattern(
+                self.apply_pattern(
                     &param.pattern,
                     arr,
-                    VarKind::Let,
-                    fn_env,
-                    effective_this.clone(),
+                    PatternMode::Define(VarKind::Let),
+                    frame,
                     host,
                 )?;
                 break;
@@ -2117,28 +1710,36 @@ impl Vm {
             if matches!(val, Value::Undefined)
                 && let Some(def) = &param.default
             {
-                val = self.eval_expr(def, fn_env, effective_this.clone(), host)?;
+                val = self.eval_expr(def, frame, host)?;
             }
-            self.bind_pattern(
-                &param.pattern,
-                val,
-                VarKind::Let,
-                fn_env,
-                effective_this.clone(),
-                host,
-            )?;
+            if let Pattern::Ident(name, _) = &param.pattern {
+                self.heap.env_define(fn_env, name.clone(), val, true)?;
+            } else {
+                self.apply_pattern(
+                    &param.pattern,
+                    val,
+                    PatternMode::Define(VarKind::Let),
+                    frame,
+                    host,
+                )?;
+            }
         }
 
         match &decl.body {
-            FnBody::Expr(expr) => self.eval_expr(expr, fn_env, effective_this, host),
-            FnBody::Block(stmts) => match self.eval_stmts(stmts, fn_env, effective_this, host)? {
-                Flow::Return(v) => Ok(v),
-                Flow::Normal(_) => Ok(Value::Undefined),
-                Flow::Break(_) | Flow::Continue(_) => Err(ScriptError::Runtime {
-                    message: "illegal break or continue statement".into(),
-                    span: Some(decl.span),
-                }),
-            },
+            FnBody::Expr(expr) => self.eval_expr(expr, frame, host),
+            FnBody::Block(stmts) => {
+                if !decl.hoisted_vars.is_empty() {
+                    self.hoist_vars(&decl.hoisted_vars, fn_env)?;
+                }
+                match self.eval_stmts(stmts, frame, host)? {
+                    Flow::Return(v) => Ok(v),
+                    Flow::Normal(_) => Ok(Value::Undefined),
+                    Flow::Break(_) | Flow::Continue(_) => Err(ScriptError::runtime(
+                        "illegal break or continue statement",
+                        Some(decl.span),
+                    )),
+                }
+            }
         }
     }
 
@@ -2148,27 +1749,22 @@ impl Vm {
         key: &str,
         span: Option<SourceSpan>,
     ) -> Result<Value, ScriptError> {
-        if is_forbidden_property(key) {
-            return Err(ScriptError::ForbiddenProperty {
-                name: key.to_owned(),
-                span,
-            });
-        }
+        use MathOp::*;
+        use NativeFn::*;
+        check_forbidden_prop(key, span)?;
         match target {
-            Value::Undefined | Value::Null => Err(ScriptError::Runtime {
-                message: format!("Cannot read property `{key}` of null or undefined"),
+            Value::Undefined | Value::Null => Err(ScriptError::runtime(
+                format!("Cannot read property `{key}` of null or undefined"),
                 span,
-            }),
+            )),
             Value::Object(oid) => {
                 if let Some(val) = self.heap.obj(*oid).get(key) {
                     return Ok(val.clone());
                 }
                 Ok(match key {
-                    "toString" => Value::Native(NativeFn::ObjectMethod(ObjectOp::ToString)),
-                    "valueOf" => Value::Native(NativeFn::ObjectMethod(ObjectOp::ValueOf)),
-                    "hasOwnProperty" => {
-                        Value::Native(NativeFn::ObjectMethod(ObjectOp::HasOwnProperty))
-                    }
+                    "toString" => Value::Native(ObjectMethod(ObjectOp::ToString)),
+                    "valueOf" => Value::Native(ObjectMethod(ObjectOp::ValueOf)),
+                    "hasOwnProperty" => Value::Native(ObjectMethod(ObjectOp::HasOwnProperty)),
                     _ => Value::Undefined,
                 })
             }
@@ -2176,7 +1772,7 @@ impl Vm {
                 if key == "length" {
                     return Ok(Value::Number(self.heap.arr(*aid).len() as f64));
                 }
-                if let Ok(idx) = key.parse::<usize>() {
+                if let Some(idx) = parse_array_index(key) {
                     return Ok(self
                         .heap
                         .arr(*aid)
@@ -2184,132 +1780,78 @@ impl Vm {
                         .cloned()
                         .unwrap_or(Value::Undefined));
                 }
-                Ok(match key {
-                    "push" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Push)),
-                    "pop" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Pop)),
-                    "shift" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Shift)),
-                    "unshift" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Unshift)),
-                    "slice" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Slice)),
-                    "splice" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Splice)),
-                    "concat" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Concat)),
-                    "join" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Join)),
-                    "includes" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Includes)),
-                    "indexOf" => Value::Native(NativeFn::ArrayMethod(ArrayOp::IndexOf)),
-                    "lastIndexOf" => Value::Native(NativeFn::ArrayMethod(ArrayOp::LastIndexOf)),
-                    "at" => Value::Native(NativeFn::ArrayMethod(ArrayOp::At)),
-                    "reverse" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Reverse)),
-                    "flat" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Flat)),
-                    "flatMap" => Value::Native(NativeFn::ArrayMethod(ArrayOp::FlatMap)),
-                    "map" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Map)),
-                    "filter" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Filter)),
-                    "reduce" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Reduce)),
-                    "reduceRight" => Value::Native(NativeFn::ArrayMethod(ArrayOp::ReduceRight)),
-                    "find" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Find)),
-                    "findIndex" => Value::Native(NativeFn::ArrayMethod(ArrayOp::FindIndex)),
-                    "some" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Some)),
-                    "every" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Every)),
-                    "forEach" => Value::Native(NativeFn::ArrayMethod(ArrayOp::ForEach)),
-                    "sort" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Sort)),
-                    "fill" => Value::Native(NativeFn::ArrayMethod(ArrayOp::Fill)),
-                    "toString" => Value::Native(NativeFn::ObjectMethod(ObjectOp::ToString)),
-                    _ => Value::Undefined,
-                })
+                Ok(array_method_for(key)
+                    .map(ArrayMethod)
+                    .or_else(|| (key == "toString").then_some(ObjectMethod(ObjectOp::ToString)))
+                    .map_or(Value::Undefined, Value::Native))
             }
             Value::String(s) => {
                 if key == "length" {
-                    return Ok(Value::Number(s.encode_utf16().count() as f64));
+                    return Ok(Value::Number(builtins::str_utf16_len(s) as f64));
                 }
-                if let Ok(idx) = key.parse::<usize>() {
-                    let units: Vec<u16> = s.encode_utf16().collect();
-                    if idx < units.len() {
-                        let ch = String::from_utf16_lossy(&units[idx..idx + 1]);
-                        return Ok(Value::String(self.heap.alloc_string(ch)?));
-                    }
-                    return Ok(Value::Undefined);
+                if let Some(idx) = parse_array_index(key) {
+                    return Ok(match builtins::utf16_unit_str(s, idx) {
+                        Some(ch_str) => Value::String(self.heap.alloc_str(&ch_str)?),
+                        None => Value::Undefined,
+                    });
                 }
-                Ok(match key {
-                    "trim" => Value::Native(NativeFn::StringMethod(StringOp::Trim)),
-                    "trimStart" | "trimLeft" => {
-                        Value::Native(NativeFn::StringMethod(StringOp::TrimStart))
-                    }
-                    "trimEnd" | "trimRight" => {
-                        Value::Native(NativeFn::StringMethod(StringOp::TrimEnd))
-                    }
-                    "toLowerCase" => Value::Native(NativeFn::StringMethod(StringOp::ToLowerCase)),
-                    "toUpperCase" => Value::Native(NativeFn::StringMethod(StringOp::ToUpperCase)),
-                    "slice" => Value::Native(NativeFn::StringMethod(StringOp::Slice)),
-                    "substring" => Value::Native(NativeFn::StringMethod(StringOp::Substring)),
-                    "split" => Value::Native(NativeFn::StringMethod(StringOp::Split)),
-                    "includes" => Value::Native(NativeFn::StringMethod(StringOp::Includes)),
-                    "startsWith" => Value::Native(NativeFn::StringMethod(StringOp::StartsWith)),
-                    "endsWith" => Value::Native(NativeFn::StringMethod(StringOp::EndsWith)),
-                    "indexOf" => Value::Native(NativeFn::StringMethod(StringOp::IndexOf)),
-                    "lastIndexOf" => Value::Native(NativeFn::StringMethod(StringOp::LastIndexOf)),
-                    "replace" => Value::Native(NativeFn::StringMethod(StringOp::Replace)),
-                    "replaceAll" => Value::Native(NativeFn::StringMethod(StringOp::ReplaceAll)),
-                    "match" => Value::Native(NativeFn::StringMethod(StringOp::Match)),
-                    "search" => Value::Native(NativeFn::StringMethod(StringOp::Search)),
-                    "repeat" => Value::Native(NativeFn::StringMethod(StringOp::Repeat)),
-                    "padStart" => Value::Native(NativeFn::StringMethod(StringOp::PadStart)),
-                    "padEnd" => Value::Native(NativeFn::StringMethod(StringOp::PadEnd)),
-                    "concat" => Value::Native(NativeFn::StringMethod(StringOp::Concat)),
-                    "charAt" => Value::Native(NativeFn::StringMethod(StringOp::CharAt)),
-                    "charCodeAt" => Value::Native(NativeFn::StringMethod(StringOp::CharCodeAt)),
-                    "at" => Value::Native(NativeFn::StringMethod(StringOp::At)),
-                    "toString" => Value::Native(NativeFn::ObjectMethod(ObjectOp::ToString)),
-                    _ => Value::Undefined,
-                })
+                Ok(string_method_for(key)
+                    .map(StringMethod)
+                    .or_else(|| (key == "toString").then_some(ObjectMethod(ObjectOp::ToString)))
+                    .map_or(Value::Undefined, Value::Native))
             }
             Value::Number(_) => Ok(match key {
-                "toFixed" => Value::Native(NativeFn::NumberMethod(NumberOp::Fixed)),
-                "toString" => Value::Native(NativeFn::NumberMethod(NumberOp::RadixString)),
-                "toPrecision" => Value::Native(NativeFn::NumberMethod(NumberOp::Precision)),
-                "valueOf" => Value::Native(NativeFn::ObjectMethod(ObjectOp::ValueOf)),
+                "toFixed" => Value::Native(NumberMethod(NumberOp::Fixed)),
+                "toString" => Value::Native(NumberMethod(NumberOp::RadixString)),
+                "toPrecision" => Value::Native(NumberMethod(NumberOp::Precision)),
+                "valueOf" => Value::Native(ObjectMethod(ObjectOp::ValueOf)),
                 _ => Value::Undefined,
             }),
             Value::Bool(_) => Ok(match key {
-                "toString" => Value::Native(NativeFn::ObjectMethod(ObjectOp::ToString)),
-                "valueOf" => Value::Native(NativeFn::ObjectMethod(ObjectOp::ValueOf)),
+                "toString" => Value::Native(ObjectMethod(ObjectOp::ToString)),
+                "valueOf" => Value::Native(ObjectMethod(ObjectOp::ValueOf)),
                 _ => Value::Undefined,
             }),
-            Value::Regex(re) => match key {
-                "source" => Ok(Value::String(self.heap.alloc_string(re.pattern.clone())?)),
-                "flags" => Ok(Value::String(self.heap.alloc_string(re.flags.clone())?)),
-                "global" => Ok(Value::Bool(re.global)),
-                "ignoreCase" => Ok(Value::Bool(re.ignore_case)),
-                "multiline" => Ok(Value::Bool(re.multiline)),
-                "dotAll" => Ok(Value::Bool(re.dot_all)),
-                "test" => Ok(Value::Native(NativeFn::RegexMethod(RegexOp::Test))),
-                "exec" => Ok(Value::Native(NativeFn::RegexMethod(RegexOp::Exec))),
-                _ => Ok(Value::Undefined),
-            },
-            Value::Native(NativeFn::ArrayCtor) => Ok(match key {
-                "isArray" => Value::Native(NativeFn::ArrayIsArray),
-                "from" => Value::Native(NativeFn::ArrayFrom),
-                "of" => Value::Native(NativeFn::ArrayOf),
+            Value::Regex(re) => Ok(match key {
+                "source" => Value::String(self.heap.alloc_string(re.pattern.clone())?),
+                "flags" => Value::String(self.heap.alloc_string(re.flags.clone())?),
+                "global" => Value::Bool(re.global),
+                "ignoreCase" => Value::Bool(re.ignore_case),
+                "multiline" => Value::Bool(re.multiline),
+                "dotAll" => Value::Bool(re.dot_all),
+                "sticky" => Value::Bool(re.sticky),
+                "test" => Value::Native(RegexMethod(RegexOp::Test)),
+                "exec" => Value::Native(RegexMethod(RegexOp::Exec)),
                 _ => Value::Undefined,
             }),
-            Value::Native(NativeFn::ObjectCtor) => Ok(match key {
-                "keys" => Value::Native(NativeFn::ObjectKeys),
-                "values" => Value::Native(NativeFn::ObjectValues),
-                "entries" => Value::Native(NativeFn::ObjectEntries),
-                "assign" => Value::Native(NativeFn::ObjectAssign),
-                "fromEntries" => Value::Native(NativeFn::ObjectFromEntries),
-                "hasOwn" => Value::Native(NativeFn::ObjectHasOwn),
-                "freeze" => Value::Native(NativeFn::ObjectFreeze),
+            Value::Native(ArrayCtor) => Ok(match key {
+                "isArray" => Value::Native(ArrayIsArray),
+                "from" => Value::Native(ArrayFrom),
+                "of" => Value::Native(ArrayOf),
                 _ => Value::Undefined,
             }),
-            Value::Native(NativeFn::StringCtor) => Ok(match key {
-                "fromCharCode" => Value::Native(NativeFn::StringFromCharCode),
+            Value::Native(ObjectCtor) => Ok(match key {
+                "keys" => Value::Native(ObjectKeys),
+                "values" => Value::Native(ObjectValues),
+                "entries" => Value::Native(ObjectEntries),
+                "assign" => Value::Native(ObjectAssign),
+                "fromEntries" => Value::Native(ObjectFromEntries),
+                "hasOwn" => Value::Native(ObjectHasOwn),
+                "freeze" => Value::Native(ObjectFreeze),
                 _ => Value::Undefined,
             }),
-            Value::Native(NativeFn::NumberCtor) => Ok(match key {
-                "isFinite" => Value::Native(NativeFn::NumberIsFinite),
-                "isNaN" => Value::Native(NativeFn::NumberIsNaN),
-                "isInteger" => Value::Native(NativeFn::NumberIsInteger),
-                "isSafeInteger" => Value::Native(NativeFn::NumberIsSafeInteger),
-                "parseInt" => Value::Native(NativeFn::ParseInt),
-                "parseFloat" => Value::Native(NativeFn::ParseFloat),
+            Value::Native(StringCtor) => Ok(if key == "fromCharCode" {
+                Value::Native(StringFromCharCode)
+            } else {
+                Value::Undefined
+            }),
+            Value::Native(NumberCtor) => Ok(match key {
+                "isFinite" => Value::Native(NumberIsFinite),
+                "isNaN" => Value::Native(NumberIsNaN),
+                "isInteger" => Value::Native(NumberIsInteger),
+                "isSafeInteger" => Value::Native(NumberIsSafeInteger),
+                "parseInt" => Value::Native(ParseInt),
+                "parseFloat" => Value::Native(ParseFloat),
                 "MAX_SAFE_INTEGER" => Value::Number(9_007_199_254_740_991.0),
                 "MIN_SAFE_INTEGER" => Value::Number(-9_007_199_254_740_991.0),
                 "NaN" => Value::Number(f64::NAN),
@@ -2327,36 +1869,36 @@ impl Vm {
                 "LOG10E" => Value::Number(std::f64::consts::LOG10_E),
                 "SQRT2" => Value::Number(std::f64::consts::SQRT_2),
                 "SQRT1_2" => Value::Number(std::f64::consts::FRAC_1_SQRT_2),
-                "abs" => Value::Native(NativeFn::Math(MathOp::Abs)),
-                "ceil" => Value::Native(NativeFn::Math(MathOp::Ceil)),
-                "floor" => Value::Native(NativeFn::Math(MathOp::Floor)),
-                "round" => Value::Native(NativeFn::Math(MathOp::Round)),
-                "trunc" => Value::Native(NativeFn::Math(MathOp::Trunc)),
-                "min" => Value::Native(NativeFn::Math(MathOp::Min)),
-                "max" => Value::Native(NativeFn::Math(MathOp::Max)),
-                "pow" => Value::Native(NativeFn::Math(MathOp::Pow)),
-                "sqrt" => Value::Native(NativeFn::Math(MathOp::Sqrt)),
-                "cbrt" => Value::Native(NativeFn::Math(MathOp::Cbrt)),
-                "sign" => Value::Native(NativeFn::Math(MathOp::Sign)),
-                "clz32" => Value::Native(NativeFn::Math(MathOp::Clz32)),
-                "imul" => Value::Native(NativeFn::Math(MathOp::Imul)),
-                "log" => Value::Native(NativeFn::Math(MathOp::Log)),
-                "log2" => Value::Native(NativeFn::Math(MathOp::Log2)),
-                "log10" => Value::Native(NativeFn::Math(MathOp::Log10)),
-                "exp" => Value::Native(NativeFn::Math(MathOp::Exp)),
-                "sin" => Value::Native(NativeFn::Math(MathOp::Sin)),
-                "cos" => Value::Native(NativeFn::Math(MathOp::Cos)),
-                "tan" => Value::Native(NativeFn::Math(MathOp::Tan)),
-                "asin" => Value::Native(NativeFn::Math(MathOp::Asin)),
-                "acos" => Value::Native(NativeFn::Math(MathOp::Acos)),
-                "atan" => Value::Native(NativeFn::Math(MathOp::Atan)),
-                "atan2" => Value::Native(NativeFn::Math(MathOp::Atan2)),
-                "hypot" => Value::Native(NativeFn::Math(MathOp::Hypot)),
+                "abs" => Value::Native(Math(Abs)),
+                "ceil" => Value::Native(Math(Ceil)),
+                "floor" => Value::Native(Math(Floor)),
+                "round" => Value::Native(Math(Round)),
+                "trunc" => Value::Native(Math(Trunc)),
+                "min" => Value::Native(Math(Min)),
+                "max" => Value::Native(Math(Max)),
+                "pow" => Value::Native(Math(Pow)),
+                "sqrt" => Value::Native(Math(Sqrt)),
+                "cbrt" => Value::Native(Math(Cbrt)),
+                "sign" => Value::Native(Math(Sign)),
+                "clz32" => Value::Native(Math(Clz32)),
+                "imul" => Value::Native(Math(Imul)),
+                "log" => Value::Native(Math(Log)),
+                "log2" => Value::Native(Math(Log2)),
+                "log10" => Value::Native(Math(Log10)),
+                "exp" => Value::Native(Math(Exp)),
+                "sin" => Value::Native(Math(Sin)),
+                "cos" => Value::Native(Math(Cos)),
+                "tan" => Value::Native(Math(Tan)),
+                "asin" => Value::Native(Math(Asin)),
+                "acos" => Value::Native(Math(Acos)),
+                "atan" => Value::Native(Math(Atan)),
+                "atan2" => Value::Native(Math(Atan2)),
+                "hypot" => Value::Native(Math(Hypot)),
                 _ => Value::Undefined,
             }),
             Value::Namespace(BuiltinNamespace::Json) => Ok(match key {
-                "parse" => Value::Native(NativeFn::JsonParse),
-                "stringify" => Value::Native(NativeFn::JsonStringify),
+                "parse" => Value::Native(JsonParse),
+                "stringify" => Value::Native(JsonStringify),
                 _ => Value::Undefined,
             }),
             Value::Element(eid) => {
@@ -2376,33 +1918,20 @@ impl Vm {
         }
     }
 
-    fn set_property(
+    fn set_property_arc(
         &mut self,
         target: &Value,
-        key: String,
+        key: Arc<str>,
         value: Value,
         span: Option<SourceSpan>,
     ) -> Result<(), ScriptError> {
-        if is_forbidden_property(&key) {
-            return Err(ScriptError::ForbiddenProperty { name: key, span });
-        }
+        check_forbidden_prop(&key, span)?;
         match target {
-            Value::Object(oid) => self.heap.obj_set(*oid, key, value, span),
+            Value::Object(oid) => self.heap.obj_set_arc(*oid, key, value, span),
             Value::Array(aid) => {
-                if key == "length" {
-                    let n = value.to_number();
-                    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
-                        return Err(ScriptError::Runtime {
-                            message: "Invalid array length".into(),
-                            span,
-                        });
-                    }
-                    let new_len = n as usize;
-                    if new_len > self.limits.max_collection_len {
-                        return Err(ScriptError::CollectionLimitExceeded {
-                            limit: self.limits.max_collection_len,
-                        });
-                    }
+                if key.as_ref() == "length" {
+                    let new_len = parse_array_length(value.to_number(), span)?;
+                    self.check_collection_len(new_len)?;
                     let cur = self.heap.arr(*aid).len();
                     if new_len > cur {
                         self.heap.charge_bytes((new_len - cur).saturating_mul(32))?;
@@ -2410,18 +1939,18 @@ impl Vm {
                     self.heap.arr_mut(*aid).resize(new_len, Value::Undefined);
                     return Ok(());
                 }
-                if let Ok(idx) = key.parse::<usize>() {
+                if let Some(idx) = parse_array_index(&key) {
                     return self.heap.arr_set_index(*aid, idx, value);
                 }
-                Err(ScriptError::Runtime {
-                    message: format!("cannot set non-index property `{key}` on array"),
+                Err(ScriptError::runtime(
+                    format!("cannot set non-index property `{key}` on array"),
                     span,
-                })
+                ))
             }
-            _ => Err(ScriptError::Runtime {
-                message: format!("cannot set property `{key}` on primitive or non-object"),
+            _ => Err(ScriptError::runtime(
+                format!("cannot set property `{key}` on primitive or non-object"),
                 span,
-            }),
+            )),
         }
     }
 
@@ -2449,24 +1978,22 @@ impl Vm {
             return Err(ScriptError::CallDepthExceeded { limit: 32 });
         }
         let items = self.heap.arr(aid).to_vec();
-        let mut out = String::new();
-        for (i, item) in items.iter().enumerate() {
-            self.step(host)?;
-            if i > 0 {
-                out.push_str(sep);
+        let res = (|| {
+            let mut out = String::new();
+            for (i, item) in items.iter().enumerate() {
+                self.step(host)?;
+                if i > 0 {
+                    self.push_bounded(&mut out, sep)?;
+                }
+                if !item.is_nullish() {
+                    let piece = self.value_to_string_inner(item, seen, host)?;
+                    self.push_bounded(&mut out, &piece)?;
+                }
             }
-            if !item.is_nullish() {
-                out.push_str(&self.value_to_string_inner(item, seen, host)?);
-            }
-            if out.len() > self.limits.max_string_bytes {
-                seen.remove(&aid);
-                return Err(ScriptError::StringLimitExceeded {
-                    limit: self.limits.max_string_bytes,
-                });
-            }
-        }
+            Ok(out)
+        })();
         seen.remove(&aid);
-        Ok(out)
+        res
     }
 
     fn value_to_string_inner(
@@ -2511,73 +2038,163 @@ impl Vm {
         })
     }
 
-    fn format_thrown_value(
+    pub(super) fn alloc_error(
         &mut self,
-        val: &Value,
-        host: &mut dyn HostBridge,
-    ) -> Result<String, ScriptError> {
-        self.value_to_string(val, host)
+        name: &str,
+        msg: String,
+        span: Option<SourceSpan>,
+    ) -> Result<Value, ScriptError> {
+        let mut obj = JsObject::with_capacity(2);
+        obj.error_tag = true;
+        obj.set(
+            "name".into(),
+            Value::String(self.heap.alloc_str(name)?),
+            span,
+        )?;
+        obj.set(
+            "message".into(),
+            Value::String(self.heap.alloc_string(msg)?),
+            span,
+        )?;
+        Ok(Value::Object(self.heap.alloc_object(obj)?))
     }
 
     fn error_to_js_value(&mut self, err: &ScriptError) -> Result<Value, ScriptError> {
-        let mut obj = JsObject::new();
-        obj.error_tag = true;
         let (name, msg) = match err {
             ScriptError::Thrown { message } => ("Error", message.clone()),
             ScriptError::Runtime { message, .. } => ("TypeError", message.clone()),
             other => ("Error", other.to_string()),
         };
-        obj.set(
-            "name".into(),
-            Value::String(self.heap.alloc_string(name)?),
-            None,
-        )?;
-        obj.set(
-            "message".into(),
-            Value::String(self.heap.alloc_string(msg)?),
-            None,
-        )?;
-        Ok(Value::Object(self.heap.alloc_object(obj)?))
+        self.alloc_error(name, msg, None)
     }
+}
+
+#[inline]
+pub(super) fn check_forbidden_prop(key: &str, span: Option<SourceSpan>) -> Result<(), ScriptError> {
+    if is_forbidden_property(key) {
+        return Err(ScriptError::forbidden_prop(key, span));
+    }
+    Ok(())
+}
+
+#[inline]
+pub(super) fn parse_array_index(key: &str) -> Option<usize> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') || !bytes[0].is_ascii_digit() {
+        return None;
+    }
+    key.parse::<usize>().ok()
+}
+
+pub(super) fn parse_array_length(n: f64, span: Option<SourceSpan>) -> Result<usize, ScriptError> {
+    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > f64::from(u32::MAX) {
+        return Err(ScriptError::runtime("Invalid array length", span));
+    }
+    Ok(n as usize)
+}
+
+fn array_method_for(key: &str) -> Option<ArrayOp> {
+    use ArrayOp::*;
+    Option::Some(match key {
+        "push" => Push,
+        "pop" => Pop,
+        "shift" => Shift,
+        "unshift" => Unshift,
+        "slice" => Slice,
+        "splice" => Splice,
+        "concat" => Concat,
+        "join" => Join,
+        "includes" => Includes,
+        "indexOf" => IndexOf,
+        "lastIndexOf" => LastIndexOf,
+        "at" => At,
+        "reverse" => Reverse,
+        "flat" => Flat,
+        "flatMap" => FlatMap,
+        "map" => Map,
+        "filter" => Filter,
+        "reduce" => Reduce,
+        "reduceRight" => ReduceRight,
+        "find" => Find,
+        "findIndex" => FindIndex,
+        "some" => Some,
+        "every" => Every,
+        "forEach" => ForEach,
+        "sort" => Sort,
+        "fill" => Fill,
+        _ => return None,
+    })
+}
+
+fn string_method_for(key: &str) -> Option<StringOp> {
+    use StringOp::*;
+    Some(match key {
+        "trim" => Trim,
+        "trimStart" | "trimLeft" => TrimStart,
+        "trimEnd" | "trimRight" => TrimEnd,
+        "toLowerCase" => ToLowerCase,
+        "toUpperCase" => ToUpperCase,
+        "slice" => Slice,
+        "substring" => Substring,
+        "split" => Split,
+        "includes" => Includes,
+        "startsWith" => StartsWith,
+        "endsWith" => EndsWith,
+        "indexOf" => IndexOf,
+        "lastIndexOf" => LastIndexOf,
+        "replace" => Replace,
+        "replaceAll" => ReplaceAll,
+        "match" => Match,
+        "search" => Search,
+        "repeat" => Repeat,
+        "padStart" => PadStart,
+        "padEnd" => PadEnd,
+        "concat" => Concat,
+        "charAt" => CharAt,
+        "charCodeAt" => CharCodeAt,
+        "at" => At,
+        _ => return None,
+    })
 }
 
 fn assign_to_binop(op: AssignOp) -> BinOp {
+    use AssignOp::*;
+    use BinOp::*;
     match op {
-        AssignOp::AddAssign => BinOp::Add,
-        AssignOp::SubAssign => BinOp::Sub,
-        AssignOp::MulAssign => BinOp::Mul,
-        AssignOp::DivAssign => BinOp::Div,
-        AssignOp::ModAssign => BinOp::Mod,
-        AssignOp::PowAssign => BinOp::Pow,
-        AssignOp::ShlAssign => BinOp::Shl,
-        AssignOp::ShrAssign => BinOp::Shr,
-        AssignOp::UshrAssign => BinOp::Ushr,
-        AssignOp::BitAndAssign => BinOp::BitAnd,
-        AssignOp::BitOrAssign => BinOp::BitOr,
-        AssignOp::BitXorAssign => BinOp::BitXor,
-        AssignOp::Assign | AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
-            unreachable!()
-        }
+        AddAssign => Add,
+        SubAssign => Sub,
+        MulAssign => Mul,
+        DivAssign => Div,
+        ModAssign => Mod,
+        PowAssign => Pow,
+        ShlAssign => Shl,
+        ShrAssign => Shr,
+        UshrAssign => Ushr,
+        BitAndAssign => BitAnd,
+        BitOrAssign => BitOr,
+        BitXorAssign => BitXor,
+        Assign | AndAssign | OrAssign | NullishAssign => unreachable!(),
     }
 }
 
-fn compare_values(
-    left: &Value,
-    right: &Value,
-    cmp_num: impl FnOnce(f64, f64) -> bool,
-    cmp_str: impl FnOnce(&str, &str) -> bool,
-) -> bool {
-    match (left, right) {
-        (Value::String(a), Value::String(b)) => cmp_str(a, b),
-        _ => {
-            let a = left.to_number();
-            let b = right.to_number();
-            if a.is_nan() || b.is_nan() {
-                false
-            } else {
-                cmp_num(a, b)
-            }
-        }
+fn compare_values(op: BinOp, left: &Value, right: &Value) -> bool {
+    let ord = match (left, right) {
+        (Value::String(a), Value::String(b)) => Some(if a.is_ascii() && b.is_ascii() {
+            a.cmp(b)
+        } else {
+            a.encode_utf16().cmp(b.encode_utf16())
+        }),
+        _ => left.to_number().partial_cmp(&right.to_number()),
+    };
+    let Some(ord) = ord else {
+        return false;
+    };
+    match op {
+        BinOp::Lt => ord.is_lt(),
+        BinOp::Lte => ord.is_le(),
+        BinOp::Gt => ord.is_gt(),
+        BinOp::Gte => ord.is_ge(),
+        _ => unreachable!(),
     }
 }
 
@@ -2599,40 +2216,6 @@ fn stmt_needs_lexical_env(stmt: &Stmt) -> bool {
         Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Labeled { body, .. } => {
             stmt_needs_lexical_env(body)
         }
-        Stmt::Empty
-        | Stmt::Block(_)
-        | Stmt::Var(VarKind::Var, _)
-        | Stmt::Expr(_)
-        | Stmt::For(_)
-        | Stmt::ForOf(_)
-        | Stmt::ForIn(_)
-        | Stmt::Switch(_)
-        | Stmt::Break(_)
-        | Stmt::Continue(_)
-        | Stmt::Return(_)
-        | Stmt::Throw(_)
-        | Stmt::Try(_) => false,
-    }
-}
-
-fn collect_pat_names(pat: &Pattern, out: &mut Vec<String>) {
-    match pat {
-        Pattern::Ident(name, _) => out.push(name.clone()),
-        Pattern::Array { elements, rest, .. } => {
-            for elem in elements.iter().flatten() {
-                collect_pat_names(&elem.pattern, out);
-            }
-            if let Some(rest_pair) = rest {
-                collect_pat_names(&rest_pair.0, out);
-            }
-        }
-        Pattern::Object { props, rest, .. } => {
-            for prop in props {
-                collect_pat_names(&prop.value, out);
-            }
-            if let Some(rest_pair) = rest {
-                out.push(rest_pair.0.clone());
-            }
-        }
+        _ => false,
     }
 }

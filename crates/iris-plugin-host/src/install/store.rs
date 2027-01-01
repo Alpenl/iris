@@ -13,6 +13,7 @@ use iris_base::{
     text::hex_encode,
 };
 use iris_core::ProfileMode;
+use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -90,19 +91,20 @@ impl Selection {
         package: &Package,
         rollback: bool,
     ) -> Result<Self, InstallError> {
-        let mut state = if let Some(mut state) = existing {
-            state.check_update(package, rollback)?;
-            if state.current != package.manifest.version {
-                state.previous = Some(std::mem::replace(
-                    &mut state.current,
-                    package.manifest.version.clone(),
-                ));
+        let mut state = match existing {
+            Some(mut state) => {
+                state.check_update(package, rollback)?;
+                if state.current != package.manifest.version {
+                    state.previous = Some(std::mem::replace(
+                        &mut state.current,
+                        package.manifest.version.clone(),
+                    ));
+                }
+                state.removed = false;
+                state.suspended = false;
+                state
             }
-            state.removed = false;
-            state.suspended = false;
-            state
-        } else {
-            Self {
+            None => Self {
                 id: package.manifest.id.clone(),
                 source: package.source.clone(),
                 current: package.manifest.version.clone(),
@@ -111,7 +113,7 @@ impl Selection {
                 removed: false,
                 suspended: false,
                 versions: BTreeMap::new(),
-            }
+            },
         };
         state.versions.insert(state.current.clone(), package.sha256);
         Ok(state)
@@ -335,6 +337,34 @@ impl InstallStore {
         }))
     }
 
+    /// Re-verify selection, trust/revocations, and bit-for-bit on-disk archive SHA-256
+    /// for an already-inspected [`InstalledPackage`] without re-unpacking the ZIP.
+    pub(crate) fn verify_cached(
+        &self,
+        package: &InstalledPackage,
+        selected: &SelectedRelease,
+        trust: &impl ReleaseVerifier,
+    ) -> Result<(), InstallError> {
+        if !package.matches_selection(selected) {
+            return Err(InstallError::Stale);
+        }
+        let Some((state, stamp)) = self.read_selection(selected.id())? else {
+            return Err(InstallError::Stale);
+        };
+        if state.removed || state.suspended || !self.snapshot(state, stamp).same_selection(selected)
+        {
+            return Err(InstallError::Stale);
+        }
+        package.verify(trust)?;
+        let path = self.object(&selected.sha256);
+        let (bytes, _) = read_local(&path, PACKAGE_LIMIT)?;
+        if digest(&SHA256, &bytes).as_ref() != selected.sha256.as_slice() {
+            return Err(InstallError::Untrusted);
+        }
+        FileStamp::verify(&self.selection_path(selected.id())?, Some(&stamp))?;
+        Ok(())
+    }
+
     /// Static review for an initial install or update. The user must independently
     /// approve the version, source, permissions and dependencies in this review.
     pub fn review(
@@ -455,65 +485,11 @@ impl InstallStore {
         )
     }
 
-    fn change_status(
-        &self,
-        selected: &SelectedRelease,
-        status: Status,
-    ) -> Result<(), InstallError> {
-        if !self.owns_selection(selected) {
-            return Err(InstallError::Stale);
-        }
-        let path = self.selection_path(selected.id())?;
-        let _writer = fs_util::lock_file(&path.with_extension("lock"))?;
-        let (mut state, stamp) = self
-            .read_selection(selected.id())?
-            .ok_or(InstallError::Stale)?;
-        if state.removed
-            || (status != Status::Removed && state.suspended == (status == Status::Suspended))
-            || selected.suspended != state.suspended
-            || stamp != selected.record_stamp
-            || state.current != selected.version
-            || state.source != selected.source
-            || state.versions[&state.current] != selected.sha256
-            || state.pinned != selected.pinned
-        {
-            return Err(InstallError::Stale);
-        }
-        state.removed = status == Status::Removed;
-        state.suspended = status == Status::Suspended;
-        publish(&path, &state, Some(&stamp), || Ok(()))?;
-        Ok(())
-    }
-
-    /// Pin changes are scoped to the exact installed version displayed to the user.
-    pub fn set_pinned(&self, package: &InstalledPackage, pinned: bool) -> Result<(), InstallError> {
-        self.change_pin(
-            &package.manifest().id,
-            &package.owner,
-            package.record_stamp,
-            pinned,
-        )
-    }
-
-    pub fn set_selection_pinned(
-        &self,
-        selection: &SelectedRelease,
-        pinned: bool,
-    ) -> Result<(), InstallError> {
-        self.change_pin(
-            &selection.id,
-            &selection.owner,
-            selection.record_stamp,
-            pinned,
-        )
-    }
-
-    fn change_pin(
+    fn mutate_selection(
         &self,
         id: &str,
         owner: &Arc<()>,
-        revision: FileStamp,
-        pinned: bool,
+        update: impl FnOnce(&mut Selection, FileStamp) -> Result<bool, InstallError>,
     ) -> Result<(), InstallError> {
         if !Arc::ptr_eq(&self.owner, owner) {
             return Err(InstallError::Stale);
@@ -521,14 +497,68 @@ impl InstallStore {
         let path = self.selection_path(id)?;
         let _writer = fs_util::lock_file(&path.with_extension("lock"))?;
         let (mut state, stamp) = self.read_selection(id)?.ok_or(InstallError::Stale)?;
-        if state.removed || stamp != revision {
+        if state.removed {
             return Err(InstallError::Stale);
         }
-        if state.pinned != pinned {
-            state.pinned = pinned;
+        if update(&mut state, stamp)? {
             publish(&path, &state, Some(&stamp), || Ok(()))?;
         }
         Ok(())
+    }
+
+    fn change_status(
+        &self,
+        selected: &SelectedRelease,
+        status: Status,
+    ) -> Result<(), InstallError> {
+        self.mutate_selection(selected.id(), &selected.owner, |state, stamp| {
+            if (status != Status::Removed && state.suspended == (status == Status::Suspended))
+                || selected.suspended != state.suspended
+                || !selected.matches_parts(
+                    &self.owner,
+                    stamp,
+                    (
+                        &state.id,
+                        &state.current,
+                        &state.source,
+                        state.versions[&state.current],
+                    ),
+                    state.pinned,
+                )
+            {
+                return Err(InstallError::Stale);
+            }
+            state.removed = status == Status::Removed;
+            state.suspended = status == Status::Suspended;
+            Ok(true)
+        })
+    }
+
+    /// Pin changes are scoped to the exact installed version displayed to the user.
+    pub fn set_pinned(&self, package: &InstalledPackage, pinned: bool) -> Result<(), InstallError> {
+        self.mutate_selection(&package.manifest().id, &package.owner, |state, stamp| {
+            if stamp != package.record_stamp {
+                return Err(InstallError::Stale);
+            }
+            let changed = state.pinned != pinned;
+            state.pinned = pinned;
+            Ok(changed)
+        })
+    }
+
+    pub fn set_selection_pinned(
+        &self,
+        selection: &SelectedRelease,
+        pinned: bool,
+    ) -> Result<(), InstallError> {
+        self.mutate_selection(&selection.id, &selection.owner, |state, stamp| {
+            if stamp != selection.record_stamp {
+                return Err(InstallError::Stale);
+            }
+            let changed = state.pinned != pinned;
+            state.pinned = pinned;
+            Ok(changed)
+        })
     }
 
     fn retain_archive(&self, object: &Path, bytes: &[u8]) -> Result<FileStamp, InstallError> {

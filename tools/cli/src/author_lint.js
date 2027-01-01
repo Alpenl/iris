@@ -236,19 +236,33 @@ export default {
               !node.computed &&
               FORBIDDEN_PROPERTIES.includes(node.property?.name)
             ) reject(node);
-            if (
-              node.computed &&
-              typeof node.property?.value === "string" &&
-              FORBIDDEN_PROPERTIES.includes(node.property.value)
-            ) reject(node);
+            if (node.computed) {
+              const key = literalString(node.property);
+              if (key !== undefined && FORBIDDEN_PROPERTIES.includes(key)) {
+                reject(node);
+              }
+            }
+          },
+          Property(node) {
+            const key = node.computed
+              ? literalString(node.key)
+              : (node.key?.name ?? literalString(node.key));
+            if (key !== undefined && FORBIDDEN_PROPERTIES.includes(key)) {
+              reject(node);
+            }
           },
           CallExpression(node) {
             if (
               node.callee.property?.name === "run" &&
-              node.callee.object?.property?.name === "commands" &&
-              (node.arguments.length !== 1 ||
-                !ALLOWED_COMMANDS.includes(node.arguments[0].value))
-            ) reject(node);
+              node.callee.object?.property?.name === "commands"
+            ) {
+              const arg = node.arguments.length === 1
+                ? literalString(node.arguments[0])
+                : undefined;
+              if (arg === undefined || !ALLOWED_COMMANDS.includes(arg)) {
+                reject(node);
+              }
+            }
           },
         };
       },

@@ -6,7 +6,7 @@ use super::LocalTrust;
 use crate::{
     Capability, HostSupport, Unavailable,
     grants::{Access, Binding, Requester, Scope},
-    install::{SelectedRelease, verified_release},
+    install::SelectedRelease,
     manifest::{ManifestIndex, Registration, ViewerSurface},
     session::{Call, Session},
 };
@@ -270,8 +270,7 @@ impl Offer {
 }
 
 pub(crate) fn trusted(trust: &LocalTrust, selected: &SelectedRelease) -> bool {
-    verified_release(trust, selected.id(), selected.version(), selected.sha256())
-        .is_ok_and(|release| &release.source == selected.source())
+    selected.verify(trust).is_ok()
 }
 
 /// A single pending display operation. A host worker may observe cancellation,
@@ -290,9 +289,7 @@ impl Viewer {
     }
 
     pub fn active(&self, index: &ManifestIndex, session: &Session, input: &Input) -> bool {
-        !self.token().is_cancelled()
-            && !self.call.worker().is_cancelled()
-            && !self.call.deadline().is_expired()
+        self.call.is_live()
             && self.offer.current(index, &self.selected, input)
             && session.is_enabled(self.offer.owner())
             && session.holds(index, self.offer.access, &self.binding)

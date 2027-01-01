@@ -26,10 +26,23 @@ fn mismatch(file: &str, field: &str) -> Diagnostic {
 }
 
 fn load(root: &Path, file: &str) -> Result<Value, Diagnostic> {
-    let data = input::reference(root, file)
-        .and_then(|p| input::read(&p, MESSAGE_LIMIT))
+    let data = input::read_reference(root, file, MESSAGE_LIMIT)
         .map_err(|e| Diagnostic::input(file, "$", e))?;
     json::parse(file, &data)
+}
+
+fn load_manifest(root: &Path, version: &str) -> Result<(String, Manifest), Diagnostic> {
+    let file = format!("{version}/plugin.json");
+    let manifest: Manifest =
+        serde_json::from_value(load(root, &file)?).map_err(|_| mismatch(&file, "manifest"))?;
+    if manifest.api_version.as_deref() != Some(version)
+        || !manifest
+            .check_api_compatibility(PLUGIN_API_VERSION)
+            .is_compatible()
+    {
+        return Err(mismatch(&file, "api_version"));
+    }
+    Ok((file, manifest))
 }
 
 pub fn check(root: &Path) -> Result<Landing, Diagnostic> {
@@ -37,16 +50,7 @@ pub fn check(root: &Path) -> Result<Landing, Diagnostic> {
     // These files document the seek API at its original release. Installing
     // a newer validator must not relocate them into the viewer experiment.
     for version in ["0.0.3", "0.0.9"] {
-        let file = format!("{version}/plugin.json");
-        let manifest: Manifest =
-            serde_json::from_value(load(root, &file)?).map_err(|_| mismatch(&file, "manifest"))?;
-        if manifest.api_version.as_deref() != Some(version)
-            || !manifest
-                .check_api_compatibility(PLUGIN_API_VERSION)
-                .is_compatible()
-        {
-            return Err(mismatch(&file, "api_version"));
-        }
+        let (file, manifest) = load_manifest(root, version)?;
         if manifest.validate_extended().is_err()
             || !manifest.permissions.contains(&Capability::ControlPlayback)
             || !manifest.subscribe_events.iter().any(|ev| ev == "seeked")
@@ -129,18 +133,9 @@ fn sample<T: DeserializeOwned + Serialize>(root: &Path, file: &str) -> Result<T,
 }
 
 fn check_viewer(root: &Path, generation: Generation) -> Result<(), Diagnostic> {
-    let file = "0.0.10/plugin.json";
-    let manifest: Manifest =
-        serde_json::from_value(load(root, file)?).map_err(|_| mismatch(file, "manifest"))?;
-    if manifest.api_version.as_deref() != Some("0.0.10")
-        || !manifest
-            .check_api_compatibility(PLUGIN_API_VERSION)
-            .is_compatible()
-    {
-        return Err(mismatch(file, "api_version"));
-    }
+    let (file, manifest) = load_manifest(root, "0.0.10")?;
     if manifest.permissions != [Capability::ReadSelectedResource] {
-        return Err(mismatch(file, "permissions"));
+        return Err(mismatch(&file, "permissions"));
     }
     if manifest.validate_extended().is_err()
         || !manifest.supports_viewer()
@@ -150,7 +145,7 @@ fn check_viewer(root: &Path, generation: Generation) -> Result<(), Diagnostic> {
                 && spec.magic_hex.as_deref() == Some("66697273740a")
         })
     {
-        return Err(mismatch(file, "viewer"));
+        return Err(mismatch(&file, "viewer"));
     }
 
     let file = "0.0.10/viewer_input.json";

@@ -7,7 +7,10 @@
 
 use crate::{
     grants::Scope,
-    install::{InstallStore, InstalledPackage, ReleaseVerifier, SelectedRelease, VerifiedSource},
+    install::{
+        InstallError, InstallStore, InstalledPackage, ReleaseVerifier, SelectedRelease,
+        VerifiedSource, read_zip_entry_exact,
+    },
     manifest::{ManifestIndex, PackageEntry, Registration, SCRIPT_ENTRY, supports_viewer},
     session::{Session, SessionId},
 };
@@ -17,7 +20,7 @@ use iris_api::v2::{
 use iris_base::{
     bounded_json,
     rt::{CancelToken, Deadline},
-    text::has_control_or_bidi,
+    text::{has_control_or_bidi, has_disallowed_multiline_char, has_unsafe_line_char},
 };
 use iris_core::resource::{ReadError, ReadPurpose, ReadScope};
 pub use iris_script::{
@@ -27,9 +30,10 @@ pub use iris_script::{
 use iris_script::{HostBridge, ScriptInstance};
 use serde_json::Value as JsonValue;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt,
-    io::{Cursor, Read},
+    io::Cursor,
     sync::{
         Arc, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -94,51 +98,61 @@ impl MediaStateStore {
         Self::default()
     }
 
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, StateMap> {
+        self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, StateMap> {
+        self.inner.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn retain(
+        &self,
+        f: impl FnMut(&(String, MediaStateKey), &mut BTreeMap<String, JsonValue>) -> bool,
+    ) {
+        self.write().retain(f);
+    }
+
     pub fn get(&self, plugin_id: &str, key: MediaStateKey, state_key: &str) -> Option<JsonValue> {
-        let map = self.inner.read().unwrap_or_else(PoisonError::into_inner);
-        map.get(&(plugin_id.to_ascii_lowercase(), key))
+        self.read()
+            .get(&(plugin_id.to_ascii_lowercase(), key))
             .and_then(|entries| entries.get(state_key))
             .cloned()
     }
 
     pub fn snapshot(&self, plugin_id: &str, key: MediaStateKey) -> BTreeMap<String, JsonValue> {
-        let map = self.inner.read().unwrap_or_else(PoisonError::into_inner);
-        map.get(&(plugin_id.to_ascii_lowercase(), key))
+        self.read()
+            .get(&(plugin_id.to_ascii_lowercase(), key))
             .cloned()
             .unwrap_or_default()
     }
 
     /// Drop all temporary state owned by a closed window across all plugins and loads.
     pub fn clear_window(&self, window_id: u64) {
-        let mut map = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        map.retain(|(_, key), _| key.window_id != window_id);
+        self.retain(|(_, key), _| key.window_id != window_id);
     }
 
     /// Drop temporary state for one specific `(window_id, load_gen)`.
     pub fn clear_load(&self, window_id: u64, load_gen: u64) {
-        let mut map = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        map.retain(|(_, key), _| !(key.window_id == window_id && key.load_gen == load_gen));
+        self.retain(|(_, key), _| !(key.window_id == window_id && key.load_gen == load_gen));
     }
 
     /// Advance a window to `new_load_gen`, clearing any stale older load state for
     /// that window while leaving sibling windows untouched.
     pub fn advance_load(&self, window_id: u64, new_load_gen: u64) {
-        let mut map = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        map.retain(|(_, key), _| key.window_id != window_id || key.load_gen == new_load_gen);
+        self.retain(|(_, key), _| key.window_id != window_id || key.load_gen == new_load_gen);
     }
 
     /// Drop all temporary state for one plugin across all windows (disable/uninstall/revoke).
     pub fn clear_plugin(&self, plugin_id: &str) {
         let id = plugin_id.to_ascii_lowercase();
-        let mut map = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        map.retain(|(owner, _), _| *owner != id);
+        self.retain(|(owner, _), _| *owner != id);
     }
 
     /// Drop temporary state for one plugin in one window.
     pub fn clear_plugin_window(&self, plugin_id: &str, window_id: u64) {
         let id = plugin_id.to_ascii_lowercase();
-        let mut map = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        map.retain(|(owner, key), _| !(*owner == id && key.window_id == window_id));
+        self.retain(|(owner, key), _| !(*owner == id && key.window_id == window_id));
     }
 
     pub(crate) fn apply_delta(
@@ -150,20 +164,27 @@ impl MediaStateStore {
         if writes.is_empty() {
             return Ok(());
         }
-        let scope_key = (plugin_id.to_ascii_lowercase(), key);
-        let mut map = self.inner.write().unwrap_or_else(PoisonError::into_inner);
-        if !map.contains_key(&scope_key) && map.len() >= MAX_STATE_SCOPES {
-            return Err(ErrorCode::QuotaExceeded);
+        for (k, v) in &writes {
+            validate_state_entry(k, v).map_err(|_| ErrorCode::QuotaExceeded)?;
         }
-        let mut merged = map.get(&scope_key).cloned().unwrap_or_default();
-        for (k, v) in writes {
-            validate_state_entry(&k, &v).map_err(|_| ErrorCode::QuotaExceeded)?;
-            if !merged.contains_key(&k) && merged.len() >= MAX_STATE_KEYS {
+        let scope_key = (plugin_id.to_ascii_lowercase(), key);
+        let mut map = self.write();
+        let existing_len = if let Some(existing) = map.get(&scope_key) {
+            let new_keys = writes
+                .keys()
+                .filter(|k| !existing.contains_key(k.as_str()))
+                .count();
+            existing.len().saturating_add(new_keys)
+        } else {
+            if map.len() >= MAX_STATE_SCOPES {
                 return Err(ErrorCode::QuotaExceeded);
             }
-            merged.insert(k, v);
+            writes.len()
+        };
+        if existing_len > MAX_STATE_KEYS {
+            return Err(ErrorCode::QuotaExceeded);
         }
-        map.insert(scope_key, merged);
+        map.entry(scope_key).or_default().extend(writes);
         Ok(())
     }
 }
@@ -312,13 +333,8 @@ impl ScriptRuntimeError {
                 | ScriptError::Host(HostError::PermissionDenied(_)) => ErrorCode::Denied,
                 ScriptError::MissingExport { .. }
                 | ScriptError::Host(HostError::Unavailable(_)) => ErrorCode::Unsupported,
-                ScriptError::Syntax { .. }
-                | ScriptError::InvalidControl { .. }
-                | ScriptError::InvalidOutput { .. }
-                | ScriptError::Runtime { .. }
-                | ScriptError::Thrown { .. }
-                | ScriptError::Host(HostError::InvalidArgument(_)) => ErrorCode::InvalidArgument,
                 ScriptError::Host(HostError::Internal(_)) => ErrorCode::Internal,
+                _ => ErrorCode::InvalidArgument,
             },
         }
     }
@@ -326,8 +342,8 @@ impl ScriptRuntimeError {
     pub fn is_permission_denied(&self) -> bool {
         matches!(
             self,
-            Self::PermissionDenied(_)
-                | Self::Host(ErrorCode::Denied)
+            Self::Host(ErrorCode::Denied)
+                | Self::PermissionDenied(_)
                 | Self::Script(ScriptError::Host(HostError::PermissionDenied(_)))
         )
     }
@@ -367,20 +383,15 @@ impl ScriptRuntimeError {
         matches!(
             self,
             Self::Host(ErrorCode::Timeout | ErrorCode::Cancelled | ErrorCode::Internal)
-                | Self::Script(
-                    ScriptError::StepLimitExceeded { .. }
-                        | ScriptError::CallDepthExceeded { .. }
-                        | ScriptError::HeapLimitExceeded { .. }
-                        | ScriptError::StringLimitExceeded { .. }
-                        | ScriptError::CollectionLimitExceeded { .. }
-                        | ScriptError::Timeout { .. }
-                        | ScriptError::Cancelled
-                        | ScriptError::Closed
-                        | ScriptError::ForbiddenSyntax { .. }
-                        | ScriptError::ForbiddenGlobal { .. }
-                        | ScriptError::ForbiddenProperty { .. }
+                | Self::Script(ScriptError::Cancelled | ScriptError::Closed)
+        ) || (self.is_sandbox_trap()
+            && !matches!(
+                self,
+                Self::Script(
+                    ScriptError::CommandLimitExceeded { .. }
+                        | ScriptError::CallbackLimitExceeded { .. }
                 )
-        )
+            ))
     }
 }
 
@@ -685,6 +696,10 @@ impl ScriptViewerReader {
                 let incomplete = err.utf8_error().error_len().is_none();
                 if truncated && incomplete && valid > 0 {
                     let bytes = err.into_bytes();
+                    // Rewind the unread trailing bytes of the split multi-byte char so the
+                    // next readText() chunk starts cleanly on the UTF-8 character boundary.
+                    // Intentionally do NOT refund `self.bytes` so VIEWER_MAX_BYTES stays strict.
+                    self.offset = self.offset.saturating_sub((bytes.len() - valid) as u64);
                     String::from_utf8(bytes[..valid].to_vec())
                         .map_err(|_| HostError::InvalidArgument("invalid UTF-8 text".into()))
                 } else {
@@ -744,16 +759,6 @@ impl ScriptHostBridge {
         }
     }
 
-    pub(crate) fn with_viewer(mut self, viewer: ScriptViewerReader) -> Self {
-        self.viewer = Some(viewer);
-        self
-    }
-
-    pub(crate) fn with_trust_check(mut self, check: TrustCheck) -> Self {
-        self.trust_check = Some(check);
-        self
-    }
-
     pub fn into_parts(self) -> (ScriptEffects, BTreeMap<String, JsonValue>) {
         (
             ScriptEffects {
@@ -770,22 +775,13 @@ impl ScriptHostBridge {
             .is_some_and(|viewer| viewer.matched_prefix || viewer.spec.prefix_len() == 0)
     }
 
-    fn check_tokens_and_deadline(&self) -> Result<(), HostError> {
-        if self.cancel.is_cancelled() || self.worker.is_cancelled() {
-            return Err(HostError::Cancelled);
-        }
-        if self.deadline.is_expired() {
-            return Err(HostError::Timeout);
-        }
-        Ok(())
-    }
-
     fn check_live(&self) -> Result<(), HostError> {
-        self.check_tokens_and_deadline()?;
-        if let Some(check) = &self.trust_check {
-            check()?;
-        }
-        Ok(())
+        check_live_parts(
+            &self.cancel,
+            &self.worker,
+            self.deadline,
+            self.trust_check.as_deref(),
+        )
     }
 
     fn check_command_budget(&mut self) -> Result<(), HostError> {
@@ -798,6 +794,39 @@ impl ScriptHostBridge {
         self.command_count += 1;
         Ok(())
     }
+
+    fn check_media_access(&self) -> Result<(), HostError> {
+        self.check_live()?;
+        if !self.grants.allows_media_state() {
+            return Err(HostError::PermissionDenied(
+                "media_state requires capability `read_state`".into(),
+            ));
+        }
+        if self.media_key.is_none() {
+            return Err(HostError::Unavailable(
+                "media_state requires an active media load".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn check_live_parts(
+    cancel: &CancelToken,
+    worker: &CancelToken,
+    deadline: Deadline,
+    trust: Option<&(dyn Fn() -> Result<(), HostError> + Send)>,
+) -> Result<(), HostError> {
+    if cancel.is_cancelled() || worker.is_cancelled() {
+        return Err(HostError::Cancelled);
+    }
+    if deadline.is_expired() {
+        return Err(HostError::Timeout);
+    }
+    if let Some(check) = trust {
+        check()?;
+    }
+    Ok(())
 }
 
 impl HostBridge for ScriptHostBridge {
@@ -810,17 +839,7 @@ impl HostBridge for ScriptHostBridge {
     }
 
     fn media_get(&mut self, key: &str) -> Result<Option<JsonValue>, HostError> {
-        self.check_live()?;
-        if !self.grants.allows_media_state() {
-            return Err(HostError::PermissionDenied(
-                "media_state requires capability `read_state`".into(),
-            ));
-        }
-        if self.media_key.is_none() {
-            return Err(HostError::Unavailable(
-                "media_state requires an active media load".into(),
-            ));
-        }
+        self.check_media_access()?;
         validate_state_key(key)?;
         Ok(self
             .staged_media
@@ -830,17 +849,7 @@ impl HostBridge for ScriptHostBridge {
     }
 
     fn media_set(&mut self, key: &str, value: JsonValue) -> Result<(), HostError> {
-        self.check_live()?;
-        if !self.grants.allows_media_state() {
-            return Err(HostError::PermissionDenied(
-                "media_state requires capability `read_state`".into(),
-            ));
-        }
-        if self.media_key.is_none() {
-            return Err(HostError::Unavailable(
-                "media_state requires an active media load".into(),
-            ));
-        }
+        self.check_media_access()?;
         validate_state_entry(key, &value)?;
         let projected_keys = self.initial_media.len()
             + self
@@ -884,39 +893,29 @@ impl HostBridge for ScriptHostBridge {
                 "readText requires capability `read_selected_resource`".into(),
             ));
         }
-        let cancel = self.cancel.clone();
-        let worker = self.worker.clone();
-        let deadline = self.deadline;
-        let trust = self.trust_check.as_deref();
-        let check = || -> Result<(), HostError> {
-            if cancel.is_cancelled() || worker.is_cancelled() {
-                return Err(HostError::Cancelled);
-            }
-            if deadline.is_expired() {
-                return Err(HostError::Timeout);
-            }
-            if let Some(trust_fn) = trust {
-                trust_fn()?;
-            }
-            Ok(())
-        };
         let Some(viewer) = self.viewer.as_mut() else {
             return Err(HostError::PermissionDenied(
                 "no authorized selected resource bound to this invocation".into(),
             ));
         };
-        viewer.read_text(max_bytes, &check)
+        let (cancel, worker, deadline, trust) = (
+            &self.cancel,
+            &self.worker,
+            self.deadline,
+            self.trust_check.as_deref(),
+        );
+        viewer.read_text(max_bytes, &|| {
+            check_live_parts(cancel, worker, deadline, trust)
+        })
     }
 
     fn check_cancelled(&self) -> Result<(), HostError> {
-        self.check_tokens_and_deadline()?;
         let poll = self.cancel_polls.fetch_add(1, Ordering::Relaxed) + 1;
-        if poll.is_multiple_of(TRUST_POLL_INTERVAL)
-            && let Some(check) = &self.trust_check
-        {
-            check()?;
-        }
-        Ok(())
+        let trust = poll
+            .is_multiple_of(TRUST_POLL_INTERVAL)
+            .then_some(self.trust_check.as_deref())
+            .flatten();
+        check_live_parts(&self.cancel, &self.worker, self.deadline, trust)
     }
 }
 
@@ -934,61 +933,65 @@ fn validate_state_entry(key: &str, value: &JsonValue) -> Result<(), HostError> {
     Ok(())
 }
 
+fn is_valid_single_line(s: &str, max_chars: usize) -> bool {
+    !s.trim().is_empty() && s.chars().count() <= max_chars && !has_unsafe_line_char(s)
+}
+
+fn is_valid_token_str(s: &str) -> bool {
+    s.trim().len() == s.len() && is_valid_single_line(s, MAX_CONTROL_ID_CHARS)
+}
+
 fn validate_controls(controls: &[ControlDescriptor]) -> Result<(), ScriptRuntimeError> {
     let mut ids = BTreeSet::new();
     for control in controls {
-        let id = control.id.trim();
-        if id.is_empty()
-            || id.len() != control.id.len()
-            || id.chars().count() > MAX_CONTROL_ID_CHARS
-            || has_control_or_bidi(id)
-            || !ids.insert(id)
-        {
-            return Err(ScriptError::InvalidControl {
-                reason: format!("invalid or duplicate control id `{}`", control.id),
-            }
-            .into());
+        let invalid = |reason: String| Err(ScriptError::InvalidControl { reason }.into());
+        if !is_valid_token_str(&control.id) || !ids.insert(control.id.as_str()) {
+            return invalid(format!("invalid or duplicate control id `{}`", control.id));
         }
-        let label = control.label.trim();
-        if label.is_empty()
-            || label.chars().count() > MAX_CONTROL_LABEL_CHARS
-            || has_control_or_bidi(label)
-            || label.contains(['\r', '\n', '\u{2028}', '\u{2029}'])
-        {
-            return Err(ScriptError::InvalidControl {
-                reason: format!("invalid accessible label on control `{id}`"),
-            }
-            .into());
+        let id = control.id.as_str();
+        if !is_valid_token_str(&control.role) {
+            return invalid(format!("invalid role on control `{id}`"));
         }
-        if let Some(desc) = &control.description
-            && (desc.chars().count() > MAX_CONTROL_TEXT_CHARS || has_control_or_bidi(desc))
-        {
-            return Err(ScriptError::InvalidControl {
-                reason: format!("invalid description on control `{id}`"),
-            }
-            .into());
+        if !is_valid_single_line(&control.label, MAX_CONTROL_LABEL_CHARS) {
+            return invalid(format!("invalid accessible label on control `{id}`"));
         }
-        if let Some(val) = &control.value
-            && (val.chars().count() > MAX_CONTROL_TEXT_CHARS || has_control_or_bidi(val))
+        if let ControlAction::Command(cmd) = &control.action
+            && !is_valid_token_str(cmd)
         {
-            return Err(ScriptError::InvalidControl {
-                reason: format!("invalid value on control `{id}`"),
+            return invalid(format!("invalid command on control `{id}`"));
+        }
+        for (field, opt) in [
+            ("description", &control.description),
+            ("value", &control.value),
+        ] {
+            if let Some(text) = opt
+                && (text.chars().count() > MAX_CONTROL_TEXT_CHARS || has_control_or_bidi(text))
+            {
+                return invalid(format!("invalid {field} on control `{id}`"));
             }
-            .into());
         }
     }
     Ok(())
 }
 
-fn validate_panel_output(output: &PanelOutput) -> Result<(), ScriptRuntimeError> {
-    if let Some(title) = &output.title
-        && (title.trim().is_empty()
-            || title.chars().count() > MAX_CONTROL_LABEL_CHARS
-            || has_control_or_bidi(title)
-            || title.contains(['\r', '\n', '\u{2028}', '\u{2029}']))
-    {
+fn validate_output_title(
+    title: Option<&str>,
+    kind: &'static str,
+) -> Result<(), ScriptRuntimeError> {
+    if title.is_some_and(|t| !is_valid_single_line(t, MAX_CONTROL_LABEL_CHARS)) {
         return Err(ScriptError::InvalidOutput {
-            reason: "invalid panel title".into(),
+            reason: format!("invalid {kind} title"),
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_panel_output(output: &PanelOutput) -> Result<(), ScriptRuntimeError> {
+    validate_output_title(output.title.as_deref(), "panel")?;
+    if output.layout.iter().any(|slot| !is_valid_token_str(slot)) {
+        return Err(ScriptError::InvalidOutput {
+            reason: "invalid panel layout slot".into(),
         }
         .into());
     }
@@ -996,54 +999,59 @@ fn validate_panel_output(output: &PanelOutput) -> Result<(), ScriptRuntimeError>
 }
 
 fn validate_viewer_output(output: &ViewerOutput) -> Result<(), ScriptRuntimeError> {
-    if let Some(title) = &output.title
-        && (title.trim().is_empty()
-            || title.chars().count() > MAX_CONTROL_LABEL_CHARS
-            || has_control_or_bidi(title)
-            || title.contains(['\r', '\n', '\u{2028}', '\u{2029}']))
-    {
-        return Err(ScriptError::InvalidOutput {
-            reason: "invalid viewer title".into(),
+    validate_output_title(output.title.as_deref(), "viewer")?;
+    for block in &output.blocks {
+        if !is_valid_token_str(&block.kind) {
+            return Err(ScriptError::InvalidOutput {
+                reason: "invalid viewer block kind".into(),
+            }
+            .into());
         }
-        .into());
+        if has_disallowed_multiline_char(&block.text) {
+            return Err(ScriptError::InvalidOutput {
+                reason: "invalid viewer block text".into(),
+            }
+            .into());
+        }
     }
     validate_controls(&output.controls)
 }
 
-/// Extract verified UTF-8 `plugin.js` from an already-verified [`InstalledPackage`].
-pub(crate) fn extract_script_source(
-    package: &InstalledPackage,
+fn resolve_compiled_script<'a>(
+    package: &'a InstalledPackage,
     limits: &Limits,
-) -> Result<String, ScriptRuntimeError> {
+) -> Result<Cow<'a, CompiledModule>, ScriptRuntimeError> {
     if PackageEntry::from_manifest(package.manifest()) != Ok(PackageEntry::Script) {
         return Err(ErrorCode::Unsupported.into());
+    }
+    let max_bytes = limits
+        .max_source_bytes
+        .min(Limits::default().max_source_bytes);
+    if let Some((compiled, source_len)) = package.compiled_script() {
+        if source_len > max_bytes {
+            return Err(ScriptError::SourceTooLarge {
+                size: source_len,
+                limit: max_bytes,
+            }
+            .into());
+        }
+        return Ok(Cow::Borrowed(compiled));
     }
     let mut archive = ZipArchive::new(Cursor::new(package.archive_bytes()))
         .map_err(|_| ErrorCode::InvalidArgument)?;
     let mut file = archive
         .by_name(SCRIPT_ENTRY)
         .map_err(|_| ErrorCode::InvalidArgument)?;
-    let max_bytes = limits
-        .max_source_bytes
-        .min(Limits::default().max_source_bytes);
-    if file.size() > max_bytes as u64 {
-        return Err(ScriptError::SourceTooLarge {
-            size: file.size() as usize,
+    let size = file.size() as usize;
+    let bytes = read_zip_entry_exact(&mut file, max_bytes).map_err(|err| match err {
+        InstallError::Limit => ScriptRuntimeError::from(ScriptError::SourceTooLarge {
+            size,
             limit: max_bytes,
-        }
-        .into());
-    }
-    let mut bytes = vec![0; file.size() as usize];
-    file.read_exact(&mut bytes)
-        .map_err(|_| ErrorCode::InvalidArgument)?;
-    if file
-        .read(&mut [0])
-        .map_err(|_| ErrorCode::InvalidArgument)?
-        != 0
-    {
-        return Err(ErrorCode::InvalidArgument.into());
-    }
-    String::from_utf8(bytes).map_err(|_| ErrorCode::InvalidArgument.into())
+        }),
+        _ => ErrorCode::InvalidArgument.into(),
+    })?;
+    let source = String::from_utf8(bytes).map_err(|_| ErrorCode::InvalidArgument)?;
+    Ok(Cow::Owned(CompiledModule::compile(&source, limits)?))
 }
 
 pub(crate) struct ScriptExecution<T> {
@@ -1076,6 +1084,17 @@ struct ActiveScript {
     render_generation: u64,
 }
 
+impl ActiveScript {
+    fn matches(&self, package: &InstalledPackage, ctx: &ScriptCallContext<'_>) -> bool {
+        !self.instance.is_closed()
+            && self.worker.same_token(ctx.worker)
+            && self.owner == *ctx.owner
+            && self.scope == ctx.scope
+            && self.source == *package.source()
+            && self.digest == package.sha256()
+    }
+}
+
 /// Serial per-lane executor owning at most one live [`ScriptInstance`].
 ///
 /// Dropping or closing this executor unconditionally calls [`ScriptInstance::close`]
@@ -1095,9 +1114,7 @@ impl ScriptExecutor {
 
     pub(crate) fn close(&mut self) {
         self.closed_flag.store(true, Ordering::Release);
-        if let Some(mut active) = self.active.take() {
-            active.instance.close();
-        }
+        self.close_cached_only();
     }
 
     fn build_bridge<T: ReleaseVerifier + Clone + Send + 'static>(
@@ -1107,20 +1124,10 @@ impl ScriptExecutor {
         trust: T,
         viewer: Option<ScriptViewerReader>,
     ) -> ScriptHostBridge {
-        let media_key = MediaStateKey::from_scope(ctx.scope);
-        let expected_source = selected.source().clone();
-        let expected_sha = selected.sha256();
         let trust_check: TrustCheck = Box::new(move || {
-            let release = trust
-                .verify(selected.id(), selected.version())
-                .map_err(|_| {
-                    HostError::PermissionDenied("plugin release untrusted or revoked".into())
-                })?;
-            if release.sha256 != expected_sha || release.source != expected_source {
-                return Err(HostError::PermissionDenied(
-                    "plugin release trust changed".into(),
-                ));
-            }
+            selected.verify(&trust).map_err(|_| {
+                HostError::PermissionDenied("plugin release untrusted or revoked".into())
+            })?;
             let current = store
                 .selected(selected.id())
                 .map_err(|_| HostError::Cancelled)?
@@ -1136,13 +1143,11 @@ impl ScriptExecutor {
             ctx.worker.clone(),
             ctx.deadline,
             ctx.limits.max_commands,
-            media_key,
+            MediaStateKey::from_scope(ctx.scope),
             ctx.initial_media.clone(),
-        )
-        .with_trust_check(trust_check);
-        if let Some(viewer) = viewer {
-            bridge = bridge.with_viewer(viewer);
-        }
+        );
+        bridge.trust_check = Some(trust_check);
+        bridge.viewer = viewer;
         bridge
     }
 
@@ -1156,21 +1161,14 @@ impl ScriptExecutor {
             self.close();
             return Err(ScriptError::Closed.into());
         }
-        let matches_cached = self.active.as_ref().is_some_and(|active| {
-            !active.instance.is_closed()
-                && active.worker.same_token(ctx.worker)
-                && active.owner == *ctx.owner
-                && active.scope == ctx.scope
-                && active.source == *package.source()
-                && active.digest == package.sha256()
-        });
-        if !matches_cached {
-            if let Some(mut old) = self.active.take() {
-                old.instance.close();
-            }
-            let source = extract_script_source(package, &ctx.limits)?;
+        if !self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.matches(package, ctx))
+        {
+            self.close_cached_only();
             let effective_limits = effective_limits(ctx.limits, ctx.deadline);
-            let module = CompiledModule::compile(&source, &effective_limits)?;
+            let module = resolve_compiled_script(package, &effective_limits)?;
             let instance = ScriptInstance::new(&module, effective_limits, bridge)?;
             self.active = Some(ActiveScript {
                 worker: ctx.worker.clone(),
@@ -1187,6 +1185,32 @@ impl ScriptExecutor {
             .ok_or_else(|| ErrorCode::Internal.into())
     }
 
+    fn finish_exec<V>(
+        package: &InstalledPackage,
+        ctx: &ScriptCallContext<'_>,
+        bridge: ScriptHostBridge,
+        build: impl FnOnce(ScriptEffects) -> V,
+    ) -> ScriptExecution<V> {
+        let (effects, media_writes) = bridge.into_parts();
+        ScriptExecution {
+            value: build(effects),
+            plugin_id: package.manifest().id.clone(),
+            media_key: MediaStateKey::from_scope(ctx.scope),
+            media_writes,
+        }
+    }
+
+    fn maybe_fault<V>(
+        &mut self,
+        res: Result<V, ScriptRuntimeError>,
+    ) -> Result<V, ScriptRuntimeError> {
+        res.inspect_err(|err| {
+            if err.should_fault_instance() {
+                self.close();
+            }
+        })
+    }
+
     pub(crate) fn run_command<T: ReleaseVerifier + Clone + Send + 'static>(
         &mut self,
         package: &InstalledPackage,
@@ -1196,42 +1220,30 @@ impl ScriptExecutor {
         entry: Option<EntryExport>,
     ) -> Result<ScriptExecution<ScriptEffects>, ScriptRuntimeError> {
         let mut bridge = Self::build_bridge(ctx, store, ctx.selected.clone(), trust, None);
-        let result = (|| -> Result<(), ScriptRuntimeError> {
-            let active = self.prepare(package, ctx, &mut bridge)?;
-            match entry {
-                Some(EntryExport::Activate) => active.instance.activate(&mut bridge)?,
-                Some(EntryExport::Run) => active.instance.run(&mut bridge)?,
+        let res = self.prepare(package, ctx, &mut bridge).and_then(|active| {
+            let target = match entry {
                 Some(EntryExport::Panel | EntryExport::Open) => {
                     return Err(ErrorCode::Unsupported.into());
                 }
+                Some(explicit) => explicit,
+                None if active.instance.has_entry(EntryExport::Run) => EntryExport::Run,
+                None if active.instance.has_entry(EntryExport::Activate) => EntryExport::Activate,
                 None => {
-                    if active.instance.has_entry(EntryExport::Run) {
-                        active.instance.run(&mut bridge)?;
-                    } else if active.instance.has_entry(EntryExport::Activate) {
-                        active.instance.activate(&mut bridge)?;
-                    } else {
-                        return Err(ScriptError::MissingExport {
-                            name: EntryExport::Run.as_str().to_owned(),
-                        }
-                        .into());
+                    return Err(ScriptError::MissingExport {
+                        name: EntryExport::Run.as_str().to_owned(),
                     }
+                    .into());
                 }
+            };
+            if target == EntryExport::Activate {
+                active.instance.activate(&mut bridge)?;
+            } else {
+                active.instance.run(&mut bridge)?;
             }
             Ok(())
-        })();
-        if let Err(err) = result {
-            if err.should_fault_instance() {
-                self.close();
-            }
-            return Err(err);
-        }
-        let (effects, media_writes) = bridge.into_parts();
-        Ok(ScriptExecution {
-            value: effects,
-            plugin_id: package.manifest().id.clone(),
-            media_key: MediaStateKey::from_scope(ctx.scope),
-            media_writes,
-        })
+        });
+        self.maybe_fault(res)?;
+        Ok(Self::finish_exec(package, ctx, bridge, |effects| effects))
     }
 
     pub(crate) fn render_panel<T: ReleaseVerifier + Clone + Send + 'static>(
@@ -1242,23 +1254,13 @@ impl ScriptExecutor {
         ctx: &ScriptCallContext<'_>,
     ) -> Result<ScriptExecution<ScriptPanelRender>, ScriptRuntimeError> {
         let mut bridge = Self::build_bridge(ctx, store, ctx.selected.clone(), trust, None);
-        let rendered = (|| -> Result<(PanelOutput, u64), ScriptRuntimeError> {
-            let active = self.prepare(package, ctx, &mut bridge)?;
+        let res = self.prepare(package, ctx, &mut bridge).and_then(|active| {
             let output = active.instance.render_panel_output(&mut bridge)?;
             validate_panel_output(&output)?;
             active.render_generation = active.render_generation.saturating_add(1);
             Ok((output, active.render_generation))
-        })();
-        let (output, render_generation) = match rendered {
-            Ok(pair) => pair,
-            Err(err) => {
-                if err.should_fault_instance() {
-                    self.close();
-                }
-                return Err(err);
-            }
-        };
-        let (effects, media_writes) = bridge.into_parts();
+        });
+        let (output, render_generation) = self.maybe_fault(res)?;
         let session_token = ScriptSessionToken::new(
             ctx.identity.clone(),
             ctx.scope,
@@ -1267,16 +1269,13 @@ impl ScriptExecutor {
             ctx.worker.clone(),
             self.closed_flag.clone(),
         )?;
-        Ok(ScriptExecution {
-            value: ScriptPanelRender {
+        Ok(Self::finish_exec(package, ctx, bridge, |effects| {
+            ScriptPanelRender {
                 output,
                 effects,
                 session_token,
-            },
-            plugin_id: package.manifest().id.clone(),
-            media_key: MediaStateKey::from_scope(ctx.scope),
-            media_writes,
-        })
+            }
+        }))
     }
 
     pub(crate) fn invoke_callback<T: ReleaseVerifier + Clone + Send + 'static>(
@@ -1292,39 +1291,19 @@ impl ScriptExecutor {
             self.close();
             return Err(ScriptError::Closed.into());
         }
-        let Some(active) = self.active.as_mut() else {
+        let Some(active) = self.active.as_mut().filter(|a| a.matches(package, ctx)) else {
             return Err(ScriptError::Closed.into());
         };
-        if active.instance.is_closed()
-            || !active.worker.same_token(ctx.worker)
-            || active.owner != *ctx.owner
-            || active.scope != ctx.scope
-            || active.source != *package.source()
-            || active.digest != package.sha256()
-        {
-            return Err(ScriptError::Closed.into());
-        }
         if active.render_generation != token.render_generation() {
             return Err(ScriptError::UnknownCallback { id: callback_id }.into());
         }
         let mut bridge = Self::build_bridge(ctx, store, ctx.selected.clone(), trust, None);
-        let result = active
+        let res = active
             .instance
             .invoke_callback(callback_id, &mut bridge)
             .map_err(ScriptRuntimeError::from);
-        if let Err(err) = result {
-            if err.should_fault_instance() {
-                self.close();
-            }
-            return Err(err);
-        }
-        let (effects, media_writes) = bridge.into_parts();
-        Ok(ScriptExecution {
-            value: effects,
-            plugin_id: package.manifest().id.clone(),
-            media_key: MediaStateKey::from_scope(ctx.scope),
-            media_writes,
-        })
+        self.maybe_fault(res)?;
+        Ok(Self::finish_exec(package, ctx, bridge, |effects| effects))
     }
 
     pub(crate) fn open_viewer<T: ReleaseVerifier + Clone + Send + 'static>(
@@ -1342,8 +1321,7 @@ impl ScriptExecutor {
         }
         let mut bridge = Self::build_bridge(ctx, store, ctx.selected.clone(), trust, Some(viewer));
         let effective_limits = effective_limits(ctx.limits, ctx.deadline);
-        let source = extract_script_source(package, &effective_limits)?;
-        let module = CompiledModule::compile(&source, &effective_limits)?;
+        let module = resolve_compiled_script(package, &effective_limits)?;
         let mut instance = ScriptInstance::new(&module, effective_limits, &mut bridge)?;
         let output = instance.open_viewer(&mut bridge);
         instance.close();
@@ -1352,13 +1330,9 @@ impl ScriptExecutor {
             return Err(ErrorCode::Unsupported.into());
         }
         validate_viewer_output(&output)?;
-        let (effects, media_writes) = bridge.into_parts();
-        Ok(ScriptExecution {
-            value: ScriptViewerResult { output, effects },
-            plugin_id: package.manifest().id.clone(),
-            media_key: MediaStateKey::from_scope(ctx.scope),
-            media_writes,
-        })
+        Ok(Self::finish_exec(package, ctx, bridge, |effects| {
+            ScriptViewerResult { output, effects }
+        }))
     }
 
     fn close_cached_only(&mut self) {

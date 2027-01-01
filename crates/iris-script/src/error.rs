@@ -156,6 +156,52 @@ impl ScriptError {
             other => Self::Host(other),
         }
     }
+
+    #[cold]
+    pub(crate) fn syntax(message: impl Into<String>, span: SourceSpan) -> Self {
+        Self::Syntax {
+            message: message.into(),
+            span,
+        }
+    }
+
+    #[cold]
+    pub(crate) fn runtime(message: impl Into<String>, span: Option<SourceSpan>) -> Self {
+        Self::Runtime {
+            message: message.into(),
+            span,
+        }
+    }
+
+    #[cold]
+    pub(crate) fn forbidden_global(name: impl Into<String>, span: Option<SourceSpan>) -> Self {
+        Self::ForbiddenGlobal {
+            name: name.into(),
+            span,
+        }
+    }
+
+    #[cold]
+    pub(crate) fn forbidden_prop(name: impl Into<String>, span: Option<SourceSpan>) -> Self {
+        Self::ForbiddenProperty {
+            name: name.into(),
+            span,
+        }
+    }
+
+    #[cold]
+    pub(crate) fn invalid_control(reason: impl Into<String>) -> Self {
+        Self::InvalidControl {
+            reason: reason.into(),
+        }
+    }
+
+    #[cold]
+    pub(crate) fn invalid_output(reason: impl Into<String>) -> Self {
+        Self::InvalidOutput {
+            reason: reason.into(),
+        }
+    }
 }
 
 impl fmt::Display for ScriptError {

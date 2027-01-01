@@ -2,7 +2,10 @@
 //! compare-and-swap must commit durably before handing a delivery to native
 //! transport. Neither losing a race nor losing a receipt can trigger a retry.
 
-use super::{Counts, Error, Host, Jobs, Request, Selection, Visibility, linear, sha256};
+use super::{
+    Counts, Error, Host, Jobs, MAX_AUDIO_BYTES, Request, Selection, Visibility, linear,
+    resource_identity, sha256,
+};
 use crate::{
     grants::{Access, Requester, Scope},
     install::{ReleaseVerifier, VerifiedSource},
@@ -10,7 +13,6 @@ use crate::{
 };
 use iris_api::v2::{Capability, DeliveryOutcome, MESSAGE_LIMIT};
 use iris_base::bounded_json;
-use iris_core::resource::ResourceId;
 use serde::{Deserialize, Serialize};
 
 mod local;
@@ -45,17 +47,6 @@ pub enum Persistence<'a> {
         journal: &'a mut dyn Journal,
         checkpoint: LocalCheckpoint,
     },
-}
-
-fn identity(id: ResourceId) -> [u64; 6] {
-    [
-        id.profile,
-        id.account,
-        id.source,
-        id.object,
-        id.revision,
-        id.representation,
-    ]
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -133,14 +124,14 @@ impl Record {
             release: selection.release.version().to_owned(),
             source: selection.release.source().clone(),
             package_sha256: selection.release.sha256(),
-            input: identity(request.pcm.id),
+            input: resource_identity(request.pcm.id),
             input_bytes: request.pcm.data.len(),
             input_sha256: sha256(request.pcm.data),
             model: model.id.clone(),
             version: model.version.clone(),
             variant: model.variant.clone(),
             license: model.license.clone(),
-            weights: identity(model.source),
+            weights: resource_identity(model.source),
             weights_sha256: model.sha256,
             recipient,
         };
@@ -193,8 +184,7 @@ impl Record {
                 .definition
                 .input_bytes
                 .is_multiple_of(linear::FRAME_BYTES)
-            || record.definition.input_bytes
-                > (super::MEDIA_AUDIO_MAX_MS * super::MEDIA_AUDIO_SAMPLE_RATE / 1000 * 2) as usize
+            || record.definition.input_bytes > MAX_AUDIO_BYTES
             || record.definition.recipient == Some(0)
             || record.id() != id
             || record.counts.positive > record.counts.frames

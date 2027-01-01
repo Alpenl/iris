@@ -2145,3 +2145,445 @@ fn futures_lite_block_on<F: std::future::Future>(future: F) -> F::Output {
         }
     }
 }
+
+#[test]
+#[ignore = "perf benchmark: run with --ignored --nocapture"]
+fn perf_bench_plugin_host() {
+    // 1. ManifestIndex lookup + Session::holds/begin/execute + Invocation::begin hot path
+    let mut index = ManifestIndex::default();
+    let mut regs = Vec::new();
+    for i in 0..100 {
+        let m = json!({
+            "id": format!("bench.Plugin{i}"),
+            "name": format!("Bench Plugin {i}"),
+            "version": "0.0.1",
+            "api_version": "0.0.10",
+            "protocol": 2,
+            "abi": 2,
+            "entry": "plugin.js",
+            "permissions": ["notifications", "read_state", "annotations", "ui_sidebar"],
+            "commands": [
+                {"id": "bench.run", "title": "Run"},
+                {"id": "bench.alt", "title": "Alt"}
+            ]
+        });
+        regs.push(index.register(m.to_string().as_bytes()).unwrap());
+    }
+    let scope = Scope::normal(1, 10, 1, 100);
+    let mut session = Session::enabled(regs[50].clone(), scope);
+    let acc = Access::local(Capability::Notifications, Requester::User, 1, 1);
+    session
+        .grant(&index, Requester::User, acc, later())
+        .unwrap();
+    let binding = session.bind(&index, acc).unwrap();
+
+    let t0 = Instant::now();
+    for _ in 0..10_000 {
+        let c = index
+            .resolve(&regs[50], &session, HostSupport::default())
+            .unwrap();
+        assert!(c.command("bench.run").is_ok());
+        assert!(session.holds(&index, acc, &binding));
+        let call = session
+            .begin(&index, &binding, scope, acc, later())
+            .unwrap();
+        session.execute(&index, &call, scope, acc, || ()).unwrap();
+    }
+    let index_session_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 2. Runtime::command (includes Manifest fingerprint + Session::begin + finish)
+    let wasm_manifest = json!({
+        "id": "bench.wasm",
+        "name": "Bench Wasm",
+        "version": "0.0.1",
+        "api_version": "0.0.10",
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.wasm",
+        "permissions": ["notifications", "read_state", "annotations"],
+        "commands": [{"id": "bench.cmd", "title": "Cmd"}]
+    });
+    let wasm_reg = index
+        .register(wasm_manifest.to_string().as_bytes())
+        .unwrap();
+    let mut rt = Runtime::enabled(wasm_reg, scope);
+    let rt_bind = rt.grant(&index, Requester::User, acc, later()).unwrap();
+    let t1 = Instant::now();
+    for _ in 0..2_000 {
+        let inv = rt
+            .command(&index, "bench.cmd", &rt_bind, scope, acc, later())
+            .unwrap();
+        let comp = inv
+            .exchange(|_, _| Ok(br#"{"ok":[{"command":"show_toast","message":"ok"}]}"#.to_vec()));
+        rt.finish(&index, comp, scope, acc, |cmds| cmds.len())
+            .unwrap();
+    }
+    let runtime_cmd_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    // 3. inspect_archive on script ZIP x 200
+    let manifest_bytes = json!({
+        "id": "bench.script",
+        "name": "Bench Script",
+        "version": "0.0.1",
+        "api_version": "0.0.10",
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.js",
+        "permissions": ["notifications", "read_state"],
+        "commands": [{"id": "bench.run", "title": "Run"}]
+    })
+    .to_string()
+    .into_bytes();
+    let script_bytes = br#"
+export function run(iris) {
+  const n = iris.state.media.update("clicks", 0, (v) => v + 1);
+  iris.ui.toast(`count ${n}`);
+}
+"#;
+    let archive = build_zip(&[
+        ("plugin.json", &manifest_bytes),
+        ("plugin.js", script_bytes),
+    ]);
+    let t2 = Instant::now();
+    for _ in 0..200 {
+        let m = inspect_archive(&archive).unwrap();
+        std::hint::black_box(m);
+    }
+    let inspect_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+    // 4. End-to-end Runner script panel + callback throughput (50 renders + 50 callbacks)
+    let fx = SignedScriptFixture::install(
+        "bench.live",
+        "0.0.1",
+        json!({
+            "id": "bench.live",
+            "name": "Bench Live",
+            "version": "0.0.1",
+            "api_version": "0.0.10",
+            "protocol": 2,
+            "abi": 2,
+            "entry": "plugin.js",
+            "permissions": ["ui_sidebar", "read_state", "notifications"],
+            "commands": [{"id": "bench.run", "title": "Run"}]
+        }),
+        r#"
+export function panel(ui, iris) {
+  const c = iris.state.media.get("c", 0);
+  const big = iris.state.media.get("pad", "x".repeat(400));
+  return createElement(ui.Button, {
+    id: "go",
+    label: `Go ${c} (${big.length})`,
+    onClick: () => {
+      iris.state.media.set("pad", big);
+      iris.state.media.update("c", 0, (v) => v + 1);
+    },
+  });
+}
+"#,
+    );
+    let mut runner = Runner::default();
+    let (mut sess, grants) = fx.grant_caps(
+        scope,
+        &[
+            Capability::UiSidebar,
+            Capability::ReadState,
+            Capability::Notifications,
+        ],
+    );
+    let t3 = Instant::now();
+    for _ in 0..50 {
+        let render = runner
+            .submit_script_panel(
+                &fx.index,
+                &mut sess,
+                fx.installation(),
+                ScriptPanelRequest {
+                    owner: &fx.owner,
+                    panel_id: "main",
+                    scope,
+                    primary: (grants[0].0, &grants[0].1),
+                    extra_grants: &grants[1..],
+                    deadline: later(),
+                    limits: Limits::default(),
+                },
+            )
+            .unwrap()
+            .recv_blocking()
+            .unwrap()
+            .finish(&fx.index, &mut sess, &fx.selected, scope)
+            .unwrap();
+        let ControlAction::Callback(cb) = render.output.controls[0].action else {
+            panic!("expected callback");
+        };
+        runner
+            .submit_script_callback(
+                &fx.index,
+                &mut sess,
+                fx.installation(),
+                ScriptCallbackRequest {
+                    owner: &fx.owner,
+                    token: &render.session_token,
+                    callback_id: cb,
+                    scope,
+                    primary: (grants[0].0, &grants[0].1),
+                    extra_grants: &grants[1..],
+                    deadline: later(),
+                    limits: Limits::default(),
+                },
+            )
+            .unwrap()
+            .recv_blocking()
+            .unwrap()
+            .finish(&fx.index, &mut sess, &fx.selected, scope)
+            .unwrap();
+    }
+    let runner_script_ms = t3.elapsed().as_secs_f64() * 1000.0;
+    runner.shutdown().unwrap();
+
+    eprintln!(
+        "BENCH iris-plugin-host: index_session_x10k={index_session_ms:.2}ms runtime_cmd_x2k={runtime_cmd_ms:.2}ms inspect_zip_x200={inspect_ms:.2}ms runner_script_x50={runner_script_ms:.2}ms"
+    );
+}
+
+#[test]
+fn script_viewer_read_text_rewinds_split_multibyte_utf8_chunks() {
+    let manifest = json!({
+        "id": "demo.utf8-viewer",
+        "name": "UTF-8 Chunk Viewer",
+        "version": "0.0.1",
+        "api_version": "0.0.10",
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.js",
+        "permissions": ["read_selected_resource"],
+        "viewer": {"experiment": 1, "extensions": ["txt"]}
+    });
+    let script = r#"
+export async function open(view) {
+  let out = "";
+  let chunks = 0;
+  while (true) {
+    const part = await view.resource.readText({ maxBytes: 4 });
+    if (!part) break;
+    out += part;
+    chunks += 1;
+  }
+  return { title: `Chunks:${chunks}`, body: out };
+}
+"#;
+    let fx = SignedScriptFixture::install("demo.utf8-viewer", "0.0.1", manifest, script);
+    let payload = "你好世界🌍🎉abc".as_bytes().to_vec();
+    let scope = Scope::normal(1, 20, 2, 0);
+    let item = ResourceId {
+        profile: 1,
+        account: 0,
+        source: 3,
+        object: 900,
+        revision: 1,
+        representation: 0,
+    };
+    let dir = Directory::new(scope, [item]).unwrap();
+    let input = dir.open(item, payload.len() as u64, later()).unwrap();
+    let offer: Offer = input.offers(&fx.index).remove(0);
+    let mut sess = Session::enabled(fx.owner.clone(), scope);
+    sess.grant(&fx.index, Requester::User, offer.access(), later())
+        .unwrap();
+    let binding = sess.bind(&fx.index, offer.access()).unwrap();
+    let mut runner = Runner::default();
+    let data = payload.clone();
+    let res = runner
+        .submit_script_viewer(
+            &fx.index,
+            &mut sess,
+            fx.installation(),
+            ViewerRequest {
+                offer: &offer,
+                input: &input,
+                binding: &binding,
+                extension: Some("txt".to_owned()),
+                locator: Some("utf8.txt".to_owned()),
+                read: move |offset, len| {
+                    let start = offset as usize;
+                    let end = start + len;
+                    Ok(data[start..end].to_vec())
+                },
+            },
+            Limits::default(),
+        )
+        .unwrap()
+        .recv_blocking()
+        .unwrap()
+        .finish_viewer(&fx.index, &mut sess, &fx.selected, &offer, &input)
+        .unwrap();
+    assert_eq!(res.output.blocks.len(), 1);
+    assert_eq!(
+        res.output.blocks[0].text,
+        std::str::from_utf8(&payload).unwrap()
+    );
+    assert!(res.output.title.as_deref().unwrap().starts_with("Chunks:"));
+    runner.shutdown().unwrap();
+}
+
+#[test]
+fn script_output_validation_rejects_bidi_control_fields_and_viewer_finish_misuse() {
+    let scope = Scope::normal(1, 30, 3, 1);
+    let panel_manifest = json!({
+        "id": "demo.bidi.panel",
+        "name": "Bidi Panel",
+        "version": "0.0.1",
+        "api_version": "0.0.10",
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.js",
+        "permissions": ["ui_sidebar"],
+        "commands": [{"id": "demo.run", "title": "Run"}]
+    });
+    // 1. Reject bidi/control characters in role, command, and layout slot.
+    for (idx, bad_script) in [
+        r#"export function panel() { return { controls: [{ id: "b1", label: "Ok", role: "btn\u202E" }] }; }"#,
+        r#"export function panel() { return { controls: [{ id: "b1", label: "Ok", command: "cmd\u0000" }] }; }"#,
+        r#"export function panel() { return { layout: ["slot\n1"], controls: [] }; }"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("demo.bidi.panel{idx}");
+        let mut m = panel_manifest.clone();
+        m["id"] = json!(id);
+        let fx = SignedScriptFixture::install(&id, "0.0.1", m, bad_script);
+        let (mut sess, grants) = fx.grant_caps(scope, &[Capability::UiSidebar]);
+        let mut runner = Runner::default();
+        let err = runner
+            .submit_script_panel(
+                &fx.index,
+                &mut sess,
+                fx.installation(),
+                ScriptPanelRequest {
+                    owner: &fx.owner,
+                    panel_id: "main",
+                    scope,
+                    primary: (grants[0].0, &grants[0].1),
+                    extra_grants: &[],
+                    deadline: later(),
+                    limits: Limits::default(),
+                },
+            )
+            .unwrap()
+            .recv_blocking()
+            .err()
+            .unwrap();
+        assert_eq!(err.error_code(), ErrorCode::InvalidArgument, "case {idx}: {err:?}");
+        runner.shutdown().unwrap();
+    }
+
+    // 2. Viewer rejects bidi/NUL in block.kind and block.text, AND finish() on viewer receipt
+    //    returns Denied while releasing the pending session call.
+    let viewer_manifest = json!({
+        "id": "demo.bidi.viewer",
+        "name": "Bidi Viewer",
+        "version": "0.0.1",
+        "api_version": "0.0.10",
+        "protocol": 2,
+        "abi": 2,
+        "entry": "plugin.js",
+        "permissions": ["read_selected_resource"],
+        "viewer": {"experiment": 1, "extensions": ["txt"]}
+    });
+    for (idx, bad_viewer) in [
+        r#"export async function open(v) { await v.resource.readText(); return { blocks: [{ kind: "bad\u202E", text: "ok" }] }; }"#,
+        r#"export async function open(v) { await v.resource.readText(); return { blocks: [{ kind: "text", text: "spoof\u202Etxt" }] }; }"#,
+        r#"export async function open(v) { await v.resource.readText(); return { blocks: [{ kind: "text", text: "nul\u0000byte" }] }; }"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("demo.bidi.viewer{idx}");
+        let mut m = viewer_manifest.clone();
+        m["id"] = json!(id);
+        let fx = SignedScriptFixture::install(&id, "0.0.1", m, bad_viewer);
+        let item = ResourceId {
+            profile: 1,
+            account: 0,
+            source: 3,
+            object: 901 + idx as u64,
+            revision: 1,
+            representation: 0,
+        };
+        let dir = Directory::new(scope, [item]).unwrap();
+        let input = dir.open(item, 4, later()).unwrap();
+        let offer = input.offers(&fx.index).remove(0);
+        let mut sess = Session::enabled(fx.owner.clone(), scope);
+        sess.grant(&fx.index, Requester::User, offer.access(), later())
+            .unwrap();
+        let binding = sess.bind(&fx.index, offer.access()).unwrap();
+        let mut runner = Runner::default();
+        let err = runner
+            .submit_script_viewer(
+                &fx.index,
+                &mut sess,
+                fx.installation(),
+                ViewerRequest {
+                    offer: &offer,
+                    input: &input,
+                    binding: &binding,
+                    extension: Some("txt".to_owned()),
+                    locator: Some("a.txt".to_owned()),
+                    read: move |_, _| Ok(b"abcd".to_vec()),
+                },
+                Limits::default(),
+            )
+            .unwrap()
+            .recv_blocking()
+            .err()
+            .unwrap();
+        assert_eq!(err.error_code(), ErrorCode::InvalidArgument, "viewer case {idx}: {err:?}");
+        runner.shutdown().unwrap();
+    }
+
+    // 3. Calling finish() instead of finish_viewer() returns Denied and cancels the call token.
+    let ok_viewer = r#"export async function open(v) { const t = await v.resource.readText(); return { title: "Ok", body: t }; }"#;
+    let fx_ok =
+        SignedScriptFixture::install("demo.bidi.viewer", "0.0.1", viewer_manifest, ok_viewer);
+    let item = ResourceId {
+        profile: 1,
+        account: 0,
+        source: 3,
+        object: 950,
+        revision: 1,
+        representation: 0,
+    };
+    let dir = Directory::new(scope, [item]).unwrap();
+    let input = dir.open(item, 4, later()).unwrap();
+    let offer = input.offers(&fx_ok.index).remove(0);
+    let mut sess = Session::enabled(fx_ok.owner.clone(), scope);
+    sess.grant(&fx_ok.index, Requester::User, offer.access(), later())
+        .unwrap();
+    let binding = sess.bind(&fx_ok.index, offer.access()).unwrap();
+    let mut runner = Runner::default();
+    let pending = runner
+        .submit_script_viewer(
+            &fx_ok.index,
+            &mut sess,
+            fx_ok.installation(),
+            ViewerRequest {
+                offer: &offer,
+                input: &input,
+                binding: &binding,
+                extension: Some("txt".to_owned()),
+                locator: Some("a.txt".to_owned()),
+                read: move |_, _| Ok(b"abcd".to_vec()),
+            },
+            Limits::default(),
+        )
+        .unwrap();
+    let cancel_token = pending.cancel_token();
+    let ready = pending.recv_blocking().unwrap();
+    assert_eq!(
+        ready
+            .finish(&fx_ok.index, &mut sess, &fx_ok.selected, scope)
+            .err(),
+        Some(ScriptRuntimeError::Host(ErrorCode::Denied))
+    );
+    assert!(cancel_token.is_cancelled());
+    runner.shutdown().unwrap();
+}

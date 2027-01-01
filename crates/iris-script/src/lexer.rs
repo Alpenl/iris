@@ -1,12 +1,13 @@
 //! UTF-8 ES JavaScript lexer with parser-driven regex and template continuation scanning.
 use crate::error::{ScriptError, SourceSpan};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TokenKind {
     Eof,
-    Ident(String),
+    Ident(Arc<str>),
     Number(f64),
-    Str(String),
+    Str(Arc<str>),
     TemplateNoSub(String),
     TemplateHead(String),
     TemplateMiddle(String),
@@ -108,6 +109,43 @@ pub(crate) enum TokenKind {
     GtGtGtEq,
 }
 
+macro_rules! for_each_keyword {
+    ($cb:ident) => {
+        $cb!(
+            "async" => KwAsync, "await" => KwAwait, "break" => KwBreak, "case" => KwCase,
+            "catch" => KwCatch, "const" => KwConst, "continue" => KwContinue,
+            "debugger" => KwDebugger, "default" => KwDefault, "delete" => KwDelete,
+            "do" => KwDo, "else" => KwElse, "export" => KwExport, "false" => KwFalse,
+            "finally" => KwFinally, "for" => KwFor, "function" => KwFunction, "if" => KwIf,
+            "import" => KwImport, "in" => KwIn, "instanceof" => KwInstanceof, "let" => KwLet,
+            "new" => KwNew, "null" => KwNull, "return" => KwReturn, "switch" => KwSwitch,
+            "this" => KwThis, "throw" => KwThrow, "true" => KwTrue, "try" => KwTry,
+            "typeof" => KwTypeof, "var" => KwVar, "void" => KwVoid, "while" => KwWhile,
+            "with" => KwWith
+        );
+    };
+}
+
+macro_rules! keyword_str_match {
+    ($($s:literal => $v:ident),*) => {
+        impl TokenKind {
+            pub(crate) const fn as_keyword_str(&self) -> Option<&'static str> {
+                Some(match self {
+                    $(Self::$v => $s,)*
+                    _ => return None,
+                })
+            }
+            fn from_keyword(text: &str) -> Option<Self> {
+                Some(match text {
+                    $($s => Self::$v,)*
+                    _ => return None,
+                })
+            }
+        }
+    };
+}
+for_each_keyword!(keyword_str_match);
+
 #[derive(Clone, Debug)]
 pub(crate) struct Token {
     pub kind: TokenKind,
@@ -166,240 +204,106 @@ impl<'a> Lexer<'a> {
             b'.' if self.peek_byte(1).is_some_and(|n| n.is_ascii_digit()) => {
                 self.scan_number(span)?
             }
-            b'(' => {
-                self.advance_ascii(1);
-                TokenKind::LParen
-            }
-            b')' => {
-                self.advance_ascii(1);
-                TokenKind::RParen
-            }
-            b'{' => {
-                self.advance_ascii(1);
-                TokenKind::LBrace
-            }
-            b'}' => {
-                self.advance_ascii(1);
-                TokenKind::RBrace
-            }
-            b'[' => {
-                self.advance_ascii(1);
-                TokenKind::LBracket
-            }
-            b']' => {
-                self.advance_ascii(1);
-                TokenKind::RBracket
-            }
-            b';' => {
-                self.advance_ascii(1);
-                TokenKind::Semicolon
-            }
-            b',' => {
-                self.advance_ascii(1);
-                TokenKind::Comma
-            }
-            b':' => {
-                self.advance_ascii(1);
-                TokenKind::Colon
-            }
-            b'~' => {
-                self.advance_ascii(1);
-                TokenKind::Tilde
-            }
-            b'.' => {
-                if self.starts_with("...") {
-                    self.advance_ascii(3);
-                    TokenKind::DotDotDot
-                } else {
-                    self.advance_ascii(1);
-                    TokenKind::Dot
-                }
-            }
+            b'(' => self.single_tok(TokenKind::LParen),
+            b')' => self.single_tok(TokenKind::RParen),
+            b'{' => self.single_tok(TokenKind::LBrace),
+            b'}' => self.single_tok(TokenKind::RBrace),
+            b'[' => self.single_tok(TokenKind::LBracket),
+            b']' => self.single_tok(TokenKind::RBracket),
+            b';' => self.single_tok(TokenKind::Semicolon),
+            b',' => self.single_tok(TokenKind::Comma),
+            b':' => self.single_tok(TokenKind::Colon),
+            b'~' => self.single_tok(TokenKind::Tilde),
+            b'.' => self.match_ops(&[("...", TokenKind::DotDotDot)], TokenKind::Dot),
             b'?' => {
-                if self.starts_with("??=") {
-                    self.advance_ascii(3);
-                    TokenKind::QuestionQuestionEq
-                } else if self.starts_with("??") {
-                    self.advance_ascii(2);
-                    TokenKind::QuestionQuestion
-                } else if self.starts_with("?.")
-                    && !self.peek_byte(2).is_some_and(|n| n.is_ascii_digit())
+                if self.starts_with("?.") && !self.peek_byte(2).is_some_and(|n| n.is_ascii_digit())
                 {
                     self.advance_ascii(2);
                     TokenKind::QuestionDot
                 } else {
-                    self.advance_ascii(1);
-                    TokenKind::Question
+                    self.match_ops(
+                        &[
+                            ("??=", TokenKind::QuestionQuestionEq),
+                            ("??", TokenKind::QuestionQuestion),
+                        ],
+                        TokenKind::Question,
+                    )
                 }
             }
-            b'+' => {
-                if self.starts_with("++") {
-                    self.advance_ascii(2);
-                    TokenKind::PlusPlus
-                } else if self.starts_with("+=") {
-                    self.advance_ascii(2);
-                    TokenKind::PlusEq
-                } else {
-                    self.advance_ascii(1);
-                    TokenKind::Plus
-                }
-            }
-            b'-' => {
-                if self.starts_with("--") {
-                    self.advance_ascii(2);
-                    TokenKind::MinusMinus
-                } else if self.starts_with("-=") {
-                    self.advance_ascii(2);
-                    TokenKind::MinusEq
-                } else {
-                    self.advance_ascii(1);
-                    TokenKind::Minus
-                }
-            }
-            b'*' => {
-                if self.starts_with("**=") {
-                    self.advance_ascii(3);
-                    TokenKind::StarStarEq
-                } else if self.starts_with("**") {
-                    self.advance_ascii(2);
-                    TokenKind::StarStar
-                } else if self.starts_with("*=") {
-                    self.advance_ascii(2);
-                    TokenKind::StarEq
-                } else {
-                    self.advance_ascii(1);
-                    TokenKind::Star
-                }
-            }
-            b'/' => {
-                if self.starts_with("/=") {
-                    self.advance_ascii(2);
-                    TokenKind::SlashEq
-                } else {
-                    self.advance_ascii(1);
-                    TokenKind::Slash
-                }
-            }
-            b'%' => {
-                if self.starts_with("%=") {
-                    self.advance_ascii(2);
-                    TokenKind::PercentEq
-                } else {
-                    self.advance_ascii(1);
-                    TokenKind::Percent
-                }
-            }
-            b'&' => {
-                if self.starts_with("&&=") {
-                    self.advance_ascii(3);
-                    TokenKind::AmpAmpEq
-                } else if self.starts_with("&&") {
-                    self.advance_ascii(2);
-                    TokenKind::AmpAmp
-                } else if self.starts_with("&=") {
-                    self.advance_ascii(2);
-                    TokenKind::AmpEq
-                } else {
-                    self.advance_ascii(1);
-                    TokenKind::Amp
-                }
-            }
-            b'|' => {
-                if self.starts_with("||=") {
-                    self.advance_ascii(3);
-                    TokenKind::PipePipeEq
-                } else if self.starts_with("||") {
-                    self.advance_ascii(2);
-                    TokenKind::PipePipe
-                } else if self.starts_with("|=") {
-                    self.advance_ascii(2);
-                    TokenKind::PipeEq
-                } else {
-                    self.advance_ascii(1);
-                    TokenKind::Pipe
-                }
-            }
-            b'^' => {
-                if self.starts_with("^=") {
-                    self.advance_ascii(2);
-                    TokenKind::CaretEq
-                } else {
-                    self.advance_ascii(1);
-                    TokenKind::Caret
-                }
-            }
-            b'!' => {
-                if self.starts_with("!==") {
-                    self.advance_ascii(3);
-                    TokenKind::BangEqEq
-                } else if self.starts_with("!=") {
-                    self.advance_ascii(2);
-                    TokenKind::BangEq
-                } else {
-                    self.advance_ascii(1);
-                    TokenKind::Bang
-                }
-            }
-            b'=' => {
-                if self.starts_with("===") {
-                    self.advance_ascii(3);
-                    TokenKind::EqEqEq
-                } else if self.starts_with("==") {
-                    self.advance_ascii(2);
-                    TokenKind::EqEq
-                } else if self.starts_with("=>") {
-                    self.advance_ascii(2);
-                    TokenKind::Arrow
-                } else {
-                    self.advance_ascii(1);
-                    TokenKind::Eq
-                }
-            }
-            b'<' => {
-                if self.starts_with("<<=") {
-                    self.advance_ascii(3);
-                    TokenKind::LtLtEq
-                } else if self.starts_with("<<") {
-                    self.advance_ascii(2);
-                    TokenKind::LtLt
-                } else if self.starts_with("<=") {
-                    self.advance_ascii(2);
-                    TokenKind::LtEq
-                } else {
-                    self.advance_ascii(1);
-                    TokenKind::Lt
-                }
-            }
-            b'>' => {
-                if self.starts_with(">>>=") {
-                    self.advance_ascii(4);
-                    TokenKind::GtGtGtEq
-                } else if self.starts_with(">>>") {
-                    self.advance_ascii(3);
-                    TokenKind::GtGtGt
-                } else if self.starts_with(">>=") {
-                    self.advance_ascii(3);
-                    TokenKind::GtGtEq
-                } else if self.starts_with(">>") {
-                    self.advance_ascii(2);
-                    TokenKind::GtGt
-                } else if self.starts_with(">=") {
-                    self.advance_ascii(2);
-                    TokenKind::GtEq
-                } else {
-                    self.advance_ascii(1);
-                    TokenKind::Gt
-                }
-            }
+            b'+' => self.match_ops(
+                &[("++", TokenKind::PlusPlus), ("+=", TokenKind::PlusEq)],
+                TokenKind::Plus,
+            ),
+            b'-' => self.match_ops(
+                &[("--", TokenKind::MinusMinus), ("-=", TokenKind::MinusEq)],
+                TokenKind::Minus,
+            ),
+            b'*' => self.match_ops(
+                &[
+                    ("**=", TokenKind::StarStarEq),
+                    ("**", TokenKind::StarStar),
+                    ("*=", TokenKind::StarEq),
+                ],
+                TokenKind::Star,
+            ),
+            b'/' => self.match_ops(&[("/=", TokenKind::SlashEq)], TokenKind::Slash),
+            b'%' => self.match_ops(&[("%=", TokenKind::PercentEq)], TokenKind::Percent),
+            b'&' => self.match_ops(
+                &[
+                    ("&&=", TokenKind::AmpAmpEq),
+                    ("&&", TokenKind::AmpAmp),
+                    ("&=", TokenKind::AmpEq),
+                ],
+                TokenKind::Amp,
+            ),
+            b'|' => self.match_ops(
+                &[
+                    ("||=", TokenKind::PipePipeEq),
+                    ("||", TokenKind::PipePipe),
+                    ("|=", TokenKind::PipeEq),
+                ],
+                TokenKind::Pipe,
+            ),
+            b'^' => self.match_ops(&[("^=", TokenKind::CaretEq)], TokenKind::Caret),
+            b'!' => self.match_ops(
+                &[("!==", TokenKind::BangEqEq), ("!=", TokenKind::BangEq)],
+                TokenKind::Bang,
+            ),
+            b'=' => self.match_ops(
+                &[
+                    ("===", TokenKind::EqEqEq),
+                    ("==", TokenKind::EqEq),
+                    ("=>", TokenKind::Arrow),
+                ],
+                TokenKind::Eq,
+            ),
+            b'<' => self.match_ops(
+                &[
+                    ("<<=", TokenKind::LtLtEq),
+                    ("<<", TokenKind::LtLt),
+                    ("<=", TokenKind::LtEq),
+                ],
+                TokenKind::Lt,
+            ),
+            b'>' => self.match_ops(
+                &[
+                    (">>>=", TokenKind::GtGtGtEq),
+                    (">>>", TokenKind::GtGtGt),
+                    (">>=", TokenKind::GtGtEq),
+                    (">>", TokenKind::GtGt),
+                    (">=", TokenKind::GtEq),
+                ],
+                TokenKind::Gt,
+            ),
             _ => {
                 let ch = self.peek_char().unwrap();
                 if is_ident_start(ch) {
                     self.scan_ident()
                 } else {
-                    return Err(ScriptError::Syntax {
-                        message: format!("unexpected character `{ch}`"),
+                    return Err(ScriptError::syntax(
+                        format!("unexpected character `{ch}`"),
                         span,
-                    });
+                    ));
                 }
             }
         };
@@ -434,10 +338,7 @@ impl<'a> Lexer<'a> {
                         break;
                     };
                     if matches!(next, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
-                        return Err(ScriptError::Syntax {
-                            message: "unterminated regex literal".into(),
-                            span,
-                        });
+                        return Err(ScriptError::syntax("unterminated regex literal", span));
                     }
                     pattern.push(next);
                 }
@@ -458,10 +359,7 @@ impl<'a> Lexer<'a> {
             }
         }
         if !closed {
-            return Err(ScriptError::Syntax {
-                message: "unterminated regex literal".into(),
-                span,
-            });
+            return Err(ScriptError::syntax("unterminated regex literal", span));
         }
         let mut flags = String::new();
         while let Some(ch) = self.peek_char() {
@@ -514,70 +412,91 @@ impl<'a> Lexer<'a> {
 
     fn scan_template_chunk(&mut self, span: SourceSpan) -> Result<(String, bool), ScriptError> {
         let mut out = String::new();
-        while let Some(ch) = self.peek_char() {
-            match ch {
-                '`' => {
+        let mut seg_start = self.pos;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'`' => {
+                    let s = self.take_segment(out, seg_start);
                     self.advance_ascii(1);
-                    return Ok((out, false));
+                    return Ok((s, false));
                 }
-                '$' if self.peek_byte(1) == Some(b'{') => {
+                b'$' if self.peek_byte(1) == Some(b'{') => {
+                    let s = self.take_segment(out, seg_start);
                     self.advance_ascii(2);
-                    return Ok((out, true));
+                    return Ok((s, true));
                 }
-                '\\' => {
+                b'\\' => {
+                    out.push_str(&self.src[seg_start..self.pos]);
                     self.advance_ascii(1);
                     self.scan_escape(&mut out, span)?;
+                    seg_start = self.pos;
                 }
-                '\r' => {
+                b'\r' => {
+                    out.push_str(&self.src[seg_start..self.pos]);
                     self.bump_char();
-                    if self.peek_byte(0) == Some(b'\n') {
-                        self.pos += 1;
-                    }
                     out.push('\n');
+                    seg_start = self.pos;
                 }
-                _ => out.push(self.bump_char().unwrap()),
+                b'\n' => {
+                    self.pos += 1;
+                    self.line += 1;
+                    self.col = 1;
+                }
+                0..=127 => self.advance_ascii(1),
+                _ => {
+                    self.bump_char();
+                }
             }
         }
-        Err(ScriptError::Syntax {
-            message: "unterminated template literal".into(),
-            span,
-        })
+        Err(ScriptError::syntax("unterminated template literal", span))
+    }
+
+    fn take_segment(&self, mut out: String, seg_start: usize) -> String {
+        if out.is_empty() {
+            self.src[seg_start..self.pos].to_owned()
+        } else {
+            out.push_str(&self.src[seg_start..self.pos]);
+            out
+        }
     }
 
     fn scan_string(&mut self, quote: u8, span: SourceSpan) -> Result<TokenKind, ScriptError> {
         self.advance_ascii(1);
         let mut out = String::new();
-        while let Some(ch) = self.peek_char() {
-            if ch as u32 == quote as u32 {
+        let mut seg_start = self.pos;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == quote {
+                let s: Arc<str> = if out.is_empty() {
+                    Arc::from(&self.src[seg_start..self.pos])
+                } else {
+                    out.push_str(&self.src[seg_start..self.pos]);
+                    Arc::from(out)
+                };
                 self.advance_ascii(1);
-                return Ok(TokenKind::Str(out));
+                return Ok(TokenKind::Str(s));
             }
-            if matches!(ch, '\n' | '\r') {
-                return Err(ScriptError::Syntax {
-                    message: "unterminated string literal".into(),
-                    span,
-                });
+            if matches!(b, b'\n' | b'\r') {
+                return Err(ScriptError::syntax("unterminated string literal", span));
             }
-            if ch == '\\' {
+            if b == b'\\' {
+                out.push_str(&self.src[seg_start..self.pos]);
                 self.advance_ascii(1);
                 self.scan_escape(&mut out, span)?;
+                seg_start = self.pos;
+            } else if b < 128 {
+                self.advance_ascii(1);
             } else {
-                out.push(self.bump_char().unwrap());
+                self.bump_char();
             }
         }
-        Err(ScriptError::Syntax {
-            message: "unterminated string literal".into(),
-            span,
-        })
+        Err(ScriptError::syntax("unterminated string literal", span))
     }
 
     fn scan_escape(&mut self, out: &mut String, span: SourceSpan) -> Result<(), ScriptError> {
-        let Some(ch) = self.bump_char() else {
-            return Err(ScriptError::Syntax {
-                message: "unterminated escape sequence".into(),
-                span,
-            });
-        };
+        let ch = self
+            .bump_char()
+            .ok_or_else(|| ScriptError::syntax("unterminated escape sequence", span))?;
         match ch {
             'n' => out.push('\n'),
             'r' => out.push('\r'),
@@ -586,83 +505,60 @@ impl<'a> Lexer<'a> {
             'f' => out.push('\u{000C}'),
             'v' => out.push('\u{000B}'),
             '0' => out.push('\0'),
-            '\\' => out.push('\\'),
-            '\'' => out.push('\''),
-            '"' => out.push('"'),
-            '`' => out.push('`'),
-            '$' => out.push('$'),
-            '\n' => {}
-            '\r' => {
-                if self.peek_byte(0) == Some(b'\n') {
-                    self.pos += 1;
+            '\n' | '\r' => {}
+            'x' => out.push(char::from_u32(self.scan_hex_digits(2, span)?).unwrap()),
+            'u' if self.peek_byte(0) == Some(b'{') => {
+                self.advance_ascii(1);
+                let (mut val, mut count, mut closed) = (0u32, 0usize, false);
+                while let Some(c) = self.peek_char() {
+                    if c == '}' {
+                        self.advance_ascii(1);
+                        closed = true;
+                        break;
+                    }
+                    let d = c
+                        .to_digit(16)
+                        .ok_or_else(|| ScriptError::syntax("invalid unicode escape", span))?;
+                    self.bump_char();
+                    val = val
+                        .checked_mul(16)
+                        .and_then(|v| v.checked_add(d))
+                        .ok_or_else(|| ScriptError::syntax("unicode escape out of range", span))?;
+                    count += 1;
                 }
-            }
-            'x' => {
-                let code = self.scan_hex_digits(2, span)?;
-                out.push(char::from_u32(code).unwrap());
+                if !closed || count == 0 {
+                    return Err(ScriptError::syntax(
+                        "invalid or unterminated unicode escape",
+                        span,
+                    ));
+                }
+                out.push(
+                    char::from_u32(val)
+                        .ok_or_else(|| ScriptError::syntax("invalid unicode scalar value", span))?,
+                );
             }
             'u' => {
-                if self.peek_byte(0) == Some(b'{') {
-                    self.advance_ascii(1);
-                    let mut val = 0u32;
-                    let mut count = 0usize;
-                    while let Some(c) = self.peek_char() {
-                        if c == '}' {
-                            self.advance_ascii(1);
-                            break;
-                        }
-                        let Some(d) = c.to_digit(16) else {
-                            return Err(ScriptError::Syntax {
-                                message: "invalid unicode escape".into(),
-                                span,
-                            });
-                        };
-                        self.bump_char();
-                        val = val
-                            .checked_mul(16)
-                            .and_then(|v| v.checked_add(d))
-                            .ok_or_else(|| ScriptError::Syntax {
-                                message: "unicode escape out of range".into(),
-                                span,
-                            })?;
-                        count += 1;
-                    }
-                    if count == 0 {
-                        return Err(ScriptError::Syntax {
-                            message: "empty unicode escape".into(),
-                            span,
-                        });
-                    }
-                    let ch = char::from_u32(val).ok_or_else(|| ScriptError::Syntax {
-                        message: "invalid unicode scalar value".into(),
-                        span,
-                    })?;
-                    out.push(ch);
-                } else {
-                    let code = self.scan_hex_digits(4, span)?;
-                    if (0xD800..=0xDBFF).contains(&code)
-                        && self.starts_with("\\u")
-                        && self.bytes.len() >= self.pos + 6
+                let code = self.scan_hex_digits(4, span)?;
+                if (0xD800..=0xDBFF).contains(&code)
+                    && self.starts_with("\\u")
+                    && self.bytes.len() >= self.pos + 6
+                {
+                    let saved = self.clone();
+                    self.advance_ascii(2);
+                    if let Ok(low) = self.scan_hex_digits(4, span)
+                        && (0xDC00..=0xDFFF).contains(&low)
+                        && let Some(c) =
+                            char::from_u32(0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00)))
                     {
-                        let saved = self.clone();
-                        self.advance_ascii(2);
-                        if let Ok(low) = self.scan_hex_digits(4, span)
-                            && (0xDC00..=0xDFFF).contains(&low)
-                        {
-                            let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
-                            if let Some(c) = char::from_u32(combined) {
-                                out.push(c);
-                                return Ok(());
-                            }
-                        }
-                        *self = saved;
+                        out.push(c);
+                        return Ok(());
                     }
-                    let ch = char::from_u32(code).ok_or_else(|| ScriptError::Syntax {
-                        message: "invalid unicode escape".into(),
-                        span,
-                    })?;
-                    out.push(ch);
+                    *self = saved;
                 }
+                out.push(
+                    char::from_u32(code)
+                        .ok_or_else(|| ScriptError::syntax("invalid unicode escape", span))?,
+                );
             }
             other => out.push(other),
         }
@@ -672,90 +568,68 @@ impl<'a> Lexer<'a> {
     fn scan_hex_digits(&mut self, n: usize, span: SourceSpan) -> Result<u32, ScriptError> {
         let mut val = 0u32;
         for _ in 0..n {
-            let Some(ch) = self.bump_char() else {
-                return Err(ScriptError::Syntax {
-                    message: "incomplete hex escape".into(),
-                    span,
-                });
-            };
-            let Some(d) = ch.to_digit(16) else {
-                return Err(ScriptError::Syntax {
-                    message: "invalid hex digit in escape".into(),
-                    span,
-                });
-            };
+            let ch = self
+                .bump_char()
+                .ok_or_else(|| ScriptError::syntax("incomplete hex escape", span))?;
+            let d = ch
+                .to_digit(16)
+                .ok_or_else(|| ScriptError::syntax("invalid hex digit in escape", span))?;
             val = (val << 4) | d;
         }
         Ok(val)
     }
 
-    fn scan_number(&mut self, span: SourceSpan) -> Result<TokenKind, ScriptError> {
-        if self.starts_with("0x") || self.starts_with("0X") {
-            self.advance_ascii(2);
-            return self.scan_radix_int(16, span);
-        }
-        if self.starts_with("0b") || self.starts_with("0B") {
-            self.advance_ascii(2);
-            return self.scan_radix_int(2, span);
-        }
-        if self.starts_with("0o") || self.starts_with("0O") {
-            self.advance_ascii(2);
-            return self.scan_radix_int(8, span);
-        }
-        let mut buf = String::new();
+    fn scan_decimal_digits(&mut self, has_underscore: &mut bool) -> bool {
+        let mut saw_digit = false;
         while let Some(b) = self.peek_byte(0) {
             if b.is_ascii_digit() {
-                buf.push(b as char);
-                self.advance_ascii(1);
+                saw_digit = true;
             } else if b == b'_' {
-                self.advance_ascii(1);
+                *has_underscore = true;
             } else {
                 break;
             }
-        }
-        if self.peek_byte(0) == Some(b'.') && !self.starts_with("..") {
-            buf.push('.');
             self.advance_ascii(1);
-            while let Some(b) = self.peek_byte(0) {
-                if b.is_ascii_digit() {
-                    buf.push(b as char);
-                    self.advance_ascii(1);
-                } else if b == b'_' {
-                    self.advance_ascii(1);
-                } else {
-                    break;
-                }
+        }
+        saw_digit
+    }
+
+    fn scan_number(&mut self, span: SourceSpan) -> Result<TokenKind, ScriptError> {
+        for (lo, hi, radix) in [("0x", "0X", 16), ("0b", "0B", 2), ("0o", "0O", 8)] {
+            if self.starts_with(lo) || self.starts_with(hi) {
+                self.advance_ascii(2);
+                return self.scan_radix_int(radix, span);
             }
+        }
+        let start = self.pos;
+        let mut has_underscore = false;
+        self.scan_decimal_digits(&mut has_underscore);
+        if self.peek_byte(0) == Some(b'.') && !self.starts_with("..") {
+            self.advance_ascii(1);
+            self.scan_decimal_digits(&mut has_underscore);
         }
         if matches!(self.peek_byte(0), Some(b'e' | b'E')) {
-            buf.push('e');
             self.advance_ascii(1);
             if matches!(self.peek_byte(0), Some(b'+' | b'-')) {
-                buf.push(self.bytes[self.pos] as char);
                 self.advance_ascii(1);
             }
-            let exp_start = buf.len();
-            while let Some(b) = self.peek_byte(0) {
-                if b.is_ascii_digit() {
-                    buf.push(b as char);
-                    self.advance_ascii(1);
-                } else if b == b'_' {
-                    self.advance_ascii(1);
-                } else {
-                    break;
-                }
-            }
-            if buf.len() == exp_start {
-                return Err(ScriptError::Syntax {
-                    message: "missing exponent digits in number literal".into(),
+            if !self.scan_decimal_digits(&mut has_underscore) {
+                return Err(ScriptError::syntax(
+                    "missing exponent digits in number literal",
                     span,
-                });
+                ));
             }
         }
-        let value = buf.parse::<f64>().map_err(|_| ScriptError::Syntax {
-            message: format!("invalid number literal `{buf}`"),
-            span,
-        })?;
+        let raw = &self.src[start..self.pos];
+        let value = if !has_underscore {
+            raw.parse::<f64>()
+        } else {
+            raw.chars()
+                .filter(|&c| c != '_')
+                .collect::<String>()
+                .parse::<f64>()
+        }
+        .map_err(|_| ScriptError::syntax(format!("invalid number literal `{raw}`"), span))?;
         Ok(TokenKind::Number(value))
     }
 
@@ -772,126 +646,152 @@ impl<'a> Lexer<'a> {
             }
         }
         if buf.is_empty() {
-            return Err(ScriptError::Syntax {
-                message: "missing digits after radix prefix".into(),
+            return Err(ScriptError::syntax(
+                "missing digits after radix prefix",
                 span,
-            });
+            ));
         }
         let val = u64::from_str_radix(&buf, radix)
             .map(|v| v as f64)
-            .or_else(|_| {
-                let mut acc = 0f64;
-                for c in buf.chars() {
-                    acc = acc * (radix as f64) + f64::from(c.to_digit(radix).unwrap());
-                }
-                Ok::<f64, ()>(acc)
-            })
-            .map_err(|()| ScriptError::Syntax {
-                message: "invalid integer literal".into(),
-                span,
-            })?;
+            .unwrap_or_else(|_| {
+                buf.chars().fold(0f64, |acc, c| {
+                    acc * (radix as f64) + f64::from(c.to_digit(radix).unwrap())
+                })
+            });
         Ok(TokenKind::Number(val))
     }
 
     fn scan_ident(&mut self) -> TokenKind {
         let start = self.pos;
-        while let Some(ch) = self.peek_char() {
-            if is_ident_continue(ch) {
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+                self.pos += 1;
+                self.col += 1;
+            } else if b < 128 {
+                break;
+            } else if self.peek_char().is_some_and(is_ident_continue) {
                 self.bump_char();
             } else {
                 break;
             }
         }
         let text = &self.src[start..self.pos];
-        match text {
-            "async" => TokenKind::KwAsync,
-            "await" => TokenKind::KwAwait,
-            "break" => TokenKind::KwBreak,
-            "case" => TokenKind::KwCase,
-            "catch" => TokenKind::KwCatch,
-            "const" => TokenKind::KwConst,
-            "continue" => TokenKind::KwContinue,
-            "debugger" => TokenKind::KwDebugger,
-            "default" => TokenKind::KwDefault,
-            "delete" => TokenKind::KwDelete,
-            "do" => TokenKind::KwDo,
-            "else" => TokenKind::KwElse,
-            "export" => TokenKind::KwExport,
-            "false" => TokenKind::KwFalse,
-            "finally" => TokenKind::KwFinally,
-            "for" => TokenKind::KwFor,
-            "function" => TokenKind::KwFunction,
-            "if" => TokenKind::KwIf,
-            "import" => TokenKind::KwImport,
-            "in" => TokenKind::KwIn,
-            "instanceof" => TokenKind::KwInstanceof,
-            "let" => TokenKind::KwLet,
-            "new" => TokenKind::KwNew,
-            "null" => TokenKind::KwNull,
-            "return" => TokenKind::KwReturn,
-            "switch" => TokenKind::KwSwitch,
-            "this" => TokenKind::KwThis,
-            "throw" => TokenKind::KwThrow,
-            "true" => TokenKind::KwTrue,
-            "try" => TokenKind::KwTry,
-            "typeof" => TokenKind::KwTypeof,
-            "var" => TokenKind::KwVar,
-            "void" => TokenKind::KwVoid,
-            "while" => TokenKind::KwWhile,
-            "with" => TokenKind::KwWith,
-            other => TokenKind::Ident(other.to_owned()),
-        }
+        TokenKind::from_keyword(text).unwrap_or_else(|| TokenKind::Ident(Arc::from(text)))
     }
 
     fn skip_ws_and_comments(&mut self) -> Result<bool, ScriptError> {
         let mut had_newline = false;
         loop {
-            while let Some(ch) = self.peek_char() {
-                if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
-                    had_newline = true;
-                    self.bump_char();
-                } else if ch.is_whitespace() || ch == '\u{FEFF}' {
-                    self.bump_char();
-                } else {
-                    break;
-                }
-            }
-            if self.starts_with("//") {
-                self.advance_ascii(2);
-                while let Some(ch) = self.peek_char() {
-                    if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
-                        break;
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                match b {
+                    b' ' | b'\t' | 0x0B | 0x0C => {
+                        self.pos += 1;
+                        self.col += 1;
                     }
-                    self.bump_char();
-                }
-                continue;
-            }
-            if self.starts_with("/*") {
-                let comment_span = self.span();
-                self.advance_ascii(2);
-                let mut closed = false;
-                while let Some(ch) = self.peek_char() {
-                    if ch == '*' && self.peek_byte(1) == Some(b'/') {
-                        self.advance_ascii(2);
-                        closed = true;
-                        break;
-                    }
-                    if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
+                    b'\n' | b'\r' => {
                         had_newline = true;
+                        self.bump_newline_ascii();
                     }
-                    self.bump_char();
+                    0..=127 => break,
+                    _ => {
+                        let ch = self.peek_char().unwrap();
+                        if is_line_terminator_unicode(ch) {
+                            had_newline = true;
+                            self.bump_char();
+                        } else if ch.is_whitespace() || ch == '\u{FEFF}' {
+                            self.bump_char();
+                        } else {
+                            break;
+                        }
+                    }
                 }
-                if !closed {
-                    return Err(ScriptError::Syntax {
-                        message: "unterminated block comment".into(),
-                        span: comment_span,
-                    });
+            }
+            if self.peek_byte(0) == Some(b'/') {
+                if self.peek_byte(1) == Some(b'/') {
+                    self.advance_ascii(2);
+                    while self.pos < self.bytes.len() {
+                        let b = self.bytes[self.pos];
+                        if matches!(b, b'\n' | b'\r') {
+                            break;
+                        }
+                        if b < 128 {
+                            self.pos += 1;
+                            self.col += 1;
+                        } else if self.peek_char().is_some_and(is_line_terminator_unicode) {
+                            break;
+                        } else {
+                            self.bump_char();
+                        }
+                    }
+                    continue;
                 }
-                continue;
+                if self.peek_byte(1) == Some(b'*') {
+                    let comment_span = self.span();
+                    self.advance_ascii(2);
+                    let mut closed = false;
+                    while self.pos < self.bytes.len() {
+                        let b = self.bytes[self.pos];
+                        if b == b'*' && self.peek_byte(1) == Some(b'/') {
+                            self.advance_ascii(2);
+                            closed = true;
+                            break;
+                        }
+                        if matches!(b, b'\n' | b'\r') {
+                            had_newline = true;
+                            self.bump_newline_ascii();
+                        } else if b < 128 {
+                            self.pos += 1;
+                            self.col += 1;
+                        } else {
+                            if self.peek_char().is_some_and(is_line_terminator_unicode) {
+                                had_newline = true;
+                            }
+                            self.bump_char();
+                        }
+                    }
+                    if !closed {
+                        return Err(ScriptError::syntax(
+                            "unterminated block comment",
+                            comment_span,
+                        ));
+                    }
+                    continue;
+                }
             }
             break;
         }
         Ok(had_newline)
+    }
+
+    #[inline]
+    fn bump_newline_ascii(&mut self) {
+        let b = self.bytes[self.pos];
+        self.pos += 1;
+        if b == b'\r' && self.bytes.get(self.pos) == Some(&b'\n') {
+            self.pos += 1;
+        }
+        self.line += 1;
+        self.col = 1;
+    }
+
+    #[inline]
+    fn single_tok(&mut self, kind: TokenKind) -> TokenKind {
+        self.advance_ascii(1);
+        kind
+    }
+
+    #[inline]
+    fn match_ops(&mut self, ops: &[(&str, TokenKind)], fallback: TokenKind) -> TokenKind {
+        for (pat, kind) in ops {
+            if self.starts_with(pat) {
+                self.advance_ascii(pat.len());
+                return kind.clone();
+            }
+        }
+        self.advance_ascii(1);
+        fallback
     }
 
     fn starts_with(&self, prefix: &str) -> bool {
@@ -914,16 +814,10 @@ impl<'a> Lexer<'a> {
     fn bump_char(&mut self) -> Option<char> {
         let ch = self.peek_char()?;
         self.pos += ch.len_utf8();
-        if ch == '\n' {
-            self.line += 1;
-            self.col = 1;
-        } else if ch == '\r' {
-            if self.bytes.get(self.pos) == Some(&b'\n') {
-                self.pos += 1;
-            }
-            self.line += 1;
-            self.col = 1;
-        } else if matches!(ch, '\u{2028}' | '\u{2029}') {
+        if ch == '\r' && self.bytes.get(self.pos) == Some(&b'\n') {
+            self.pos += 1;
+        }
+        if matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}') {
             self.line += 1;
             self.col = 1;
         } else {
@@ -931,6 +825,11 @@ impl<'a> Lexer<'a> {
         }
         Some(ch)
     }
+}
+
+#[inline]
+fn is_line_terminator_unicode(ch: char) -> bool {
+    matches!(ch, '\u{2028}' | '\u{2029}')
 }
 
 fn is_ident_start(ch: char) -> bool {

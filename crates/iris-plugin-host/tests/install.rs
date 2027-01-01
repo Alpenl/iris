@@ -480,6 +480,11 @@ fn wrong_release_identity_or_unsupported_package_contents_are_rejected() {
         ("assets/image", b"\x7fELF".as_slice()),
         ("assets/icon.svg", b"<svg><script>alert()</script></svg>"),
         ("assets/tool.dat", b"MZ ..."),
+        ("assets/fat32.dat", b"\xbe\xba\xfe\xca\x00\x00\x00\x02"),
+        ("assets/fat64.dat", b"\xca\xfe\xba\xbf\x00\x00\x00\x02"),
+        ("assets/fat64le.dat", b"\xbf\xba\xfe\xca\x00\x00\x00\x02"),
+        ("assets/mod.dat", b"\0asm\x01\0\0\0"),
+        ("assets/hidden.wasm", b"plain text"),
     ] {
         assert!(
             inspect_archive(&package(&[
@@ -512,4 +517,37 @@ fn retry_after_interrupted_directory_creation_selects_only_the_full_archive() {
     let review = store.review(&temp.input(&bytes), &trust).unwrap();
     store.install(review, &trust).unwrap();
     assert_eq!(fs::read(object.join("package.irisplugin")).unwrap(), bytes);
+}
+
+#[test]
+fn forged_zip_uncompressed_size_header_is_rejected_without_large_allocation() {
+    // Build a valid tiny ZIP containing a deflated asset, then forge its local + central
+    // uncompressed size fields to 15 MiB (below EXPANDED_LIMIT) with only 16 real bytes.
+    let mut forged = package(&[
+        ("plugin.json", READER),
+        ("assets/main.json", VIEW),
+        ("assets/big.txt", b"0123456789abcdef"),
+    ]);
+    let fake_size: u32 = 15 * 1024 * 1024;
+    let fake_bytes = fake_size.to_le_bytes();
+    let needle = b"assets/big.txt";
+    // Patch uncompressed_size (offset 22 in local file header, 24 in central directory header).
+    let mut patched = 0usize;
+    for i in 0..forged.len().saturating_sub(4) {
+        if &forged[i..i + 4] == b"PK\x03\x04" {
+            let name_len = u16::from_le_bytes([forged[i + 26], forged[i + 27]]) as usize;
+            if forged.get(i + 30..i + 30 + name_len) == Some(needle.as_slice()) {
+                forged[i + 22..i + 26].copy_from_slice(&fake_bytes);
+                patched += 1;
+            }
+        } else if &forged[i..i + 4] == b"PK\x01\x02" {
+            let name_len = u16::from_le_bytes([forged[i + 28], forged[i + 29]]) as usize;
+            if forged.get(i + 46..i + 46 + name_len) == Some(needle.as_slice()) {
+                forged[i + 24..i + 28].copy_from_slice(&fake_bytes);
+                patched += 1;
+            }
+        }
+    }
+    assert_eq!(patched, 2, "expected to patch local and central headers");
+    assert_eq!(inspect_archive(&forged).err(), Some(InstallError::Archive));
 }

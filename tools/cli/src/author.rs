@@ -187,46 +187,22 @@ impl Source {
                     js_source: text.to_owned(),
                 })
             }
-            Template::Ts => {
-                let header = samples::typescript_header(data).map_err(|mut error| {
-                    error.file = self.name().into();
-                    error
-                })?;
-                let verified = verify::script(
-                    tool.ok_or(Failure::Untrusted)?,
-                    self.name(),
-                    self.kind,
-                    data,
-                    true,
-                )?;
-                let js_source = verified.compiled_js.ok_or_else(|| {
-                    Diagnostic::new(
-                        self.name(),
-                        "source",
-                        "IRIS-PLUGIN-003",
-                        "missing transpiled JavaScript output",
-                        "Pass --deno to transpile TypeScript sources offline.",
+            Template::Ts | Template::Jsx | Template::Tsx => {
+                let (header, default_id, default_name) = if self.kind == Template::Ts {
+                    let h = samples::typescript_header(data).map_err(|mut error| {
+                        error.file = self.name().into();
+                        error
+                    })?;
+                    (Some(h), "demo.script", "Script")
+                } else {
+                    let raw = std::str::from_utf8(data)
+                        .map_err(|_| Diagnostic::input(self.name(), "$", InputError::Unreadable))?;
+                    (
+                        samples::optional_header(self.name(), raw)?,
+                        "demo.panel",
+                        "Controls",
                     )
-                })?;
-                let module = samples::compile_static(self.name(), &js_source)?;
-                let manifest = samples::synthesize_manifest(
-                    self.name(),
-                    Some(&header),
-                    "demo.script",
-                    "Script",
-                    &js_source,
-                    &module,
-                )?;
-                Ok(PreparedScript {
-                    scope: verified.scope,
-                    manifest,
-                    js_source,
-                })
-            }
-            Template::Jsx | Template::Tsx => {
-                let raw_text = std::str::from_utf8(data)
-                    .map_err(|_| Diagnostic::input(self.name(), "$", InputError::Unreadable))?;
-                let header = samples::optional_header(self.name(), raw_text)?;
+                };
                 let verified = verify::script(
                     tool.ok_or(Failure::Untrusted)?,
                     self.name(),
@@ -240,15 +216,15 @@ impl Source {
                         "source",
                         "IRIS-PLUGIN-003",
                         "missing transpiled JavaScript output",
-                        "Pass --deno to transpile JSX/TSX sources offline.",
+                        "Pass --deno to transpile TypeScript/JSX sources offline.",
                     )
                 })?;
                 let module = samples::compile_static(self.name(), &js_source)?;
                 let manifest = samples::synthesize_manifest(
                     self.name(),
                     header.as_ref(),
-                    "demo.panel",
-                    "Controls",
+                    default_id,
+                    default_name,
                     &js_source,
                     &module,
                 )?;
@@ -330,25 +306,23 @@ impl Source {
         // Compare the full validated JSON, not a reserialized Manifest that
         // could normalize away an explicit selector or permission change.
         let (_, after) = self.validate(formatted, Mode::Check, tool)?;
+        fn first_line(bytes: &[u8]) -> Option<&str> {
+            std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|s| s.lines().next())
+                .map(|line| line.trim_end_matches('\r'))
+        }
         let unchanged = match self.kind {
             Template::Ts | Template::Js | Template::Counter => {
-                String::from_utf8_lossy(data).lines().next()
-                    == String::from_utf8_lossy(formatted).lines().next()
+                first_line(data) == first_line(formatted)
             }
             Template::Config => declaration == &after,
             Template::Jsx | Template::Tsx => {
-                let old_first = String::from_utf8_lossy(data)
-                    .lines()
-                    .next()
-                    .map(str::to_owned);
-                let new_first = String::from_utf8_lossy(formatted)
-                    .lines()
-                    .next()
-                    .map(str::to_owned);
-                let header_ok = !old_first
-                    .as_deref()
-                    .is_some_and(|line| line.starts_with(input::PREFIX))
-                    || old_first == new_first;
+                let (old_first, new_first) = (first_line(data), first_line(formatted));
+                let has_header =
+                    |line: Option<&str>| line.is_some_and(|l| l.starts_with(input::PREFIX));
+                let header_ok =
+                    (!has_header(old_first) && !has_header(new_first)) || old_first == new_first;
                 declaration == &after && header_ok
             }
         };

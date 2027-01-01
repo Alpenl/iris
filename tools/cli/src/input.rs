@@ -234,10 +234,13 @@ pub(crate) fn metadata(path: &Path) -> Result<fs::Metadata, InputError> {
     Ok(meta)
 }
 
-pub(crate) fn reference(root: &Path, name: &str) -> Result<PathBuf, InputError> {
+pub(crate) fn reference_meta(
+    root: &Path,
+    name: &str,
+) -> Result<(PathBuf, fs::Metadata), InputError> {
     let path = Path::new(name);
     if name.is_empty()
-        || name.contains(['\\', ':'])
+        || name.contains(['\\', ':', '\0'])
         || path
             .components()
             .any(|c| !matches!(c, Component::Normal(_)))
@@ -245,15 +248,16 @@ pub(crate) fn reference(root: &Path, name: &str) -> Result<PathBuf, InputError> 
         return Err(InputError::Unsafe);
     }
     let mut file = root.to_owned();
+    let mut last = None;
     for segment in path.components() {
         file.push(segment);
-        metadata(&file)?;
+        last = Some(metadata(&file)?);
     }
-    Ok(file)
+    Ok((file, last.ok_or(InputError::Unsafe)?))
 }
 
-fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>, InputError> {
-    let mut data = Vec::new();
+fn read_bounded_cap(reader: impl Read, limit: usize, cap: usize) -> Result<Vec<u8>, InputError> {
+    let mut data = Vec::with_capacity(cap.min(limit.saturating_add(1)));
     reader
         .take(limit as u64 + 1)
         .read_to_end(&mut data)
@@ -265,8 +269,11 @@ fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>, InputError> 
     }
 }
 
-pub(crate) fn read(path: &Path, limit: usize) -> Result<Vec<u8>, InputError> {
-    let meta = metadata(path)?;
+pub(crate) fn read_with_meta(
+    path: &Path,
+    meta: &fs::Metadata,
+    limit: usize,
+) -> Result<Vec<u8>, InputError> {
     if !meta.is_file() {
         return Err(InputError::Unsafe);
     }
@@ -274,10 +281,28 @@ pub(crate) fn read(path: &Path, limit: usize) -> Result<Vec<u8>, InputError> {
         return Err(InputError::TooLarge);
     }
     let file = File::open(path).map_err(|_| InputError::Unreadable)?;
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
+    let open_meta = file.metadata().map_err(|_| InputError::Unsafe)?;
+    if !open_meta.is_file() {
         return Err(InputError::Unsafe);
     }
-    read_bounded(file, limit)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if open_meta.dev() != meta.dev() || open_meta.ino() != meta.ino() {
+            return Err(InputError::Unsafe);
+        }
+    }
+    read_bounded_cap(file, limit, (meta.len() as usize).saturating_add(1))
+}
+
+pub(crate) fn read(path: &Path, limit: usize) -> Result<Vec<u8>, InputError> {
+    let meta = metadata(path)?;
+    read_with_meta(path, &meta, limit)
+}
+
+pub(crate) fn read_reference(root: &Path, name: &str, limit: usize) -> Result<Vec<u8>, InputError> {
+    let (file, meta) = reference_meta(root, name)?;
+    read_with_meta(&file, &meta, limit)
 }
 
 pub(crate) const PREFIX: &str = "// @iris ";
@@ -313,6 +338,16 @@ pub(crate) fn exports(body: &str, expected: &str) -> bool {
         && rest
             .split_once(')')
             .is_some_and(|(_, tail)| tail.trim_start().starts_with('{') && tail.contains('}'))
+}
+
+#[cfg(test)]
+fn reference(root: &Path, name: &str) -> Result<PathBuf, InputError> {
+    reference_meta(root, name).map(|(file, _)| file)
+}
+
+#[cfg(test)]
+fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>, InputError> {
+    read_bounded_cap(reader, limit, 0)
 }
 
 #[cfg(test)]
