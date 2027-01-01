@@ -1322,7 +1322,7 @@ fn schedule_dev_snapshot(
         }
         cx.global_mut::<Windows>().preferences = prefs.clone();
         root.update(cx, |view, cx| {
-            view.apply_preferences(&prefs, None, cx);
+            view.apply_preferences(&prefs, false, None, cx);
             cx.notify();
         });
     }

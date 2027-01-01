@@ -120,8 +120,6 @@ pub(crate) struct Desktop {
     fullscreen_clock: String,
     clock_task: Option<Task<()>>,
     timeline_visibility: windows::TimelineVisibility,
-    hardware_decoding: bool,
-    hwdec_applied: Option<LoadId>,
     audio_prefs_applied: Option<LoadId>,
     preset_menu_open: bool,
     stage_menu: Option<context_menu::ContextMenuState<ContextMenuTarget>>,
@@ -236,12 +234,15 @@ impl Desktop {
         let fullscreen_clock = preferences.fullscreen_clock.clone();
         let timeline_visibility =
             windows::timeline_visibility_from_str(&preferences.timeline_visibility);
-        let hardware_decoding = preferences.hardware_decoding;
         let device_controls = devices::Controls::for_window(mode, profile.as_ref(), cx);
-        let (mut keymap, route) = device_controls
+        let (mut keymap, mut route) = device_controls
             .as_ref()
             .and_then(devices::Controls::restore)
             .unwrap_or_default();
+        if route.device.is_none() {
+            route.policy =
+                windows::output_policy_from_preferences(&preferences, route.policy, None, false);
+        }
         if mode == startup::Mode::Normal {
             windows::apply_saved_keymap(&mut keymap, cx);
         }
@@ -318,8 +319,6 @@ impl Desktop {
             fullscreen_clock,
             clock_task: None,
             timeline_visibility,
-            hardware_decoding,
-            hwdec_applied: None,
             audio_prefs_applied: None,
             preset_menu_open: false,
             stage_menu: None,
@@ -475,11 +474,11 @@ impl Desktop {
     pub(super) fn apply_preferences(
         &mut self,
         prefs: &iris_data::config::Preferences,
+        receiver_edit: bool,
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let prev_english = self.appearance.english();
-        let prev_hwdec = self.hardware_decoding;
         let prev_resume = self.local_preferences.resume_playback;
         self.appearance = windows::apply_appearance(self.appearance, prefs);
         if self.appearance.english() != prev_english {
@@ -530,38 +529,43 @@ impl Desktop {
         {
             self.perform(Action::PitchCorrection(prefs.audio_pitch), cx);
         }
-        let audio_policy_changed = prefs.audio_passthrough
-            != self.local_preferences.audio_passthrough
-            || prefs.downmix_normalize != self.local_preferences.downmix_normalize
-            || prefs.downmix_lfe != self.local_preferences.downmix_lfe
-            || prefs.downmix_center != self.local_preferences.downmix_center
-            || prefs.downmix_surround != self.local_preferences.downmix_surround;
-        let audio_gain_changed = prefs.audio_gain != self.local_preferences.audio_gain;
-        if (audio_policy_changed || audio_gain_changed)
-            && !self.player.state().still_image
-            && let Some(device) = self.audio_output.snapshot().selected
+        if !self.player.state().still_image
+            && let Some(device) = self.audio_output.live_device()
         {
-            if audio_policy_changed {
-                let policy = windows::output_policy_from_preferences(
-                    prefs,
-                    self.audio_output.snapshot().policy.channels,
-                );
+            let current = self.audio_output.snapshot().policy;
+            let policy = windows::output_policy_from_preferences(
+                prefs,
+                current,
+                Some(&self.local_preferences),
+                receiver_edit,
+            );
+            if current != policy {
                 self.perform(
                     Action::AudioOutput(iris_app::audio_output::OutputRequest { device, policy }),
                     cx,
                 );
             }
-            if audio_gain_changed {
+            if prefs.audio_gain != self.local_preferences.audio_gain && self.audio_output.pcm() {
                 let effects = windows::audio_effects_from_preferences(
                     prefs,
                     self.audio_output.snapshot().effects.equalizer,
                 );
                 self.perform(Action::AudioEffects { device, effects }, cx);
             }
+        } else if self.media.is_none() || self.player.state().still_image {
+            // A downmix edit before opening media can set defaults. There
+            // is no observed output to authorize a bitstream on.
+            self.route.policy = windows::output_policy_from_preferences(
+                prefs,
+                self.route.policy,
+                Some(&self.local_preferences),
+                false,
+            );
         }
-        self.hardware_decoding = prefs.hardware_decoding;
-        if self.hardware_decoding != prev_hwdec && video::video_ready(self.player.state()) {
-            let desired = if self.hardware_decoding {
+        if prefs.hardware_decoding != self.local_preferences.hardware_decoding
+            && video::video_ready(self.player.state())
+        {
+            let desired = if prefs.hardware_decoding {
                 iris_app::Hwdec::AutoSafe
             } else {
                 iris_app::Hwdec::Off
@@ -827,8 +831,7 @@ impl Desktop {
         self.note_load(request.id());
         self.retire(cx);
         self.details.authorize_photo(request, self.mode);
-        self.decoding = video::Decoding::default();
-        self.hwdec_applied = None;
+        self.decoding = video::Decoding::for_load(self.recovery.is_some());
         self.audio_prefs_applied = None;
         self.music_fitted = None;
         self.stage_menu = None;
@@ -1070,26 +1073,19 @@ impl Desktop {
             self.diagnostics
                 .record_usage(iris_app::diagnostics::Metric::Open);
         }
+        self.observe_output(id, &update.output, &update.receipts, window, cx);
         if self.audio_prefs_applied != Some(id)
             && !update.state.still_image
-            && let Some(device) = update.output.selected
+            && let Some(device) = self.audio_output.live_device()
         {
             self.audio_prefs_applied = Some(id);
             let prefs = self.local_preferences.clone();
             if update.state.pitch_correction != prefs.audio_pitch {
                 self.perform(Action::PitchCorrection(prefs.audio_pitch), cx);
             }
-            let policy =
-                windows::output_policy_from_preferences(&prefs, update.output.policy.channels);
-            if policy != update.output.policy {
-                self.perform(
-                    Action::AudioOutput(iris_app::audio_output::OutputRequest { device, policy }),
-                    cx,
-                );
-            }
             let effects =
                 windows::audio_effects_from_preferences(&prefs, update.output.effects.equalizer);
-            if effects != update.output.effects {
+            if effects != update.output.effects && self.audio_output.pcm() {
                 self.perform(Action::AudioEffects { device, effects }, cx);
             }
         }
@@ -1102,20 +1098,11 @@ impl Desktop {
             let size = self.music_mode_target_size(None, self.appearance.tokens());
             self.place_music_fit(size, window, cx);
         }
-        if self.hwdec_applied != Some(id)
-            && !update.state.still_image
-            && video::video_ready(update.state)
-            && update.state.hwdec.is_some()
+        if let Some(action) = self
+            .decoding
+            .initial(update.state, self.local_preferences.hardware_decoding)
         {
-            self.hwdec_applied = Some(id);
-            let desired = if self.hardware_decoding {
-                iris_app::Hwdec::AutoSafe
-            } else {
-                iris_app::Hwdec::Off
-            };
-            if update.state.hwdec != Some(desired) {
-                self.perform(Action::Hwdec(desired), cx);
-            }
+            self.perform(action, cx);
         }
         let promoted = self.confirm_reference(id, &update.receipts);
         self.arrive_from_notes(id, cx);
@@ -1129,7 +1116,6 @@ impl Desktop {
         }
         self.observe_details(&update, window, cx);
         self.observe_lyrics(&update);
-        self.observe_output(id, &update.output, &update.receipts, window, cx);
         self.observe_video_controls(id, &update.receipts, window, cx);
         self.audio_controls.names = update.audio_names;
         self.observe_subtitles(id, update.subtitles, window, cx);

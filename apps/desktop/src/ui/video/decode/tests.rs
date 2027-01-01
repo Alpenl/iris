@@ -16,6 +16,51 @@ fn playing() -> (Player, LoadId, State) {
 }
 
 #[test]
+fn software_recovery_does_not_repeat_the_hardware_request_when_observation_is_delayed() {
+    let (_, id, mut state) = playing();
+    state.paused = true;
+    let mut resumed = Decoding::for_load(true);
+    assert_eq!(
+        resumed.initial(
+            State {
+                hwdec: None,
+                ..state
+            },
+            true
+        ),
+        None
+    );
+    assert_eq!(resumed.initial(state, true), None);
+    assert!(
+        resumed
+            .control(Some(id), state, DecodeChoice::ALL[0], Appearance::default())
+            .enabled()
+    );
+    let mut ordinary = Decoding::for_load(false);
+    assert_eq!(
+        ordinary.initial(
+            State {
+                hwdec: None,
+                ..state
+            },
+            true
+        ),
+        None
+    );
+    assert_eq!(
+        ordinary.initial(state, true),
+        Some(Action::Hwdec(Hwdec::AutoSafe))
+    );
+    assert_eq!(ordinary.initial(state, true), None);
+    let mut disabled = Decoding::for_load(false);
+    state.hwdec = Some(Hwdec::AutoSafe);
+    assert_eq!(
+        disabled.initial(state, false),
+        Some(Action::Hwdec(Hwdec::Off))
+    );
+}
+
+#[test]
 fn five_stable_choices_emit_the_exact_playback_actions_in_two_languages() {
     let en = Appearance::default().with_english(true);
     let mut ids = std::collections::BTreeSet::new();

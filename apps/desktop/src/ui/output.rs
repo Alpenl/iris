@@ -20,7 +20,7 @@ use gpui::{
 };
 use iris_app::{
     Command, LoadId, Receipt,
-    audio_output::{OutputSnapshot, OutputStatus},
+    audio_output::{DeviceChoice, OutputSnapshot, OutputStatus},
 };
 use menu::Row;
 use model::{Feedback, Item, Model, Page, Step};
@@ -45,6 +45,14 @@ impl OutputPanel {
 
     pub(super) fn snapshot(&self) -> &OutputSnapshot {
         &self.model.snapshot
+    }
+
+    pub(super) fn live_device(&self) -> Option<DeviceChoice> {
+        self.model.live_device()
+    }
+
+    pub(super) fn pcm(&self) -> bool {
+        self.model.pcm()
     }
 
     pub(super) fn submitted(&mut self, command: Command) {

@@ -108,6 +108,8 @@ fn real_preview_decodes_a_different_frame_without_moving_the_paused_player() {
     let first = resumed.take().unwrap().unwrap();
     assert_eq!(first.id, next);
     assert!(first.state.paused && first.state.can_step_frames);
+    assert_eq!(first.state.hwdec, Some(iris_core::Hwdec::Off));
+    assert_eq!(first.state.hwdec_active, Some(false));
     assert!(first.state.position.abs_diff(target) <= Duration::from_millis(100));
     assert!(matches!(first.frame, Some(Frame::Bgra { .. })));
     resumed.shutdown().unwrap();

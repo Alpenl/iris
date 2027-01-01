@@ -283,7 +283,7 @@ define_settings! {
     SubBgOpacity ("sub_bg_opacity") in Tracks [SECTION_SUBTITLES] : ("背景不透明度", "Background opacity") | "subtitle background opacity 字幕 背景" => STEPPER_BG_OPACITY;
     AudioPitch ("audio_pitch") in Tracks [SECTION_AUDIO] : ("变速时保持音调", "Preserve pitch when changing speed") | "audio pitch speed 音调 变速" => Toggle;
     AudioPassthrough ("audio_passthrough") in Tracks [SECTION_AUDIO] : ("杜比 / DTS 透传", "Dolby / DTS passthrough")
-        desc ("接功放或回音壁时开启", "Enable when connected to an AV receiver or soundbar")
+        desc ("仅为当前窗口的兼容接收器开启。自动设备下次播放会关闭直通。", "Enable only for a compatible receiver in this window. Automatic output disables passthrough on the next load.")
         | "audio passthrough spdif dolby dts ac3 透传 杜比" => Segmented(OPT_PASSTHROUGH);
     AssOverride ("ass_override") in Tracks @adv [SECTION_SUBTITLES] : ("ASS 样式覆盖", "ASS style override")
         desc ("上面的字体和描边是否盖过 ASS 自带样式", "Whether font and outline settings override embedded ASS styles")

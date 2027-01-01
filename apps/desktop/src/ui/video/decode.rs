@@ -99,6 +99,7 @@ enum Issue {
 
 #[derive(Default)]
 pub(in crate::ui) struct Decoding {
+    apply_default: bool,
     pending: Option<Command>,
     issue: Option<(LoadId, Issue)>,
 }
@@ -108,8 +109,34 @@ pub(in crate::ui) fn video_ready(state: State) -> bool {
 }
 
 impl Decoding {
+    pub(in crate::ui) fn for_load(software_resume: bool) -> Self {
+        // A recovery ticket is an explicit choice for this whole load, even
+        // if hwdec is first observed after the paused frame has arrived.
+        Self {
+            apply_default: !software_resume,
+            ..Self::default()
+        }
+    }
+
+    pub(in crate::ui) fn initial(&mut self, state: State, hardware: bool) -> Option<Action> {
+        if !self.apply_default || !video_ready(state) {
+            return None;
+        }
+        let current = state.hwdec?;
+        self.apply_default = false;
+        let desired = if hardware {
+            Hwdec::AutoSafe
+        } else {
+            Hwdec::Off
+        };
+        (current != desired).then_some(Action::Hwdec(desired))
+    }
+
     pub(in crate::ui) fn submitted(&mut self, command: Command) {
         if DecodeChoice::from_action(command.action()).is_some() {
+            if matches!(command.action(), Action::Hwdec(_)) {
+                self.apply_default = false;
+            }
             self.pending = Some(command);
             self.issue = None;
         }
