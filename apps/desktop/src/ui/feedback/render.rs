@@ -711,6 +711,17 @@ impl Desktop {
                         )
                         .into_any_element(),
                 );
+                #[cfg(feature = "devtools")]
+                if let Some(trial) = &d.trial {
+                    parts.push(
+                        div()
+                            .flex_none()
+                            .text_size(t.text_sm)
+                            .line_height(relative(1.5))
+                            .child(note("feedback-private-trial", trial.description(a)))
+                            .into_any_element(),
+                    );
+                }
                 (a.label("反馈预览", "Feedback preview"), parts)
             }
         }
@@ -726,7 +737,8 @@ impl Desktop {
         let scale = t.ui_scale.max(1.);
         let current = d.owner == self.feedback_owner();
         #[cfg(feature = "devtools")]
-        let current = current && (d.rehearsal.is_none() || self.is_dev_profile(cx));
+        let current =
+            current && ((d.rehearsal.is_none() && d.trial.is_none()) || self.is_dev_profile(cx));
         let (title, body) = if current {
             self.feedback_body(d, t, cx)
         } else {

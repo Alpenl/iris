@@ -24,6 +24,8 @@ impl Command {
                 match self {
                     #[cfg(feature = "devtools")]
                     Self::Rehearse(action) => action.label(),
+                    #[cfg(feature = "devtools")]
+                    Self::Guest(action) => action.label(a),
                     $($pat $(if $guard)? => ($id, a.label($zh, $en)),)+
                 }
             };

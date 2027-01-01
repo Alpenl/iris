@@ -150,7 +150,7 @@ pub struct LocalStatus {
 }
 
 pub struct Diagnostics {
-    scope: Option<Scope>,
+    scope: Option<Arc<Scope>>,
     recording: bool,
     status: [Status; 2],
     local: Arc<ErrorCounts>,
@@ -161,7 +161,7 @@ pub struct Diagnostics {
 impl Diagnostics {
     pub fn new(scope: Scope) -> Self {
         Self {
-            scope: Some(scope),
+            scope: Some(Arc::new(scope)),
             recording: scope != Scope::Private,
             status: [Status::Unavailable; 2],
             local: Arc::default(),
@@ -173,15 +173,22 @@ impl Diagnostics {
     /// This window's bounded counters only. Even a mismatched view must not
     /// show the normal session's total in a private or recovery window.
     pub fn local_status(&self, scope: Scope) -> Option<LocalStatus> {
-        (self.scope == Some(scope) && scope != Scope::Private).then(|| LocalStatus {
+        (self.scope.as_deref() == Some(&scope) && scope != Scope::Private).then(|| LocalStatus {
             recording: self.recording,
             count: self.local.values().copied().map(u32::from).sum(),
         })
     }
 
+    /// The window identity outlives each counter interval and is revoked
+    /// on close. It is never serialized or handed to a receiver.
+    pub(crate) fn normal_window(&self) -> Option<Weak<Scope>> {
+        let scope = self.scope.as_ref()?;
+        (*scope.as_ref() == Scope::Normal).then(|| Arc::downgrade(scope))
+    }
+
     /// Pause future local counts without discarding an inspected summary.
     pub fn set_local_recording(&mut self, recording: bool) {
-        if matches!(self.scope, Some(Scope::Normal | Scope::Safe)) {
+        if matches!(self.scope.as_deref(), Some(Scope::Normal | Scope::Safe)) {
             self.recording = recording;
         }
     }
@@ -202,7 +209,9 @@ impl Diagnostics {
     pub fn set_available(&mut self, channel: Channel, available: bool) {
         if !available {
             self.set_status(channel, Status::Unavailable);
-        } else if self.scope == Some(Scope::Normal) && self.status(channel) == Status::Unavailable {
+        } else if self.scope.as_deref() == Some(&Scope::Normal)
+            && self.status(channel) == Status::Unavailable
+        {
             self.set_status(channel, Status::Off);
         }
     }

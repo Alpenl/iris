@@ -8,6 +8,8 @@ mod picture;
 pub(in crate::ui) mod pixels;
 mod privacy;
 mod render;
+#[cfg(feature = "devtools")]
+mod trial;
 
 use super::{
     Desktop,
@@ -181,6 +183,8 @@ pub(super) struct Feedback {
     counts: String,
     #[cfg(feature = "devtools")]
     rehearsal: Option<privacy::rehearsal::Rehearsal>,
+    #[cfg(feature = "devtools")]
+    trial: Option<trial::Trial>,
     page: Page,
     status: &'static str,
     work: Option<Job>,
@@ -244,6 +248,19 @@ impl Feedback {
                     .map(|a| (Command::Rehearse(a), cx.focus_handle())),
             );
         }
+        #[cfg(feature = "devtools")]
+        if self.page == Page::Review
+            && self.work.is_none()
+            && let Some(trial) = &self.trial
+            && let Some(export::Review::Feedback(report)) = self.review.as_deref()
+        {
+            self.buttons.extend(
+                trial
+                    .actions(report)
+                    .into_iter()
+                    .map(|a| (Command::Guest(a), cx.focus_handle())),
+            );
+        }
     }
 
     fn primary<'a>(&'a self, cx: &'a gpui::App) -> &'a FocusHandle {
@@ -263,6 +280,10 @@ impl Feedback {
     }
 
     fn edit(&mut self, window: &mut Window) {
+        #[cfg(feature = "devtools")]
+        {
+            self.trial = None;
+        }
         self.review = None;
         self.inspected = None;
         self.counts.clear();
@@ -420,6 +441,8 @@ impl Desktop {
             counts: String::new(),
             #[cfg(feature = "devtools")]
             rehearsal: None,
+            #[cfg(feature = "devtools")]
+            trial: None,
             status: "",
             work: None,
             scroll: ScrollHandle::new(),
@@ -653,7 +676,45 @@ impl Desktop {
                 dialog.errors = None;
                 dialog.inspect_errors(&self.diagnostics);
             }
-            Review => dialog.prepare_review(&self.diagnostics, cx),
+            Review => {
+                dialog.prepare_review(&self.diagnostics, cx);
+                #[cfg(feature = "devtools")]
+                if let Some(export::Review::Feedback(report)) = dialog.review.as_deref() {
+                    dialog.trial = trial::Trial::open(
+                        self.mode,
+                        self.is_dev_profile(cx),
+                        || std::env::var_os("IRIS_DEV_FEEDBACK"),
+                        report,
+                        &self.diagnostics,
+                    );
+                }
+            }
+            #[cfg(feature = "devtools")]
+            Guest(action) => {
+                let status = match (dialog.trial.as_mut(), dialog.review.as_deref()) {
+                    (Some(trial), Some(export::Review::Feedback(report)))
+                        if dialog.page == Page::Review && self.is_dev_profile(cx) =>
+                    {
+                        trial.perform(
+                            action,
+                            report,
+                            &self.diagnostics,
+                            std::time::Instant::now(),
+                            a,
+                        )
+                    }
+                    _ => None,
+                };
+                if let Some(status) = status {
+                    dialog.status = status;
+                } else {
+                    dialog.trial = None;
+                    dialog.status = a.label(
+                        "本机模拟收件箱已清空。请重新预览。",
+                        "Local mock inbox cleared. Review again.",
+                    );
+                }
+            }
             RefreshDiagnostics => {
                 dialog.review =
                     export::Review::diagnostics(self.mode, &self.diagnostics).map(Arc::new);

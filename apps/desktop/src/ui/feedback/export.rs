@@ -16,14 +16,8 @@ use std::{
 /// Bind the approved image bytes to the same snapshot as the displayed text.
 /// A folder picker must never look up a replacement image or read its path.
 pub(super) enum Review {
-    Feedback {
-        report: FeedbackPreview,
-        png: Option<Arc<[u8]>>,
-    },
-    Diagnostics {
-        text: String,
-        ticket: LocalPreview,
-    },
+    Feedback(Arc<FeedbackPreview>),
+    Diagnostics { text: String, ticket: LocalPreview },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +57,7 @@ impl From<io::Error> for SaveError {
 
 impl Review {
     pub(super) fn new(report: FeedbackPreview, png: Option<Arc<[u8]>>) -> Self {
-        Self::Feedback { report, png }
+        Self::Feedback(Arc::new(report.with_screenshot(png)))
     }
 
     pub(super) fn diagnostics(mode: Mode, owner: &Diagnostics) -> Option<Self> {
@@ -73,37 +67,37 @@ impl Review {
 
     pub(super) fn feedback(&self) -> Option<&FeedbackPreview> {
         match self {
-            Self::Feedback { report, .. } => Some(report),
+            Self::Feedback(report) => Some(report),
             Self::Diagnostics { .. } => None,
         }
     }
 
     pub(super) fn text(&self) -> &str {
         match self {
-            Self::Feedback { report, .. } => report.text(),
+            Self::Feedback(report) => report.text(),
             Self::Diagnostics { text, .. } => text,
         }
     }
 
     pub(super) fn current(&self, owner: &Diagnostics) -> bool {
         match self {
-            Self::Feedback { report, .. } => report.current(owner),
+            Self::Feedback(report) => report.current(owner),
             Self::Diagnostics { ticket, .. } => owner.current_local(ticket),
         }
     }
 
     pub(super) fn live(&self) -> bool {
         match self {
-            Self::Feedback { report, .. } => report.live(),
+            Self::Feedback(report) => report.live(),
             Self::Diagnostics { ticket, .. } => ticket.live(),
         }
     }
 
     pub(super) fn document(&self) -> Document<'_> {
         match self {
-            Self::Feedback { report, png } => Document::Feedback {
+            Self::Feedback(report) => Document::Feedback {
                 text: report.text(),
-                screenshot: png.as_deref(),
+                screenshot: report.screenshot(),
             },
             Self::Diagnostics { text, .. } => Document::Diagnostics(text),
         }

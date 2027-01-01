@@ -1,11 +1,15 @@
-//! The authored text can be saved separately from one reviewed, revocable
-//! diagnostic summary. No player, path, screenshot or account is read here.
+//! The authored draft excludes all optional material. The desktop supplies
+//! only the reviewed, re-encoded pixels, never the selected file or its path.
+mod delivery;
 use crate::diagnostics::{Diagnostics, LocalPreview};
+pub use delivery::{Delivery, DeliveryState, Receipt, ReceiptKey, Reception};
+use std::sync::Arc;
 
 pub struct FeedbackPreview {
     text: String,
     author_bytes: usize,
     local: Option<LocalPreview>,
+    screenshot: Option<Arc<[u8]>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +21,7 @@ pub enum FeedbackError {
 
 impl FeedbackPreview {
     pub const MAX_CHARS: usize = 4_000;
+    pub const MAX_SCREENSHOT_BYTES: usize = 2 * 1024 * 1024;
 
     pub fn new(draft: &str) -> Result<Self, FeedbackError> {
         if draft.chars().nth(Self::MAX_CHARS).is_some() {
@@ -49,6 +54,7 @@ impl FeedbackPreview {
             text: draft.to_owned(),
             author_bytes: draft.len(),
             local: None,
+            screenshot: None,
         })
     }
 
@@ -63,6 +69,15 @@ impl FeedbackPreview {
 
     pub fn errors(&self) -> Option<&LocalPreview> {
         self.local.as_ref()
+    }
+
+    pub fn with_screenshot(mut self, png: Option<Arc<[u8]>>) -> Self {
+        self.screenshot = png;
+        self
+    }
+
+    pub fn screenshot(&self) -> Option<&[u8]> {
+        self.screenshot.as_deref()
     }
 
     pub fn include_errors(&mut self, diagnostics: &Diagnostics) -> bool {

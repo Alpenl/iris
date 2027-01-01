@@ -50,6 +50,8 @@ pub(crate) enum Command {
     Privacy,
     #[cfg(feature = "devtools")]
     Rehearse(super::privacy::rehearsal::Action),
+    #[cfg(feature = "devtools")]
+    Guest(super::trial::Action),
     IncludeErrors,
     DetachErrors,
     ClearErrors,

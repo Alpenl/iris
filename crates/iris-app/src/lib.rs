@@ -7,7 +7,7 @@ pub mod diagnostics;
 pub mod document;
 pub mod download;
 pub mod feed;
-mod feedback;
+pub mod feedback;
 mod open;
 mod queue;
 pub mod resources;
