@@ -27,8 +27,11 @@ pub(in crate::ui) fn render_source_filters(
         .children(filters.into_iter().map(|filter| {
             let id = filter.id;
             let selected = filter.selected;
-            let mut options: Vec<(Option<String>, String)> =
-                vec![(None, loc.pick("不限", "Any").into())];
+            let required = filter.required;
+            let mut options: Vec<(Option<String>, String)> = Vec::new();
+            if !required {
+                options.push((None, loc.pick("不限", "Any").into()));
+            }
             options.extend(filter.options.into_iter().map(|o| (Some(o.value), o.label)));
             div()
                 .flex()
