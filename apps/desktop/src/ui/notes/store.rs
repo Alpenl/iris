@@ -41,7 +41,32 @@ impl Work {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Key {
     Saved(NoteId),
-    Draft(NoteId, u64),
+    Draft(NoteId, NoteId, Option<u64>),
+}
+
+impl Key {
+    fn draft(d: &Draft) -> Self {
+        Self::Draft(d.id(), d.checkpoint_id(), d.revision())
+    }
+
+    /// Live tabs follow one checkpoint across edits. The history still
+    /// carries the precise revision it displayed for snapshot reads.
+    pub fn latest(self) -> Self {
+        match self {
+            Self::Draft(note, checkpoint, _) => Self::Draft(note, checkpoint, None),
+            Self::Saved(_) => self,
+        }
+    }
+
+    pub fn id(self) -> NoteId {
+        match self {
+            Self::Draft(note, ..) | Self::Saved(note) => note,
+        }
+    }
+
+    pub fn saved(self) -> bool {
+        matches!(self, Self::Saved(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,7 +93,7 @@ impl Row {
     }
 
     fn draft(d: &Draft) -> Option<Self> {
-        let key = Key::Draft(d.id(), d.revision()?);
+        let key = Key::Draft(d.id(), d.checkpoint_id(), Some(d.revision()?));
         Some(Self::make(
             key,
             &d.markdown,
@@ -123,19 +148,21 @@ pub(super) struct Listing {
 
 pub(super) struct Opened {
     pub work: Work,
-    pub id: NoteId,
+    pub key: Key,
     pub target: NoteTarget,
     pub text: String,
-    pub saved: bool,
 }
 
 impl Opened {
     fn new(draft: Draft, saved: bool) -> Self {
         Self {
-            id: draft.id(),
+            key: if saved {
+                Key::Saved(draft.id())
+            } else {
+                Key::draft(&draft).latest()
+            },
             target: draft.target(),
             text: draft.markdown.clone(),
-            saved,
             work: Work(Arc::new(Mutex::new(draft))),
         }
     }
@@ -168,13 +195,15 @@ pub(super) fn list(db: &Database<'_>, query: &str) -> Result<Listing> {
         listing.unavailable += drafts.damaged_rows;
         drafts.open.sort_by_key(|d| Reverse(d.revision()));
         for draft in &drafts.open {
-            editing.insert(draft.id());
+            if let Some(base) = draft.base_revision() {
+                editing.insert((draft.id(), base));
+            }
             listing.rows.extend(Row::draft(draft));
         }
     }
     let mut saved = Vec::new();
     let missed = db.visit_notes(query, |note| {
-        if !editing.contains(&note.id()) {
+        if !editing.contains(&(note.id(), note.revision())) {
             saved.push((note.revision(), Row::saved(&note)));
         }
     })?;
@@ -186,26 +215,40 @@ pub(super) fn list(db: &Database<'_>, query: &str) -> Result<Listing> {
 }
 
 pub(super) fn open(db: &Database<'_>, key: Key) -> Result<Opened> {
-    let mut drafts = db.drafts()?.open.into_iter();
     match key {
-        Key::Draft(id, rev) => drafts
-            .find(|d| d.id() == id && d.revision() == Some(rev))
-            .map(|d| Opened::new(d, false))
-            .ok_or(DbError::Conflict),
-        Key::Saved(id) => Ok(
-            match drafts.filter(|d| d.id() == id).max_by_key(Draft::revision) {
-                Some(draft) => Opened::new(draft, false),
-                None => Opened::new(db.note(id)?.edit()?, true),
-            },
-        ),
+        Key::Draft(id, checkpoint, expected) => match db.latest_checkpoint(id, checkpoint)? {
+            Latest::Draft(d)
+                if expected.is_none() || (d.id() == id && d.revision() == expected) =>
+            {
+                Ok(Opened::new(d, false))
+            }
+            Latest::Saved(n) if expected.is_none() => Ok(Opened::new(n.edit()?, true)),
+            _ => Err(DbError::Conflict),
+        },
+        Key::Saved(id) => {
+            let note = db.note(id)?;
+            let mut edits = db
+                .drafts()?
+                .open
+                .into_iter()
+                .filter(|d| d.id() == id && d.base_revision() == Some(note.revision()));
+            // A single interrupted edit can resume from a saved search hit.
+            // Multiple edits need an explicit choice in the history.
+            match (edits.next(), edits.next()) {
+                (Some(edit), None) => Ok(Opened::new(edit, false)),
+                _ => Ok(Opened::new(note.edit()?, true)),
+            }
+        }
     }
 }
 
 pub(super) fn create(db: &Database<'_>, target: NoteTarget) -> Result<Opened> {
     Ok(Opened::new(Draft::new(db, target)?, false))
 }
-pub(super) fn checkpoint(db: &mut Database<'_>, work: &Work, text: String) -> Result<()> {
-    work.with_text(text)?.checkpoint(db)
+pub(super) fn checkpoint(db: &mut Database<'_>, work: &Work, text: String) -> Result<Key> {
+    let mut draft = work.with_text(text)?;
+    draft.checkpoint(db)?;
+    Ok(Key::draft(&draft).latest())
 }
 pub(super) fn save(db: &mut Database<'_>, work: &Work, text: String) -> Result<Saved> {
     let mut d = work.with_text(text)?;
@@ -220,10 +263,11 @@ pub(super) fn save_copy(db: &mut Database<'_>, work: &Work, text: String) -> Res
     let id = work.with_text(text)?.save_as_copy(db)?.id();
     Ok(Saved { id, copied: true })
 }
-pub(super) fn attach(db: &mut Database<'_>, work: &Work, text: String, jpeg: &[u8]) -> Result<()> {
+pub(super) fn attach(db: &mut Database<'_>, work: &Work, text: String, jpeg: &[u8]) -> Result<Key> {
     let mut d = work.with_text(text)?;
     d.attach(db, &hex_encode(&content_sha256(jpeg)), jpeg)?;
-    d.checkpoint(db)
+    d.checkpoint(db)?;
+    Ok(Key::draft(&d).latest())
 }
 
 /// `None` when missing. BGRA, ready for `RenderImage`.

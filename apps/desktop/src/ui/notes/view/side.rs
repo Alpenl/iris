@@ -3,7 +3,6 @@ use super::super::{Kind, NotesEvent, store::Row};
 use super::{
     NotesView,
     parts::{PAD, badge, focus, head_height, hrow, section_head, vcol},
-    tabs::note_of,
 };
 use crate::{
     platform,
@@ -39,7 +38,7 @@ impl NotesView {
         let t = a.tokens();
         let scale = t.ui_scale.max(1.);
         let title = self.named(&row.title);
-        let open = self.active().is_some_and(|tab| tab.note == note_of(key));
+        let open = self.active().is_some_and(|tab| tab.key == key.latest());
         let mark = match key {
             super::store::Key::Draft(..) => Some(a.label("未保存", "Unsaved")),
             _ => row.conflict.then(|| a.label("副本", "Copy")),

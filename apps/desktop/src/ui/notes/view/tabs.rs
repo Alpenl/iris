@@ -10,10 +10,7 @@ use super::{
 };
 use futures::channel::oneshot;
 use gpui::{Context, Entity, Focusable as _, Subscription, Task, prelude::*};
-use iris_data::{
-    annotations::NoteId,
-    db::{Database, DbError},
-};
+use iris_data::db::DbError;
 use iris_editor::{Editor, EditorEvent, Selection};
 use iris_plugin_host::highlights::NoteTarget;
 use std::{collections::VecDeque, rc::Rc, sync::Arc, time::Duration};
@@ -29,7 +26,7 @@ pub(super) struct Frame {
 
 pub(super) struct Tab {
     pub id: u64,
-    pub note: NoteId,
+    pub key: Key,
     pub target: NoteTarget,
     pub work: Work,
     pub editor: Entity<Editor>,
@@ -42,19 +39,14 @@ pub(super) struct Tab {
     pub closing: bool,
     pub damaged: bool,
     copy: bool,
-    listed: Option<(NoteId, String, bool)>,
+    listed: Option<(Key, String, bool)>,
     pause: Option<Task<()>>,
     _events: Subscription,
 }
 
-type SavedDone = Option<(store::Saved, Arc<str>, bool)>;
-
-/// Resolves a stale draft key via `Key::Saved(id)` (newest draft, else saved).
-pub(super) fn open_latest(db: &Database<'_>, key: Key) -> store::Result<Opened> {
-    match store::open(db, key) {
-        Err(DbError::Conflict) => store::open(db, Key::Saved(note_of(key))),
-        opened => opened,
-    }
+enum SavedDone {
+    Kept(Key),
+    Saved(store::Saved, Arc<str>, bool),
 }
 
 /// Pops the attached frame only when that job actually carried it.
@@ -68,12 +60,6 @@ pub(super) fn finish_frame(
         frames.remove(at);
     }
     (!ok).then(|| sha.to_owned())
-}
-
-pub(super) fn note_of(key: Key) -> NoteId {
-    match key {
-        Key::Saved(id) | Key::Draft(id, _) => id,
-    }
 }
 
 pub(super) fn step(at: usize, count: usize, back: bool) -> usize {
@@ -122,18 +108,21 @@ impl NotesView {
         self.tabs.iter().position(|t| t.id == id)
     }
 
-    fn with_note(&self, note: NoteId) -> Option<u64> {
-        self.tabs.iter().find(|t| t.note == note).map(|t| t.id)
+    fn with_note(&self, key: Key) -> Option<u64> {
+        self.tabs
+            .iter()
+            .find(|t| t.key == key.latest())
+            .map(|t| t.id)
     }
 
     pub(super) fn open(&mut self, key: Key, cx: &mut Context<Self>) {
-        if let Some(id) = self.with_note(note_of(key)) {
+        if let Some(id) = self.with_note(key) {
             self.opening = None;
             return self.activate(id, cx);
         }
         self.opening = Some(self.run_db(
             cx,
-            move |db| open_latest(db, key),
+            move |db| store::open(db, key.latest()),
             |v, opened, cx| match opened {
                 Ok(opened) => _ = v.open_tab(opened, true, cx),
                 Err(_) => {
@@ -202,7 +191,7 @@ impl NotesView {
     }
 
     pub(super) fn add(&mut self, opened: Opened, stored: bool, cx: &mut Context<Self>) -> u64 {
-        if let Some(id) = self.with_note(opened.id) {
+        if let Some(id) = self.with_note(opened.key) {
             return id;
         }
         let (a, docked) = (self.appearance, self.docked);
@@ -235,7 +224,7 @@ impl NotesView {
             .active
             .and_then(|id| self.tab_pos(id))
             .map_or(self.tabs.len(), |at| at + 1);
-        let mut progress = Progress::opened(editor.read(cx).revision(), stored, opened.saved);
+        let mut progress = Progress::opened(editor.read(cx).revision(), stored, opened.key.saved());
         if !opened.text.is_empty() {
             progress.written();
         }
@@ -243,12 +232,12 @@ impl NotesView {
             at,
             Tab {
                 id,
-                note: opened.id,
+                key: opened.key,
                 target: opened.target,
                 work: opened.work,
                 progress,
                 reading: Reading::of(editor.read(cx).text()),
-                saved_text: opened.saved.then(|| opened.text.into()),
+                saved_text: opened.key.saved().then(|| opened.text.into()),
                 exporting: None,
                 editor,
                 frames: VecDeque::new(),
@@ -306,6 +295,7 @@ impl NotesView {
 
     pub(super) fn select(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.active != Some(id) {
+            self.opening = None;
             if let Some(before) = self.active.replace(id) {
                 if let Some(tab) = self.tab_mut(before) {
                     tab.exporting = None;
@@ -340,6 +330,7 @@ impl NotesView {
         let Some(at) = self.tab_pos(id) else { return };
         self.tabs.remove(at);
         if self.active == Some(id) {
+            self.opening = None;
             self.active = None;
             self.bump_marks();
             match neighbor(at, self.tabs.len()) {
@@ -390,11 +381,16 @@ impl NotesView {
         self.run_db(
             cx,
             move |db| match (&frame, job) {
-                (Some(f), _) => store::attach(db, &work, text.to_string(), &f.jpeg).map(|()| None),
-                (None, Job::Keep) => store::checkpoint(db, &work, text.to_string()).map(|()| None),
+                (Some(f), _) => {
+                    store::attach(db, &work, text.to_string(), &f.jpeg).map(SavedDone::Kept)
+                }
+                (None, Job::Keep) => {
+                    store::checkpoint(db, &work, text.to_string()).map(SavedDone::Kept)
+                }
                 (None, Job::Save) => {
                     let save = if copy { store::save_copy } else { store::save };
-                    save(db, &work, text.to_string()).map(|n| Some((n, text.clone(), copy)))
+                    save(db, &work, text.to_string())
+                        .map(|n| SavedDone::Saved(n, text.clone(), copy))
                 }
             },
             move |v, done, cx| v.finished(id, job, attaching, done, cx),
@@ -414,16 +410,17 @@ impl NotesView {
         let Some(tab) = self.tab_mut(id) else { return };
         tab.progress.done(done.is_ok());
         match done {
-            Ok(None) => {
+            Ok(SavedDone::Kept(key)) => {
+                tab.key = key;
                 finish_frame(&mut tab.frames, attaching.as_deref(), true);
                 if let Some(sha) = attaching.filter(|_| self.active == Some(id)) {
                     self.pictures.forget(&sha, cx);
                     self.sync_pictures(cx);
                 }
             }
-            Ok(Some((note, text, asked))) => {
-                let moved = tab.note != note.id;
-                (tab.note, tab.saved_text, tab.damaged) = (note.id, Some(text), false);
+            Ok(SavedDone::Saved(note, text, asked)) => {
+                let moved = tab.key.id() != note.id;
+                (tab.key, tab.saved_text, tab.damaged) = (Key::Saved(note.id), Some(text), false);
                 if asked {
                     self.tell("已另存为副本。", "Saved as a copy.", cx);
                 } else if note.copied || moved {
@@ -448,7 +445,7 @@ impl NotesView {
             }
         }
         if let Some(tab) = self.tab_mut(id) {
-            let listed = (tab.note, tab.reading.title.clone(), tab.progress.dirty());
+            let listed = (tab.key, tab.reading.title.clone(), tab.progress.dirty());
             if tab.listed.as_ref() != Some(&listed) {
                 tab.listed = Some(listed);
                 self.refresh_list(Duration::ZERO, cx);

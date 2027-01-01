@@ -4,7 +4,7 @@ use super::{
     follow::destination,
     keep::{Waiting, pieces},
     progress::{Job, Progress},
-    tabs::{Frame, Leave, finish_frame, leave, neighbor, open_latest, step},
+    tabs::{Frame, Leave, finish_frame, leave, neighbor, step},
 };
 use crate::{
     profile::{ProfileClient, ProfileWorker},
@@ -178,6 +178,64 @@ fn a_failed_save_never_retracts_a_frame_queued_meanwhile() {
 }
 
 #[test]
+fn wiki_links_resolve_a_single_live_title_without_choosing_between_twins() {
+    use super::follow::{Named, named};
+    use iris_data::{Profile, db::Database};
+    use iris_plugin_host::highlights::NoteTarget;
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
+    let mut db = Database::open(&profile).unwrap();
+    let one = store::create(&db, NoteTarget::General).unwrap();
+    let two = store::create(&db, NoteTarget::General).unwrap();
+    let key = store::checkpoint(&mut db, &one.work, "# Étude".into()).unwrap();
+    let rows = store::list(&db, "").unwrap().rows;
+    let tabs = [(key, "Étude", 7)];
+    assert_eq!(named("étude", tabs.into_iter(), &rows), Named::Tab(7));
+    assert_eq!(
+        named("étude", std::iter::empty(), &rows),
+        Named::Row(rows[0].key)
+    );
+    assert_eq!(
+        named("étude", [(key, "新标题", 7)].into_iter(), &rows),
+        Named::Missing
+    );
+    store::save(&mut db, &two.work, "# ÉTUDE".into()).unwrap();
+    let rows = store::list(&db, "").unwrap().rows;
+    assert_eq!(named(" Étude ", tabs.into_iter(), &rows), Named::Ambiguous);
+    assert_eq!(named("étude", std::iter::empty(), &rows), Named::Ambiguous);
+}
+
+#[test]
+fn stale_rows_follow_the_selected_window_through_a_conflict_copy() {
+    use iris_data::{Profile, db::Database};
+    use iris_plugin_host::highlights::NoteTarget;
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
+    let mut db = Database::open(&profile).unwrap();
+    let base = store::create(&db, NoteTarget::General).unwrap();
+    let id = store::save(&mut db, &base.work, "原稿".into()).unwrap().id;
+    let one = store::open(&db, store::Key::Saved(id)).unwrap();
+    let two = store::open(&db, store::Key::Saved(id)).unwrap();
+    store::checkpoint(&mut db, &one.work, "甲".into()).unwrap();
+    let first = store::list(&db, "").unwrap().rows[0].key;
+    store::checkpoint(&mut db, &one.work, "甲二".into()).unwrap();
+    store::checkpoint(&mut db, &two.work, "乙".into()).unwrap();
+    let second = store::list(&db, "").unwrap().rows[0].key;
+    assert_eq!(store::open(&db, first.latest()).unwrap().text, "甲二");
+    store::save(&mut db, &two.work, "乙定稿".into()).unwrap();
+    assert_eq!(store::open(&db, second.latest()).unwrap().text, "乙定稿");
+    let copy = store::save(&mut db, &one.work, "甲定稿".into()).unwrap();
+    assert!(copy.copied);
+    drop((one, two, db));
+    let db = Database::open(&profile).unwrap();
+    assert_eq!(store::open(&db, first.latest()).unwrap().text, "甲定稿");
+    assert_eq!(store::open(&db, second.latest()).unwrap().text, "乙定稿");
+    assert_eq!(db.note(copy.id).unwrap().conflict_of(), Some(id));
+}
+
+#[test]
 fn opening_a_stale_draft_key_resolves_latest_draft_or_saved_note() {
     use iris_data::{Profile, db::Database};
     use iris_plugin_host::highlights::NoteTarget;
@@ -192,13 +250,16 @@ fn opening_a_stale_draft_key_resolves_latest_draft_or_saved_note() {
     store::checkpoint(&mut db, &created.work, "v2".into()).unwrap();
 
     // Stale draft revision resolves directly to the newest checkpoint.
-    let reopened = open_latest(&db, stale_key).unwrap();
-    assert_eq!((reopened.text.as_str(), reopened.saved), ("v2", false));
+    let reopened = store::open(&db, stale_key.latest()).unwrap();
+    assert_eq!(
+        (reopened.text.as_str(), reopened.key.saved()),
+        ("v2", false)
+    );
 
     // After saving, the same stale draft key resolves to the saved note.
     store::save(&mut db, &created.work, "v3".into()).unwrap();
-    let saved = open_latest(&db, stale_key).unwrap();
-    assert_eq!((saved.text.as_str(), saved.saved), ("v3", true));
+    let saved = store::open(&db, stale_key.latest()).unwrap();
+    assert_eq!((saved.text.as_str(), saved.key.saved()), ("v3", true));
 }
 
 /// The profile refuses the job twice; the text goes along each time.

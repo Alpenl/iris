@@ -92,7 +92,7 @@ impl NotesView {
                 };
                 let opened = ask(&profile, cx, move |db| {
                     let mut opened = store::create(db, NoteTarget::General)?;
-                    store::checkpoint(db, &opened.work, text.clone())?;
+                    opened.key = store::checkpoint(db, &opened.work, text.clone())?;
                     opened.text = text.clone();
                     Ok(opened)
                 })

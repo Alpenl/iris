@@ -95,7 +95,7 @@ fn saving_again_after_a_checkpoint_keeps_one_note_and_no_draft() {
     for round in 0..3 {
         checkpoint(db, &note.work, format!("草稿 {round}")).unwrap();
         let rows = list(db, "").unwrap().rows;
-        assert!(matches!(rows[..], [Row { key: Key::Draft(id, _), .. }] if id == note.id));
+        assert!(matches!(rows[..], [Row { key: Key::Draft(id, ..), .. }] if id == note.key.id()));
         let saved = save(db, &note.work, format!("正文 {round}")).unwrap();
         assert!(!saved.copied);
         ids.push(saved.id);
@@ -106,9 +106,9 @@ fn saving_again_after_a_checkpoint_keeps_one_note_and_no_draft() {
         );
         assert_eq!(keys(&list(db, "").unwrap().rows), [Key::Saved(saved.id)]);
     }
-    assert_eq!(ids, [note.id; 3]);
-    let reopened = open(db, Key::Saved(note.id)).unwrap();
-    assert!(reopened.saved && reopened.text == "正文 2");
+    assert_eq!(ids, [note.key.id(); 3]);
+    let reopened = open(db, Key::Saved(note.key.id())).unwrap();
+    assert!(reopened.key.saved() && reopened.text == "正文 2");
 }
 
 #[test]
@@ -132,6 +132,34 @@ fn a_changed_note_is_kept_apart_and_the_copy_stays_editable() {
 }
 
 #[test]
+fn two_interrupted_windows_remain_separate_in_history_and_media_mentions() {
+    let f = fixture();
+    let mut db = Database::open(&f.profile).unwrap();
+    let media = index(&mut db, &f.root, &[("片段.mp4", "clip")])[0];
+    let id = written(&mut db, NoteTarget::Media(media), "共同原稿");
+    let one = open(&db, Key::Saved(id)).unwrap();
+    let two = open(&db, Key::Saved(id)).unwrap();
+    checkpoint(&mut db, &one.work, "第一份草稿".into()).unwrap();
+    let first = list(&db, "").unwrap().rows[0].key;
+    checkpoint(&mut db, &two.work, "第二份草稿".into()).unwrap();
+    let second = list(&db, "").unwrap().rows[0].key;
+    drop((one, two, db));
+
+    let mut db = Database::open(&f.profile).unwrap();
+    assert_eq!(keys(&list(&db, "").unwrap().rows), [second, first]);
+    assert_eq!(keys(&mentions(&db, media).unwrap()), [second, first]);
+    assert_eq!(open(&db, Key::Saved(id)).unwrap().text, "共同原稿");
+    let edit = open(&db, first).unwrap();
+    assert_eq!(edit.text, "第一份草稿");
+    save(&mut db, &edit.work, "第一份定稿".into()).unwrap();
+    for rows in [list(&db, "").unwrap().rows, mentions(&db, media).unwrap()] {
+        assert_eq!(keys(&rows), [second, Key::Saved(id)]);
+    }
+    assert_eq!(open(&db, Key::Saved(id)).unwrap().text, "第一份定稿");
+    assert_eq!(open(&db, second).unwrap().text, "第二份草稿");
+}
+
+#[test]
 fn an_interrupted_edit_replaces_its_saved_row_and_reopens_from_either_key() {
     open_db!(_f, db);
     let old = written(db, GENERAL, "旧的 alpha");
@@ -149,7 +177,10 @@ fn an_interrupted_edit_replaces_its_saved_row_and_reopens_from_either_key() {
     assert!(matches!(open(db, stale), Err(DbError::Conflict)));
     for key in [draft, Key::Saved(id)] {
         let opened = open(db, key).unwrap();
-        assert_eq!((opened.text.as_str(), opened.saved), ("改到一半了", false));
+        assert_eq!(
+            (opened.text.as_str(), opened.key.saved()),
+            ("改到一半了", false)
+        );
     }
     assert_eq!(
         keys(&list(db, "ALPHA").unwrap().rows),
@@ -311,11 +342,11 @@ fn mentions_cover_bound_linked_and_unsaved_notes_once_each() {
     let ids: Vec<_> = rows
         .iter()
         .map(|r| match r.key {
-            Key::Draft(id, _) => (id, true),
+            Key::Draft(id, ..) => (id, true),
             Key::Saved(id) => (id, false),
         })
         .collect();
-    assert_eq!(ids, [(fresh.id, true), (linked, true), (both, false)]);
+    assert_eq!(ids, [(fresh.key.id(), true), (linked, true), (both, false)]);
     assert_eq!(rows[2].media, Some(key[0]));
 
     let loose = MediaKey::loose(key[0].profile, "/x/y.mkv", [1; 32]);
@@ -332,7 +363,7 @@ fn a_detached_original_is_offered_until_it_has_been_recovered() {
     let found = originals(db).unwrap();
     assert_eq!(found.len(), 1);
     let opened = restore(db, &found[0]).unwrap();
-    assert_eq!((opened.text.as_str(), opened.saved), ("找回", false));
+    assert_eq!((opened.text.as_str(), opened.key.saved()), ("找回", false));
     assert!(matches!(restore(db, &found[0]), Err(DbError::Conflict)));
     assert!(originals(db).unwrap().is_empty());
 }
@@ -433,7 +464,7 @@ fn text_and_pictures_survive_a_note_whose_file_was_ruined_outside() {
     let copy = save_copy(db, &note.work, more.clone()).unwrap();
     assert!(copy.copied && copy.id != id);
     let reopened = open(db, Key::Saved(copy.id)).unwrap();
-    assert!(reopened.saved && reopened.text == more);
+    assert!(reopened.key.saved() && reopened.text == more);
     assert!(picture(db, &reopened.work, &digest).unwrap().is_some());
     let again = save(db, &note.work, "再改".into()).unwrap();
     assert_eq!((again.id, again.copied), (copy.id, false));

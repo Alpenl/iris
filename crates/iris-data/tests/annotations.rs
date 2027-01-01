@@ -176,10 +176,29 @@ fn simultaneous_editors_keep_a_conflict_copy_and_recover_a_draft_on_restart() {
     let mut recovery = db.drafts().unwrap().open.pop().unwrap();
     assert_eq!(recovery.markdown, "窗口二\r\n未保存文本");
     let mut duplicate = db.drafts().unwrap().open.pop().unwrap();
+    assert_eq!(duplicate.checkpoint_id(), recovery.checkpoint_id());
     recovery.markdown.push('甲');
     recovery.checkpoint(&mut db).unwrap();
     duplicate.markdown.push('乙');
     duplicate.checkpoint(&mut db).unwrap();
+    assert_ne!(duplicate.checkpoint_id(), recovery.checkpoint_id());
+    for edit in [&duplicate, &recovery] {
+        assert!(matches!(
+            db.latest_checkpoint(edit.id(), edit.checkpoint_id()),
+            Ok(iris_data::annotations::Latest::Draft(d)) if d.markdown == edit.markdown
+        ));
+    }
+    let unrelated = save_note(&mut db, NoteTarget::General, "独立作品");
+    assert_eq!(
+        db.latest_checkpoint(unrelated.id(), recovery.checkpoint_id())
+            .err(),
+        Some(DbError::Conflict)
+    );
+    assert_eq!(
+        db.latest_checkpoint(unrelated.id(), a.checkpoint_id())
+            .err(),
+        Some(DbError::Conflict)
+    );
     let recovered = db.drafts().unwrap().open;
     assert!(recovered.iter().any(|d| d.markdown.ends_with('甲')));
     assert!(recovered.iter().any(|d| d.markdown.ends_with('乙')));

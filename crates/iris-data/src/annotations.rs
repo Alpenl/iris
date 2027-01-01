@@ -635,6 +635,26 @@ enum Checkpoint {
 }
 
 impl Checkpoint {
+    fn draft(self, session: u64, revision: u64) -> Option<Draft> {
+        let Self::Open {
+            id,
+            card,
+            base,
+            text,
+        } = self
+        else {
+            return None;
+        };
+        Some(Draft {
+            session,
+            checkpoint: id,
+            checkpoint_revision: Some(revision),
+            card,
+            base,
+            markdown: text,
+        })
+    }
+
     fn checked_bytes(profile: u64, key: &str, bytes: &[u8]) -> Result<Self> {
         let value: Self = decode_bytes(bytes)?;
         if let Self::Open {
@@ -840,6 +860,15 @@ impl Draft {
     /// Identifies the stored checkpoint. `None` before the first one.
     pub fn revision(&self) -> Option<u64> {
         self.checkpoint_revision
+    }
+
+    /// Distinguishes independently recoverable edits of the same note.
+    pub fn checkpoint_id(&self) -> NoteId {
+        self.checkpoint
+    }
+
+    pub fn base_revision(&self) -> Option<u64> {
+        self.base
     }
 
     // The frozen client has exactly one document per stem. Reuse that
@@ -1159,7 +1188,7 @@ impl Database<'_> {
 
     fn stream_notes(
         &self,
-        mut want_doc: impl FnMut(&Document) -> bool,
+        mut want_doc: impl FnMut(&Document, u64) -> bool,
         mut on_note: impl FnMut(Note),
     ) -> Result<Unreadable> {
         let mut missed = Unreadable::default();
@@ -1170,7 +1199,7 @@ impl Database<'_> {
                 missed.damaged_index_rows += 1;
                 return Ok(());
             };
-            if !want_doc(&doc) {
+            if !want_doc(&doc, revision) {
                 return Ok(());
             }
             let text = works_root
@@ -1201,7 +1230,7 @@ impl Database<'_> {
         let needle = CaseInsensitiveNeedle::new(query);
         let mut scratch = String::new();
         self.stream_notes(
-            |_| true,
+            |_, _| true,
             |note| {
                 if needle.is_empty() || needle.matches_with_scratch(&note.markdown, &mut scratch) {
                     visit(note);
@@ -1211,7 +1240,8 @@ impl Database<'_> {
     }
 
     /// Notes bound to this file, or whose current text links into it by
-    /// digest. Each note appears once, interrupted edits first, newest first.
+    /// digest. Each independent edit appears once, newest first. An edit
+    /// replaces only the saved revision from which it actually started.
     pub fn notes_about(&self, media: MediaKey, digest: Option<&str>) -> Result<Vec<Latest>> {
         check_media(self, media)?;
         let searchable_digest = digest.filter(|d| valid_digest(d));
@@ -1229,13 +1259,16 @@ impl Database<'_> {
         drafts.sort_by_key(|draft| std::cmp::Reverse(draft.revision()));
         let (mut edited, mut found, mut saved) = (HashSet::new(), Vec::new(), Vec::new());
         for draft in drafts {
-            if edited.insert(draft.id()) && matches(draft.target(), &draft.markdown) {
+            if let Some(base) = draft.base {
+                edited.insert((draft.id(), base));
+            }
+            if matches(draft.target(), &draft.markdown) {
                 found.push(Latest::Draft(draft));
             }
         }
         self.stream_notes(
-            |doc| {
-                !edited.contains(&doc.card.id)
+            |doc, revision| {
+                !edited.contains(&(doc.card.id, revision))
                     && (searchable_digest.is_some()
                         || doc.card.target() == NoteTarget::Media(media))
             },
@@ -1250,6 +1283,28 @@ impl Database<'_> {
         Ok(found)
     }
 
+    /// A stale list row follows exactly its own checkpoint or save receipt.
+    /// Another window editing the same note cannot redirect this selection.
+    pub fn latest_checkpoint(&self, note: NoteId, checkpoint: NoteId) -> Result<Latest> {
+        let key = checkpoint.key();
+        let row = self
+            .get(Collection::NoteDrafts, &key)?
+            .ok_or(DbError::Conflict)?;
+        let state = Checkpoint::checked_bytes(self.profile_id(), &key, &row.value)?;
+        let selected = |id, parent| id == note || parent == Some(note);
+        if let Checkpoint::Saved(id) = state {
+            let saved = self.note(id)?;
+            return selected(saved.id(), saved.conflict_of())
+                .then_some(Latest::Saved(saved))
+                .ok_or(DbError::Conflict);
+        }
+        state
+            .draft(self.session_id(), row.revision)
+            .filter(|d| selected(d.id(), d.conflict_of()))
+            .map(Latest::Draft)
+            .ok_or(DbError::Conflict)
+    }
+
     pub fn drafts(&self) -> Result<DraftRecovery> {
         let (mut rec, profile, session) = (
             DraftRecovery::default(),
@@ -1258,20 +1313,7 @@ impl Database<'_> {
         );
         self.for_each_prefix(Collection::NoteDrafts, "", |key, rev, bytes| {
             match Checkpoint::checked_bytes(profile, key, bytes) {
-                Ok(Checkpoint::Open {
-                    id,
-                    card,
-                    base,
-                    text,
-                }) => rec.open.push(Draft {
-                    session,
-                    checkpoint: id,
-                    checkpoint_revision: Some(rev),
-                    card,
-                    base,
-                    markdown: text,
-                }),
-                Ok(Checkpoint::Saved(_)) => {}
+                Ok(state) => rec.open.extend(state.draft(session, rev)),
                 Err(_) => rec.damaged_rows += 1,
             }
             Ok(())
