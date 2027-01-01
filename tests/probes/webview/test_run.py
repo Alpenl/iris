@@ -39,11 +39,15 @@ class WebViewTest(unittest.TestCase):
                 self.assertFalse(report["player_enabled"] or report["acceptance"])
 
     def test_failed_or_incomplete_receipts_cannot_report_native_success(self):
-        observed = dict(webgl_pixel_changes=3, synthetic_keyboard_returns=3, blocked_links=3,
-                        late_messages_denied=["navigate", "revoke", "close"])
+        observed = dict(webgl_pixel_changes=4, synthetic_keyboard_returns=4, blocked_links=4,
+                        late_messages_denied=["navigate", "revoke", "graphics", "close"],
+                        focus_returns=["escape","tab","backtab","escape"],
+                        fallback_recovered=["simulated_missing","webgl_context_lost"])
         for raw, code in [(b"", 0), (b"manual-closed", 0), (b"failure pixels", 1),
                           (json.dumps(observed).encode(), 1),
                           (json.dumps({**observed, "blocked_links": 2}).encode(), 0),
+                          (json.dumps({**observed, "focus_returns": ["escape"] * 4}).encode(), 0),
+                          (json.dumps({**observed, "fallback_recovered": ["simulated_missing"]}).encode(), 0),
                           (json.dumps({**observed, "late_messages_denied": ["navigate", "close"]}).encode(), 0)]:
             with self.subTest(raw=raw, code=code), \
                  patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess([], code, raw)), \

@@ -31,6 +31,8 @@ private final class Probe: NSObject, NSWindowDelegate, WKNavigationDelegate,
     private var staleChecks = 0
     private var rotated = 0
     private var lateMessages = [String]()
+    private var focusReturns = [String]()
+    private var fallbackReasons = [String]()
 
     func start() {
         window.title = "离线三维预览 · 独立验证"
@@ -59,7 +61,9 @@ private final class Probe: NSObject, NSWindowDelegate, WKNavigationDelegate,
                 self.stop("timeout")
             }
         }
-        present()
+        // Force an unavailable backend before instantiating WebKit. The same
+        // native button must remain usable to enter a subsequent working view.
+        present(backendAvailable: manual)
     }
 
     @objc private func enterPage() {
@@ -72,8 +76,25 @@ private final class Probe: NSObject, NSWindowDelegate, WKNavigationDelegate,
     @objc private func changePage() { retire(.navigate) }
     @objc private func revoke() { retire(.revoke) }
 
-    private func present() {
+    private func unavailable(_ reason: String) {
+        next.isEnabled = false
+        remove.isEnabled = false
+        enter.title = "重试预览"
+        status.stringValue = "三维预览不可用。可以关闭或重试。"
+        guard live == nil, url == nil,
+              window.contentView?.subviews.contains(where: { $0 is WKWebView }) == false,
+              window.makeFirstResponder(enter), window.firstResponder === enter else {
+            return stop("fallback-focus")
+        }
+        fallbackReasons.append(reason)
+        if !manual {
+            DispatchQueue.main.async { self.enter.performClick(nil) }
+        }
+    }
+
+    private func present(backendAvailable: Bool = true) {
         guard live == nil, !retiring else { return stop("already-presented") }
+        guard backendAvailable else { return unavailable("simulated_missing") }
         issued += 1
         status.stringValue = "第 \(issued) 页"
         enter.title = "进入模型"
@@ -163,19 +184,26 @@ private final class Probe: NSObject, NSWindowDelegate, WKNavigationDelegate,
               responder === view || responder.isDescendant(of: view) else { return stop("enter-focus") }
         Task {
             do {
-                let result = try await view.callAsyncJavaScript("return await exercise()", contentWorld: .page)
+                let boundary = issued == 2 ? "tab" : issued == 3 ? "backtab" : "escape"
+                let result = try await view.callAsyncJavaScript("return await exercise(boundary)",
+                    arguments: ["boundary": boundary], contentWorld: .page)
                 guard view === live else { return stop("late-exercise") }
-                guard let state = result as? String, state == "rotated" else {
+                guard let state = result as? String, state == boundary else {
                     let reason = result as? String ?? ""
                     let known = ["unavailable", "focus", "keyboard", "pixels", "texture", "return"]
                     return stop(known.contains(reason) ? reason : "unexpected-result")
                 }
                 guard window.firstResponder === enter && returnCount == issued else { return stop("return-focus") }
                 guard blockedLinks == issued else { return stop("external-link") }
+                focusReturns.append(state)
                 rotated += 1
                 switch issued {
                 case 1: changePage()
                 case 2: revoke()
+                case 3:
+                    let lost = try await view.callAsyncJavaScript("return await requestContextLoss()", contentWorld: .page)
+                    guard view === live, (lost as? Bool) == true else { return stop("context-loss") }
+                    retire(.graphics)
                 default: window.performClose(nil)
                 }
             } catch {
@@ -184,7 +212,7 @@ private final class Probe: NSObject, NSWindowDelegate, WKNavigationDelegate,
         }
     }
 
-    private enum Transition: String { case navigate, revoke, close }
+    private enum Transition: String { case navigate, revoke, graphics, close }
 
     private func retire(_ reason: Transition) {
         guard !retiring, let old = live else { return }
@@ -217,6 +245,7 @@ private final class Probe: NSObject, NSWindowDelegate, WKNavigationDelegate,
             revoked += 1
             switch reason {
             case .navigate: present()
+            case .graphics: unavailable("webgl_context_lost")
             case .revoke:
                 status.stringValue = "已撤销预览。可返回原生界面或重新打开。"
                 enter.title = "重新打开"
@@ -257,7 +286,8 @@ private final class Probe: NSObject, NSWindowDelegate, WKNavigationDelegate,
 
     private func finish() {
         guard live == nil, !retiring, issued == revoked else { return stop("unfinished") }
-        if !manual && (issued != 3 || rotated != 3 || blockedLinks != 3 || returnCount != 3 || staleChecks != 3) {
+        if !manual && (issued != 4 || rotated != issued || blockedLinks != issued ||
+                       returnCount != issued || staleChecks != issued) {
             return stop("incomplete")
         }
         window.delegate = nil
@@ -268,6 +298,7 @@ private final class Probe: NSObject, NSWindowDelegate, WKNavigationDelegate,
             let results: [String: Any] = [
                 "webgl_pixel_changes": rotated, "synthetic_keyboard_returns": returnCount,
                 "blocked_links": blockedLinks, "late_messages_denied": lateMessages,
+                "focus_returns": focusReturns, "fallback_recovered": fallbackReasons,
             ]
             guard let json = try? JSONSerialization.data(withJSONObject: results) else { return stop("report") }
             print(String(decoding: json, as: UTF8.self))

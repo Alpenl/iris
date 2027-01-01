@@ -93,13 +93,14 @@ function prepare() {
 }
 prepare();
 
-async function exercise() {
+async function exercise(boundary) {
     if (!frame || !await bridge("active") || await bridge("unexpected")) return "unavailable";
     canvas.focus();
     if (document.activeElement !== canvas) return "focus";
     const before = frame;
-    const press = key => canvas.dispatchEvent(new KeyboardEvent("keydown", {key, cancelable: true, bubbles: true}));
-    if (press("ArrowRight")) return "keyboard";
+    const press = (node, key, shiftKey = false) => node.dispatchEvent(new KeyboardEvent(
+        "keydown", {key, shiftKey, cancelable: true, bubbles: true}));
+    if (press(canvas, "ArrowRight")) return "keyboard";
     let initial = 0, rotated = 0, changed = 0;
     for (let i = 0; i < frame.length; i += 4) {
         initial += before[i + 1] !== 0;
@@ -119,6 +120,21 @@ async function exercise() {
     const link = document.createElement("a");
     link.href = "iris-blocked://outside.invalid/link";
     link.click();
-    if (press("Escape") || !await returning) return "return";
-    return "rotated";
+    const edge = boundary === "tab" ? leave : canvas;
+    edge.focus();
+    if (document.activeElement !== edge ||
+        press(edge, boundary === "escape" ? "Escape" : "Tab", boundary === "backtab") ||
+        !await returning) return "return";
+    return boundary;
+}
+
+// Ask WebGL itself to lose the context. A missing extension or a missing
+// browser event is a failed investigation, never a synthetic success.
+function requestContextLoss() {
+    const loss = canvas.getContext("webgl")?.getExtension("WEBGL_lose_context");
+    if (!loss) return false;
+    return new Promise(resolve => {
+        canvas.addEventListener("webglcontextlost", event => resolve(event.isTrusted), {once: true});
+        loss.loseContext();
+    });
 }

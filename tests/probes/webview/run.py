@@ -47,8 +47,10 @@ def launch(executable, root, manual):
             received = json.loads(output)
         except (UnicodeError, ValueError):
             received = None
-        if received == {"webgl_pixel_changes": 3, "synthetic_keyboard_returns": 3, "blocked_links": 3,
-                        "late_messages_denied": ["navigate", "revoke", "close"]}:
+        if received == {"webgl_pixel_changes": 4, "synthetic_keyboard_returns": 4, "blocked_links": 4,
+                        "late_messages_denied": ["navigate", "revoke", "graphics", "close"],
+                        "focus_returns": ["escape", "tab", "backtab", "escape"],
+                        "fallback_recovered": ["simulated_missing", "webgl_context_lost"]}:
             return received
     raise RuntimeError("invalid_native_receipt")
 
