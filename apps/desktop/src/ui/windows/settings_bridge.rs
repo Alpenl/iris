@@ -1,5 +1,6 @@
 //! Build owned DTO snapshots for `SettingsWindow` and dispatch user commands
 //! back to `Windows`, `Desktop`, `PluginCenter`, `Keymap`, and `iris-data`.
+mod backup;
 mod keyboard;
 pub(in crate::ui) use keyboard::apply_saved_keymap;
 
@@ -23,11 +24,7 @@ use iris_app::{
     shortcuts::{Chord, Command, Content, Edit, Gesture, GestureAction, Group, Preview, Scheme},
 };
 use iris_base::rt::CancelToken;
-use iris_data::{
-    backup::{self, BackupSections},
-    config::{DeviceFile, SavedPresets},
-    db::Collection,
-};
+use iris_data::db::Collection;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -90,7 +87,6 @@ pub(super) struct BridgeState {
     pub(super) bookmarks_count: usize,
     pub(super) favorites: BTreeSet<String>,
     keyboard: keyboard::Store,
-    pub(super) presets_persisted: bool,
     pub(super) profile_root: Option<PathBuf>,
     pub(super) counts_loaded: bool,
 }
@@ -108,7 +104,6 @@ impl BridgeState {
             progress_count: self.progress_count,
             bookmarks_count: self.bookmarks_count,
             shortcuts_persisted: self.keyboard.saved().is_some(),
-            presets_persisted: self.presets_persisted,
             ..Default::default()
         }
     }
@@ -602,18 +597,13 @@ impl Windows {
                 .into_iter()
                 .collect();
             let km = keyboard::read(prof);
-            let pr = DeviceFile::presets(prof)
-                .and_then(|mut f| f.read::<SavedPresets>())
-                .ok()
-                .flatten()
-                .is_some();
-            (root, recent, progress, favs, km, pr)
+            (root, recent, progress, favs, km)
         }) else {
             return;
         };
         let ticket = cx.global_mut::<Self>().bridge.keyboard.begin_read();
         cx.spawn(async move |cx| {
-            let Ok((root, recent, progress, favs, km, pr)) = reply.recv().await else {
+            let Ok((root, recent, progress, favs, km)) = reply.recv().await else {
                 return;
             };
             cx.update(|cx| {
@@ -633,7 +623,6 @@ impl Windows {
                 }
                 (b.profile_root, b.recent_count, b.progress_count) = (root, recent, progress);
                 (b.bookmarks_count, b.favorites) = (favs.len(), favs);
-                b.presets_persisted = pr;
                 b.counts_loaded = true;
                 if persistent
                     && let Some(saved) = b.keyboard.saved().cloned()
@@ -1201,103 +1190,6 @@ impl Windows {
         .detach();
     }
 
-    fn run_backup_flow(
-        settings: WindowId,
-        mode: startup::Mode,
-        owner: WeakEntity<Desktop>,
-        export: bool,
-        sections: BackupSections,
-        cx: &mut App,
-    ) {
-        let Some(client) = (mode == startup::Mode::Normal && sections.any())
-            .then(|| cx.global::<Self>().profile.clone())
-            .flatten()
-        else {
-            return;
-        };
-        let en = english_pref(cx);
-        let prompt = if export {
-            tr(en, "选择备份保存文件夹", "Choose backup destination folder")
-        } else {
-            tr(
-                en,
-                "选择要恢复的备份文件夹",
-                "Choose backup folder to restore",
-            )
-        };
-        let picked = prompt_single_path(cx, false, true, prompt);
-        cx.spawn(async move |cx| {
-            let Some(folder) = picked.await else { return };
-            if !cx.update(|cx| {
-                settings_target(settings, mode, &owner, cx).is_some()
-                    && cx.global::<Self>().profile.as_ref().is_some_and(|current| {
-                        current.profile_id() == client.profile_id()
-                            && current.session_id() == client.session_id()
-                    })
-            }) {
-                return;
-            }
-            let Ok(reply) = client.submit(move |db| {
-                let res = if export {
-                    backup::export_selective(db, &folder, sections)
-                } else {
-                    backup::restore_selective(db, &folder, sections)
-                };
-                res.map_err(|_| ())
-            }) else {
-                return;
-            };
-            let result = reply.recv().await;
-            cx.update(|cx| {
-                if cx.global::<Self>().quitting {
-                    return;
-                }
-                let status = match result {
-                    Ok(Ok(r)) => {
-                        if !export {
-                            cx.global_mut::<Self>().bridge.counts_loaded = false;
-                        }
-                        let yn = |b: bool| {
-                            tr(
-                                en,
-                                if b { "是" } else { "否" },
-                                if b { "yes" } else { "no" },
-                            )
-                        };
-                        let (s, k) = (yn(r.settings), yn(r.shortcuts));
-                        if en {
-                            let v = if export { "Exported" } else { "Restored" };
-                            format!(
-                                "{v} (settings: {s}, shortcuts: {k}, presets: {}, bookmarks: {}).",
-                                r.presets, r.bookmarks
-                            )
-                        } else {
-                            let v = if export {
-                                "已导出备份"
-                            } else {
-                                "已恢复备份"
-                            };
-                            format!(
-                                "{v}（设置：{s}，快捷键：{k}，预设：{}，收藏：{}）。",
-                                r.presets, r.bookmarks
-                            )
-                        }
-                    }
-                    _ => tr(
-                        en,
-                        "备份操作失败，请检查文件夹及所选项目。",
-                        "Backup operation failed. Check folder permissions and selected sections.",
-                    )
-                    .to_owned(),
-                };
-                cx.global_mut::<Self>().bridge.backup_status = Some(status.into());
-                Self::refresh_settings_metadata(mode, cx);
-                Self::sync_settings_for(mode, Some(owner), None, cx);
-            });
-        })
-        .detach();
-    }
-
     fn run_shortcut_transfer(
         settings: WindowId,
         mode: startup::Mode,
@@ -1367,6 +1259,7 @@ enum HistoryOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iris_data::backup::BackupSections;
     use startup::Mode;
 
     #[test]
@@ -1402,7 +1295,6 @@ mod tests {
             keyboard: keyboard::Store::Ready(Some(
                 shortcuts::save_keyboard(&iris_app::shortcuts::Keymap::default()).unwrap(),
             )),
-            presets_persisted: true,
             counts_loaded: true,
             recent_count: 8,
             progress_count: 3,
@@ -1423,7 +1315,7 @@ mod tests {
             (8, 3, 2)
         );
         assert!(normal.backup_status.is_some() && normal.history_status.is_some());
-        assert!(normal.shortcuts_persisted && normal.presets_persisted);
+        assert!(normal.shortcuts_persisted);
         for mode in [
             Mode::Private,
             Mode::Safe,

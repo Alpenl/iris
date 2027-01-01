@@ -25,9 +25,7 @@ const SETTINGS: &str = "settings.toml";
 const BACKUP: &str = "preferences.backup.json";
 const LAYOUT: &str = "window-layout.json";
 const KEYMAP: &str = "keymap.json";
-const PRESETS: &str = "presets.json";
 pub const KEYMAP_MAX_BYTES: usize = 64 * 1024;
-pub const PRESETS_MAX_BYTES: usize = 64 * 1024;
 
 fn invalid() -> io::Error {
     ErrorKind::InvalidData.into()
@@ -234,7 +232,7 @@ macro_rules! preferences {
         impl Preferences {
             pub(crate) const KEYS: &'static [&'static str] = &[$(stringify!($field),)*];
 
-            fn changes(&self) -> Vec<Change> {
+            pub(crate) fn changes(&self) -> Vec<Change> {
                 vec![$(Change::$change(self.$field.clone()),)*]
             }
 
@@ -533,9 +531,8 @@ impl<'a> Config<'a> {
         })
     }
 
-    pub(crate) fn replace_all(&mut self, preferences: &Preferences) -> io::Result<Revision> {
-        preferences.validate()?;
-        self.apply(self.revision, &preferences.changes(), || Ok(()))
+    pub(crate) fn verify(&self) -> io::Result<()> {
+        self.file.verify()
     }
 }
 
@@ -655,19 +652,6 @@ impl SavedKeymap {
     }
 }
 
-/// Portable workspace presets snapshot stored separately from `settings.toml`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SavedPresets {
-    pub payload: String,
-}
-
-impl SavedPresets {
-    pub fn validate(&self) -> io::Result<()> {
-        valid_payload(&self.payload, PRESETS_MAX_BYTES)
-    }
-}
-
 impl<'a> DeviceFile<'a> {
     pub fn layout(profile: &'a Profile) -> io::Result<Self> {
         Self::open(profile, LAYOUT)
@@ -678,8 +662,12 @@ impl<'a> DeviceFile<'a> {
     pub fn keymap(profile: &'a Profile) -> io::Result<Self> {
         Self::open(profile, KEYMAP)
     }
-    pub fn presets(profile: &'a Profile) -> io::Result<Self> {
-        Self::open(profile, PRESETS)
+    pub(crate) fn stamp(&self) -> Option<FileStamp> {
+        self.file.baseline.as_ref().map(|(_, stamp)| *stamp)
+    }
+
+    pub(crate) fn verify(&self) -> io::Result<()> {
+        self.file.verify()
     }
     fn open(profile: &'a Profile, name: &'static str) -> io::Result<Self> {
         Slot::open(profile, name).map(|file| Self { file, loaded: None })
@@ -701,12 +689,20 @@ impl<'a> DeviceFile<'a> {
         &mut self,
         value: &T,
     ) -> io::Result<()> {
+        self.commit_checked(value, || Ok(()))
+    }
+
+    pub(crate) fn commit_checked<T: DeserializeOwned + Serialize + 'static>(
+        &mut self,
+        value: &T,
+        verify_source: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.loaded != Some(TypeId::of::<T>()) {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let bytes = bounded_json::encode(value, LIMIT).map_err(|_| invalid())?;
         let _: T = bounded_json::decode_exact(&bytes, LIMIT).map_err(|_| invalid())?;
-        self.file.publish(bytes, || Ok(()))
+        self.file.publish(bytes, verify_source)
     }
 }
 

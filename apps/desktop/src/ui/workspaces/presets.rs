@@ -168,6 +168,51 @@ impl Desktop {
         active_scope(self.mode, self.player.phase(), profile, examples)
     }
 
+    pub(in crate::ui) fn validate_personal_preset(payload: &str) -> bool {
+        Layout::read(payload.as_bytes()).is_ok()
+    }
+
+    pub(in crate::ui) fn personal_preset(&self) -> Result<Option<String>, ()> {
+        let profile = self.preset_profile().ok_or(())?;
+        let Some(saved) = self.workspace.personal.as_ref() else {
+            return Ok(None);
+        };
+        if !saved.current(Some(profile)) {
+            return Err(());
+        }
+        serde_json::to_string(&saved.layout)
+            .map(Some)
+            .map_err(|_| ())
+    }
+
+    pub(in crate::ui) fn accepts_personal_preset(&self, expected: Option<&str>) -> bool {
+        !matches!(self.workspace.active.as_ref().map(|a| &a.origin),
+            Some(Origin::Host(host)) if host.editing())
+            && self
+                .personal_preset()
+                .is_ok_and(|current| current.as_deref() == expected)
+    }
+
+    /// A restored preset becomes available to this window. Neither mount
+    /// it nor confer any authority belonging to an installed configuration.
+    pub(in crate::ui) fn restore_personal_preset(
+        &mut self,
+        expected: Option<&str>,
+        payload: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.accepts_personal_preset(expected) {
+            return false;
+        }
+        let (Some(profile), Ok(layout)) = (self.preset_profile(), Layout::read(payload.as_bytes()))
+        else {
+            return false;
+        };
+        self.workspace.personal = Some(Saved { profile, layout });
+        cx.notify();
+        true
+    }
+
     fn active_preset_slot(&self) -> Option<Slot> {
         self.workspace
             .active

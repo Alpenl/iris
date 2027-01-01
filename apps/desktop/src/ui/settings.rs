@@ -418,6 +418,11 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    pub(in crate::ui) fn backup_selection(&self) -> Option<BackupSections> {
+        (self.nav.subpage == Some(Subpage::Backup) && self.query.is_empty())
+            .then_some(self.backup_sections)
+    }
+
     pub(in crate::ui) fn is_recording_shortcut(&self) -> bool {
         self.recording_shortcut.is_some()
     }

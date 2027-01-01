@@ -310,6 +310,15 @@ impl Windows {
         client: &ProfileClient,
         review: import::Preview,
     ) -> Result<(u64, Pending<PreferenceImport>), SubmitError> {
+        self.submit_review(mode, client, |base| client.import_preferences(base, review))
+    }
+
+    pub(super) fn submit_review<T>(
+        &mut self,
+        mode: Mode,
+        client: &ProfileClient,
+        submit: impl FnOnce(Revision) -> Result<Pending<T>, SubmitError>,
+    ) -> Result<(u64, Pending<T>), SubmitError> {
         self.edit_session(mode, Some(client))
             .ok_or(SubmitError::Disabled)?;
         let writes = self.edits.as_mut().ok_or(SubmitError::Disabled)?;
@@ -317,7 +326,7 @@ impl Windows {
             return Err(SubmitError::Busy);
         }
         let order = writes.submitted.checked_add(1).ok_or(SubmitError::Closed)?;
-        let pending = client.import_preferences(writes.revision, review)?;
+        let pending = submit(writes.revision)?;
         writes.submitted = order;
         writes.in_flight = true;
         Ok((order, pending))
@@ -473,6 +482,34 @@ impl Windows {
         }
     }
 
+    /// Always drain edits queued while a review was being confirmed.
+    /// A rejected review leaves the last committed snapshot intact.
+    pub(super) fn finish_review(
+        order: u64,
+        client: ProfileClient,
+        snapshot: Option<(Revision, Preferences)>,
+        cx: &mut App,
+    ) -> bool {
+        let session = client.session_id();
+        let windows = cx.global::<Self>();
+        let Some(writes) = windows
+            .edits
+            .as_ref()
+            .filter(|_| windows.matches_session(session))
+        else {
+            return false;
+        };
+        let current = snapshot.unwrap_or_else(|| (writes.revision, writes.persisted.clone()));
+        match Self::finish_preference_write(session, order, current, Some(&client), cx) {
+            Ok(Some((next_order, next))) => {
+                Self::pump_preference_queue(session, next_order, next, Some(client), cx)
+            }
+            Ok(None) => {}
+            Err(_) => Self::rollback_and_broadcast(session, Some(ErrorKind::PermissionDenied), cx),
+        }
+        true
+    }
+
     fn finish_preference_write(
         session: u64,
         order: u64,
@@ -585,7 +622,6 @@ impl Desktop {
         cx: &mut App,
     ) -> Result<gpui::Task<Result<(), ImportError>>, SubmitError> {
         let client = self.profile.clone().ok_or(SubmitError::Disabled)?;
-        let session = client.session_id();
         let windows = cx.global_mut::<Windows>();
         let (order, pending) = windows.submit_import(self.mode, &client, review)?;
         Ok(cx.spawn(async move |cx| {
@@ -594,30 +630,12 @@ impl Desktop {
                 .await
                 .unwrap_or(Err(ImportError::TargetChanged));
             cx.update(|cx| {
-                let windows = cx.global::<Windows>();
-                if !windows.matches_session(session) {
-                    return Err(ImportError::TargetChanged);
-                }
-                // A rejected preview did not modify the live preferences.
-                // Preserve unrelated edits that arrived during validation.
                 let (snapshot, outcome) = match result {
-                    Ok(current) => (current, Ok(())),
-                    Err(error) => {
-                        let writes = windows.edits.as_ref().ok_or(ImportError::TargetChanged)?;
-                        ((writes.revision, writes.persisted.clone()), Err(error))
-                    }
+                    Ok(current) => (Some(current), Ok(())),
+                    Err(error) => (None, Err(error)),
                 };
-                match Windows::finish_preference_write(session, order, snapshot, Some(&client), cx)
-                {
-                    Ok(Some((next_order, next))) => {
-                        Windows::pump_preference_queue(session, next_order, next, Some(client), cx)
-                    }
-                    Ok(None) => {}
-                    Err(_) => Windows::rollback_and_broadcast(
-                        session,
-                        Some(ErrorKind::PermissionDenied),
-                        cx,
-                    ),
+                if !Windows::finish_review(order, client, snapshot, cx) {
+                    return Err(ImportError::TargetChanged);
                 }
                 outcome
             })
@@ -822,6 +840,111 @@ mod tests {
         assert_eq!(windows.preferences.theme, "oled");
         assert_eq!(preview().status(), import::Status::AlreadyMatches);
         writer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn selective_restore_and_waiting_peer_write_use_the_same_config_after_reopening() {
+        use iris_data::backup::{
+            BackupSections, SelectionChecks, SelectiveRestore, export_selective,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let (writer, mut windows) = open(&parent, None);
+        let client = writer.client();
+        let peer = writer.client();
+        let session = client.session_id();
+        let profile = client.profile_id();
+        let output = parent.join("backups");
+        fs::create_dir(&output).unwrap();
+        let file = output.join("iris-profile-backup.json");
+        let sections = BackupSections {
+            settings: true,
+            shortcuts: false,
+            presets: false,
+            bookmarks: false,
+        };
+        let validators = SelectionChecks {
+            shortcuts: |_| false,
+            preset: |_| false,
+        };
+        let path = file.clone();
+        let export = client
+            .submit(move |db| export_selective(db, &path, sections, None, validators))
+            .unwrap();
+        assert!(block_on(export.recv()).unwrap().unwrap().settings);
+        let review = || {
+            let path = file.clone();
+            let pending = client
+                .submit(move |db| SelectiveRestore::review(db, &path, sections, validators))
+                .unwrap();
+            block_on(pending.recv()).unwrap().unwrap()
+        };
+        let stale = review();
+        let (_, order, pending) = windows
+            .enqueue_changes(Mode::Normal, Some(&client), vec![Change::SeekStep(17.)])
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            windows.submit_review(Mode::Normal, &peer, |base| peer
+                .restore_preferences(base, review())),
+            Err(SubmitError::Busy)
+        ));
+        let changed = block_on(pending.recv()).unwrap().unwrap();
+        windows
+            .complete_queued(session, order, changed, Some(&client))
+            .unwrap();
+        let (order, pending) = windows
+            .submit_review(Mode::Normal, &client, |base| {
+                client.restore_preferences(base, stale)
+            })
+            .unwrap();
+        assert_eq!(
+            block_on(pending.recv()).unwrap(),
+            Err(iris_data::db::DbError::Stale)
+        );
+        let writes = windows.edits.as_ref().unwrap();
+        let actual = (writes.revision, writes.persisted.clone());
+        windows
+            .complete_queued(session, order, actual, Some(&client))
+            .unwrap();
+        assert_eq!(windows.preferences.seek_step, 17.);
+
+        let restored = review();
+        let (order, pending) = windows
+            .submit_review(Mode::Normal, &client, |base| {
+                client.restore_preferences(base, restored)
+            })
+            .unwrap();
+        assert!(
+            windows
+                .enqueue_changes(
+                    Mode::Normal,
+                    Some(&peer),
+                    vec![Change::Theme("oled".into())]
+                )
+                .unwrap()
+                .is_none()
+        );
+        let snapshot = block_on(pending.recv()).unwrap().unwrap();
+        assert_eq!(snapshot.1.seek_step, 5.);
+        let (order, pending) = windows
+            .complete_queued(session, order, snapshot, Some(&client))
+            .unwrap()
+            .unwrap();
+        let snapshot = block_on(pending.recv()).unwrap().unwrap();
+        assert!(
+            windows
+                .complete_queued(session, order, snapshot, Some(&client))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(windows.preferences.seek_step, 5.);
+        assert_eq!(windows.preferences.theme, "oled");
+        writer.shutdown().unwrap();
+        let (reopened, windows) = open(&parent, Some(profile));
+        assert_eq!(windows.preferences.seek_step, 5.);
+        assert_eq!(windows.preferences.theme, "oled");
+        reopened.shutdown().unwrap();
     }
 
     #[test]

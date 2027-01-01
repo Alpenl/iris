@@ -8,8 +8,8 @@
 mod files;
 mod selective;
 pub use selective::{
-    BackupSections, SELECTIVE_BACKUP_LIMIT, SelectiveBackupReport, export_selective,
-    preview_selective_sections, restore_selective,
+    BackupSections, SELECTIVE_BACKUP_LIMIT, SelectionChecks, SelectiveBackupReport,
+    SelectiveRestore, export_selective,
 };
 
 use crate::{

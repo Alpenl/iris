@@ -6,6 +6,7 @@ use futures::channel::oneshot;
 use iris_base::rt::{CancelToken, ThreadRole, spawn_thread};
 use iris_data::{
     Profile, ProfileMode,
+    backup::SelectiveRestore,
     config::{Change as Preference, Config, Preferences, Revision},
     db::{Database, DbError},
     import::{self, ImportError},
@@ -20,6 +21,7 @@ mod tests;
 const CAPACITY: usize = 16;
 type Job = Box<dyn FnOnce(&mut Database<'_>, Option<&mut Config<'_>>) + Send>;
 pub(crate) type PreferenceEdit = io::Result<(Revision, Preferences)>;
+pub(crate) type PreferenceRestore = Result<(Revision, Preferences), DbError>;
 pub(crate) type PreferenceImport = Result<(Revision, Preferences), ImportError>;
 type Reply<T> = Result<T, SubmitError>;
 
@@ -101,6 +103,20 @@ impl ProfileClient {
             let config = config.ok_or(io::ErrorKind::PermissionDenied)?;
             let revision = config.commit(base, &changes)?;
             Ok((revision, config.preferences().clone()))
+        }))
+    }
+
+    pub(crate) fn restore_preferences(
+        &self,
+        base: Revision,
+        review: SelectiveRestore,
+    ) -> Reply<Pending<PreferenceRestore>> {
+        self.admit(Self::job(move |db, config| {
+            let config = config
+                .filter(|writer| writer.revision() == base && review.report().settings)
+                .ok_or(DbError::Stale)?;
+            review.confirm(db, Some(config))?;
+            Ok((config.revision(), config.preferences().clone()))
         }))
     }
 

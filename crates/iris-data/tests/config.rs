@@ -346,8 +346,8 @@ fn extended_preferences_validate_bounds_fonts_and_paths_and_roundtrip_backup() {
 }
 
 #[test]
-fn secondary_sub_pos_and_saved_keymap_presets_validate_fail_closed() {
-    use iris_data::config::{KEYMAP_MAX_BYTES, SavedKeymap, SavedPresets};
+fn secondary_sub_pos_and_saved_keymap_validate_fail_closed() {
+    use iris_data::config::{KEYMAP_MAX_BYTES, SavedKeymap};
     let (_scratch, profile, _) = setup();
     let mut config = Config::open(&profile).unwrap();
     let rev = config.revision();
@@ -386,20 +386,6 @@ fn secondary_sub_pos_and_saved_keymap_presets_validate_fail_closed() {
         Some(map)
     );
 
-    let presets = SavedPresets {
-        payload: r#"{"presets":[]}"#.into(),
-    };
-    presets.validate().unwrap();
-    let mut pf = DeviceFile::presets(&profile).unwrap();
-    assert_eq!(pf.read::<SavedPresets>().unwrap(), None);
-    pf.commit(&presets).unwrap();
-    assert_eq!(
-        DeviceFile::presets(&profile)
-            .unwrap()
-            .read::<SavedPresets>()
-            .unwrap(),
-        Some(presets)
-    );
     let km_path = profile.root().unwrap().join("keymap.json");
     fs::write(km_path, r#"{"scheme":"mpv","payload":"{}","extra":1}"#).unwrap();
     assert!(

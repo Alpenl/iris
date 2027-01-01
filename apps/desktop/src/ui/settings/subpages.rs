@@ -262,9 +262,9 @@ pub(super) fn render_backup(
 
     let sec = view.backup_sections;
     let bookmarks_desc = if english {
-        format!("{} saved favorites in this profile", g.bookmarks_count)
+        format!("{} local favorite paths", g.bookmarks_count)
     } else {
-        format!("当前资料中的收藏与书签（{} 条）", g.bookmarks_count)
+        format!("本机收藏路径（{} 条）", g.bookmarks_count)
     };
     let (shortcuts_desc, presets_desc) = (
         if g.shortcuts_persisted {
@@ -275,10 +275,16 @@ pub(super) fn render_backup(
         } else {
             ("当前尚未保存自定义快捷键文件", "No saved keymap file yet")
         },
-        if g.presets_persisted {
-            ("已保存的个人工作区布局", "Saved workspace layouts")
+        if view.state.presets.has_personal {
+            (
+                "本窗口已保存的个人工作区布局",
+                "Personal layout saved in this window",
+            )
         } else {
-            ("当前尚未保存个人工作区预设", "No saved presets file yet")
+            (
+                "本窗口尚未保存个人预设",
+                "No personal preset in this window",
+            )
         },
     );
     let sections = [
@@ -404,8 +410,8 @@ pub(super) fn render_backup(
     items.push(muted_note(
         tr(
             english,
-            "备份不包含登录信息、系统凭据与插件密钥。",
-            "Backups never include login credentials, vault keys, or plugin secrets.",
+            "导出会新建 JSON 文件。还原前可预览所选项目。备份不含登录凭据、插件密钥或截图保存目录。",
+            "Export creates a new JSON file. Preview your choices before restoring. Backups exclude credentials, plugin secrets, and the screenshot folder.",
         ),
         12.,
         t,

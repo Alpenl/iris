@@ -3,7 +3,11 @@ use iris_core::annotations::NoteTarget;
 use iris_data::{
     Profile, ProfileMode,
     annotations::Draft,
-    backup::{Report, preview_create, preview_repair, preview_restore},
+    backup::{
+        BackupSections, Report, SelectionChecks, SelectiveBackupReport, SelectiveRestore,
+        export_selective, preview_create, preview_repair, preview_restore,
+    },
+    config::Config,
     db::{Database, DbError},
 };
 use std::{
@@ -425,12 +429,29 @@ fn create_and_preview_fail_closed_when_works_is_a_symlink() {
     assert!(preview_restore(&profile, &real).is_err());
 }
 
+// The desktop uses its own full keymap and personal layout parsers.
+const PRESET: &str = r#"{"id":"focus"}"#;
+const CHECKS: SelectionChecks = SelectionChecks {
+    shortcuts: |s| {
+        matches!(s.scheme.as_str(), "mpv" | "iina")
+            && serde_json::from_str::<serde_json::Value>(&s.payload).is_ok()
+    },
+    preset: |s| s == PRESET,
+};
+
+fn restore_selective(
+    db: &mut Database<'_>,
+    source: &Path,
+    sections: BackupSections,
+) -> Result<SelectiveBackupReport, DbError> {
+    let plan = SelectiveRestore::review(db, source, sections, CHECKS)?;
+    let mut cfg = Config::open(db.profile())?;
+    plan.confirm(db, Some(&mut cfg))
+}
+
 #[test]
 fn selective_backup_exports_previews_and_restores_chosen_sections_fail_closed() {
-    use iris_data::{
-        backup::{BackupSections, export_selective, preview_selective_sections, restore_selective},
-        config::{Change, Config, DeviceFile, SavedKeymap, SavedPresets},
-    };
+    use iris_data::config::{Change, DeviceFile, SavedKeymap};
     let tmp = tempfile::tempdir().unwrap();
     let dest_dir = folder(tmp.path(), "exports");
     let archive = dest_dir.join("iris-profile-backup.json");
@@ -446,12 +467,7 @@ fn selective_backup_exports_previews_and_restores_chosen_sections_fail_closed() 
     let mut km_file = DeviceFile::keymap(&src).unwrap();
     let _ = km_file.read::<SavedKeymap>().unwrap();
     km_file.commit(&km).unwrap();
-    let presets = SavedPresets {
-        payload: r#"{"presets":[{"id":"focus"}]}"#.into(),
-    };
-    let mut pf = DeviceFile::presets(&src).unwrap();
-    let _ = pf.read::<SavedPresets>().unwrap();
-    pf.commit(&presets).unwrap();
+    let preset = Some(PRESET.to_owned());
     for u in ["file:///film/a.mkv", "file:///film/b.mkv"] {
         src_db.set_favorite(src.session_id(), u, true).unwrap();
     }
@@ -462,15 +478,14 @@ fn selective_backup_exports_previews_and_restores_chosen_sections_fail_closed() 
         bookmarks: false,
     };
     assert_eq!(
-        export_selective(&src_db, &archive, none),
+        export_selective(&src_db, &archive, none, preset.clone(), CHECKS),
         Err(DbError::Invalid)
     );
     let all = BackupSections::default();
-    let exported = export_selective(&src_db, &archive, all).unwrap();
+    let exported = export_selective(&src_db, &archive, all, preset.clone(), CHECKS).unwrap();
     assert!(exported.settings && exported.shortcuts && exported.bytes > 0);
     assert_eq!((exported.presets, exported.bookmarks), (1, 2));
-    assert!(export_selective(&src_db, &archive, all).is_err());
-    assert_eq!(preview_selective_sections(&archive).unwrap(), all);
+    assert!(export_selective(&src_db, &archive, all, preset.clone(), CHECKS).is_err());
 
     let dst = Profile::open(&folder(tmp.path(), "dst"), ProfileMode::Normal).unwrap();
     let mut dst_db = Database::open(&dst).unwrap();
@@ -479,7 +494,15 @@ fn selective_backup_exports_previews_and_restores_chosen_sections_fail_closed() 
         bookmarks: true,
         ..none
     };
-    let restored = restore_selective(&mut dst_db, &archive, pick).unwrap();
+    let full = SelectiveRestore::review(&dst_db, &archive, all, CHECKS).unwrap();
+    assert_eq!(full.report(), exported);
+    assert_eq!(full.preset(), Some(PRESET));
+    drop(full);
+    assert!(dst_db.list_favorites().unwrap().is_empty());
+    assert!(!dst.root().unwrap().join("keymap.json").exists());
+    let plan = SelectiveRestore::review(&dst_db, &archive, pick, CHECKS).unwrap();
+    assert_eq!(plan.preset(), None);
+    let restored = plan.confirm(&mut dst_db, None).unwrap();
     assert!(!restored.settings && restored.shortcuts);
     assert_eq!((restored.presets, restored.bookmarks), (0, 2));
     assert_eq!(
@@ -495,12 +518,6 @@ fn selective_backup_exports_previews_and_restores_chosen_sections_fail_closed() 
         dst_db.list_favorites().unwrap(),
         ["file:///film/a.mkv", "file:///film/b.mkv"]
     );
-    let got_pr = DeviceFile::presets(&dst)
-        .unwrap()
-        .read::<SavedPresets>()
-        .unwrap();
-    assert_eq!(got_pr, None);
-
     drop(dst_db);
     let mut ro = Database::open_read_only(&dst).unwrap();
     assert_eq!(
@@ -526,7 +543,6 @@ fn selective_backup_exports_previews_and_restores_chosen_sections_fail_closed() 
 
 #[test]
 fn selective_restore_batches_bookmarks_atomically_and_skips_existing() {
-    use iris_data::backup::{BackupSections, export_selective, restore_selective};
     let tmp = tempfile::tempdir().unwrap();
     let src = Profile::open(&folder(tmp.path(), "s"), ProfileMode::Normal).unwrap();
     let mut src_db = Database::open(&src).unwrap();
@@ -546,7 +562,7 @@ fn selective_restore_batches_bookmarks_atomically_and_skips_existing() {
         presets: false,
         bookmarks: true,
     };
-    export_selective(&src_db, &archive, only_bm).unwrap();
+    export_selective(&src_db, &archive, only_bm, None, CHECKS).unwrap();
 
     let dst = Profile::open(&folder(tmp.path(), "d"), ProfileMode::Normal).unwrap();
     let mut dst_db = Database::open(&dst).unwrap();
@@ -576,10 +592,7 @@ fn selective_restore_batches_bookmarks_atomically_and_skips_existing() {
 
 #[test]
 fn selective_restore_fails_closed_before_writing_when_target_device_file_is_damaged() {
-    use iris_data::{
-        backup::{BackupSections, export_selective, restore_selective},
-        config::{Change, Config, DeviceFile, SavedKeymap, SavedPresets},
-    };
+    use iris_data::config::{Change, DeviceFile, SavedKeymap};
     let tmp = tempfile::tempdir().unwrap();
     let src = Profile::open(&folder(tmp.path(), "src_fc"), ProfileMode::Normal).unwrap();
     let mut cfg = Config::open(&src).unwrap();
@@ -592,12 +605,7 @@ fn selective_restore_fails_closed_before_writing_when_target_device_file_is_dama
         payload: "{}".into(),
     })
     .unwrap();
-    let mut pr = DeviceFile::presets(&src).unwrap();
-    let _ = pr.read::<SavedPresets>().unwrap();
-    pr.commit(&SavedPresets {
-        payload: "{}".into(),
-    })
-    .unwrap();
+    let preset = Some(PRESET.to_owned());
     let mut src_db = Database::open(&src).unwrap();
     src_db
         .set_favorite(src_db.session_id(), "file:///ok.mkv", true)
@@ -607,19 +615,211 @@ fn selective_restore_fails_closed_before_writing_when_target_device_file_is_dama
         .unwrap()
         .join("bundle.json");
     let all = BackupSections::default();
-    export_selective(&src_db, &archive, all).unwrap();
+    export_selective(&src_db, &archive, all, preset.clone(), CHECKS).unwrap();
 
     let dst = Profile::open(&folder(tmp.path(), "dst_fc"), ProfileMode::Normal).unwrap();
     let root = dst.root().unwrap().to_owned();
-    fs::write(root.join("presets.json"), b"{corrupt").unwrap();
+    fs::write(root.join("keymap.json"), b"{corrupt").unwrap();
     let mut dst_db = Database::open(&dst).unwrap();
     let rev0 = dst_db.revision().unwrap();
     assert_eq!(
         restore_selective(&mut dst_db, &archive, all),
         Err(DbError::Corrupt)
     );
-    assert!(!root.join("settings.toml").exists() && !root.join("keymap.json").exists());
-    assert_eq!(fs::read(root.join("presets.json")).unwrap(), b"{corrupt");
+    assert!(!root.join("settings.toml").exists());
+    assert_eq!(fs::read(root.join("keymap.json")).unwrap(), b"{corrupt");
     assert_eq!(dst_db.revision().unwrap(), rev0);
     assert!(dst_db.list_favorites().unwrap().is_empty());
+}
+
+#[test]
+fn selective_review_pins_source_and_targets_and_applies_only_portable_changes_once() {
+    use iris_data::config::{Change, DeviceFile, SavedKeymap};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let src = Profile::open(&folder(dir, "portable-source"), ProfileMode::Normal).unwrap();
+    let mut db = Database::open(&src).unwrap();
+    let mut cfg = Config::open(&src).unwrap();
+    let private_path = folder(dir, "source-secret-screenshots");
+    cfg.commit(
+        cfg.revision(),
+        &[
+            Change::SeekStep(19.),
+            Change::ScreenshotDir(private_path.display().to_string()),
+        ],
+    )
+    .unwrap();
+    db.set_favorite(db.session_id(), "file:///two.mkv", true)
+        .unwrap();
+    let mut keys = DeviceFile::keymap(&src).unwrap();
+    keys.read::<SavedKeymap>().unwrap();
+    let map = SavedKeymap {
+        scheme: "mpv".into(),
+        payload: "{}".into(),
+    };
+    keys.commit(&map).unwrap();
+    let sections = BackupSections::default();
+    let backup = folder(dir, "output").join("backup.json");
+    export_selective(&db, &backup, sections, Some(PRESET.into()), CHECKS).unwrap();
+    assert!(
+        !fs::read_to_string(&backup)
+            .unwrap()
+            .contains("source-secret-screenshots")
+    );
+
+    let dst = Profile::open(&folder(dir, "portable-target"), ProfileMode::Normal).unwrap();
+    let settings = dst.root().unwrap().join("settings.toml");
+    fs::write(&settings, "# Keep\nfuture = 3\n").unwrap();
+    let mut live = Config::open(&dst).unwrap();
+    let target_path = folder(dir, "target-screenshots").display().to_string();
+    live.commit(
+        live.revision(),
+        &[Change::ScreenshotDir(target_path.clone())],
+    )
+    .unwrap();
+    let mut dst_db = Database::open(&dst).unwrap();
+    let review =
+        |db: &Database<'_>| SelectiveRestore::review(db, &backup, sections, CHECKS).unwrap();
+    let verify = |plan: SelectiveRestore, db: &mut Database<'_>, cfg: &mut Config<'_>| {
+        assert_eq!(plan.confirm(db, Some(cfg)), Err(DbError::Stale));
+        assert_eq!(cfg.preferences().seek_step, 5.);
+        assert!(!db.is_favorite("file:///two.mkv").unwrap());
+    };
+    let pending = review(&dst_db);
+    let original = fs::read(&backup).unwrap();
+    fs::rename(&backup, backup.with_extension("original")).unwrap();
+    fs::write(&backup, &original).unwrap();
+    verify(pending, &mut dst_db, &mut live);
+    let pending = review(&dst_db);
+    live.commit(live.revision(), &[Change::Language("en".into())])
+        .unwrap();
+    verify(pending, &mut dst_db, &mut live);
+    let pending = review(&dst_db);
+    dst_db
+        .set_favorite(dst_db.session_id(), "file:///one.mkv", true)
+        .unwrap();
+    verify(pending, &mut dst_db, &mut live);
+    let pending = review(&dst_db);
+    let mut target_keys = DeviceFile::keymap(&dst).unwrap();
+    assert_eq!(target_keys.read::<SavedKeymap>().unwrap(), None);
+    target_keys
+        .commit(&SavedKeymap {
+            scheme: "iina".into(),
+            ..map.clone()
+        })
+        .unwrap();
+    verify(pending, &mut dst_db, &mut live);
+    assert_eq!(
+        target_keys.read::<SavedKeymap>().unwrap().unwrap().scheme,
+        "iina"
+    );
+    let pending = review(&dst_db);
+    assert_eq!(pending.preset(), Some(PRESET));
+    assert_eq!(pending.report().bookmarks, 1);
+    pending.confirm(&mut dst_db, Some(&mut live)).unwrap();
+    assert_eq!(live.preferences().screenshot_dir, target_path);
+    assert_eq!(live.preferences().seek_step, 19.);
+    assert_eq!(
+        DeviceFile::keymap(&dst)
+            .unwrap()
+            .read::<SavedKeymap>()
+            .unwrap(),
+        Some(map)
+    );
+    assert!(
+        fs::read_to_string(&settings)
+            .unwrap()
+            .contains("# Keep\nfuture = 3")
+    );
+    let revision = (live.revision(), dst_db.revision().unwrap());
+    let saved = DeviceFile::keymap(&dst).unwrap();
+    let retry = review(&dst_db);
+    assert_eq!(retry.report().bookmarks, 0);
+    retry.confirm(&mut dst_db, Some(&mut live)).unwrap();
+    assert_eq!((live.revision(), dst_db.revision().unwrap()), revision);
+    let mut saved = saved;
+    assert!(saved.read::<SavedKeymap>().is_ok());
+    live.commit(live.revision(), &[Change::SeekStep(17.)])
+        .unwrap();
+    assert_eq!(Config::open(&dst).unwrap().preferences().seek_step, 17.);
+}
+
+#[test]
+fn selective_restore_validates_selected_payloads_before_any_write() {
+    use iris_data::config::{Change, DeviceFile, SavedKeymap};
+    let tmp = tempfile::tempdir().unwrap();
+    let src = Profile::open(&folder(tmp.path(), "source"), ProfileMode::Normal).unwrap();
+    let mut source = Database::open(&src).unwrap();
+    let mut cfg = Config::open(&src).unwrap();
+    cfg.commit(cfg.revision(), &[Change::SeekStep(12.)])
+        .unwrap();
+    let file = folder(tmp.path(), "output").join("file.json");
+    let mut keys = DeviceFile::keymap(&src).unwrap();
+    keys.read::<SavedKeymap>().unwrap();
+    keys.commit(&SavedKeymap {
+        scheme: "iris".into(),
+        payload: "bad".into(),
+    })
+    .unwrap();
+    let all = BackupSections::default();
+    assert_eq!(
+        export_selective(&source, &file, all, None, CHECKS),
+        Err(DbError::Corrupt)
+    );
+    let other = SelectionChecks {
+        shortcuts: |_| true,
+        preset: |_| true,
+    };
+    source
+        .set_favorite(
+            source.session_id(),
+            "https://example.test/media?auth=hidden",
+            true,
+        )
+        .unwrap();
+    assert_eq!(
+        export_selective(&source, &file, all, None, other),
+        Err(DbError::Corrupt)
+    );
+    assert!(!file.exists());
+    let sections = BackupSections {
+        bookmarks: false,
+        ..all
+    };
+    export_selective(
+        &source,
+        &file,
+        sections,
+        Some("unsupported layout".into()),
+        other,
+    )
+    .unwrap();
+    let dst = Profile::open(&folder(tmp.path(), "target"), ProfileMode::Normal).unwrap();
+    let mut db = Database::open(&dst).unwrap();
+    for pick in [
+        BackupSections {
+            shortcuts: false,
+            ..sections
+        },
+        BackupSections {
+            presets: false,
+            ..sections
+        },
+    ] {
+        assert_eq!(
+            restore_selective(&mut db, &file, pick),
+            Err(DbError::Corrupt)
+        );
+    }
+    let root = dst.root().unwrap();
+    assert!(!root.join("keymap.json").exists() && !root.join("settings.toml").exists());
+    fs::write(root.join("keymap.json"), b"{broken").unwrap();
+    let only_settings = BackupSections {
+        presets: false,
+        shortcuts: false,
+        ..sections
+    };
+    restore_selective(&mut db, &file, only_settings).unwrap();
+    assert_eq!(fs::read(root.join("keymap.json")).unwrap(), b"{broken");
+    assert_eq!(Config::open(&dst).unwrap().preferences().seek_step, 12.);
 }

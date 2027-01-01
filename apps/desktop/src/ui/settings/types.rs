@@ -107,7 +107,6 @@ pub(in crate::ui) struct GeneralSnapshot {
     pub progress_count: usize,
     pub bookmarks_count: usize,
     pub shortcuts_persisted: bool,
-    pub presets_persisted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
