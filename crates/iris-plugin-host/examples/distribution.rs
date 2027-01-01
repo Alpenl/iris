@@ -31,6 +31,7 @@ type Result<T> = std::result::Result<T, InstallError>;
 struct Index {
     schema: String,
     release_eligible: bool,
+    guest_inputs_sha256: String,
     packages: Vec<Candidate>,
 }
 
@@ -196,7 +197,12 @@ fn rehearse(folder: &Path, pin: &str) -> Result<()> {
     let plan: Index =
         bounded_json::decode_exact(&bytes, 65536).map_err(|_| InstallError::Untrusted)?;
     require(
-        plan.schema == "iris-offline-candidates/v1"
+        plan.schema == "iris-offline-candidates/v2"
+            && plan.guest_inputs_sha256.len() == 64
+            && plan
+                .guest_inputs_sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
             && !plan.release_eligible
             && plan.packages.len() == 6
             && plan.packages.iter().filter(|p| p.bundled).count() == 2
@@ -247,6 +253,7 @@ fn rehearse(folder: &Path, pin: &str) -> Result<()> {
         "{}",
         json!({
             "index_sha256":pin, "temporary_authorities":true, "release_eligible":false,
+            "guest_inputs_sha256":plan.guest_inputs_sha256,
             "installed_reopened_revoked_removed":plan.packages.len(),
             "registered":index.declarations().len(), "guests_executed":false, "grants":0,
         })

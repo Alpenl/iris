@@ -52,6 +52,19 @@ class OfficialPackages(unittest.TestCase):
             packages.verify_candidates(self.folder, "0" * 64)
         with patch.object(packages, "_guest_wasm", side_effect=AssertionError("build during readback")):
             self.assertEqual(packages.verify_candidates(self.folder, pin), result)
+        # Readback must bind the checked-out sources and dependency locks, even
+        # when the pinned bytes in the transport directory are still intact.
+        original = packages._small
+        for path in ("tests/fixtures/learning/notebook/src/lib.rs",
+                     "tests/fixtures/learning/highlights/Cargo.lock",
+                     "crates/iris-api/src/lib.rs", "crates/iris-plugin-sdk/Cargo.toml"):
+            def changed(item):
+                data = original(item)
+                return data + b"\n" if item == packages.source.ROOT / path else data
+
+            with self.subTest(path=path), patch.object(packages, "_small", side_effect=changed):
+                with self.assertRaises(ValueError):
+                    packages.verify_candidates(self.folder, pin)
         item = self.folder / result["packages"][-1]["file"]
         archive = item.read_bytes()
         item.write_bytes(archive[:-4])

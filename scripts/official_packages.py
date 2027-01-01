@@ -17,6 +17,7 @@ import argparse
 from hashlib import sha256
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -121,6 +122,29 @@ def _guest_wasm(project, crate):
     return _small(target / legacy.TARGET / "release" / (crate.replace("-", "_") + ".wasm"))
 
 
+def _guest_inputs():
+    """Pin all four independent projects and the path dependencies they compile."""
+    root = source.ROOT
+    inputs = {root / "Cargo.toml", root / "rust-toolchain.toml"}
+    projects = [root / "crates/iris-api", root / "crates/iris-plugin-sdk"]
+    for _, _, relative in ON_DEMAND:
+        project = root / relative
+        inputs.update((project / "Cargo.lock", project / "plugin.json"))
+        projects.append(project)
+    for project in projects:
+        require(not os.path.lexists(project / "build.rs"), "Unreviewed guest build script")
+        inputs.update((project / "Cargo.toml", project / "src/lib.rs"))
+        pending = [project / "src"]
+        while pending:
+            for path in _directory(pending.pop()).iterdir():
+                if path.is_dir():
+                    pending.append(path)
+                else:
+                    inputs.add(path)
+    records = {p.relative_to(root).as_posix(): sha256(_small(p)).hexdigest() for p in inputs}
+    return sha256(json.dumps(records, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
 def _candidate_files(read=None):
     """Generate the exact set from the checkout, taking only Wasm bytes from a pinned readback."""
     files = {}
@@ -139,6 +163,7 @@ def _candidate_files(read=None):
 
     for identity, (version, archive) in bundled_candidates().items():
         record(identity, version, True, archive)
+    inputs = _guest_inputs()
     for _, identity, relative in ON_DEMAND:
         project = source.ROOT / relative
         cargo = tomllib.loads(_small(project / "Cargo.toml").decode())["package"]
@@ -153,7 +178,9 @@ def _candidate_files(read=None):
                 else read(identity, m["version"]))
         legacy.wasm_exports(wasm)
         record(identity, m["version"], False, legacy.packed({"plugin.json": raw, "plugin.wasm": wasm}))
-    index = dict(schema="iris-offline-candidates/v1", release_eligible=False, packages=rows)
+    require(inputs == _guest_inputs(), "Candidate inputs changed during packaging")
+    index = dict(schema="iris-offline-candidates/v2", release_eligible=False,
+                 guest_inputs_sha256=inputs, packages=rows)
     files[CANDIDATES] = (json.dumps(index, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode()
     return files
 
