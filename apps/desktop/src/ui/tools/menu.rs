@@ -14,6 +14,26 @@ pub(super) struct Menu {
     scroll: MenuScroll,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ReturnTo {
+    Selected,
+    More,
+}
+
+fn focus_after_fit<'a>(
+    hidden: &[Tab],
+    menu: Option<impl Iterator<Item = &'a Tab>>,
+    more_focused: bool,
+    focused: impl Fn(&Tab) -> bool,
+) -> Option<ReturnTo> {
+    let changed = menu.is_some_and(|rows| rows.ne(hidden));
+    if hidden.is_empty() {
+        (changed || more_focused).then_some(ReturnTo::Selected)
+    } else {
+        (changed || hidden.iter().any(focused)).then_some(ReturnTo::More)
+    }
+}
+
 impl Desktop {
     pub(in crate::ui) fn tools_menu_open(&self) -> bool {
         self.tools.menu.is_some()
@@ -25,7 +45,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.modal_open() {
+        if self.modal_open() || self.choosing || self.tools.front().is_none() {
             return;
         }
         let rows: Vec<_> = tabs
@@ -41,6 +61,47 @@ impl Desktop {
             scroll: MenuScroll::default(),
         }));
         cx.notify();
+    }
+
+    /// A resize can hide the focused tab or remove More altogether. An
+    /// expired plugin can change the menu without any pointer input.
+    pub(super) fn sync_tools_menu(
+        &mut self,
+        hidden: &[Tab],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self
+            .tools
+            .menu
+            .as_ref()
+            .map(|menu| menu.rows.iter().map(|(tab, _)| tab));
+        let focused = |tab: &Tab| {
+            self.tools
+                .handles
+                .get(tab)
+                .is_some_and(|h| h.is_focused(window))
+        };
+        let Some(target) =
+            focus_after_fit(hidden, rows, self.tools.more.is_focused(window), focused)
+        else {
+            return;
+        };
+        self.tools.menu = None;
+        // Move focus only once the new row has been mounted.
+        cx.defer_in(window, move |view, window, cx| {
+            if view.modal_open() || view.choosing {
+                return;
+            }
+            let Some(front) = view.tools.front() else {
+                return;
+            };
+            if target == ReturnTo::More {
+                window.focus(&view.tools.more, cx);
+            } else if let Some(tab) = view.tools.handles.get(front) {
+                window.focus(tab, cx);
+            }
+        });
     }
 
     fn dismiss_tools_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -82,12 +143,17 @@ impl Desktop {
         let t = a.tokens();
         let lines = menu.rows.iter().map(|(tab, focus)| {
             let (name, chosen) = (self.tab_name(tab, a), tab.clone());
+            let origin = Rc::downgrade(menu);
             let button = command_button(
-                "tools-menu-row",
+                tab.control_id(),
                 name.clone(),
                 focus,
                 cx,
-                move |view, window, cx| view.choose_tab(&chosen, window, cx),
+                move |view, window, cx| {
+                    if origin.upgrade().is_some() && view.tools.handles.contains_key(&chosen) {
+                        view.choose_tab(&chosen, window, cx);
+                    }
+                },
             );
             let line = kit::menu_line(button, t)
                 .child(kit::ellipsis_text(name).flex_1())
@@ -120,11 +186,58 @@ impl Desktop {
         .font_family(t.font_ui)
         .text_color(t.text);
         let weak = cx.weak_entity();
+        let origin = Rc::downgrade(menu);
         Some(
             kit::menu_backdrop("tools-menu-backdrop", move |window, cx| {
-                _ = weak.update(cx, |view, cx| view.dismiss_tools_menu(window, cx));
+                if origin.upgrade().is_some() {
+                    _ = weak.update(cx, |view, cx| view.dismiss_tools_menu(window, cx));
+                }
             })
             .child(panel),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resizing_or_losing_a_panel_leaves_focus_on_a_visible_control() {
+        let hidden = [Tab::Notes, Tab::Script("demo/details".into())];
+        let rows = || Some(hidden.iter());
+        let closed = || None::<std::slice::Iter<'_, Tab>>;
+        let none = |_: &Tab| false;
+        let notes = |tab: &Tab| *tab == Tab::Notes;
+        assert_eq!(focus_after_fit(&hidden, rows(), false, none), None);
+        assert_eq!(
+            focus_after_fit(&[], rows(), false, none),
+            Some(ReturnTo::Selected)
+        );
+        assert_eq!(
+            focus_after_fit(&hidden[..1], rows(), false, none),
+            Some(ReturnTo::More)
+        );
+        assert_eq!(
+            focus_after_fit(&[], closed(), true, none),
+            Some(ReturnTo::Selected)
+        );
+        assert_eq!(
+            focus_after_fit(&hidden, closed(), false, notes),
+            Some(ReturnTo::More)
+        );
+        assert_eq!(focus_after_fit(&hidden[1..], closed(), false, notes), None);
+    }
+
+    #[test]
+    fn hidden_tabs_have_distinct_accessibility_ids() {
+        let tabs = [
+            Tab::Files,
+            Tab::Notes,
+            Tab::Script("demo/files".into()),
+            Tab::Script("demo/notes".into()),
+        ];
+        let ids: std::collections::HashSet<_> = tabs.iter().map(Tab::control_id).collect();
+        assert_eq!(ids.len(), tabs.len());
     }
 }

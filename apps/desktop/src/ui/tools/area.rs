@@ -86,7 +86,7 @@ impl Desktop {
 
     /// The column stands next to the picture and never on it.
     pub(in crate::ui) fn tools_panel(
-        &self,
+        &mut self,
         seat: Seat,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -228,7 +228,7 @@ impl Desktop {
     }
 
     fn tools_tabs(
-        &self,
+        &mut self,
         width: f32,
         a: kit::Appearance,
         window: &mut Window,
@@ -293,6 +293,7 @@ impl Desktop {
             tabs.insert(fit - 1, chosen);
         }
         let hidden: Vec<Tab> = tabs.drain(fit..).map(|(_, tab)| tab).collect();
+        self.sync_tools_menu(&hidden, window, cx);
         let anchor = self.tools.anchor.clone();
         let more = (!hidden.is_empty()).then(|| {
             let label = a.label("更多面板", "More panels");
@@ -356,14 +357,22 @@ impl Desktop {
         let focus = self.tools.handles.get(&tab)?;
         let active = self.tools.front() == Some(&tab);
         let news = self.tools.layout.news(&tab);
-        let id = match &tab {
-            Tab::Files => "tool-files".to_owned(),
-            Tab::Notes => "tool-notes".to_owned(),
-            Tab::Script(key) => format!("tool-{key}"),
-        };
-        let button = command_button(id, name.clone(), focus, cx, move |view, window, cx| {
-            view.choose_tab(&tab, window, cx)
-        })
+        let origin = focus.clone();
+        let button = command_button(
+            tab.control_id(),
+            name.clone(),
+            focus,
+            cx,
+            move |view, window, cx| {
+                if view.tools.handles.get(&tab) == Some(&origin)
+                    && view.tools.front().is_some()
+                    && !view.modal_open()
+                    && !view.choosing
+                {
+                    view.choose_tab(&tab, window, cx);
+                }
+            },
+        )
         .role(Role::Tab)
         .aria_selected(active)
         .when(news, |el| {

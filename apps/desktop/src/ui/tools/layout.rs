@@ -15,6 +15,17 @@ pub(in crate::ui) enum Tab {
     Script(SharedString),
 }
 
+impl Tab {
+    /// Each tab is rendered either in the column or in its overflow menu.
+    pub(super) fn control_id(&self) -> String {
+        match self {
+            Self::Files => "tool-files".to_owned(),
+            Self::Notes => "tool-notes".to_owned(),
+            Self::Script(key) => format!("tool-{key}"),
+        }
+    }
+}
+
 /// A tab that is listed but not mounted has nothing to draw yet. Choosing it
 /// mounts it first.
 #[derive(Default)]
