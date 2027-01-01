@@ -4,7 +4,7 @@ use super::{CatalogError, release};
 use crate::{
     install::{
         InstallError, InstallReview, InstallStore, ReleaseVerifier, VerifiedRelease,
-        inspect_bundled_archive, verified_release,
+        inspect_bundled_archive, verified_manifest,
     },
     manifest::ManifestError,
 };
@@ -73,10 +73,15 @@ impl Bundled {
     pub fn packages(&self) -> &[Package] {
         &self.packages
     }
+
+    pub fn into_packages(self) -> impl ExactSizeIterator<Item = Package> {
+        self.packages.into_iter()
+    }
 }
 
 /// A fixed, inspected candidate. Does not expose paths or executable bytes.
 pub struct Package {
+    slot: usize,
     manifest: Manifest,
     sha256: [u8; 32],
     content_sha256: [u8; 32],
@@ -101,12 +106,22 @@ impl Package {
         &self,
         trust: &impl ReleaseVerifier,
     ) -> Result<VerifiedRelease, InstallError> {
-        verified_release(
-            trust,
-            &self.manifest.id,
-            &self.manifest.version,
-            self.sha256,
-        )
+        verified_manifest(trust, &self.manifest, self.sha256)
+    }
+
+    /// A confirmed review will publish these exact embedded bytes. Never
+    /// extract or stage an application-supplied archive in a writable directory.
+    pub fn review_embedded(
+        &self,
+        store: &InstallStore,
+        trust: &impl ReleaseVerifier,
+    ) -> Result<InstallReview, InstallError> {
+        let release = self.check_release(trust)?;
+        let review = store.review_embedded(FILES[self.slot].1, trust, self.sha256)?;
+        if review.source() != &release.source {
+            return Err(InstallError::SourceChanged);
+        }
+        Ok(review)
     }
 
     /// Review a separately selected local copy of this exact distribution.
@@ -139,7 +154,7 @@ fn inspect(index: &[u8], files: &[(&str, &[u8]); FILES.len()]) -> Result<Bundled
         return Err(CatalogError::InvalidDirectory);
     }
     let mut packages = Vec::with_capacity(files.len());
-    for &(file, bytes) in files {
+    for (slot, &(file, bytes)) in files.iter().enumerate() {
         let record = index
             .packages
             .iter()
@@ -175,6 +190,7 @@ fn inspect(index: &[u8], files: &[(&str, &[u8]); FILES.len()]) -> Result<Bundled
             return Err(CatalogError::Mismatch);
         }
         packages.push(Package {
+            slot,
             manifest,
             sha256,
             content_sha256,

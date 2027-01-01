@@ -93,6 +93,11 @@ pub struct VerifiedRelease {
 pub trait ReleaseVerifier {
     fn verify(&self, id: &str, version: &str) -> Result<VerifiedRelease, InstallError>;
 
+    /// Also compare any independently signed declarations to the inspected archive.
+    fn verify_manifest(&self, manifest: &Manifest) -> Result<VerifiedRelease, InstallError> {
+        self.verify(&manifest.id, &manifest.version)
+    }
+
     fn check_rollback(&self, id: &str, version: &str) -> Result<(), InstallError> {
         self.verify(id, version).map(drop)
     }
@@ -104,7 +109,28 @@ pub(crate) fn verified_release(
     version: &str,
     sha256: [u8; 32],
 ) -> Result<VerifiedRelease, InstallError> {
-    let release = trust.verify(id, version)?;
+    match_release(trust.verify(id, version)?, id, version, sha256)
+}
+
+pub(crate) fn verified_manifest(
+    trust: &impl ReleaseVerifier,
+    manifest: &Manifest,
+    sha256: [u8; 32],
+) -> Result<VerifiedRelease, InstallError> {
+    match_release(
+        trust.verify_manifest(manifest)?,
+        &manifest.id,
+        &manifest.version,
+        sha256,
+    )
+}
+
+fn match_release(
+    release: VerifiedRelease,
+    id: &str,
+    version: &str,
+    sha256: [u8; 32],
+) -> Result<VerifiedRelease, InstallError> {
     if release.valid_until <= SystemTime::now() {
         return Err(InstallError::Expired);
     }
@@ -161,7 +187,7 @@ impl Package {
             workspace,
             compiled_script,
         } = archive::inspect(&bytes)?;
-        let source = verified_release(trust, &manifest.id, &manifest.version, sha256)?.source;
+        let source = verified_manifest(trust, &manifest, sha256)?.source;
         Ok(Self {
             bytes,
             manifest,
@@ -175,21 +201,21 @@ impl Package {
     }
 
     fn recheck(&self, trust: &impl ReleaseVerifier) -> Result<(), InstallError> {
-        verify_source_release(
-            trust,
-            &self.manifest.id,
-            &self.manifest.version,
-            self.sha256,
-            &self.source,
-        )
+        (verified_manifest(trust, &self.manifest, self.sha256)?.source == self.source)
+            .then_some(())
+            .ok_or(InstallError::SourceChanged)
     }
+}
+
+enum Input {
+    File(PathBuf, FileStamp),
+    Embedded,
 }
 
 pub struct InstallReview {
     package: Package,
     owner: Arc<()>,
-    input: PathBuf,
-    input_stamp: FileStamp,
+    input: Input,
     record_stamp: Option<FileStamp>,
     prior_version: Option<String>,
     rollback: bool,

@@ -11,12 +11,13 @@ use iris_core::{
     resource::{ReadError, ResourceId},
 };
 use iris_plugin_host::{
-    catalog::{LocalApproval, LocalTrust, viewers::Directory},
-    grants::{Access, Requester, Scope},
-    install::{
-        InstallError, InstallStore, InstalledPackage, ReleaseVerifier, VerifiedRelease,
-        VerifiedSource, inspect_archive,
+    catalog::{
+        LocalApproval, LocalTrust,
+        bundled::{Bundled, Package},
+        viewers::Directory,
     },
+    grants::{Access, Requester, Scope},
+    install::{InstallError, InstallStore, InstalledPackage},
     manifest::{ManifestIndex, parse_manifest},
     runner::{Pending, Ready, Runner, ViewerRequest},
     runtime::Runtime,
@@ -120,9 +121,12 @@ fn pack_archive(manifest: &[u8], wasm: Option<&[u8]>) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
+#[path = "support/distribution.rs"]
+mod authority;
+
 struct OfficialFixture {
     root: PathBuf,
-    release: VerifiedRelease,
+    trust: LocalTrust,
 }
 
 impl Drop for OfficialFixture {
@@ -131,42 +135,36 @@ impl Drop for OfficialFixture {
     }
 }
 
-impl ReleaseVerifier for OfficialFixture {
-    fn verify(&self, id: &str, version: &str) -> Result<VerifiedRelease, InstallError> {
-        if self.release.plugin_id != id || self.release.version != version {
-            return Err(InstallError::Untrusted);
-        }
-        Ok(self.release.clone())
-    }
-}
-
 impl OfficialFixture {
     fn install_bundled(file_name: &str, expected_sha: &str) -> (Self, InstalledPackage) {
         let path = repo_root().join("Resources/Plugins").join(file_name);
         let bytes = fs::read(&path).unwrap();
         assert_eq!(sha256_hex(&bytes), expected_sha, "{file_name}");
-        let manifest = inspect_archive(&bytes).unwrap();
-        let root = temp_dir("bundled");
-        fs::create_dir(root.join("store")).unwrap();
+        let bundles = Bundled::embedded(ProfileMode::Normal).unwrap();
+        let requested = bundles
+            .packages()
+            .iter()
+            .find(|p| p.sha256() == sha256_bytes(&bytes))
+            .unwrap();
         let fixture = Self {
-            root: root.clone(),
-            release: VerifiedRelease {
-                plugin_id: manifest.id,
-                version: manifest.version,
-                sha256: sha256_bytes(&bytes),
-                source: VerifiedSource {
-                    publisher: "iris-official-test".into(),
-                    repository: "Alpenl/iris".into(),
-                    official: true,
-                },
-                valid_until: SystemTime::now() + Duration::from_secs(600),
-            },
+            root: temp_dir("bundled"),
+            trust: LocalTrust::default(),
         };
-        let store = InstallStore::open(&root.join("store"), ProfileMode::Normal).unwrap();
-        let staged = root.join(file_name);
-        fs::write(&staged, &bytes).unwrap();
-        let review = store.review(&staged, &fixture).unwrap();
-        let package = store.install(review, &fixture).unwrap();
+        fs::create_dir(fixture.root.join("store")).unwrap();
+        let store = InstallStore::open(&fixture.root.join("store"), ProfileMode::Normal).unwrap();
+        fixture.trust.restore_revocations(&store).unwrap();
+        assert_eq!(
+            requested.review_embedded(&store, &fixture.trust).err(),
+            Some(InstallError::Untrusted)
+        );
+        let issuer = authority::Issuer::new();
+        issuer
+            .approve(&fixture.trust, &issuer.claim(requested))
+            .unwrap();
+        let review = requested.review_embedded(&store, &fixture.trust).unwrap();
+        assert!(store.selections().unwrap().is_empty());
+        let package = store.install(review, &fixture.trust).unwrap();
+        assert_eq!(package.archive_bytes(), bytes);
         (fixture, package)
     }
 }
@@ -204,7 +202,7 @@ fn frozen_bundled_guides_and_webdav_execute_in_pulley_with_zero_preauth_and_capa
             later(),
         )
         .unwrap();
-    let result = guides_exec.preview_notifications(&guides_pkg, &guides_fx, job);
+    let result = guides_exec.preview_notifications(&guides_pkg, &guides_fx.trust, job);
     guides_rt
         .finish(&guides_index, result, scope, notify_access, |commands| {
             assert!(commands.iter().any(
@@ -224,7 +222,7 @@ fn frozen_bundled_guides_and_webdav_execute_in_pulley_with_zero_preauth_and_capa
         )
         .unwrap();
     guides_exec.shutdown();
-    let cancelled = guides_exec.preview_notifications(&guides_pkg, &guides_fx, job_after);
+    let cancelled = guides_exec.preview_notifications(&guides_pkg, &guides_fx.trust, job_after);
     assert_eq!(
         guides_rt.finish(&guides_index, cancelled, scope, notify_access, |_| panic!()),
         Err(ErrorCode::Cancelled)
@@ -289,7 +287,7 @@ fn frozen_bundled_guides_and_webdav_execute_in_pulley_with_zero_preauth_and_capa
             later(),
         )
         .unwrap();
-    let denied_res = webdav_exec.execute(&webdav_pkg, &webdav_fx, denied_job);
+    let denied_res = webdav_exec.execute(&webdav_pkg, &webdav_fx.trust, denied_job);
     assert_eq!(
         webdav_rt.finish(
             &webdav_index,
@@ -314,7 +312,7 @@ fn frozen_bundled_guides_and_webdav_execute_in_pulley_with_zero_preauth_and_capa
             later(),
         )
         .unwrap();
-    let ok_res = webdav_exec.preview_notifications(&webdav_pkg, &webdav_fx, ok_job);
+    let ok_res = webdav_exec.preview_notifications(&webdav_pkg, &webdav_fx.trust, ok_job);
     webdav_rt
         .finish(&webdav_index, ok_res, scope, webdav_notify, |commands| {
             assert!(
@@ -338,7 +336,7 @@ fn frozen_bundled_guides_and_webdav_execute_in_pulley_with_zero_preauth_and_capa
         )
         .unwrap();
     webdav_exec.shutdown();
-    let post_res = webdav_exec.preview_notifications(&webdav_pkg, &webdav_fx, post_job);
+    let post_res = webdav_exec.preview_notifications(&webdav_pkg, &webdav_fx.trust, post_job);
     assert_eq!(
         webdav_rt.finish(&webdav_index, post_res, scope, webdav_notify, |_| panic!()),
         Err(ErrorCode::Cancelled)

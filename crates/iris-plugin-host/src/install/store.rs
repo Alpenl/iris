@@ -2,8 +2,8 @@
 //! Interrupted copies are never selected. Old packages and user work remain intact.
 
 use super::{
-    InstallError, InstallReview, InstalledPackage, Package, ReleaseVerifier, SelectedRelease,
-    VerifiedSource, verified_release,
+    Input, InstallError, InstallReview, InstalledPackage, Package, ReleaseVerifier,
+    SelectedRelease, VerifiedSource, verified_release,
 };
 use iris_api::{PACKAGE_LIMIT, is_valid_id, v2::MESSAGE_LIMIT};
 use iris_base::{
@@ -367,14 +367,31 @@ impl InstallStore {
         expected: Option<[u8; 32]>,
     ) -> Result<InstallReview, InstallError> {
         let (package, input_stamp) = read_package(path, trust, expected)?;
+        self.review_package(package, Input::File(path.to_owned(), input_stamp))
+    }
+
+    pub(crate) fn review_embedded(
+        &self,
+        bytes: &'static [u8],
+        trust: &impl ReleaseVerifier,
+        expected: [u8; 32],
+    ) -> Result<InstallReview, InstallError> {
+        let package = Package::check(bytes.to_owned(), trust, Some(expected))?;
+        self.review_package(package, Input::Embedded)
+    }
+
+    fn review_package(
+        &self,
+        package: Package,
+        input: Input,
+    ) -> Result<InstallReview, InstallError> {
         let state = self.read_selection(&package.manifest.id)?;
         if let Some((prior, _)) = &state {
             prior.check_update(&package, false)?;
         }
         Ok(InstallReview {
             package,
-            input_stamp,
-            input: path.to_owned(),
+            input,
             owner: self.owner.clone(),
             record_stamp: state.as_ref().map(|(_, stamp)| *stamp),
             prior_version: state.and_then(|(s, _)| (!s.removed).then_some(s.current)),
@@ -399,8 +416,7 @@ impl InstallStore {
         let (package, input, input_stamp) = self.load(&state, version, trust)?;
         Ok(InstallReview {
             package,
-            input,
-            input_stamp,
+            input: Input::File(input, input_stamp),
             owner: self.owner.clone(),
             record_stamp: Some(stamp),
             prior_version: Some(state.current),
@@ -418,7 +434,7 @@ impl InstallStore {
         }
         let package = &review.package;
         review.recheck(trust)?;
-        check_stamp(&review.input, &review.input_stamp)?;
+        review.input.check()?;
         let id = &package.manifest.id;
         let path = self.selection_path(id)?;
         let _writer = fs_util::lock_file(&path.with_extension("lock"))?;
@@ -431,7 +447,7 @@ impl InstallStore {
         let stamp = self.retain_archive(&object, &package.bytes)?;
         let record_stamp = publish(&path, &next, review.record_stamp.as_ref(), || {
             review.recheck(trust)?;
-            check_stamp(&review.input, &review.input_stamp)?;
+            review.input.check()?;
             check_stamp(&object, &stamp)
         })?;
         Ok(InstalledPackage {
@@ -570,6 +586,16 @@ impl InstallStore {
             return Err(InstallError::Conflict);
         }
         Ok(stamp)
+    }
+}
+
+impl Input {
+    fn check(&self) -> Result<(), InstallError> {
+        match self {
+            Self::File(path, stamp) => check_stamp(path, stamp),
+            // The reviewed bytes come from this executable, never a replaceable path.
+            Self::Embedded => Ok(()),
+        }
     }
 }
 

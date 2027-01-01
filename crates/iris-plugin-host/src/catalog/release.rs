@@ -33,7 +33,7 @@ pub(super) struct Asset {
     pub sha256: [u8; 32],
 }
 
-fn sha256(raw: &str) -> Option<[u8; 32]> {
+pub(super) fn sha256(raw: &str) -> Option<[u8; 32]> {
     if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }

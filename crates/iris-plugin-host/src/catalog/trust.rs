@@ -1,4 +1,4 @@
-//! Explicit in-process approvals for community packages. The existing author
+//! Explicit in-process approvals for community and player-distributed packages. The existing author
 //! SHA256SUMS is authenticated byte-for-byte, without a new on-disk envelope.
 //! No update signing key, package-provided key or writable index is trusted.
 use super::{Revocations, release};
@@ -39,8 +39,15 @@ pub struct LocalApproval {
     pub allow_rollback: bool,
 }
 
+#[derive(PartialEq, Eq)]
+enum Approval {
+    Author,
+    Distribution(Vec<iris_api::v2::PluginDependency>),
+}
+
 struct Record {
     release: VerifiedRelease,
+    approval: Approval,
     approved_at: SystemTime,
     allow_rollback: bool,
 }
@@ -133,7 +140,7 @@ impl LocalTrust {
         signature: &[u8],
     ) -> Result<(), InstallError> {
         let key = scope.public_key;
-        let record = self.pending(scope)?;
+        let record = self.pending(scope, Approval::Author)?;
         record.verify_signature(&key, sums, signature)?;
         self.publish(record)
     }
@@ -148,7 +155,7 @@ impl LocalTrust {
         directory: &Path,
     ) -> Result<(), InstallError> {
         let key = scope.public_key;
-        let record = self.pending(scope)?;
+        let record = self.pending(scope, Approval::Author)?;
         let sums_path = directory.join("SHA256SUMS");
         let signature_path = directory.join("SHA256SUMS.sig");
         let (sums, sums_stamp) = read_local(&sums_path, release::SUMS_LIMIT)?;
@@ -160,9 +167,10 @@ impl LocalTrust {
         self.publish(record)
     }
 
-    fn pending(&self, scope: LocalApproval) -> Result<Record, InstallError> {
+    fn pending(&self, scope: LocalApproval, approval: Approval) -> Result<Record, InstallError> {
+        let official = matches!(approval, Approval::Distribution(_));
         if !iris_api::is_valid_id(&scope.plugin_id)
-            || iris_api::is_reserved_official_id(&scope.plugin_id)
+            || iris_api::is_reserved_official_id(&scope.plugin_id) != official
             || !release::repository(&scope.repository)
             || scope.host_version != env!("CARGO_PKG_VERSION")
             || release::version(&scope.version).is_none()
@@ -172,9 +180,10 @@ impl LocalTrust {
         let source = VerifiedSource {
             publisher: hex_encode(digest(&SHA256, &scope.public_key).as_ref()),
             repository: scope.repository.to_ascii_lowercase(),
-            official: false,
+            official,
         };
         let record = Record {
+            approval,
             release: VerifiedRelease {
                 source,
                 plugin_id: scope.plugin_id,
@@ -207,7 +216,7 @@ impl LocalTrust {
             return Err(InstallError::SourceChanged);
         }
         if let Some(prior) = versions.get(&release.version) {
-            if prior.release.sha256 != release.sha256 {
+            if prior.release.sha256 != release.sha256 || prior.approval != record.approval {
                 return Err(InstallError::Conflict);
             }
             if record.approved_at < prior.approved_at
@@ -289,6 +298,20 @@ impl ReleaseVerifier for LocalTrust {
         Ok(state.lookup(id, version)?.release.clone())
     }
 
+    fn verify_manifest(
+        &self,
+        manifest: &iris_api::v2::Manifest,
+    ) -> Result<VerifiedRelease, InstallError> {
+        let state = self.0.read().map_err(|_| InstallError::Untrusted)?;
+        let record = state.lookup(&manifest.id, &manifest.version)?;
+        if let Approval::Distribution(dependencies) = &record.approval
+            && *dependencies != manifest.dependencies
+        {
+            return Err(InstallError::Untrusted);
+        }
+        Ok(record.release.clone())
+    }
+
     fn check_rollback(&self, id: &str, version: &str) -> Result<(), InstallError> {
         let state = self.0.read().map_err(|_| InstallError::Untrusted)?;
         if !state.lookup(id, version)?.allow_rollback {
@@ -301,4 +324,5 @@ impl ReleaseVerifier for LocalTrust {
 #[cfg(test)]
 mod tests;
 
+mod distribution;
 mod persistence;

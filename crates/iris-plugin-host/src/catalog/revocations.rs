@@ -134,4 +134,21 @@ impl<V: ReleaseVerifier> ReleaseVerifier for Checked<'_, V> {
         self.verify(id, version)?;
         self.trust.check_rollback(id, version)
     }
+
+    fn verify_manifest(
+        &self,
+        manifest: &iris_api::v2::Manifest,
+    ) -> Result<VerifiedRelease, InstallError> {
+        if self
+            .revoked
+            .version_blocked(&manifest.id, &manifest.version)
+        {
+            return Err(InstallError::Revoked);
+        }
+        let release = self.trust.verify_manifest(manifest)?;
+        if self.revoked.source_blocked(&release.source) {
+            return Err(InstallError::Revoked);
+        }
+        Ok(release)
+    }
 }

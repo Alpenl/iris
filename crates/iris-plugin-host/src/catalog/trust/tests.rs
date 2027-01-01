@@ -17,6 +17,8 @@ use std::{
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+mod distribution;
+
 const ID: &str = "Demo.reader";
 const DIRECTORY: &[u8] = br#"{"schema_version":2,"entries":[{"id":"Demo.reader","name":"Reader","summary":"Read","kind":"tool","github_spec":"author/reader","api_version":"0.0.9"}]}"#;
 
