@@ -564,8 +564,7 @@ impl Observed {
         self.probe.observe(&event);
         match event {
             Event::PropertyChange { id, name, .. }
-                if id & transport::LINE_OBSERVER != 0
-                    && matches!(name.as_str(), "seeking" | "demuxer-cache-idle") => {}
+                if id & transport::LINE_OBSERVER != 0 && name == "seeking" => {}
             Event::PropertyChange { name, value, .. } => self.property(&name, value),
             Event::FileLoaded => self.loaded = true,
             Event::AudioReconfig | Event::VideoReconfig | Event::Seek => self.av_sync_ms = None,

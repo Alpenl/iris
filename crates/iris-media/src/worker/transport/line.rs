@@ -4,8 +4,8 @@
 //! seekable range at the actual frame, then present that frame from the
 //! filled range. Only the subsequent sub-seek can satisfy the user input.
 use super::{
-    Action, Duration, Error, Event, Format, Instant, LINE_OBSERVER as OBSERVER, Motion, Mpv,
-    Observed, Receipts, Request, SubtitleAction, Value, Waiting,
+    Action, BUSY_WAIT, Duration, Error, Event, Format, Instant, Motion, Mpv, Observed, Receipts,
+    Request, SubtitleAction, Value, Waiting,
 };
 
 const CACHE: &str = "demuxer-seekable-cache";
@@ -17,7 +17,7 @@ enum Phase {
     Preroll,
     Enabling,
     Buffer(Motion),
-    Filling,
+    Filling { retry_at: Option<Instant> },
     Decode(Motion),
     Restore { proceed: bool, until: Instant },
     RestorePreroll { proceed: bool, until: Instant },
@@ -38,7 +38,7 @@ enum Next {
     Wait,
     Seek(Duration),
     ReadClock,
-    Observe,
+    ReadIdle,
     Restore,
     RestorePreroll,
     Submit,
@@ -48,6 +48,10 @@ enum Next {
 impl Preparation {
     pub(super) fn needed(current: &Observed) -> bool {
         !current.live && current.state.paused && !current.state.ended && current.can_step_frames()
+    }
+
+    pub(super) fn awaiting_cache_read(&self) -> bool {
+        matches!(self.phase, Phase::Filling { retry_at: Some(_) })
     }
 
     fn new(request: SubtitleAction, frame: Duration, now: Instant) -> Self {
@@ -67,14 +71,23 @@ impl Preparation {
         event: &Event,
         now: Instant,
     ) {
-        if matches!(self.phase, Phase::Filling) {
-            if let Event::PropertyChange { id, name, value } = event
-                && *id == (last | OBSERVER)
-                && name == IDLE
+        if let Phase::Filling { retry_at } = &mut self.phase {
+            if let Event::GetPropertyReply {
+                id,
+                name,
+                value,
+                error,
+            } = event
+                && *id == last
+                && retry_at.is_none()
+                && self.reply.is_none()
             {
-                self.reply = match value {
-                    Value::Flag(true) => Some(true),
-                    Value::Flag(false) => None,
+                self.reply = match (*error, name.as_str(), value) {
+                    (0, IDLE, Value::Flag(true)) => Some(true),
+                    (0, IDLE, Value::Flag(false)) => {
+                        *retry_at = Some(now + BUSY_WAIT);
+                        None
+                    }
                     _ => Some(false),
                 };
             }
@@ -132,9 +145,9 @@ impl Preparation {
                 if !proceed || !valid {
                     return Ok(self.restore(false, now));
                 }
-                self.phase = Phase::Filling;
+                self.phase = Phase::Filling { retry_at: None };
                 self.reply = None;
-                Next::Observe
+                Next::ReadIdle
             } else if current.state.paused && current.state.position != self.frame {
                 // A cache may lack the keyframe before our target. mpv
                 // can then pick the first keyframe *after* it. Undo that
@@ -166,6 +179,15 @@ impl Preparation {
         } else if !valid || self.reply == Some(false) {
             return Ok(self.restore(false, now));
         }
+        // mpv's handle_update_cache can stop scheduling MP_EVENT_CACHE_UPDATE
+        // on a paused frame while its last observed idle value is still false.
+        // Only request a fresh sample after the prior read returned busy.
+        if let Phase::Filling { retry_at: Some(at) } = self.phase
+            && now >= at
+        {
+            self.phase = Phase::Filling { retry_at: None };
+            return Ok(Next::ReadIdle);
+        }
         if self.reply.is_none() {
             return Ok(Next::Wait);
         }
@@ -175,7 +197,7 @@ impl Preparation {
                 self.reply = None;
                 Ok(Next::Enable)
             }
-            Phase::Enabling | Phase::Filling => {
+            Phase::Enabling | Phase::Filling { .. } => {
                 let motion = Motion {
                     action: Action::Seek(self.frame),
                     origin: self.frame,
@@ -244,10 +266,7 @@ impl Receipts {
         if let Some(id) = self.motion.as_ref().and_then(Motion::line_observer) {
             let _ = client.unobserve_property(id);
         }
-        if let Some(line) = self.line.take() {
-            if matches!(line.phase, Phase::Filling) {
-                let _ = client.unobserve_property(self.last | OBSERVER);
-            }
+        if self.line.take().is_some() {
             // Shutdown retires the client. Do not wait for a stopped stream.
             let _ = client.command_async(&["set", CACHE, "auto"]);
             let _ = client.set_property_f64_async("hr-seek-demuxer-offset", 0.0);
@@ -262,8 +281,7 @@ impl Receipts {
     ) -> Result<Option<Action>, Error> {
         let serial = self.next_id();
         let mut line = self.line.take().unwrap();
-        let observing = matches!(line.phase, Phase::Filling);
-        let mut next = match line.poll(current, serial, now) {
+        let next = match line.poll(current, serial, now) {
             Ok(next) => next,
             Err(error) => {
                 self.line = Some(line);
@@ -271,12 +289,6 @@ impl Receipts {
                 return Err(error);
             }
         };
-        if observing
-            && !matches!(line.phase, Phase::Filling)
-            && client.unobserve_property(self.last | OBSERVER).is_err()
-        {
-            next = line.restore(false, now);
-        }
         let action = Action::Subtitle(line.request);
         let result = match next {
             Next::Enable => client.command_with_reply(serial, &["set", CACHE, "yes"]),
@@ -289,9 +301,7 @@ impl Receipts {
                 &["seek", &frame.as_secs_f64().to_string(), "absolute+exact"],
             ),
             Next::ReadClock => client.get_property_async(serial, "time-pos", Format::Double),
-            // A new subscription supplies a fresh value even if the
-            // previous seek and this one both ended in idle=true.
-            Next::Observe => client.observe_property(serial | OBSERVER, IDLE, Format::Flag),
+            Next::ReadIdle => client.get_property_async(serial, IDLE, Format::Flag),
             Next::Restore => client.command_with_reply(serial, &["set", CACHE, "auto"]),
             Next::RestorePreroll => Request::Restore.send(client, serial),
             Next::Reject => return Ok(Some(action)),
@@ -367,10 +377,11 @@ mod tests {
     }
 
     fn idle(id: u64, ready: bool) -> Event {
-        Event::PropertyChange {
-            id: id | OBSERVER,
+        Event::GetPropertyReply {
+            id,
             name: IDLE.into(),
             value: Value::Flag(ready),
+            error: 0,
         }
     }
 
@@ -394,7 +405,66 @@ mod tests {
     }
 
     #[test]
-    fn both_frame_restarts_cache_observation_and_restoration_are_fenced() {
+    fn a_busy_cache_is_read_again_without_a_change_notification() {
+        let now = Instant::now();
+        let (mut line, mut current) = paused(now);
+        line.phase = Phase::Filling { retry_at: None };
+        let ordinary = Receipts::default().idle_wait();
+        line.observe(6, &mut current, &idle(6, false), now);
+        let mut receipts = Receipts {
+            line: Some(line),
+            ..Receipts::default()
+        };
+        assert_eq!(receipts.idle_wait(), BUSY_WAIT);
+        let line = receipts.line.as_mut().unwrap();
+        let due = now + BUSY_WAIT;
+        for _ in 0..100 {
+            line.observe(6, &mut current, &idle(6, true), now);
+            assert_eq!(
+                line.poll(&current, 7, due - Duration::from_nanos(1)),
+                Ok(Next::Wait)
+            );
+        }
+        assert_eq!(line.poll(&current, 7, due), Ok(Next::ReadIdle));
+        assert_eq!(receipts.idle_wait(), ordinary);
+        let line = receipts.line.as_mut().unwrap();
+        let later = due + BUSY_WAIT;
+        line.observe(7, &mut current, &idle(6, true), later);
+        assert_eq!(line.poll(&current, 8, later), Ok(Next::Wait));
+        line.observe(7, &mut current, &idle(7, true), later);
+        assert_eq!(line.poll(&current, 8, later), Ok(Next::Seek(line.frame)));
+    }
+
+    #[test]
+    fn an_unavailable_or_expired_cache_read_restores_and_rejects() {
+        let now = Instant::now();
+        for event in [
+            idle(6, false),
+            Event::GetPropertyReply {
+                id: 6,
+                error: -1,
+                name: IDLE.into(),
+                value: Value::Flag(true),
+            },
+        ] {
+            let (mut line, mut current) = paused(now);
+            line.phase = Phase::Filling { retry_at: None };
+            line.observe(6, &mut current, &event, now);
+            let at = if line.awaiting_cache_read() {
+                line.deadline
+            } else {
+                now
+            };
+            assert_eq!(line.poll(&current, 7, at), Ok(Next::Restore));
+            line.observe(7, &mut current, &idle(6, true), at);
+            assert_eq!(line.poll(&current, 8, at), Ok(Next::Wait));
+            line.observe(7, &mut current, &reply(7), at);
+            assert_eq!(line.poll(&current, 8, at), Ok(Next::Reject));
+        }
+    }
+
+    #[test]
+    fn both_frame_restarts_cache_read_and_restoration_are_fenced() {
         let now = Instant::now();
         let (mut line, mut current) = paused(now);
         line.observe(1, &mut current, &idle(0, true), now);
@@ -406,8 +476,16 @@ mod tests {
         frame(&mut line, &mut current, 3, now);
         assert_eq!(line.poll(&current, 5, now), Ok(Next::RestorePreroll));
         line.observe(5, &mut current, &reply(5), now);
-        assert_eq!(line.poll(&current, 6, now), Ok(Next::Observe));
-        for event in [idle(5, true), idle(6, false), Event::PlaybackRestart] {
+        assert_eq!(line.poll(&current, 6, now), Ok(Next::ReadIdle));
+        for event in [
+            idle(5, true),
+            Event::PropertyChange {
+                id: 6,
+                name: IDLE.into(),
+                value: Value::Flag(true),
+            },
+            Event::PlaybackRestart,
+        ] {
             line.observe(6, &mut current, &event, now);
             assert_eq!(line.poll(&current, 7, now), Ok(Next::Wait));
         }
@@ -553,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_during_prefetch_unsubscribes_and_restores_the_isolated_client() {
+    fn stop_during_prefetch_restores_the_isolated_client() {
         let client = crate::worker::open(0.into()).unwrap();
         let original = client.get_property_string(CACHE).unwrap();
         let (mut preparation, _) = paused(Instant::now());
@@ -561,10 +639,8 @@ mod tests {
         client
             .command(&["set", "hr-seek-demuxer-offset", "0.5"])
             .unwrap();
-        client
-            .observe_property(OBSERVER | 5, IDLE, Format::Flag)
-            .unwrap();
-        preparation.phase = Phase::Filling;
+        client.get_property_async(5, IDLE, Format::Flag).unwrap();
+        preparation.phase = Phase::Filling { retry_at: None };
         let mut receipts = Receipts {
             last: 5,
             line: Some(preparation),

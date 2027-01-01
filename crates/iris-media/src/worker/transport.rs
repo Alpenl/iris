@@ -20,6 +20,7 @@ use switch::{Progress, Request, ResumeClock, Switch};
 // Temporary observers have a per-command id distinct from the normal
 // property subscriptions. A late value must not change the playback state.
 pub(super) const LINE_OBSERVER: u64 = 1 << 63;
+const BUSY_WAIT: Duration = Duration::from_millis(10);
 
 // One outstanding transport command per session. The client can deliver
 // its receipt after newer observations. Never use a receipt as a clock.
@@ -257,8 +258,18 @@ impl Receipts {
     }
 
     pub(super) fn idle_wait(&self) -> Duration {
-        let busy = self.switching.is_some() || self.output.busy() || self.adjustment.is_some();
-        Duration::from_millis(if busy { 10 } else { 250 })
+        if self.switching.is_some()
+            || self.output.busy()
+            || self.adjustment.is_some()
+            || self
+                .line
+                .as_ref()
+                .is_some_and(line::Preparation::awaiting_cache_read)
+        {
+            BUSY_WAIT
+        } else {
+            Duration::from_millis(250)
+        }
     }
 
     fn restoring(&self) -> bool {
