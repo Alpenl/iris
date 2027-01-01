@@ -163,6 +163,8 @@ def record_claim(args, history, entry, now):
             state = target
             entry.update(stage="active", outstanding={}, resolved={})
         else:
+            handoff.require(not {run for run, _ in args.pending}.intersection(run for run, _ in args.resolved),
+                            "cannot observe and resolve the same run in one checkpoint")
             pending = handoff.outstanding(args.pending, prior["outstanding"], state["input"])
             resolved = {}
             for run, receipt in args.resolved:

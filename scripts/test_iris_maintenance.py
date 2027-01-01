@@ -185,6 +185,7 @@ class Claims(Repository):
         self.command(*ready, expected=1)
         self.command(*ready, "--resolved", "probe-b", RECEIPT, expected=1)
         self.command(*ready, "--resolved", "probe-a", "missing", expected=1)
+        self.command(*ready, "--pending", "probe-a", os.getpid(), "--resolved", "probe-a", RECEIPT, expected=1)
         saved = self.command(*ready, "--resolved", "probe-a", RECEIPT)["current"]
         self.assertEqual(saved["resolved"], {"probe-a": RECEIPT})
         self.assertEqual(saved["outstanding"], {})
@@ -513,7 +514,10 @@ class Replay(Repository):
         row, = resumed["feedback"]
         self.assertEqual((row["mode"], row["reply"], row["version"]), ("preview-update", 111, "0.0.68"))
         self.assertEqual(initial["thread"], row["thread"])
+        self.assertEqual(resumed["resumed_by"], "owner-a")
+        saved = self.ledger.read_bytes()
         self.assertEqual(self.replay()["feedback"], [])
+        self.assertEqual(self.ledger.read_bytes(), saved)
         self.policy["feedback"]["releases"]["7"]["status"] = "merged"
         self.replay(expected=1)
         self.policy["feedback"]["releases"]["7"]["status"] = "published"
@@ -572,6 +576,42 @@ class Replay(Repository):
                 self.assertEqual(result["feedback"][0]["mode"], "draft")
                 self.assertEqual(self.replay(expected=1, policy=control, record=record)["alerts"], [])
                 self.assertTrue(self.replay(expected=1)["blocked"])  # no silent resume on an empty import
+
+    def test_unknown_outcome_cannot_turn_back_into_work_and_the_bot_cannot_resume_itself(self):
+        observed = observation("write", "unknown", 20)
+        self.record["runs"] = [observed]
+        self.replay(expected=1)
+        self.record["runs"] = [dict(observed, status="running", receipt_sha256=sha("retry"))]
+        self.assertIn("conflicting", self.replay(expected=1)["reason"])
+        self.record["runs"] = [dict(observed, status="success", finished=observed["started"] + 1,
+                                    receipt_sha256=sha("lookup"))]
+        self.policy["grants"].append(grant("iris-bot", "feedback", "resume"))
+        held = self.replay(expected=1)
+        self.policy["resume"] = dict(actor="iris-bot", checkpoint_sha256=held["checkpoint_sha256"],
+                                     replay_sha256=sha("replay"))
+        self.replay(expected=1)
+        self.policy["resume"]["actor"] = "owner-a"
+        self.assertEqual(self.replay()["resumed_by"], "owner-a")
+
+    def test_unreviewed_rule_cannot_erase_a_new_critical_incident(self):
+        bad = self.commit({"docs/GOVERNANCE.md": "Sensitive policy.\n"})
+        good = self.commit({"crates/iris-core/src/player.rs": "fn value() -> bool { true }\n"})
+        self.policy["budget"] = budget("retro")
+        report = dict(root="missing-review", origin=self.base, revision=bad, category="permission",
+                      date="2026-12-30", owner="maintainer", receipt_sha256=sha("incident"))
+        proposal = dict(root="missing-review", bad=bad, good=good, reason="rules-or-evidence",
+                        author="writer", reviewer="writer", review_sha256=sha("self-review"))
+        self.record = dict(runs=[], base=self.base, head=good, covered=[bad, good],
+                           findings=[report], proposals=[proposal])
+        held = self.replay("retro", expected=1)
+        self.assertEqual(held["cursor"], self.base)
+        self.assertEqual(held["escalations"], ["missing-review"])
+        self.assertFalse(held["rules_changed"])
+        self.assertFalse(held["proposals"][0]["reproduced"])
+        self.record["findings"] = []
+        retried = self.replay("retro", expected=1)
+        self.assertEqual(retried["escalations"], [])
+        self.assertEqual(retried["roots"][0]["origin"], self.base)
 
     def test_retrospective_picks_up_from_last_complete_range_even_after_an_interruption(self):
         bad = self.commit({"docs/GOVERNANCE.md": "This is a sensitive policy.\n"})

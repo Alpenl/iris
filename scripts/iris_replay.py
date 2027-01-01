@@ -5,6 +5,7 @@ from datetime import date
 import hashlib
 import json
 import re
+import subprocess
 
 if __package__:
     from .iris_handoff import git, label, repository, require
@@ -40,7 +41,8 @@ def observations(records, previous, now):
             require(positive(ended) and row["started"] <= ended <= now, "invalid run interval")
         prior = runs.get(row["id"])
         if prior and prior != row:
-            require(prior["finished"] is None and all(prior[k] == row[k] for k in ("target", "revision", "started"))
+            require(prior["finished"] is None and (prior["status"] != "unknown" or ended is not None)
+                    and all(prior[k] == row[k] for k in ("target", "revision", "started"))
                     and prior["units"] <= row["units"] and prior["cost"] <= row["cost"]
                     and prior["receipt_sha256"] != row["receipt_sha256"], "conflicting run identity or result")
         runs[row["id"]] = row
@@ -217,6 +219,7 @@ def retrospective(tree, data, previous, findings, allowed, problems):
     if covered != commits:
         problems.add("retro-incomplete")
     severe = {"permission", "release", "data", "irreversible"}
+    escalations = set()
     for row in data["findings"]:
         require(set(row) == {"root", "owner", "origin", "revision", "category", "date", "receipt_sha256"}
                 and row["revision"] in covered and row["category"] in severe | {
@@ -227,6 +230,8 @@ def retrospective(tree, data, previous, findings, allowed, problems):
         label(row["owner"])
         key = digest([label(row["root"]), row["revision"], row["category"]])
         require(key not in findings or row == findings[key], "conflicting incident")
+        if key not in findings and row["category"] in severe:
+            escalations.add(label(row["root"]))
         findings[key] = verified(row)
     groups = defaultdict(list)
     for item in findings.values():
@@ -236,9 +241,11 @@ def retrospective(tree, data, previous, findings, allowed, problems):
         origins = {item["origin"] for item in items}
         require(len(origins) == 1, "conflicting root commit")
         roots.append(dict(root=root, origin=origins.pop(), count=len(items),
+                          owners=sorted({label(item["owner"]) for item in items}),
+                          revisions=sorted({item["revision"] for item in items}),
                           escalate=any(item["category"] in severe for item in items), propose_test=len(items) > 1))
-    proposals = []
-    for proposal in data["proposals"]:
+
+    def review(proposal):
         key = label(proposal["root"])
         reviewer = label(proposal["reviewer"])
         require(key in groups and reviewer != label(proposal["author"]) and (reviewer, "rules", "review") in allowed
@@ -252,9 +259,18 @@ def retrospective(tree, data, previous, findings, allowed, problems):
             return diff(tree, parent, revision)["reasons"]
 
         require(proposal["reason"] in reasons(bad) and not reasons(good), "counterexample or positive control failed")
-        proposals.append(dict(root=key, bad=bad, good=good, reproduced=True, reviewer=reviewer,
-                              reason=proposal["reason"], review_sha256=proposal["review_sha256"]))
-    return dict(roots=roots, proposals=proposals, cursor=cursor, rules_changed=False)
+        return dict(root=key, bad=bad, good=good, reproduced=True, reviewer=reviewer,
+                    reason=proposal["reason"], review_sha256=proposal["review_sha256"])
+
+    # A rejected proposal stops the cursor, but must not erase a valid incident.
+    proposals = []
+    for proposal in data["proposals"]:
+        try:
+            proposals.append(review(proposal))
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            problems.add("rule-review")
+            proposals.append(dict(reproduced=False, reason="rule-review"))
+    return dict(roots=roots, proposals=proposals, cursor=cursor, rules_changed=False, escalations=sorted(escalations))
 
 
 def replay(args, data, policy, allowed, history, entry, now):
@@ -285,12 +301,21 @@ def replay(args, data, policy, allowed, history, entry, now):
     episode = previous.get("episode") or (digest([repo, task, entry["previous"]]) if problems else None)
     inputs = {k: v for k, v in state.items() if k != "plans"}
     controls = {k: v for k, v in policy.items() if k != "resume"}
-    checkpoint = digest([repo, task, episode, inputs, controls, result.get("proposals"), data.get("covered")])
+
+    def fingerprint():
+        return digest([repo, task, episode, inputs, controls, data.get("proposals"), data.get("covered")])
+
+    checkpoint = fingerprint()
     if episode and not problems:
         approval = policy.get("resume")
-        if (approval and approval["checkpoint_sha256"] == checkpoint and DIGEST.fullmatch(approval["replay_sha256"])
+        if (approval and label(approval["actor"]) != actor and approval["checkpoint_sha256"] == checkpoint
+                and DIGEST.fullmatch(approval["replay_sha256"])
                 and (label(approval["actor"]), task, "resume") in allowed):
+            result["resumed_by"] = label(approval["actor"])
+            entry["resumption"] = dict(actor=result["resumed_by"], checkpoint_sha256=checkpoint,
+                                       replay_sha256=approval["replay_sha256"])
             episode = None
+            checkpoint = fingerprint()
         else:
             problems.add("manual-resume")
     if task == "feedback":

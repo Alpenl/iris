@@ -96,5 +96,5 @@ python3 -B scripts/dev.py maintain replay --repo Alpenl/iris --task retro --ledg
 
 - 每次输入 `runs` 数组。每项保留运行 ID、目标、修订、起止秒数、状态、用量、费用和受控回执摘要。省略上次记录不会清空用量或未决操作。负责人单独指定 `actor` 和 `budget`，按 `task`、`starts`、`expires` 核对周期，`concurrent`、`seconds`、`attempts`、`units`、`cost`、`failures`、`idle` 分别限制并发、时长、尝试、用量、费用、连续失败和巡检间隔。费用与用量统一使用本次约定的整数单位。用 `paused` 人工暂停。勘误排队预览要求同一账本中 `review` 对 `pr-7` 等目标最近一次运行成功，整合提交、检查摘要和当前预算均相符。
 - 反馈另填 `events` 与补查的 `backfill`。按问题号、动作和单调递增的讨论修订核对，提交完整脱敏讨论。评论只用于定位补丁和引用，正文不写账本。由负责人在 `feedback` 节提供挂接到问题的 `pulls`、已核实的 `sources` 和 `plugins`、重复项 `duplicates`、发布实据 `releases` 及写入回执 `receipts`。仅限公开且获 `issue-7` 等明确 `reply` 范围的线程预览创建或更新。未知写入先查证，私密内容不生成回复。邀请、离任、暂停资格和申诉的人工决定可放 `decisions`，不自动执行处置。
-- `alerts` 只列新增告警，`problems` 保留未恢复项。处理后先追加已核实回执并无写权限重放。待只剩 `manual-resume`，负责人在 `resume` 绑定最新 `checkpoint_sha256`、独立重放记录 `replay_sha256` 及获本任务 `resume` 授权的 `actor`。异常仍在、快照变化或旧恢复记录均不能放行。
-- 复盘另传 `base`、`head` 和按 `git rev-list --reverse --topo-order` 排列的已查提交 `covered`。中断只记录连续前缀，补齐并复核后才推进 `cursor`。按 `findings` 的根因和原提交去重，严重问题首次即提示。受审 `proposals` 必须用实际坏提交命中指定规则，并通过独立正常样本。工具不会改写规则或验收结论。
+- `alerts` 只列新增告警，`problems` 保留未恢复项。处理后先追加已核实回执并无写权限重放。待只剩 `manual-resume`，负责人在 `resume` 绑定最新 `checkpoint_sha256`、独立重放记录 `replay_sha256` 及获本任务 `resume` 授权的另一位负责人 `actor`。异常仍在、快照变化或旧恢复记录均不能放行。
+- 复盘另传 `base`、`head` 和按 `git rev-list --reverse --topo-order` 排列的已查提交 `covered`。中断只记录连续前缀，补齐并复核后才推进 `cursor`。按 `findings` 的根因和原提交去重，严重问题首次即在 `escalations` 提示。同批规则提案被拒时仍保存有效事件并暂停推进。受审 `proposals` 必须用实际坏提交命中指定规则，并通过独立正常样本。工具不会改写规则或验收结论。
