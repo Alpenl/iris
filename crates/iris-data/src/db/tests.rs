@@ -323,6 +323,65 @@ fn failed_last_owner_check_aborts_transaction_and_snapshot_publication() {
 }
 
 #[test]
+fn final_review_cannot_publish_a_truncated_or_replaced_sqlite_image() {
+    let (dir, p) = setup();
+    let mut db = Database::open(&p).unwrap();
+    db.commit(
+        p.session_id(),
+        &[put(Collection::Queue, "selected", b"yes")],
+    )
+    .unwrap();
+    let destination = dir.path().join("archive.sqlite3");
+    let truncated = db.backup_checked(&destination, |staged| {
+        fs::write(staged, b"truncated")?;
+        Ok(())
+    });
+    assert_eq!(truncated, Err(DbError::Stale));
+    assert!(!destination.exists());
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    let mut replaced = None;
+    let prior = dir.path().join("displaced");
+    let swapped = db.backup_checked(&destination, |staged| {
+        fs::rename(staged, &prior)?;
+        fs::write(staged, b"another file")?;
+        replaced = Some(staged.to_owned());
+        Ok(())
+    });
+    assert_eq!(swapped, Err(DbError::Stale));
+    assert_eq!(fs::read(replaced.unwrap()).unwrap(), b"another file");
+    assert!(!destination.exists());
+    assert_eq!(db.revision(), Ok(1));
+    assert_eq!(db.backup(&destination), Ok(1));
+}
+
+#[test]
+fn final_restore_review_rechecks_the_staged_database_before_install() {
+    let (dir, p) = setup();
+    let db = Database::open(&p).unwrap();
+    let source = dir.path().join("source.sqlite3");
+    db.backup(&source).unwrap();
+    drop(db);
+    let root = p.root().unwrap();
+    fs::rename(root.join(FILE), dir.path().join("saved.sqlite3")).unwrap();
+    let result = Database::restore_checked(&p, &source, || {
+        for entry in root.read_dir()? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("library-stage-")
+            {
+                fs::write(entry.path(), b"truncated")?;
+            }
+        }
+        Ok(())
+    });
+    assert_eq!(result.err(), Some(DbError::Stale));
+    assert!(!root.join(FILE).exists());
+    assert_eq!(Database::restore(&p, &source).unwrap().revision(), Ok(0));
+}
+
+#[test]
 fn snapshot_cannot_publish_an_active_journal() {
     let (_dir, p) = setup();
     let db = Database::open(&p).unwrap();

@@ -132,7 +132,7 @@ fn staged(parent: &Path, prefix: &str) -> Result<NamedTempFile, DbError> {
         .tempfile_in(parent)?)
 }
 
-fn verify(temp: &NamedTempFile, profile: u64, expected: (i64, u64)) -> Result<(), DbError> {
+fn verify(temp: &NamedTempFile, profile: u64, expected: (i64, u64)) -> Result<FileStamp, DbError> {
     temp.as_file().sync_all()?;
     let (reader, stamp) = read_only(temp.path())?;
     (schema::inspect(&reader, profile)? == expected)
@@ -140,18 +140,49 @@ fn verify(temp: &NamedTempFile, profile: u64, expected: (i64, u64)) -> Result<()
         .ok_or(DbError::Corrupt)?;
     let file = temp.as_file();
     (FileStamp::from_file(file, &file.metadata()?)? == stamp)
+        .then_some(stamp)
+        .ok_or(DbError::Stale)
+}
+
+// Reviewing works and the destination can take longer than copying SQLite.
+// At publication the path AND the original handle must still name the
+// inspected image. A replacement at the staging name is not ours to delete.
+fn preflight(
+    temp: &mut NamedTempFile,
+    verified: FileStamp,
+    check: impl FnOnce(&Path) -> Result<(), DbError>,
+) -> Result<(), DbError> {
+    temp.disable_cleanup(true);
+    let result = check(temp.path()).and_then(|_| reject_sidecars(temp.path()));
+    let file = temp.as_file();
+    let handle = FileStamp::from_file(file, &file.metadata()?)?;
+    let single = fs_util::has_single_link(file)?;
+    let current = FileStamp::read(temp.path())
+        .map_err(|_| DbError::Stale)?
+        .ok_or(DbError::Stale)?;
+    if current.object_id().is_none() || current.object_id() != handle.object_id() {
+        return Err(DbError::Stale);
+    }
+    temp.disable_cleanup(false);
+    result?;
+    (single && current == verified && handle == verified)
         .then_some(())
         .ok_or(DbError::Stale)
 }
 
-fn copy(source: &Connection, profile: u64, target: &NamedTempFile) -> Result<(i64, u64), DbError> {
+fn copy(
+    source: &Connection,
+    profile: u64,
+    target: &NamedTempFile,
+) -> Result<(i64, u64, FileStamp), DbError> {
     let expected = schema::inspect(source, profile)?;
     let mut output = connect(target.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     (Backup::new(source, &mut output)?.step(-1)? == StepResult::Done)
         .then_some(())
         .ok_or(DbError::Busy)?;
     drop(output);
-    verify(target, profile, expected).map(|()| expected)
+    let stamp = verify(target, profile, expected)?;
+    Ok((expected.0, expected.1, stamp))
 }
 
 pub(super) fn snapshot(
@@ -170,10 +201,12 @@ pub(super) fn snapshot(
         .then_some(())
         .ok_or(DbError::Conflict)?;
     reject_sidecars(&path)?;
-    let temp = staged(parent, "iris-backup-")?;
-    let (_, revision) = copy(source, profile.id(), &temp)?;
-    check(temp.path())?;
-    reject_sidecars(&path)?;
+    let mut temp = staged(parent, "iris-backup-")?;
+    let (_, revision, verified) = copy(source, profile.id(), &temp)?;
+    preflight(&mut temp, verified, |stage| {
+        check(stage)?;
+        reject_sidecars(&path)
+    })?;
     temp.persist_noclobber(path).map_err(|e| e.error)?;
     Ok(revision)
 }
@@ -188,12 +221,12 @@ fn install(
 ) -> Result<FileStamp, DbError> {
     let profile = lease.profile.id();
     let path = lease.path()?;
-    let temp = staged(lease.profile.root()?, "library-stage-")?;
+    let mut temp = staged(lease.profile.root()?, "library-stage-")?;
     let ((version, revision), baseline) = if let Some(source) = source {
         let source = absolute(source)?;
         let (reader, stamp) = read_only(&source)?;
-        let result = copy(&reader, profile, &temp)?;
-        (result, Some((source, stamp)))
+        let (version, revision, _) = copy(&reader, profile, &temp)?;
+        ((version, revision), Some((source, stamp)))
     } else {
         let mut db = connect(temp.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         schema::create(&mut db, profile)?;
@@ -214,8 +247,8 @@ fn install(
         let mut db = connect(temp.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         schema::upgrade(&mut db, profile, check)?;
     }
-    verify(&temp, profile, (schema::VERSION, revision))?;
-    check()?;
+    let verified = verify(&temp, profile, (schema::VERSION, revision))?;
+    preflight(&mut temp, verified, |_| check())?;
     let file = if original.is_some() {
         temp.persist(&path)
     } else {
@@ -274,10 +307,10 @@ pub(super) fn open<'p>(
         if version == schema::VERSION {
             original
         } else {
-            let backup = staged(profile.root()?, "library-before-upgrade-")?;
-            copy(&reader, profile.id(), &backup)?;
+            let mut backup = staged(profile.root()?, "library-before-upgrade-")?;
+            let (_, _, verified) = copy(&reader, profile.id(), &backup)?;
             drop(reader);
-            lease.check(&original)?;
+            preflight(&mut backup, verified, |_| lease.check(&original))?;
             backup.keep().map_err(|e| e.error)?;
             install(&lease, Some(&path), Some(&original), || Ok(()))?
         }
