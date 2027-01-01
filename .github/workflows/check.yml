@@ -851,13 +851,18 @@ jobs:
         run: python -B scripts/dev.py test playback --workspace
       - name: Check Next desktop startup
         if: steps.workspace_tests.outcome == 'success'
-        shell: bash
+        # Git Bash prepends /usr/bin/link.exe to the configured MSVC PATH.
+        # Keep the native linker and propagate each program's exit status.
+        shell: pwsh
         run: |
-          set -euo pipefail
           cargo run --locked -p iris -- --check-startup
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -B scripts/probe_profile_maintenance.py --ordinary-bin target/debug/iris.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -B tests/probes/legacy_profile/verify_import.py --ordinary-bin target/debug/iris.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -B scripts/probe_update_preference.py --ordinary-bin target/debug/iris.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Verify development-only probes and control gallery
         if: steps.workspace_tests.outcome == 'success'
         run: cargo test --locked -p iris --features devtools --bin iris --example ui_gallery

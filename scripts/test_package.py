@@ -5838,6 +5838,18 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
             self.assertNotIn("continue-on-error", job)
         windows = job_block(check_wf, "windows")
         self.assertLess(windows.index("cargo build --locked -p iris-updater"), windows.index("windows_dependencies("))
+        # After msvc-dev-cmd, Git Bash puts its unrelated link.exe ahead of
+        # the compiler. A failed native command must stop the probes too.
+        startup = windows.split("      - name: Check Next desktop startup\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("shell: pwsh", startup)
+        commands = [line.strip() for line in startup.split("run: |", 1)[1].splitlines() if line.strip()]
+        self.assertEqual(commands[::2], [
+            "cargo run --locked -p iris -- --check-startup",
+            "python -B scripts/probe_profile_maintenance.py --ordinary-bin target/debug/iris.exe",
+            "python -B tests/probes/legacy_profile/verify_import.py --ordinary-bin target/debug/iris.exe",
+            "python -B scripts/probe_update_preference.py --ordinary-bin target/debug/iris.exe",
+        ])
+        self.assertEqual(commands[1::2], ["if ($LASTEXITCODE) { exit $LASTEXITCODE }"] * 4)
         self.assertIn("macos-15-intel", check_wf)
         mac_job = job_block(check_wf, "macos")
         self.assertIn(
