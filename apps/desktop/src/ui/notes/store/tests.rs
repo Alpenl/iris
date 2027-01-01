@@ -269,6 +269,69 @@ fn a_picture_can_be_read_before_the_first_save_and_after_a_restart() {
 }
 
 #[test]
+fn cross_folder_relink_preserves_the_note_and_rejects_same_name_replacements() {
+    let f = fixture();
+    let mut db = Database::open(&f.profile).unwrap();
+    let filename = "同名.mkv";
+    let key = index(&mut db, &f.root, &[(filename, "take A")])[0];
+    let own = NoteTarget::Media(key);
+    let media = digest(&db, key).unwrap();
+    let frame = jpeg([60, 10, 220]);
+    let image = sha(&frame);
+    let body = format!("[起](#t=0) [续](#t=23&media={media})\r\n![原帧](attachment:{image})");
+    let note = create(&db, own.clone()).unwrap();
+    attach(&mut db, &note.work, body.clone(), &frame).unwrap();
+    let id = save(&mut db, &note.work, body.clone()).unwrap().id;
+    let mut library = LibraryIndex::open(&db).unwrap();
+    let folder = f.root.join("media");
+    let old = folder.join(filename);
+    let moved = f.root.join("新目录").join(filename);
+    fs::create_dir(moved.parent().unwrap()).unwrap();
+    fs::rename(&old, &moved).unwrap();
+    fs::write(&old, b"take B").unwrap();
+    let cancel = iris_base::rt::CancelToken::new();
+    assert!(library.resolve_local(&old, &cancel).unwrap().is_none());
+    library
+        .disconnect(&mut db, library.revision(), &folder)
+        .unwrap();
+    let file = |path: &Path| AuthorizedFile {
+        path: path.into(),
+        captured: None,
+    };
+    assert!(library.preview_relink(key, file(&old)).is_err());
+    let preview = library.preview_relink(key, file(&moved)).unwrap();
+    fs::write(&moved, b"take C").unwrap();
+    assert!(library.confirm_relink(&mut db, preview).is_err());
+    for reference in [None, Some(media.as_str())] {
+        let absent = locate(&db, reference, &own).unwrap();
+        assert_eq!((absent.key, absent.path), (key, None));
+    }
+    assert_eq!(open(&db, Key::Saved(id)).unwrap().text, body);
+    fs::write(&moved, b"take A").unwrap();
+    let preview = library.preview_relink(key, file(&moved)).unwrap();
+    library.confirm_relink(&mut db, preview).unwrap();
+    drop((note, library, db));
+
+    let db = Database::open(&f.profile).unwrap();
+    let library = LibraryIndex::open(&db).unwrap();
+    let held = library.resolve_local(&moved, &cancel).unwrap().unwrap();
+    assert_eq!(held.confirm(&db).unwrap(), key);
+    let reopened = open(&db, Key::Saved(id)).unwrap();
+    assert_eq!(reopened.text, body);
+    assert_eq!(
+        db.note(id).unwrap().frame(&db, &image).unwrap(),
+        Some(frame)
+    );
+    let current = locate(&db, None, &reopened.target).unwrap();
+    assert_eq!(current.key, key);
+    assert_eq!(current.path.as_ref(), Some(&moved));
+    assert_eq!(locate(&db, Some(&media), &GENERAL).unwrap(), current);
+    assert_eq!(related(&db, &body, own).unwrap(), [current]);
+    assert_eq!(keys(&mentions(&db, key).unwrap()), [Key::Saved(id)]);
+    assert_eq!(fs::read(old).unwrap(), b"take B");
+}
+
+#[test]
 fn links_find_a_present_copy_and_missing_files_stay_known() {
     open_db!(f, db);
     let media = f.root.join("media");
