@@ -22,17 +22,25 @@ enum Action {
 }
 
 impl Action {
+    fn verbs(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Preserve(_) => None,
+            Self::Suspend(s) if s.suspended() => Some(("解除停用", "Lift suspension on")),
+            Self::Suspend(_) => Some(("停用", "Suspend")),
+            Self::Uninstall(_) => Some(("保留数据卸载", "Uninstall and keep data for")),
+        }
+    }
+
     fn label(&self, en: bool) -> String {
-        let verb = match (self, en) {
-            (Self::Preserve(file), true) => return format!("Set aside damaged {}", file.name()),
-            (Self::Preserve(file), false) => return format!("隔离损坏的 {}", file.name()),
-            (Self::Suspend(s), true) if s.suspended() => "Lift suspension on",
-            (Self::Suspend(s), false) if s.suspended() => "解除停用",
-            (Self::Suspend(_), true) => "Suspend",
-            (Self::Suspend(_), false) => "停用",
-            (Self::Uninstall(_), true) => "Uninstall and keep data for",
-            (Self::Uninstall(_), false) => "保留数据卸载",
-        };
+        if let Self::Preserve(file) = self {
+            return if en {
+                format!("Set aside damaged {}", file.name())
+            } else {
+                format!("隔离损坏的 {}", file.name())
+            };
+        }
+        let (zh, eng) = self.verbs().expect("release action has verbs");
+        let verb = if en { eng } else { zh };
         let (Self::Suspend(s) | Self::Uninstall(s)) = self else {
             unreachable!()
         };
@@ -47,32 +55,43 @@ impl Action {
         }
     }
 
+    fn matches_term(&self, term: &super::catalog::QueryTerm) -> bool {
+        match self {
+            Self::Preserve(file) => {
+                term.matches("隔离损坏的 Set aside damaged") || term.matches(file.name())
+            }
+            Self::Suspend(s) | Self::Uninstall(s) => {
+                let (zh, en) = self.verbs().unwrap_or_default();
+                if term.matches(zh) || term.matches(en) || term.matches(s.id()) {
+                    return true;
+                }
+                if crate::ui::plugins::short_release(s.version()) {
+                    term.matches(s.version())
+                } else {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    let mut buf = [0u8; 16];
+                    for (i, &b) in s.sha256()[..8].iter().enumerate() {
+                        buf[i * 2] = HEX[(b >> 4) as usize];
+                        buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+                    }
+                    term.matches("· sha-256")
+                        || std::str::from_utf8(&buf).is_ok_and(|h| term.matches(h))
+                }
+            }
+        }
+    }
+
     fn body(&self, en: bool) -> String {
-        let detail = match (self, en) {
-            (Self::Preserve(_), false) => {
-                "原文件原样移入资料内新建的 recovery- 文件夹，下次启动将使用默认值。不会改动作品或数据库。"
-            }
-            (Self::Preserve(_), true) => {
-                "The original will move intact to a new recovery- folder inside this profile. The next launch will use defaults. No work or database will change."
-            }
-            (Self::Suspend(s), false) if s.suspended() => {
-                "仅解除这个版本的停用状态。仍需独立信任与授权，已撤销版本仍不能运行。"
-            }
-            (Self::Suspend(s), true) if s.suspended() => {
-                "Only this suspension is lifted. Trust and grants remain separate. Revoked versions stay blocked."
-            }
-            (Self::Suspend(_), false) => {
-                "下次普通启动会跳过该版本。稍后可从此处解除停用。保留插件包和作品。"
-            }
-            (Self::Suspend(_), true) => {
-                "Normal startup will skip this version. Return here to lift the suspension. Packages and work are retained."
-            }
-            (Self::Uninstall(_), false) => {
-                "移除安装选择，保留原始包和全部作品。再次使用需要重新核对安装。"
-            }
-            (Self::Uninstall(_), true) => {
-                "Remove this installation but retain packages and all work. A new installation review is required to use it again."
-            }
+        macro_rules! msg {
+            ($($pat:pat $(if $g:expr)? => ($zh:literal, $eng:literal);)+) => {
+                match self { $($pat $(if $g)? => if en { $eng } else { $zh },)+ }
+            };
+        }
+        let detail = msg! {
+            Self::Preserve(_) => ("原文件原样移入资料内新建的 recovery- 文件夹，下次启动将使用默认值。不会改动作品或数据库。", "The original will move intact to a new recovery- folder inside this profile. The next launch will use defaults. No work or database will change.");
+            Self::Suspend(s) if s.suspended() => ("仅解除这个版本的停用状态。仍需独立信任与授权，已撤销版本仍不能运行。", "Only this suspension is lifted. Trust and grants remain separate. Revoked versions stay blocked.");
+            Self::Suspend(_) => ("下次普通启动会跳过该版本。稍后可从此处解除停用。保留插件包和作品。", "Normal startup will skip this version. Return here to lift the suspension. Packages and work are retained.");
+            Self::Uninstall(_) => ("移除安装选择，保留原始包和全部作品。再次使用需要重新核对安装。", "Remove this installation but retain packages and all work. A new installation review is required to use it again.");
         };
         format!("{}\n\n{detail}", self.label(en))
     }
@@ -143,22 +162,18 @@ impl Review {
         en: bool,
         query: &'a str,
     ) -> impl Iterator<Item = Candidate> + 'a {
+        let terms = super::catalog::query_terms(query);
         self.actions
             .iter()
             .enumerate()
-            .filter_map(move |(i, action)| {
-                let name = action.label(en);
-                let search =
-                    format!("{} {}", action.label(false), action.label(true)).to_ascii_lowercase();
-                query
-                    .split_whitespace()
-                    .all(|term| search.contains(&term.to_ascii_lowercase()))
-                    .then(|| Candidate {
-                        item: Item::Repair(i),
-                        name,
-                        hint: if en { "Review" } else { "核对后应用" }.into(),
-                        shortcuts: Default::default(),
-                    })
+            .filter(move |(_, action)| {
+                terms.is_empty() || terms.all(|term| action.matches_term(term))
+            })
+            .map(move |(i, action)| Candidate {
+                item: Item::Repair(i),
+                name: action.label(en),
+                hint: if en { "Review" } else { "核对后应用" }.into(),
+                shortcuts: Default::default(),
             })
     }
 

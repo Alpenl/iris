@@ -27,6 +27,11 @@ use navigation::{Position, navigate};
 use prompt::Prompt;
 use route::Target;
 
+#[cfg(test)]
+pub(in crate::ui) fn catalog_bench_probe(a: super::kit::Appearance) -> (u128, usize) {
+    catalog::bench_probe_after(a)
+}
+
 pub(super) struct Palette {
     nav: Navigation,
     page: Page,
@@ -37,7 +42,7 @@ pub(super) struct Palette {
     rows: Vec<Row>,
     scroll: ScrollHandle,
     back: FocusHandle,
-    video_resume: Option<FocusHandle>,
+    video_resume: Option<Item>,
     prompt: Option<Prompt>,
     status: Option<&'static str>,
 }
@@ -467,7 +472,28 @@ impl Desktop {
         if !self.verify_palette(window, cx) || !self.palette_menu(cx).permits(item) {
             return;
         }
-        match item {
+        macro_rules! dismiss_or_match {
+            ({ $($pat:pat => $act:expr;)+ } { $($rest:tt)* }) => {
+                match item {
+                    $($pat => { self.dismiss_palette(window, cx); $act; })+
+                    $($rest)*
+                }
+            };
+        }
+        dismiss_or_match! {
+            {
+                Item::Sources => self.begin_sources(window, cx);
+                Item::Feed => self.begin_feed(window, cx);
+                Item::Run(Command::OpenSettings) => self.open_settings(window, cx);
+                Item::Audio => self.show_audio(window, cx);
+                Item::Speed => self.show_speed(owner, window, cx);
+                Item::Feedback => self.begin_feedback(window, cx);
+                Item::PhotoMarks => self.begin_photo_marks(window, cx);
+                Item::TimeMarkers => self.begin_marker_panel(window, cx);
+                Item::Notes => self.open_notes(window, cx);
+                Item::Plugins => self.begin_plugins(window, cx);
+            }
+            {
             Item::Page(Page::Repairs) => self.scan_repairs(window, cx),
             Item::Repair(index) => self.review_repair(index, window, cx),
             Item::Page(page) => self.palette_page(page, window, cx),
@@ -517,18 +543,6 @@ impl Desktop {
                     cx.notify();
                 }
             }
-            Item::Sources => {
-                self.dismiss_palette(window, cx);
-                self.begin_sources(window, cx);
-            }
-            Item::Feed => {
-                self.dismiss_palette(window, cx);
-                self.begin_feed(window, cx);
-            }
-            Item::Run(Command::OpenSettings) => {
-                self.dismiss_palette(window, cx);
-                self.open_settings(window, cx);
-            }
             Item::Import(scope) => self.pick_keymap(scope, false, window, cx),
             Item::Export(scope) => self.pick_keymap(scope, true, window, cx),
             Item::Scheme(_)
@@ -545,14 +559,6 @@ impl Desktop {
                     );
                     cx.notify();
                 }
-            }
-            Item::Audio => {
-                self.dismiss_palette(window, cx);
-                self.show_audio(window, cx);
-            }
-            Item::Speed => {
-                self.dismiss_palette(window, cx);
-                self.show_speed(owner, window, cx);
             }
             #[cfg(feature = "devtools")]
             Item::Trial(choice) => {
@@ -589,25 +595,6 @@ impl Desktop {
                 self.mount_palette(panel.nav, location, window, cx);
             }
             Item::Maintenance(topic) => self.open_maintenance(topic, window, cx),
-            Item::Feedback => {
-                self.dismiss_palette(window, cx);
-                self.begin_feedback(window, cx);
-            }
-            Item::PhotoMarks => {
-                self.dismiss_palette(window, cx);
-                self.begin_photo_marks(window, cx);
-            }
-            Item::TimeMarkers => {
-                self.dismiss_palette(window, cx);
-                self.begin_marker_panel(window, cx);
-            }
-            Item::Notes => {
-                self.dismiss_palette(window, cx);
-                self.open_notes(window, cx);
-            }
-            Item::Plugins => {
-                self.dismiss_palette(window, cx);
-                self.begin_plugins(window, cx);
             }
         }
     }

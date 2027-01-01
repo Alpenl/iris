@@ -27,16 +27,13 @@ impl Choice {
     }
 
     pub(in crate::ui::palette) fn label(&self, en: bool) -> &'static str {
-        match (self, en) {
-            (Self::Repair(_), false) => "确认修复",
-            (Self::Repair(_), true) => "Confirm repair",
-            (Self::CopyGuide(_), false) => "复制说明",
-            (Self::CopyGuide(_), true) => "Copy instructions",
-            (Self::CopyParent { .. }, false) => "复制父目录",
-            (Self::CopyParent { .. }, true) => "Copy parent folder",
-            (Self::Backup { .. }, false) => "选择空目录",
-            (Self::Backup { .. }, true) => "Choose empty folder",
-        }
+        let (zh, eng) = match self {
+            Self::Repair(_) => ("确认修复", "Confirm repair"),
+            Self::CopyGuide(_) => ("复制说明", "Copy instructions"),
+            Self::CopyParent { .. } => ("复制父目录", "Copy parent folder"),
+            Self::Backup { .. } => ("选择空目录", "Choose empty folder"),
+        };
+        if en { eng } else { zh }
     }
 }
 

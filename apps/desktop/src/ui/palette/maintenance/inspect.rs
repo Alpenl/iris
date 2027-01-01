@@ -29,31 +29,20 @@ pub(super) enum Issue {
 
 impl Issue {
     pub(super) fn text(self, en: bool) -> &'static str {
-        match (self, en) {
-            (Self::Cancelled, false) => "已取消预览。",
-            (Self::Cancelled, true) => "Preview cancelled.",
-            (Self::Busy, false) => "资料忙。关闭旧版或等待当前任务结束后重试。",
-            (Self::Busy, true) => {
-                "Profile busy. Close the old app or wait for pending work, then retry."
-            }
-            (Self::Folder, false) => "请另选独立的旧资料目录，使用本地绝对路径。",
-            (Self::Folder, true) => "Choose a separate local legacy folder with an absolute path.",
-            (Self::Unfinished, false) => "旧版操作未完成。请在旧版中恢复后再试。",
-            (Self::Unfinished, true) => {
-                "An old operation is unfinished. Recover it in the old app first."
-            }
-            (Self::Changed, false) => "资料已变化，请重新预览。",
-            (Self::Changed, true) => "The profile changed. Preview again.",
-            (Self::Invalid, false) => "旧资料缺失、损坏或无法读取。请保留原件并核对所选目录。",
-            (Self::Invalid, true) => {
-                "Missing, damaged or unreadable data. Preserve the originals and check the folder."
-            }
-            (Self::Unsupported, false) => "旧版没有可迁入的偏好。当前设置未更改。",
-            (Self::Unsupported, true) => {
-                "No supported preferences found. Your settings are unchanged."
-            }
-            (Self::Profile, false) => "无法核对当前资料，请保留原件后重试。",
-            (Self::Profile, true) => "Could not verify this profile. Keep the originals and retry.",
+        macro_rules! msg {
+            ($($v:ident => ($zh:literal, $eng:literal);)+) => {
+                match self { $(Self::$v => if en { $eng } else { $zh },)+ }
+            };
+        }
+        msg! {
+            Cancelled => ("已取消预览。", "Preview cancelled.");
+            Busy => ("资料忙。关闭旧版或等待当前任务结束后重试。", "Profile busy. Close the old app or wait for pending work, then retry.");
+            Folder => ("请另选独立的旧资料目录，使用本地绝对路径。", "Choose a separate local legacy folder with an absolute path.");
+            Unfinished => ("旧版操作未完成。请在旧版中恢复后再试。", "An old operation is unfinished. Recover it in the old app first.");
+            Changed => ("资料已变化，请重新预览。", "The profile changed. Preview again.");
+            Invalid => ("旧资料缺失、损坏或无法读取。请保留原件并核对所选目录。", "Missing, damaged or unreadable data. Preserve the originals and check the folder.");
+            Unsupported => ("旧版没有可迁入的偏好。当前设置未更改。", "No supported preferences found. Your settings are unchanged.");
+            Profile => ("无法核对当前资料，请保留原件后重试。", "Could not verify this profile. Keep the originals and retry.");
         }
     }
 }
@@ -76,33 +65,31 @@ impl From<ImportError> for Issue {
 }
 
 fn conclusion(status: Status, unmatched: bool, en: bool) -> &'static str {
-    match (status, unmatched, en) {
-        (Status::Ready, _, false) => {
-            "可以迁入。请先保存或导出各窗口的作品。按 Esc 返回并查看“如何导入旧资料”，退出 Iris 后在终端重新预览并确认。"
-        }
-        (Status::Ready, _, true) => {
-            "Ready. Save or export all work. Press Esc and see How to import a legacy profile. Quit Iris, then review and confirm in the terminal."
-        }
-        (Status::AlreadyMatches, _, false) => "无需更改。现有资料已匹配或旧版没有选中项。",
-        (Status::AlreadyMatches, _, true) => {
-            "No changes needed. The selection is empty or already matches."
-        }
-        (Status::Conflict, true, false) => {
-            "未全部匹配，整组暂不能迁入。请保留原件，核对后重新预览。"
-        }
-        (Status::Conflict, true, true) => {
-            "The whole selection is blocked. Keep the originals and preview again after reviewing unresolved items."
-        }
-        (Status::Conflict, false, false) => "现有资料与旧版有冲突。请保留两份原件，程序不会覆盖。",
-        (Status::Conflict, false, true) => {
-            "Existing data conflicts with this selection. Keep both copies. Neither will be overwritten."
-        }
-        (Status::Expired, _, _) => Issue::Changed.text(en),
+    let pick = |zh, eng| if en { eng } else { zh };
+    match (status, unmatched) {
+        (Status::Ready, _) => pick(
+            "可以迁入。请先保存或导出各窗口的作品。按 Esc 返回并查看“如何导入旧资料”，退出 Iris 后在终端重新预览并确认。",
+            "Ready. Save or export all work. Press Esc and see How to import a legacy profile. Quit Iris, then review and confirm in the terminal.",
+        ),
+        (Status::AlreadyMatches, _) => pick(
+            "无需更改。现有资料已匹配或旧版没有选中项。",
+            "No changes needed. The selection is empty or already matches.",
+        ),
+        (Status::Conflict, true) => pick(
+            "未全部匹配，整组暂不能迁入。请保留原件，核对后重新预览。",
+            "The whole selection is blocked. Keep the originals and preview again after reviewing unresolved items.",
+        ),
+        (Status::Conflict, false) => pick(
+            "现有资料与旧版有冲突。请保留两份原件，程序不会覆盖。",
+            "Existing data conflicts with this selection. Keep both copies. Neither will be overwritten.",
+        ),
+        (Status::Expired, _) => Issue::Changed.text(en),
     }
 }
 
 fn media_summary(report: Report, en: bool) -> String {
     const SHOWN: usize = 20;
+    let pick = |zh, eng| if en { eng } else { zh };
     let missing = report.unmatched.len();
     let Report {
         items,
@@ -121,55 +108,48 @@ fn media_summary(report: Report, en: bool) -> String {
         )
     };
     if missing > 0 {
-        text.push_str(if en {
-            "\n\nOriginal positions"
-        } else {
-            "\n\n旧记录行号或队列序号"
-        });
+        text.push_str(pick("\n\n旧记录行号或队列序号", "\n\nOriginal positions"));
     }
     for issue in report.unmatched.iter().take(SHOWN) {
-        let reason = match (issue.reason, en) {
-            (UnmatchedReason::NotIndexed, false) => "未登记",
-            (UnmatchedReason::NotIndexed, true) => "Not indexed",
-            (UnmatchedReason::Ambiguous, false) => "同一路径有多个版本",
-            (UnmatchedReason::Ambiguous, true) => "Multiple versions at one path",
-            (UnmatchedReason::NonLocal, false) => "非本地来源",
-            (UnmatchedReason::NonLocal, true) => "Non-local source",
-            (UnmatchedReason::Unsupported, false) => "不支持的地址",
-            (UnmatchedReason::Unsupported, true) => "Unsupported address",
+        let reason = match issue.reason {
+            UnmatchedReason::NotIndexed => pick("未登记", "Not indexed"),
+            UnmatchedReason::Ambiguous => {
+                pick("同一路径有多个版本", "Multiple versions at one path")
+            }
+            UnmatchedReason::NonLocal => pick("非本地来源", "Non-local source"),
+            UnmatchedReason::Unsupported => pick("不支持的地址", "Unsupported address"),
         };
         let _ = write!(text, "\n{} · {reason}", issue.row);
     }
     if missing > SHOWN {
-        text.push_str(if en {
-            "\nShowing the first 20. For all positions, append --explain to the media import command after exiting Iris."
-        } else {
-            "\n仅列出前 20 项。退出 Iris 后，在对应媒体导入命令末尾加 --explain 可只读查看全部。"
-        });
+        text.push_str(pick(
+            "\n仅列出前 20 项。退出 Iris 后，在对应媒体导入命令末尾加 --explain 可只读查看全部。",
+            "\nShowing the first 20. For all positions, append --explain to the media import command after exiting Iris.",
+        ));
     }
     text.push_str("\n\n");
     text.push_str(conclusion(report.status, missing != 0, en));
     let has = |reason| report.unmatched.iter().any(|issue| issue.reason == reason);
-    if has(UnmatchedReason::NotIndexed) {
-        text.push_str(if en {
-            "\nFor unregistered local media, verify the original files, then choose Gallery > Add folder."
-        } else {
-            "\n未登记的本地媒体请先核对原件，再到图库选择“添加目录”。"
-        });
-    }
-    if has(UnmatchedReason::Ambiguous) {
-        text.push_str(if en {
-            "\nCheck competing versions in Gallery. No version was chosen automatically."
-        } else {
-            "\n请到图库核对同一路径的不同版本。程序不会代选。"
-        });
-    }
-    if has(UnmatchedReason::NonLocal) || has(UnmatchedReason::Unsupported) {
-        text.push_str(if en {
-            "\nAdding a folder cannot resolve non-local or unsupported addresses. Keep those records in the old app."
-        } else {
-            "\n添加目录无法匹配非本地或不支持的地址，请在旧版中保留相应记录。"
-        });
+    for (cond, zh, eng) in [
+        (
+            has(UnmatchedReason::NotIndexed),
+            "\n未登记的本地媒体请先核对原件，再到图库选择“添加目录”。",
+            "\nFor unregistered local media, verify the original files, then choose Gallery > Add folder.",
+        ),
+        (
+            has(UnmatchedReason::Ambiguous),
+            "\n请到图库核对同一路径的不同版本。程序不会代选。",
+            "\nCheck competing versions in Gallery. No version was chosen automatically.",
+        ),
+        (
+            has(UnmatchedReason::NonLocal) || has(UnmatchedReason::Unsupported),
+            "\n添加目录无法匹配非本地或不支持的地址，请在旧版中保留相应记录。",
+            "\nAdding a folder cannot resolve non-local or unsupported addresses. Keep those records in the old app.",
+        ),
+    ] {
+        if cond {
+            text.push_str(pick(zh, eng));
+        }
     }
     text
 }
@@ -196,9 +176,8 @@ pub(super) fn read(
     let text = match topic {
         Topic::Preferences => {
             let plan = import::preview(&folder, db.profile())?;
-            let bytes = plan.source_bytes();
-            let changed = plan.difference_count();
-            let skipped = plan.omitted();
+            let (bytes, changed, skipped) =
+                (plan.source_bytes(), plan.difference_count(), plan.omitted());
             let next = conclusion(plan.status(), false, en);
             plan.cancel();
             if en {
@@ -211,13 +190,14 @@ pub(super) fn read(
                 )
             }
         }
-        Topic::Favorites => media_summary(media::inspect(&folder, db, Selection::Favorites)?, en),
-        Topic::Queue => media_summary(media::inspect(&folder, db, Selection::Queue)?, en),
-        Topic::Annotations => {
-            media_summary(media::inspect(&folder, db, Selection::Annotations)?, en)
-        }
-        Topic::FolderSkips => {
-            media_summary(media::inspect(&folder, db, Selection::FolderSkips)?, en)
+        Topic::Favorites | Topic::Queue | Topic::Annotations | Topic::FolderSkips => {
+            let sel = match topic {
+                Topic::Favorites => Selection::Favorites,
+                Topic::Queue => Selection::Queue,
+                Topic::Annotations => Selection::Annotations,
+                _ => Selection::FolderSkips,
+            };
+            media_summary(media::inspect(&folder, db, sel)?, en)
         }
         Topic::Recovery | Topic::Import | Topic::Backup | Topic::Location => {
             return Err(Issue::Folder);

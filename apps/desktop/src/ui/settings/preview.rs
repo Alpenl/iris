@@ -1,7 +1,7 @@
 //! Appearance page top visual block (live 16:10 mini-window preview + 3×2 theme
 //! swatch grid) and Tracks page live subtitle preview canvas.
 
-use super::{catalog::timeline_caption, on_activate, tr, types::PluginThemeEntry};
+use super::{catalog::timeline_caption, highlight_wash, on_activate, tr, types::PluginThemeEntry};
 use crate::ui::kit::{
     ThemeTokens, builtin_themes, icons,
     tokens::{rgb_opaque, with_alpha},
@@ -11,7 +11,7 @@ use gpui::{
     Window, canvas, div, fill, img, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use iris_data::config::Preferences;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const SCENE_W: usize = 320;
 const SCENE_H: usize = 200;
@@ -99,9 +99,9 @@ fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-/// Rasterizes the mockup's twilight landscape into a BGRA `RenderImage` so the
-/// mini preview and subtitle preview render true gradients (GPUI `svg()` is monochrome).
-pub(super) fn build_preview_scene() -> Arc<RenderImage> {
+/// Precomputes the 320×200 twilight landscape BGRA pixels with 1D ridge curves
+/// evaluated once per column (320× instead of 64,000×) and squared-radius sun culling.
+pub(super) fn rasterize_preview_pixels() -> Vec<u8> {
     let (sky_top, sky_horizon, sun_col) = (rgb_f(0x27_385c), rgb_f(0xd9_8a6a), rgb_f(0xff_e0b0));
     let (ridge_far, ridge_mid, ridge_near) = (rgb_f(0x6a_5a78), rgb_f(0x3a_3d5c), rgb_f(0x1c_2238));
     let far_pts: &[(f32, f32)] = &[
@@ -113,44 +113,57 @@ pub(super) fn build_preview_scene() -> Arc<RenderImage> {
         (260., 98.),
         (320., 132.),
     ];
-
+    let mut ridges = [[0.0f32; 3]; SCENE_W];
+    for (x, slot) in ridges.iter_mut().enumerate() {
+        let xf = x as f32 + 0.5;
+        *slot = [
+            sample_curve(xf, far_pts, false),
+            148. - 14. * (xf * 0.022 + 0.4).sin() - 9. * (xf * 0.055 - 0.9).sin(),
+            176. - 8. * (xf * 0.03 + 1.2).sin() - 5. * (xf * 0.068).sin(),
+        ];
+    }
+    let ridge_cols = [ridge_far, ridge_mid, ridge_near];
     let mut bgra = vec![0u8; SCENE_W * SCENE_H * 4];
-    for y in 0..SCENE_H {
+    for (y, row) in bgra
+        .as_chunks_mut::<{ SCENE_W * 4 }>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         let yf = y as f32 + 0.5;
+        let dy = yf - 98.;
+        let dy_sq = dy * dy;
         let sky = lerp_rgb(sky_top, sky_horizon, yf / (SCENE_H as f32 * 0.72));
-        for x in 0..SCENE_W {
-            let xf = x as f32 + 0.5;
+        for (x, px_out) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let mut color = sky;
-            let dist = ((xf - 212.).powi(2) + (yf - 98.).powi(2)).sqrt();
-            if dist < 44. {
+            let dx = x as f32 + 0.5 - 212.;
+            let dist_sq = dx * dx + dy_sq;
+            if dist_sq < 44. * 44. {
+                let dist = dist_sq.sqrt();
                 color = lerp_rgb(color, sun_col, (1. - dist / 44.).powi(2) * 0.24);
+                if dist < 18. {
+                    color = lerp_rgb(color, sun_col, (17.5 - dist).clamp(0., 1.));
+                }
             }
-            if dist < 18. {
-                color = lerp_rgb(color, sun_col, (17.5 - dist).clamp(0., 1.));
-            }
-            for (ridge_y, col) in [
-                (sample_curve(xf, far_pts, false), ridge_far),
-                (
-                    148. - 14. * (xf * 0.022 + 0.4).sin() - 9. * (xf * 0.055 - 0.9).sin(),
-                    ridge_mid,
-                ),
-                (
-                    176. - 8. * (xf * 0.03 + 1.2).sin() - 5. * (xf * 0.068).sin(),
-                    ridge_near,
-                ),
-            ] {
+            for (ridge_y, col) in ridges[x].into_iter().zip(ridge_cols) {
                 if yf >= ridge_y - 1. {
                     color = lerp_rgb(color, col, (yf - (ridge_y - 0.5)).clamp(0., 1.));
                 }
             }
-            let idx = (y * SCENE_W + x) * 4;
-            bgra[idx] = color[2].round().clamp(0., 255.) as u8;
-            bgra[idx + 1] = color[1].round().clamp(0., 255.) as u8;
-            bgra[idx + 2] = color[0].round().clamp(0., 255.) as u8;
-            bgra[idx + 3] = 255;
+            px_out[0] = color[2].round().clamp(0., 255.) as u8;
+            px_out[1] = color[1].round().clamp(0., 255.) as u8;
+            px_out[2] = color[0].round().clamp(0., 255.) as u8;
+            px_out[3] = 255;
         }
     }
+    bgra
+}
 
+/// Rasterizes the mockup's twilight landscape into a BGRA `RenderImage` so the
+/// mini preview and subtitle preview render true gradients (GPUI `svg()` is monochrome).
+pub(super) fn build_preview_scene() -> Arc<RenderImage> {
+    static PIXELS: OnceLock<Vec<u8>> = OnceLock::new();
+    let bgra = PIXELS.get_or_init(rasterize_preview_pixels).clone();
     let pixels = image::RgbaImage::from_raw(SCENE_W as u32, SCENE_H as u32, bgra)
         .expect("preview scene buffer matches dimensions");
     Arc::new(RenderImage::new([image::Frame::new(pixels)]))
@@ -297,21 +310,13 @@ fn mini_window(
         .when(!floating, |d| d.child(mini_dock(prefs, t)))
 }
 
-struct SwatchPalette {
-    bg: Rgba,
-    surface: Rgba,
-    accent: Rgba,
-    line: Rgba,
-    line_strong: Rgba,
-}
-
 struct SwatchCard {
     id: (&'static str, usize),
     a11y_id: SharedString,
     name: SharedString,
     selected: bool,
     builtin: bool,
-    palette: SwatchPalette,
+    colors: [Rgba; 5],
 }
 
 fn swatch_card(
@@ -325,16 +330,16 @@ fn swatch_card(
         name,
         selected,
         builtin,
-        palette,
+        colors: [bg, surface, accent, line, line_strong],
     } = card;
     let swatch = div()
         .relative()
         .size_full()
         .overflow_hidden()
         .when(builtin, |d| d.rounded(t.r_md))
-        .bg(palette.bg)
+        .bg(bg)
         .border_1()
-        .border_color(palette.line_strong)
+        .border_color(line_strong)
         .child(
             div()
                 .absolute()
@@ -342,9 +347,9 @@ fn swatch_card(
                 .bottom_0()
                 .right_0()
                 .left(relative(0.68))
-                .bg(palette.surface)
+                .bg(surface)
                 .border_l_1()
-                .border_color(palette.line),
+                .border_color(line),
         )
         .child(
             div()
@@ -353,7 +358,7 @@ fn swatch_card(
                 .bottom(px(if builtin { 9. } else { 7. }))
                 .w(relative(0.44))
                 .h(px(3.))
-                .bg(palette.accent),
+                .bg(accent),
         );
 
     on_activate(
@@ -430,13 +435,7 @@ pub(super) fn appearance_hero(
                             name: info.display_name(english).into(),
                             selected,
                             builtin: true,
-                            palette: SwatchPalette {
-                                bg: st.bg,
-                                surface: st.surface,
-                                accent: st.accent,
-                                line: st.line,
-                                line_strong: st.line_strong,
-                            },
+                            colors: [st.bg, st.surface, st.accent, st.line, st.line_strong],
                         },
                         t,
                         move |window, cx| cb(id.clone(), window, cx),
@@ -471,24 +470,31 @@ pub(super) fn appearance_hero(
                     .gap(px(8.))
                     .children(plugin_themes.iter().enumerate().map(|(idx, pt)| {
                         let theme_id = pt.theme_id.clone();
+                        let multi = plugin_themes
+                            .iter()
+                            .filter(|other| other.plugin_id == pt.plugin_id)
+                            .count()
+                            > 1;
+                        let a11y_id = if multi {
+                            format!("settings-plugin-theme-{}-{}", pt.plugin_id, pt.theme_id)
+                        } else {
+                            format!("settings-plugin-theme-{}", pt.plugin_id)
+                        };
                         let cb = on_select_theme.clone();
                         swatch_card(
                             SwatchCard {
                                 id: ("settings-plugin-theme", idx),
-                                a11y_id: SharedString::from(format!(
-                                    "settings-plugin-theme-{}",
-                                    pt.plugin_id
-                                )),
+                                a11y_id: SharedString::from(a11y_id),
                                 name: pt.label.clone().into(),
                                 selected: prefs.theme == pt.theme_id,
                                 builtin: false,
-                                palette: SwatchPalette {
-                                    bg: rgb_opaque(pt.window_rgb),
-                                    surface: rgb_opaque(pt.panel_rgb),
-                                    accent: rgb_opaque(pt.accent_rgb),
-                                    line: t.line,
-                                    line_strong: t.line_strong,
-                                },
+                                colors: [
+                                    rgb_opaque(pt.window_rgb),
+                                    rgb_opaque(pt.panel_rgb),
+                                    rgb_opaque(pt.accent_rgb),
+                                    t.line,
+                                    t.line_strong,
+                                ],
                             },
                             t,
                             move |window, cx| cb(theme_id.clone(), window, cx),
@@ -501,18 +507,7 @@ pub(super) fn appearance_hero(
         .relative()
         .w_full()
         .pb(px(8.))
-        .when(highlighted, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(-10.))
-                    .right(px(-10.))
-                    .rounded(t.r_sm)
-                    .bg(t.accent_tint),
-            )
-        })
+        .when(highlighted, |d| d.child(highlight_wash(t)))
         .flex()
         .flex_col()
         .child(
@@ -592,6 +587,15 @@ pub(super) fn subtitle_preview(
         (-diag, diag),
         (diag, diag),
     ];
+    let text_layer = |dx: f32, dy: f32, col: Rgba| {
+        div()
+            .absolute()
+            .left(px(10. + dx))
+            .top(px(3. + dy))
+            .text_color(col)
+            .whitespace_nowrap()
+            .child(sample)
+    };
 
     div()
         .w_full()
@@ -643,26 +647,14 @@ pub(super) fn subtitle_preview(
                                 .text_size(px(21.))
                                 .line_height(relative(1.3))
                                 .when(shadow > 0.05, |d| {
-                                    d.child(
-                                        div()
-                                            .absolute()
-                                            .left(px(10. + shadow))
-                                            .top(px(3. + shadow))
-                                            .text_color(shadow_color)
-                                            .whitespace_nowrap()
-                                            .child(sample),
-                                    )
+                                    d.child(text_layer(shadow, shadow, shadow_color))
                                 })
                                 .when(stroke > 0.05, |d| {
-                                    d.children(offsets.into_iter().map(|(dx, dy)| {
-                                        div()
-                                            .absolute()
-                                            .left(px(10. + dx))
-                                            .top(px(3. + dy))
-                                            .text_color(stroke_color)
-                                            .whitespace_nowrap()
-                                            .child(sample)
-                                    }))
+                                    d.children(
+                                        offsets
+                                            .into_iter()
+                                            .map(|(dx, dy)| text_layer(dx, dy, stroke_color)),
+                                    )
                                 })
                                 .child(
                                     div()

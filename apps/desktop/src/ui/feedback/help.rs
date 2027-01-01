@@ -19,100 +19,51 @@ impl Command {
         pending_picture: bool,
         enlarged: bool,
     ) -> (&'static str, &'static str) {
+        macro_rules! labels {
+            ($($pat:pat $(if $guard:expr)? => ($id:literal, $zh:literal, $en:literal);)+) => {
+                match self {
+                    #[cfg(feature = "devtools")]
+                    Self::Rehearse(action) => action.label(),
+                    $($pat $(if $guard)? => ($id, a.label($zh, $en)),)+
+                }
+            };
+        }
         use Command::*;
-        match self {
-            Help => (
-                "feedback-help",
-                a.label("关于与报告渠道", "Help and reporting"),
-            ),
-            Source => (
-                "feedback-source",
-                a.label("复制源码网址", "Copy source link"),
-            ),
-            Release => (
-                "feedback-releases",
-                a.label("复制发行说明网址", "Copy release notes link"),
-            ),
-            Security => (
-                "feedback-security",
-                a.label("复制私密安全报告网址", "Copy private security report link"),
-            ),
-            Plugins => (
-                "feedback-plugin-source",
-                a.label("复制插件组织网址", "Copy plugin organization link"),
-            ),
-            Back if page == Page::Edit => ("feedback-cancel", a.label("关闭", "Close")),
-            Back if pending_picture => (
-                "feedback-discard",
-                a.label("放弃截图", "Discard screenshot"),
-            ),
-            Back if page == Page::Review => {
-                ("feedback-edit", a.label("返回修改", "Back to editing"))
-            }
-            Back => ("feedback-back", a.label("返回", "Back")),
-            Cancel => ("feedback-stop", a.label("取消操作", "Cancel")),
-            Retry => ("feedback-retry", a.label("重新读取草稿", "Reload draft")),
-            ShowDraft => ("feedback-draft", a.label("查看文字草稿", "View text draft")),
-            Restore => (
-                "feedback-restore",
-                a.label("用草稿替换当前文字", "Replace text with draft"),
-            ),
-            Delete => (
-                "feedback-delete",
-                a.label("删除已存草稿", "Delete saved draft"),
-            ),
-            Save => ("feedback-save", a.label("保存文字草稿", "Save text draft")),
-            Replace => (
-                "feedback-replace",
-                a.label("替换已存文字草稿", "Replace saved text draft"),
-            ),
-            Review => ("feedback-preview", a.label("预览反馈", "Preview feedback")),
-            Copy => ("feedback-copy", a.label("复制文字", "Copy text")),
-            Export => (
-                "feedback-export",
-                a.label("选择文件夹并导出", "Choose folder and export"),
-            ),
-            Pick => ("feedback-pick", a.label("选择截图", "Choose screenshot")),
-            Inspect => ("feedback-inspect", a.label("查看截图", "View screenshot")),
-            Remove => ("feedback-remove", a.label("移除截图", "Remove screenshot")),
-            Zoom if enlarged => ("feedback-fit", a.label("适应窗口", "Fit to window")),
-            Zoom => ("feedback-zoom", a.label("原始尺寸", "Actual size")),
-            Keep if pending_picture => (
-                "feedback-keep",
-                a.label("添加这张截图", "Attach screenshot"),
-            ),
-            Keep => ("feedback-done", a.label("完成", "Done")),
-            InspectErrors => ("feedback-errors", a.label("本机诊断", "Local diagnostics")),
-            Recording(false) => (
-                "feedback-pause-errors",
-                a.label("暂停本窗口的错误计数", "Pause error counting"),
-            ),
-            Recording(true) => (
-                "feedback-resume-errors",
-                a.label("恢复本窗口的错误计数", "Resume error counting"),
-            ),
-            Privacy => (
-                "feedback-privacy",
-                a.label("自动上报与隐私", "Automatic reports and privacy"),
-            ),
-            #[cfg(feature = "devtools")]
-            Rehearse(action) => action.label(),
-            IncludeErrors => (
-                "feedback-include-errors",
-                a.label("附上以上错误摘要", "Attach error summary"),
-            ),
-            DetachErrors => (
-                "feedback-detach-errors",
-                a.label("移除错误摘要", "Remove error summary"),
-            ),
-            ClearErrors => (
-                "feedback-clear-errors",
-                a.label("清空错误计数", "Clear error counts"),
-            ),
-            CopyErrors => (
-                "feedback-copy-errors",
-                a.label("复制错误计数", "Copy error counts"),
-            ),
+        labels! {
+            Help => ("feedback-help", "关于与报告渠道", "Help and reporting");
+            Source => ("feedback-source", "复制源码网址", "Copy source link");
+            Release => ("feedback-releases", "复制发行说明网址", "Copy release notes link");
+            Security => ("feedback-security", "复制私密安全报告网址", "Copy private security report link");
+            Plugins => ("feedback-plugin-source", "复制插件组织网址", "Copy plugin organization link");
+            Back if page == Page::Edit => ("feedback-cancel", "关闭", "Close");
+            Back if pending_picture => ("feedback-discard", "放弃截图", "Discard screenshot");
+            Back if page == Page::Review => ("feedback-edit", "返回修改", "Back to editing");
+            Back => ("feedback-back", "返回", "Back");
+            Cancel => ("feedback-stop", "取消操作", "Cancel");
+            Retry => ("feedback-retry", "重新读取草稿", "Reload draft");
+            ShowDraft => ("feedback-draft", "查看文字草稿", "View text draft");
+            Restore => ("feedback-restore", "用草稿替换当前文字", "Replace text with draft");
+            Delete => ("feedback-delete", "删除已存草稿", "Delete saved draft");
+            Save => ("feedback-save", "保存文字草稿", "Save text draft");
+            Replace => ("feedback-replace", "替换已存文字草稿", "Replace saved text draft");
+            Review => ("feedback-preview", "预览反馈", "Preview feedback");
+            Copy => ("feedback-copy", "复制文字", "Copy text");
+            Export => ("feedback-export", "选择文件夹并导出", "Choose folder and export");
+            Pick => ("feedback-pick", "选择截图", "Choose screenshot");
+            Inspect => ("feedback-inspect", "查看截图", "View screenshot");
+            Remove => ("feedback-remove", "移除截图", "Remove screenshot");
+            Zoom if enlarged => ("feedback-fit", "适应窗口", "Fit to window");
+            Zoom => ("feedback-zoom", "原始尺寸", "Actual size");
+            Keep if pending_picture => ("feedback-keep", "添加这张截图", "Attach screenshot");
+            Keep => ("feedback-done", "完成", "Done");
+            InspectErrors => ("feedback-errors", "本机诊断", "Local diagnostics");
+            Recording(false) => ("feedback-pause-errors", "暂停本窗口的错误计数", "Pause error counting");
+            Recording(true) => ("feedback-resume-errors", "恢复本窗口的错误计数", "Resume error counting");
+            Privacy => ("feedback-privacy", "自动上报与隐私", "Automatic reports and privacy");
+            IncludeErrors => ("feedback-include-errors", "附上以上错误摘要", "Attach error summary");
+            DetachErrors => ("feedback-detach-errors", "移除错误摘要", "Remove error summary");
+            ClearErrors => ("feedback-clear-errors", "清空错误计数", "Clear error counts");
+            CopyErrors => ("feedback-copy-errors", "复制错误计数", "Copy error counts");
         }
     }
 
@@ -242,19 +193,7 @@ mod tests {
         }
         let text = document(Storage::Empty, en, true);
         assert!(!text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
-        for part in [
-            "No sign-in",
-            "Nothing is sent",
-            "Shift+Tab",
-            "F6",
-            "Esc",
-            "4,000",
-            "2 MiB",
-            "iris-feedback.zip",
-            "iris-feedback.txt",
-            "never overwritten",
-            "off by default",
-        ] {
+        for part in "No sign-in|Nothing is sent|Shift+Tab|F6|Esc|4,000|2 MiB|iris-feedback.zip|iris-feedback.txt|never overwritten|off by default".split('|') {
             assert!(text.contains(part), "{part}");
         }
         for command in [Source, Release, Security, Plugins] {
@@ -272,15 +211,7 @@ mod tests {
             Storage::Reviewed,
         ] {
             let text = document(storage, Appearance::default(), true);
-            for required in [
-                "使用统计",
-                "自动错误摘要",
-                "各自默认关闭",
-                "本机诊断",
-                "隐私窗口不记录",
-                "移除错误摘要",
-                "已导出的文件",
-            ] {
+            for required in "使用统计|自动错误摘要|各自默认关闭|本机诊断|隐私窗口不记录|移除错误摘要|已导出的文件".split('|') {
                 assert!(text.contains(required), "{storage:?}: {required}");
             }
             assert_eq!(
@@ -297,21 +228,15 @@ mod tests {
     fn help_exposes_the_same_public_addresses_without_a_copy_or_network_action() {
         let text = document(Storage::Off, Appearance::default(), false);
         for (action, url) in [
-            (Command::Source, "https://github.com/Alpenl/iris"),
-            (Command::Release, "https://github.com/Alpenl/iris/releases"),
-            (Command::Plugins, "https://github.com/iris-plugins"),
-            (
-                Command::Security,
-                "https://github.com/Alpenl/iris/security/advisories/new",
-            ),
+            (Command::Source, SOURCE),
+            (Command::Release, RELEASES),
+            (Command::Plugins, PLUGINS),
+            (Command::Security, SECURITY),
         ] {
             assert_eq!(action.url(), Some(url));
             assert_eq!(text.lines().filter(|line| *line == url).count(), 1);
         }
-        assert!(
-            text.lines()
-                .any(|line| line == "https://github.com/Alpenl/iris/issues")
-        );
+        assert!(text.lines().any(|line| line == ISSUES));
         for action in [
             Command::Help,
             Command::Copy,
@@ -332,20 +257,7 @@ mod tests {
             Storage::Reviewed,
         ] {
             let text = document(storage, Appearance::default(), true);
-            for part in [
-                "无需登录",
-                "不自动补交",
-                "4,000",
-                "2 MiB",
-                "静态 PNG",
-                "可移除",
-                "Shift+Tab",
-                "F6",
-                "Esc",
-                "iris-feedback.txt",
-                "iris-feedback.zip",
-                "同名文件不会被覆盖",
-            ] {
+            for part in "无需登录|不自动补交|4,000|2 MiB|静态 PNG|可移除|Shift+Tab|F6|Esc|iris-feedback.txt|iris-feedback.zip|同名文件不会被覆盖".split('|') {
                 assert!(text.contains(part), "{storage:?}: {part}");
             }
             assert_eq!(text.contains("仅保留在本窗口"), storage == Storage::Off);

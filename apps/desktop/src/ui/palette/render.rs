@@ -13,38 +13,43 @@ use gpui::{
 use iris_app::shortcuts::Command;
 
 fn palette_row_id(item: Item, index: usize) -> SharedString {
-    match item {
-        Item::Run(cmd) => format!("palette-{}", cmd.id()).into(),
-        Item::Page(Page::Editor(_, cmd)) => format!("binding-{}", cmd.id()).into(),
-        Item::Scheme(scheme) => format!("scheme-{}", scheme.id()).into(),
-        Item::Page(Page::Gesture(_, gesture)) => format!("gesture-{}", gesture.id()).into(),
-        Item::AssignGesture(Some(action)) => format!("gesture-assign-{}", action.id()).into(),
-        Item::AssignGesture(None) => "gesture-clear".into(),
-        Item::Feedback => "palette-feedback".into(),
-        Item::LocalRecording(_) => "palette-local-recording".into(),
-        Item::FolderSkip(edit) => edit.id().into(),
-        Item::Reference(mode) if mode.preview() => "palette-silent-preview".into(),
-        Item::Reference(_) => "palette-reference".into(),
-        Item::Resume(choice) => format!("resume-choice-{}", choice.position().as_nanos()).into(),
-        Item::TimeMarkers => "palette-time-markers".into(),
-        Item::Notes => "palette-notes".into(),
-        Item::PhotoMarks => "palette-photo-marks".into(),
-        Item::Plugins => "palette-plugins".into(),
-        Item::Sources => "palette-sources".into(),
-        Item::Feed => "palette-feed".into(),
-        Item::Page(Page::Decode) => "palette-video-decode".into(),
-        Item::Page(Page::Color) => "palette-video-color".into(),
-        Item::Page(Page::Repairs) => "palette-repairs".into(),
-        Item::Repair(index) => format!("repair-{index}").into(),
-        Item::Maintenance(topic) => topic.id().into(),
-        Item::Page(Page::Maintenance) => "palette-maintenance".into(),
-        Item::Page(Page::Guide) => "palette-guide".into(),
-        Item::Page(Page::Account) => "palette-account".into(),
+    macro_rules! static_ids {
+        ($( $(#[$meta:meta])* $pat:pat $(if $g:expr)? => $val:expr ),+ $(,)?) => {
+            match item { $( $(#[$meta])* $pat $(if $g)? => $val.into(), )+ }
+        };
+    }
+    static_ids! {
+        Item::Run(cmd) => format!("palette-{}", cmd.id()),
+        Item::Page(Page::Editor(_, cmd)) => format!("binding-{}", cmd.id()),
+        Item::Scheme(scheme) => format!("scheme-{}", scheme.id()),
+        Item::Page(Page::Gesture(_, gesture)) => format!("gesture-{}", gesture.id()),
+        Item::AssignGesture(Some(action)) => format!("gesture-assign-{}", action.id()),
+        Item::AssignGesture(None) => "gesture-clear",
+        Item::Feedback => "palette-feedback",
+        Item::LocalRecording(_) => "palette-local-recording",
+        Item::FolderSkip(edit) => edit.id(),
+        Item::Reference(mode) if mode.preview() => "palette-silent-preview",
+        Item::Reference(_) => "palette-reference",
+        Item::Resume(choice) => format!("resume-choice-{}", choice.position().as_nanos()),
+        Item::TimeMarkers => "palette-time-markers",
+        Item::Notes => "palette-notes",
+        Item::PhotoMarks => "palette-photo-marks",
+        Item::Plugins => "palette-plugins",
+        Item::Sources => "palette-sources",
+        Item::Feed => "palette-feed",
+        Item::Page(Page::Decode) => "palette-video-decode",
+        Item::Page(Page::Color) => "palette-video-color",
+        Item::Page(Page::Repairs) => "palette-repairs",
+        Item::Repair(index) => format!("repair-{index}"),
+        Item::Maintenance(topic) => topic.id(),
+        Item::Page(Page::Maintenance) => "palette-maintenance",
+        Item::Page(Page::Guide) => "palette-guide",
+        Item::Page(Page::Account) => "palette-account",
         #[cfg(feature = "devtools")]
-        Item::Page(Page::AccountTrial) => "palette-account-trial".into(),
+        Item::Page(Page::AccountTrial) => "palette-account-trial",
         #[cfg(feature = "devtools")]
-        Item::Trial(choice) => choice.id().into(),
-        _ => format!("palette-row-{index}").into(),
+        Item::Trial(choice) => choice.id(),
+        _ => format!("palette-row-{index}"),
     }
 }
 
@@ -323,12 +328,12 @@ impl Desktop {
             (Some(kit::style_back_button(back, t)), None)
         };
         let field = |placeholder| {
-            let field = panel.field.read(cx);
+            let d = &panel.field.read(cx).draft;
             div()
                 .relative()
                 .flex_1()
                 .min_w_0()
-                .when(field.draft.text.is_empty(), |v| {
+                .when(d.text.is_empty() && d.mark.is_none(), |v| {
                     v.child(
                         div()
                             .absolute()
@@ -494,18 +499,11 @@ impl Desktop {
         // temporarily overrides the main window's colors.
         let t = a.tokens();
         let scale = t.ui_scale.max(1.0);
-        let avail_w = f32::from(viewport.width);
-        let avail_h = f32::from(viewport.height);
-        let avail_w = if avail_w.is_finite() {
-            avail_w.max(0.)
-        } else {
-            0.
+        let finite_pos = |p: Pixels| {
+            let v = f32::from(p);
+            if v.is_finite() { v.max(0.) } else { 0. }
         };
-        let avail_h = if avail_h.is_finite() {
-            avail_h.max(0.)
-        } else {
-            0.
-        };
+        let (avail_w, avail_h) = (finite_pos(viewport.width), finite_pos(viewport.height));
         let margin = 12.;
         let top = (avail_h * 0.08).clamp(margin, 56.);
         let wide = if panel.prompt.is_some() { 480. } else { 560. };

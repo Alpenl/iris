@@ -269,6 +269,16 @@ fn render_review_document(body: &str, a: Appearance, t: ThemeTokens) -> Div {
 }
 
 /// The document a page is about. Text that leaves the window is framed like
+fn text_document(
+    d: &Feedback,
+    title: &'static str,
+    body: String,
+    framed: bool,
+    t: ThemeTokens,
+) -> AnyElement {
+    let content = body.clone();
+    document(d, title, body, content, framed, t)
+}
 /// the field it came from, anything else reads as part of the dialog.
 fn document(
     d: &Feedback,
@@ -394,10 +404,9 @@ impl Desktop {
                 (
                     a.label("关于与报告渠道", "Help and reporting"),
                     vec![
-                        document(
+                        text_document(
                             d,
                             a.label("项目与安全报告地址", "Project and security report links"),
-                            help.clone(),
                             help,
                             false,
                             t,
@@ -417,14 +426,7 @@ impl Desktop {
                 (
                     a.label("本机文字草稿", "Local text draft"),
                     vec![
-                        document(
-                            d,
-                            a.label("已保存的原文", "Saved text"),
-                            body.clone(),
-                            body,
-                            true,
-                            t,
-                        ),
+                        text_document(d, a.label("已保存的原文", "Saved text"), body, true, t),
                         quiet(
                             "feedback-draft-note",
                             a.label(
@@ -560,33 +562,31 @@ impl Desktop {
                 }
                 let services = privacy::services(self.mode, &self.diagnostics);
                 let body = privacy::document(services, a);
+                let [u_el, e_el] = [
+                    (
+                        "feedback-usage",
+                        a.label("使用统计", "Usage statistics"),
+                        services[0],
+                    ),
+                    (
+                        "feedback-automatic-errors",
+                        a.label("自动错误摘要", "Automatic error reports"),
+                        services[1],
+                    ),
+                ]
+                .map(|(id, label, st)| service(id, label, st, a, t).into_any_element());
                 (
                     a.label("自动上报与隐私", "Automatic reports and privacy"),
                     vec![
-                        service(
-                            "feedback-usage",
-                            a.label("使用统计", "Usage statistics"),
-                            services[0],
-                            a,
-                            t,
-                        )
-                        .into_any_element(),
-                        service(
-                            "feedback-automatic-errors",
-                            a.label("自动错误摘要", "Automatic error reports"),
-                            services[1],
-                            a,
-                            t,
-                        )
-                        .into_any_element(),
+                        u_el,
+                        e_el,
                         kit::divider_h(t).into_any_element(),
-                        document(
+                        text_document(
                             d,
                             a.label(
                                 "接收方、留存与字段示例",
                                 "Recipient, retention and sample fields",
                             ),
-                            body.clone(),
                             body,
                             false,
                             t,
@@ -830,24 +830,21 @@ mod tests {
 
     #[test]
     fn error_count_rows_parse_three_column_diagnostics_and_reject_malformed_lines() {
-        assert_eq!(
-            parse_error_count_row("player open 1"),
-            Some(ErrorCountRow {
-                category: "player",
-                code: "open",
-                count: "1",
-            })
-        );
-        assert_eq!(
-            parse_error_count_row("video surface 12"),
-            Some(ErrorCountRow {
-                category: "video",
-                code: "surface",
-                count: "12",
-            })
-        );
-        assert_eq!(parse_error_count_row("player open"), None);
-        assert_eq!(parse_error_count_row("player open abc"), None);
-        assert_eq!(parse_error_count_row("player open 1 extra"), None);
+        for (line, exp) in [
+            ("player open 1", Some(("player", "open", "1"))),
+            ("video surface 12", Some(("video", "surface", "12"))),
+            ("player open", None),
+            ("player open abc", None),
+            ("player open 1 extra", None),
+        ] {
+            assert_eq!(
+                parse_error_count_row(line),
+                exp.map(|(category, code, count)| ErrorCountRow {
+                    category,
+                    code,
+                    count
+                })
+            );
+        }
     }
 }

@@ -5,7 +5,7 @@
 //! mutations via [`SettingsActions::on_command`].
 
 mod about;
-mod catalog;
+pub(in crate::ui) mod catalog;
 mod plugins;
 mod preview;
 mod shortcuts;
@@ -84,9 +84,7 @@ struct JumpState {
 
 impl JumpState {
     fn select_category(&mut self, category: Category) {
-        self.category = category;
-        self.subpage = None;
-        self.highlight = None;
+        self.open_subpage(category, None);
     }
 
     fn open_subpage(&mut self, category: Category, subpage: Option<Subpage>) {
@@ -96,41 +94,74 @@ impl JumpState {
     }
 
     fn toggle_advanced(&mut self, category: Category) {
-        let slot = &mut self.advanced_open[category.index()];
-        *slot = !*slot;
+        self.advanced_open[category.index()] ^= true;
     }
 
     fn jump_to(&mut self, id: SettingId, category: Category, advanced: bool) -> (u64, usize) {
-        self.category = category;
-        self.subpage = None;
-        if advanced {
-            self.advanced_open[category.index()] = true;
-        }
+        self.open_subpage(category, None);
+        self.advanced_open[category.index()] |= advanced;
         self.next_epoch = self.next_epoch.wrapping_add(1);
-        let epoch = self.next_epoch;
-        self.highlight = Some((id, epoch));
-        (epoch, catalog::scroll_slot_for(id, category))
+        self.highlight = Some((id, self.next_epoch));
+        (self.next_epoch, catalog::scroll_slot_for(id, category))
     }
 
     fn open_gestures(&mut self) -> usize {
-        self.category = Category::Playback;
-        self.subpage = None;
+        self.open_subpage(Category::Playback, None);
         self.advanced_open[Category::Playback.index()] = true;
-        self.highlight = None;
         catalog::gestures_scroll_slot()
     }
 
     fn clear_if_epoch(&mut self, epoch: u64) -> bool {
-        if self.highlight.is_some_and(|(_, active)| active == epoch) {
+        let matches = self.highlight.is_some_and(|(_, active)| active == epoch);
+        if matches {
             self.highlight = None;
-            true
-        } else {
-            false
         }
+        matches
     }
 
     fn highlighted(&self, id: SettingId) -> bool {
         self.highlight.is_some_and(|(active, _)| active == id)
+    }
+}
+
+fn valid_recording_target(
+    state: &SettingsState,
+    nav: &JumpState,
+    shortcut_query: &str,
+    only_modified: bool,
+    target_id: &str,
+) -> bool {
+    nav.category == Category::Shortcuts
+        && nav.subpage.is_none()
+        && !state
+            .shortcuts
+            .conflict
+            .as_ref()
+            .is_some_and(|c| c.target_id == target_id)
+        && state.shortcuts.rows.iter().any(|row| {
+            row.id == target_id
+                && (!only_modified || row.customized)
+                && catalog::shortcut_row_matches(row, shortcut_query)
+        })
+}
+
+fn valid_confirm_key(state: &SettingsState, key: &str) -> bool {
+    match key {
+        "shortcuts-reset-all" => state.shortcuts.modified_count > 0,
+        "prune-missing" => state.persisted,
+        "clear-recent" => state.persisted && state.general.recent_count > 0,
+        "clear-progress" => state.persisted && state.general.progress_count > 0,
+        _ if let Some(pid) = key.strip_prefix("uninstall:") => state
+            .plugins
+            .plugins
+            .iter()
+            .any(|p| p.id == pid && p.can_uninstall),
+        _ if let Some(pid) = key.strip_prefix("preset-del:") => state
+            .presets
+            .items
+            .iter()
+            .any(|p| p.id == pid && p.deletable),
+        _ => false,
     }
 }
 
@@ -174,19 +205,17 @@ impl SettingsWindow {
         sync_window_appearance(window, appearance, cx);
         let english = appearance.english();
 
-        let search = cx.new(|cx| SingleLine::new(Purpose::Search { english }, cx));
+        let [search, shortcut_search] =
+            [(); 2].map(|()| cx.new(|cx| SingleLine::new(Purpose::Search { english }, cx)));
         let search_watch = cx.observe_in(&search, window, Self::on_search_changed);
-
-        let shortcut_search = cx.new(|cx| SingleLine::new(Purpose::Search { english }, cx));
         let shortcut_watch =
             cx.observe_in(&shortcut_search, window, Self::on_shortcut_search_changed);
-
-        let ui_init = custom_font_text(&initial.preferences.ui_font);
-        let mono_init = custom_font_text(&initial.preferences.mono_font);
-        let sub_init = initial.preferences.sub_font.clone();
-        let ui_font_input = cx.new(|cx| font_line_entity(english, &ui_init, cx));
-        let mono_font_input = cx.new(|cx| font_line_entity(english, &mono_init, cx));
-        let sub_font_input = cx.new(|cx| font_line_entity(english, &sub_init, cx));
+        let [ui_font_input, mono_font_input, sub_font_input] = [
+            custom_font_text(&initial.preferences.ui_font),
+            custom_font_text(&initial.preferences.mono_font),
+            initial.preferences.sub_font.clone(),
+        ]
+        .map(|init| cx.new(|cx| font_line_entity(english, &init, cx)));
 
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -240,13 +269,7 @@ impl SettingsWindow {
 
         if english_changed {
             let english = self.appearance.english();
-            for field in [
-                &self.search,
-                &self.shortcut_search,
-                &self.ui_font_input,
-                &self.mono_font_input,
-                &self.sub_font_input,
-            ] {
+            for field in self.text_inputs() {
                 field.update(cx, |input, cx| {
                     input.draft.set_search_english(english);
                     cx.notify();
@@ -268,7 +291,49 @@ impl SettingsWindow {
                 set_line_if_unfocused(field, value, window, cx);
             }
         }
+        self.reconcile_ephemeral();
         cx.notify();
+    }
+
+    pub(super) fn reconcile_ephemeral(&mut self) {
+        if let Some(target) = self.recording_shortcut.as_deref()
+            && !valid_recording_target(
+                &self.state,
+                &self.nav,
+                &self.shortcut_query,
+                self.shortcuts_only_modified,
+                target,
+            )
+        {
+            self.recording_shortcut = None;
+        }
+        if let Some(key) = self.confirm_key.as_deref()
+            && !valid_confirm_key(&self.state, key)
+        {
+            self.confirm_key = None;
+        }
+    }
+
+    fn text_inputs(&self) -> [&Entity<SingleLine>; 5] {
+        [
+            &self.search,
+            &self.shortcut_search,
+            &self.ui_font_input,
+            &self.mono_font_input,
+            &self.sub_font_input,
+        ]
+    }
+
+    pub(super) fn any_input_composing(&self, cx: &App) -> bool {
+        self.text_inputs()
+            .into_iter()
+            .any(|field| field.read(cx).draft.mark.is_some())
+    }
+
+    pub(super) fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.text_inputs()
+            .into_iter()
+            .any(|field| field.read(cx).focus.is_focused(window))
     }
 
     pub(in crate::ui) fn select_category(&mut self, category: Category, cx: &mut Context<Self>) {
@@ -311,13 +376,8 @@ impl SettingsWindow {
         self.nav.open_subpage(config.category, config.subpage);
         self.nav.advanced_open[config.category.index()] = config.advanced;
         let text = config.query.unwrap_or_default();
-        self.search.update(cx, |input, cx| {
-            input.draft.text = text.clone();
-            let end = text.len();
-            input.draft.set_selection(end..end);
-            input.draft.error = None;
-            cx.notify();
-        });
+        self.search
+            .update(cx, |input, cx| reset_line_text(input, text.clone(), cx));
         self.query = text;
         self.scroll.set_offset(point(px(0.), px(0.)));
         if config.jump_first
@@ -346,6 +406,7 @@ impl SettingsWindow {
             return;
         }
         self.query = next;
+        self.recording_shortcut = None;
         self.scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
     }
@@ -361,6 +422,7 @@ impl SettingsWindow {
             return;
         }
         self.shortcut_query = next;
+        self.reconcile_ephemeral();
         cx.notify();
     }
 
@@ -370,12 +432,8 @@ impl SettingsWindow {
         }
         self.query.clear();
         self.search.update(cx, |input, cx| {
-            input.draft.text.clear();
-            input.draft.mark = None;
-            input.draft.set_selection(0..0);
-            input.draft.error = None;
+            reset_line_text(input, String::new(), cx);
             window.notify_text_input_changed(&input.focus);
-            cx.notify();
         });
         self.scroll.set_offset(point(px(0.), px(0.)));
         if window.focused(cx).is_none() {
@@ -390,13 +448,13 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let leave_sidebar_search = self.search.read(cx).focus.is_focused(window);
+        self.clear_search(window, cx);
         match &hit.target {
             SearchTarget::Category(category) => {
-                self.clear_search(window, cx);
                 self.select_category(*category, cx);
             }
             SearchTarget::Gestures => {
-                self.clear_search(window, cx);
                 let mut slot = self.nav.open_gestures();
                 if self.has_notice() {
                     slot += 1;
@@ -405,28 +463,24 @@ impl SettingsWindow {
                 cx.notify();
             }
             SearchTarget::Subpage { category, subpage } => {
-                self.clear_search(window, cx);
                 self.open_subpage(*category, Some(subpage.clone()), cx);
             }
             SearchTarget::ShortcutQuery(text) => {
                 let q = text.clone();
-                self.clear_search(window, cx);
                 self.shortcuts_only_modified = false;
                 self.shortcut_query = q.clone();
-                self.shortcut_search.update(cx, |input, cx| {
-                    input.draft.text = q.clone();
-                    let end = q.len();
-                    input.draft.set_selection(end..end);
-                    cx.notify();
-                });
+                let focus = self.shortcut_search.read(cx).focus.clone();
+                self.shortcut_search
+                    .update(cx, |input, cx| reset_line_text(input, q, cx));
                 self.select_category(Category::Shortcuts, cx);
+                window.focus(&focus, cx);
+                return;
             }
             SearchTarget::Setting {
                 id,
                 category,
                 advanced,
             } => {
-                self.clear_search(window, cx);
                 let (epoch, mut slot) = self.nav.jump_to(*id, *category, *advanced);
                 if self.has_notice() {
                     slot += 1;
@@ -442,6 +496,9 @@ impl SettingsWindow {
                 }));
                 cx.notify();
             }
+        }
+        if leave_sidebar_search {
+            window.focus(&self.focus, cx);
         }
     }
 
@@ -481,6 +538,9 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.any_input_composing(cx) {
+            return;
+        }
         if shortcuts::handle_recorder_key(self, event, window, cx) {
             return;
         }
@@ -511,19 +571,22 @@ impl SettingsWindow {
     }
 
     fn submit_font_input(&self, id: SettingId, window: &mut Window, cx: &mut App) {
-        let raw = match id {
-            SettingId::UiFont => self.ui_font_input.read(cx).draft.text.trim().to_owned(),
-            SettingId::MonoFont => self.mono_font_input.read(cx).draft.text.trim().to_owned(),
-            SettingId::SubFont => self.sub_font_input.read(cx).draft.text.trim().to_owned(),
+        let (input, default_iris) = match id {
+            SettingId::UiFont => (&self.ui_font_input, true),
+            SettingId::MonoFont => (&self.mono_font_input, true),
+            SettingId::SubFont => (&self.sub_font_input, false),
             _ => return,
         };
+        let raw = input.read(cx).draft.text.trim().to_owned();
+        let val = if raw.is_empty() && default_iris {
+            "iris".into()
+        } else {
+            raw
+        };
         let change = match id {
-            SettingId::UiFont => Change::UiFont(if raw.is_empty() { "iris".into() } else { raw }),
-            SettingId::MonoFont => {
-                Change::MonoFont(if raw.is_empty() { "iris".into() } else { raw })
-            }
-            SettingId::SubFont => Change::SubFont(raw),
-            _ => return,
+            SettingId::UiFont => Change::UiFont(val),
+            SettingId::MonoFont => Change::MonoFont(val),
+            _ => Change::SubFont(val),
         };
         self.emit(SettingsCommand::Save(change), window, cx);
     }
@@ -553,27 +616,18 @@ impl SettingsWindow {
             })
         });
 
-        let search_box = div()
-            .mx(px(8.))
-            .mb(px(12.))
-            .min_h(px(30.))
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .rounded(t.r_sm)
-            .bg(t.surface)
-            .border_1()
-            .border_color(if search_focused { t.accent } else { t.line })
-            .on_key_down(cx.listener(Self::handle_search_key))
-            .child(icons::render(Glyph::Search, IconSize::Sm, t.text_dim, t))
-            .child(line_with_placeholder(
-                self.search.clone(),
-                tr(english, "搜索设置", "Search settings"),
-                t,
-                cx,
-            ))
-            .children(clear_btn);
+        let search_box = search_field_box(
+            self.search.clone(),
+            tr(english, "搜索设置", "Search settings"),
+            t.surface,
+            search_focused,
+            t,
+            cx,
+        )
+        .mx(px(8.))
+        .mb(px(12.))
+        .on_key_down(cx.listener(Self::handle_search_key))
+        .children(clear_btn);
 
         let category_rows = Category::ALL.into_iter().map(|cat| {
             let active = !searching && self.nav.category == cat;
@@ -587,16 +641,10 @@ impl SettingsWindow {
                 Category::About => Glyph::Info,
             };
             let label = cat.label(english);
-            let id = SharedString::from(format!("settings-tab-{}", cat.id()));
             let entity = cx.entity().downgrade();
             on_activate(
-                div()
-                    .id(id.clone())
-                    .accessibility_id(id)
-                    .role(Role::Button)
-                    .aria_label(label)
+                a11y_button(format!("settings-tab-{}", cat.id()), label, t)
                     .aria_selected(active)
-                    .cursor_pointer()
                     .flex_none()
                     .h(px(32.))
                     .px(px(8.))
@@ -611,8 +659,7 @@ impl SettingsWindow {
                     .when(!active, |d| {
                         d.text_color(t.text_muted)
                             .hover(move |s| s.bg(t.hover).text_color(t.text))
-                    })
-                    .focus_visible(move |s| s.border_color(t.accent)),
+                    }),
                 move |window, cx| {
                     let _ = entity.update(cx, |this, cx| {
                         this.clear_search(window, cx);
@@ -652,31 +699,27 @@ impl SettingsWindow {
         let (msg, tone) = if let Some(notice) = &self.state.notice {
             (notice.clone(), BannerTone::Danger)
         } else if !self.state.persisted {
-            let text = if english {
-                "Privacy or temporary window: changes apply to this window only and are not saved."
-            } else {
-                "当前为隐私或临时窗口，设置仅对本窗口生效，不会保存到资料。"
-            };
-            (SharedString::from(text), BannerTone::Info)
+            (
+                tr(
+                    english,
+                    "当前为隐私或临时窗口，设置仅对本窗口生效，不会保存到资料。",
+                    "Privacy or temporary window: changes apply to this window only and are not saved.",
+                )
+                .into(),
+                BannerTone::Info,
+            )
         } else {
             return None;
         };
-        let bg = match tone {
-            BannerTone::Danger => t.danger_tint,
-            BannerTone::Info | BannerTone::Accent => t.bg,
-        };
-        Some(
-            div()
-                .w_full()
-                .flex_none()
-                .mb(px(16.))
-                .px(px(12.))
-                .py(px(8.))
-                .rounded(t.r_sm)
-                .bg(bg)
-                .child(kit::status_banner("settings-notice", msg, tone, t))
-                .into_any_element(),
-        )
+        Some(status_banner_box(
+            "settings-notice",
+            msg,
+            tone,
+            16.,
+            12.,
+            8.,
+            t,
+        ))
     }
 
     fn render_page_title(&self, title: &str, t: ThemeTokens) -> AnyElement {
@@ -727,6 +770,37 @@ impl SettingsWindow {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_cmd_row(
+        &self,
+        id: &str,
+        btn_id: impl Into<gpui::ElementId>,
+        title: &str,
+        desc: Option<&str>,
+        btn_label: &str,
+        disabled: bool,
+        command: SettingsCommand,
+        t: ThemeTokens,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        self.render_action_row(
+            id,
+            title,
+            desc,
+            cmd_button(
+                btn_id,
+                btn_label.to_owned(),
+                kit::ButtonVariant::Secondary,
+                disabled,
+                command,
+                t,
+                cx,
+            )
+            .into_any_element(),
+            t,
+        )
+    }
+
     fn render_setting_row(
         &self,
         spec: &'static SettingSpec,
@@ -765,45 +839,33 @@ impl SettingsWindow {
                 let current = catalog::selected_index(spec.id, prefs);
                 let no_alt_mono =
                     spec.id == SettingId::MonoFont && !self.appearance.has_alternate_mono();
-                let entity = cx.entity().downgrade();
                 let id = spec.id;
-                segmented_bar(t)
-                    .id(SharedString::from(format!("settings-seg-{}", id.id())))
-                    .flex_none()
-                    .role(Role::Group)
-                    .aria_label(title)
-                    .children(options.iter().enumerate().map(|(i, opt)| {
-                        let active = i == current;
+                segmented_group(
+                    format!("settings-seg-{}", id.id()),
+                    title,
+                    t,
+                    options.iter().enumerate().map(|(i, opt)| {
                         let disabled = no_alt_mono && i == 1;
                         let disabled_desc = disabled.then_some(tr(
                             english,
                             "系统未检测到替代等宽字体",
                             "No alternate system monospace font detected",
                         ));
-                        let entity = entity.clone();
-                        segment_item(
-                            SharedString::from(format!("settings-{}-{i}", id.id())),
+                        self.save_segment(
+                            id,
+                            i,
+                            format!("settings-{}-{i}", id.id()),
                             opt.get(english),
-                            active,
+                            i == current,
                             disabled,
                             disabled_desc,
+                            11.,
                             t,
-                            move |window, cx| {
-                                if let Some(change) = catalog::change_for_segment(id, i) {
-                                    let _ = entity.update(cx, |this, cx| {
-                                        this.emit(
-                                            SettingsCommand::Save(change.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                }
-                            },
+                            cx,
                         )
-                        .h(t.control_h_md)
-                        .px(px(11.))
-                    }))
-                    .into_any_element()
+                    }),
+                )
+                .into_any_element()
             }
             ControlKind::Stepper {
                 min,
@@ -813,11 +875,17 @@ impl SettingsWindow {
                 decimals,
             } => {
                 let current = catalog::stepper_value(spec.id, prefs);
-                let display = format!("{current:.decimals$}{unit}");
-                let steps = StepAvailability::between(current, min, max);
                 let id = spec.id;
-                let e_dec = cx.entity().downgrade();
-                let e_inc = e_dec.clone();
+                let step_cb = |next: f64| {
+                    let entity = cx.entity().downgrade();
+                    move |window: &mut Window, cx: &mut App| {
+                        if let Some(change) = catalog::change_for_stepper(id, next) {
+                            let _ = entity.update(cx, |this, cx| {
+                                this.emit(SettingsCommand::Save(change.clone()), window, cx);
+                            });
+                        }
+                    }
+                };
                 stepper(
                     SharedString::from(format!("settings-step-dec-{}", id.id())),
                     SharedString::from(format!("settings-step-inc-{}", id.id())),
@@ -831,23 +899,11 @@ impl SettingsWindow {
                     } else {
                         format!("增大{title}")
                     },
-                    display,
-                    steps,
+                    format!("{current:.decimals$}{unit}"),
+                    StepAvailability::between(current, min, max),
                     t,
-                    move |window, cx| {
-                        if let Some(change) = catalog::change_for_stepper(id, current - step) {
-                            let _ = e_dec.update(cx, |this, cx| {
-                                this.emit(SettingsCommand::Save(change.clone()), window, cx);
-                            });
-                        }
-                    },
-                    move |window, cx| {
-                        if let Some(change) = catalog::change_for_stepper(id, current + step) {
-                            let _ = e_inc.update(cx, |this, cx| {
-                                this.emit(SettingsCommand::Save(change.clone()), window, cx);
-                            });
-                        }
-                    },
+                    step_cb(current - step),
+                    step_cb(current + step),
                 )
                 .into_any_element()
             }
@@ -859,48 +915,35 @@ impl SettingsWindow {
                 let no_alt =
                     spec.id == SettingId::MonoFont && !self.appearance.has_alternate_mono();
                 let id = spec.id;
-                let e_seg = cx.entity().downgrade();
-                let seg = segmented_bar(t)
-                    .id(SharedString::from(format!("settings-font-seg-{}", id.id())))
-                    .flex_none()
-                    .role(Role::Group)
-                    .aria_label(title)
-                    .children(
-                        [
-                            ("Iris", 0usize, current_val == "iris", false),
-                            (
-                                tr(english, "系统", "System"),
-                                1usize,
-                                current_val == "system",
-                                no_alt,
-                            ),
-                        ]
-                        .into_iter()
-                        .map(|(label, idx, active, disabled)| {
-                            let e = e_seg.clone();
-                            segment_item(
-                                SharedString::from(format!("settings-font-{}-{idx}", id.id())),
-                                label,
-                                active,
-                                disabled,
-                                None,
-                                t,
-                                move |window, cx| {
-                                    if let Some(change) = catalog::change_for_segment(id, idx) {
-                                        let _ = e.update(cx, |this, cx| {
-                                            this.emit(
-                                                SettingsCommand::Save(change.clone()),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                },
-                            )
-                            .h(t.control_h_md)
-                            .px(px(10.))
-                        }),
-                    );
+                let seg = segmented_group(
+                    format!("settings-font-seg-{}", id.id()),
+                    title,
+                    t,
+                    [
+                        ("Iris", 0usize, current_val == "iris", false),
+                        (
+                            tr(english, "系统", "System"),
+                            1usize,
+                            current_val == "system",
+                            no_alt,
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(label, idx, active, disabled)| {
+                        self.save_segment(
+                            id,
+                            idx,
+                            format!("settings-font-{}-{idx}", id.id()),
+                            label,
+                            active,
+                            disabled,
+                            None,
+                            10.,
+                            t,
+                            cx,
+                        )
+                    }),
+                );
                 div()
                     .flex()
                     .flex_wrap()
@@ -921,39 +964,40 @@ impl SettingsWindow {
                 .render_font_input(spec.id, placeholder.get(english), t, english, window, cx)
                 .into_any_element(),
             ControlKind::FolderPicker => {
-                let has_dir = !prefs.screenshot_dir.is_empty();
+                let btn = |id: &'static str, zh, en, cmd| {
+                    cmd_button(
+                        id,
+                        tr(english, zh, en),
+                        kit::ButtonVariant::Secondary,
+                        false,
+                        cmd,
+                        t,
+                        cx,
+                    )
+                };
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .when(has_dir, |d| {
-                        d.child(cmd_button(
+                    .when(!prefs.screenshot_dir.is_empty(), |d| {
+                        d.child(btn(
                             "settings-shot-dir-reveal",
-                            tr(english, "打开目录", "Reveal"),
-                            kit::ButtonVariant::Secondary,
-                            false,
+                            "打开目录",
+                            "Reveal",
                             SettingsCommand::RevealScreenshotDir,
-                            t,
-                            cx,
                         ))
-                        .child(cmd_button(
+                        .child(btn(
                             "settings-shot-dir-ask",
-                            tr(english, "每次询问", "Ask each time"),
-                            kit::ButtonVariant::Secondary,
-                            false,
+                            "每次询问",
+                            "Ask each time",
                             SettingsCommand::Save(Change::ScreenshotDir(String::new())),
-                            t,
-                            cx,
                         ))
                     })
-                    .child(cmd_button(
+                    .child(btn(
                         "settings-shot-dir-pick",
-                        tr(english, "选择目录", "Choose folder"),
-                        kit::ButtonVariant::Secondary,
-                        false,
+                        "选择目录",
+                        "Choose folder",
                         SettingsCommand::PickScreenshotDir,
-                        t,
-                        cx,
                     ))
                     .into_any_element()
             }
@@ -980,6 +1024,40 @@ impl SettingsWindow {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn save_segment(
+        &self,
+        id: SettingId,
+        index: usize,
+        key: String,
+        label: &'static str,
+        active: bool,
+        disabled: bool,
+        disabled_desc: Option<&'static str>,
+        px_pad: f32,
+        t: ThemeTokens,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let entity = cx.entity().downgrade();
+        segment_item(
+            SharedString::from(key),
+            label,
+            active,
+            disabled,
+            disabled_desc,
+            t,
+            move |window, cx| {
+                if let Some(change) = catalog::change_for_segment(id, index) {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.emit(SettingsCommand::Save(change.clone()), window, cx);
+                    });
+                }
+            },
+        )
+        .h(t.control_h_md)
+        .px(px(px_pad))
+    }
+
     fn render_font_input(
         &self,
         id: SettingId,
@@ -995,6 +1073,7 @@ impl SettingsWindow {
             _ => self.sub_font_input.clone(),
         };
         let focused = input.read(cx).focus.is_focused(window);
+        let input_key = input.clone();
         let e_key = cx.entity().downgrade();
         let e_apply = e_key.clone();
         div()
@@ -1013,7 +1092,12 @@ impl SettingsWindow {
                     .border_1()
                     .border_color(if focused { t.accent } else { t.line_strong })
                     .on_key_down(move |ev, window, cx| {
-                        if ev.keystroke.key == "enter" {
+                        let draft = &input_key.read(cx).draft;
+                        if !ev.is_held
+                            && ev.keystroke.key == "enter"
+                            && draft.mark.is_none()
+                            && draft.error.is_none()
+                        {
                             let _ = e_key.update(cx, |this, cx| {
                                 this.submit_font_input(id, window, cx);
                             });
@@ -1091,12 +1175,11 @@ impl SettingsWindow {
             let content = g.content.clone();
             let slot = g.slot.clone();
             let e_seg = cx.entity().downgrade();
-            let control = segmented_bar(t)
-                .id(SharedString::from(format!("settings-gesture-{gi}")))
-                .flex_none()
-                .role(Role::Group)
-                .aria_label(label.clone())
-                .children(g.options.iter().enumerate().map(|(oi, (act_id, zh, en))| {
+            let control = segmented_group(
+                format!("settings-gesture-{gi}"),
+                label.clone(),
+                t,
+                g.options.iter().enumerate().map(|(oi, (act_id, zh, en))| {
                     let active = act_id == current;
                     let opt_label = if english { en.clone() } else { zh.clone() };
                     let next_action = (!act_id.is_empty()).then(|| act_id.clone());
@@ -1125,8 +1208,9 @@ impl SettingsWindow {
                         },
                     )
                     .px(px(9.))
-                }))
-                .into_any_element();
+                }),
+            )
+            .into_any_element();
             out.push(self.render_action_row(
                 &format!("settings-gesture-row-{gi}"),
                 &label,
@@ -1158,24 +1242,21 @@ impl SettingsWindow {
         } else {
             CHEVRON_RIGHT_SVG
         };
-        let adv_id = SharedString::from(format!("settings-advanced-{}", category.id()));
         on_activate(
-            div()
-                .id(adv_id.clone())
-                .accessibility_id(adv_id)
-                .role(Role::Button)
-                .aria_label(format!("{label} {count_text}"))
-                .aria_expanded(expanded)
-                .map(|row| row_wash(row, t))
-                .cursor_pointer()
-                .w_full()
-                .flex_none()
-                .h(px(40.))
-                .mt(px(24.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .focus_visible(move |s| s.border_color(t.accent)),
+            a11y_button(
+                format!("settings-advanced-{}", category.id()),
+                format!("{label} {count_text}"),
+                t,
+            )
+            .aria_expanded(expanded)
+            .map(|row| row_wash(row, t))
+            .w_full()
+            .flex_none()
+            .h(px(40.))
+            .mt(px(24.))
+            .flex()
+            .items_center()
+            .gap(px(8.)),
             move |_, cx| {
                 let _ = entity.update(cx, |this, cx| {
                     this.nav.toggle_advanced(category);
@@ -1249,38 +1330,27 @@ impl SettingsWindow {
                 } else {
                     format!("没有找到「{trimmed}」")
                 };
-                items.push(
-                    div()
-                        .w_full()
-                        .py(px(24.))
-                        .text_size(t.text_sm)
-                        .text_color(t.text_dim)
-                        .child(empty)
-                        .into_any_element(),
-                );
+                items.push(muted_note(empty, 24., t));
                 return items;
             }
             for (index, hit) in hits.into_iter().enumerate() {
                 let entity = cx.entity().downgrade();
                 let hit_act = hit.clone();
-                let row_id = SharedString::from(format!("settings-hit-{index}"));
                 items.push(
                     on_activate(
-                        div()
-                            .id(row_id.clone())
-                            .accessibility_id(row_id)
-                            .role(Role::Button)
-                            .aria_label(format!("{} {}", hit.title, hit.breadcrumb))
-                            .map(|row| row_wash(row, t))
-                            .cursor_pointer()
-                            .w_full()
-                            .flex_none()
-                            .min_h(px(40.))
-                            .py(px(8.))
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .focus_visible(move |s| s.border_color(t.accent)),
+                        a11y_button(
+                            format!("settings-hit-{index}"),
+                            format!("{} {}", hit.title, hit.breadcrumb),
+                            t,
+                        )
+                        .map(|row| row_wash(row, t))
+                        .w_full()
+                        .flex_none()
+                        .min_h(px(40.))
+                        .py(px(8.))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.)),
                         move |window, cx| {
                             let _ = entity.update(cx, |this, cx| {
                                 this.activate_search_hit(&hit_act, window, cx);
@@ -1514,6 +1584,57 @@ pub(super) fn line_with_placeholder(
         .child(input)
 }
 
+pub(super) fn search_field_box(
+    input: Entity<SingleLine>,
+    placeholder: &'static str,
+    bg: gpui::Rgba,
+    focused: bool,
+    t: ThemeTokens,
+    cx: &App,
+) -> Div {
+    div()
+        .min_h(px(30.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded(t.r_sm)
+        .bg(bg)
+        .border_1()
+        .border_color(if focused { t.accent } else { t.line })
+        .child(icons::render(Glyph::Search, IconSize::Sm, t.text_dim, t))
+        .child(line_with_placeholder(input, placeholder, t, cx))
+}
+
+pub(super) fn segmented_group<I, E>(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    t: ThemeTokens,
+    children: I,
+) -> Stateful<Div>
+where
+    I: IntoIterator<Item = E>,
+    E: IntoElement,
+{
+    segmented_bar(t)
+        .id(id.into())
+        .flex_none()
+        .role(Role::Group)
+        .aria_label(label.into())
+        .children(children)
+}
+
+pub(super) fn highlight_wash(t: ThemeTokens) -> Div {
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(-10.))
+        .right(px(-10.))
+        .rounded(t.r_sm)
+        .bg(t.accent_tint)
+}
+
 fn row_shell(
     id: SharedString,
     highlighted: bool,
@@ -1530,18 +1651,7 @@ fn row_shell(
         .flex_none()
         .min_h(px(40.))
         .py(px(8.))
-        .when(highlighted, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(-10.))
-                    .right(px(-10.))
-                    .rounded(t.r_sm)
-                    .bg(t.accent_tint),
-            )
-        })
+        .when(highlighted, |d| d.child(highlight_wash(t)))
         .flex()
         .flex_wrap()
         .items_center()
@@ -1614,6 +1724,23 @@ pub(super) fn row_wash(row: Stateful<Div>, t: ThemeTokens) -> Stateful<Div> {
     )
 }
 
+/// Base interactive button shell with matching `id`, `accessibility_id`, `Role::Button`,
+/// `aria_label`, pointer cursor, and accent focus-visible ring.
+pub(super) fn a11y_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    t: ThemeTokens,
+) -> Stateful<Div> {
+    let id = id.into();
+    div()
+        .id(id.clone())
+        .accessibility_id(id)
+        .role(Role::Button)
+        .aria_label(label.into())
+        .cursor_pointer()
+        .focus_visible(move |s| s.border_color(t.accent))
+}
+
 /// Bind both pointer click and accessibility Click to one handler.
 pub(super) fn on_activate(
     el: Stateful<Div>,
@@ -1637,11 +1764,7 @@ pub(super) fn segment_item(
     on_select: impl Fn(&mut Window, &mut App) + Clone + 'static,
 ) -> Stateful<Div> {
     let label = label.into();
-    let base = div()
-        .id(id.clone())
-        .accessibility_id(id)
-        .role(Role::Button)
-        .aria_label(label.clone())
+    let base = a11y_button(id, label.clone(), t)
         .aria_selected(active)
         .when(disabled, |d| {
             d.when_some(disabled_desc, |d, desc| d.aria_description(desc))
@@ -1672,22 +1795,16 @@ pub(super) fn chevron_row(
 ) -> AnyElement {
     let desc = desc.filter(|d| !d.is_empty());
     on_activate(
-        div()
-            .id(id.clone())
-            .accessibility_id(id)
-            .role(Role::Button)
-            .aria_label(title.clone())
+        a11y_button(id, title.clone(), t)
             .when_some(desc.clone(), |d, text| d.aria_description(text))
             .map(|row| row_wash(row, t))
-            .cursor_pointer()
             .w_full()
             .flex_none()
             .min_h(px(40.))
             .py(px(8.))
             .flex()
             .items_center()
-            .gap(px(12.))
-            .focus_visible(move |s| s.border_color(t.accent)),
+            .gap(px(12.)),
         on_press,
     )
     .child(
@@ -1711,6 +1828,31 @@ pub(super) fn chevron_row(
     .into_any_element()
 }
 
+pub(super) fn status_banner_box(
+    id: &'static str,
+    text: SharedString,
+    tone: BannerTone,
+    mb: f32,
+    px_pad: f32,
+    py_pad: f32,
+    t: ThemeTokens,
+) -> AnyElement {
+    let bg = match tone {
+        BannerTone::Danger => t.danger_tint,
+        BannerTone::Info | BannerTone::Accent => t.bg,
+    };
+    div()
+        .w_full()
+        .flex_none()
+        .mb(px(mb))
+        .px(px(px_pad))
+        .py(px(py_pad))
+        .bg(bg)
+        .rounded(t.r_sm)
+        .child(kit::status_banner(id, text, tone, t))
+        .into_any_element()
+}
+
 /// Info status banner box shared across settings tabs and subpages.
 pub(super) fn status_box(
     id: &'static str,
@@ -1720,16 +1862,7 @@ pub(super) fn status_box(
     py_pad: f32,
     t: ThemeTokens,
 ) -> AnyElement {
-    div()
-        .w_full()
-        .flex_none()
-        .mb(px(mb))
-        .px(px(px_pad))
-        .py(px(py_pad))
-        .bg(t.bg)
-        .rounded(t.r_sm)
-        .child(kit::status_banner(id, text, BannerTone::Info, t))
-        .into_any_element()
+    status_banner_box(id, text, BannerTone::Info, mb, px_pad, py_pad, t)
 }
 
 pub(super) fn styled_button(
@@ -1770,8 +1903,6 @@ pub(super) fn cmd_button(
 pub(super) struct ConfirmSpec<'a> {
     pub key: String,
     pub ask_id: SharedString,
-    pub cancel_id: SharedString,
-    pub confirm_id: SharedString,
     pub ask_label: &'a str,
     pub confirm_label: &'a str,
     pub ask_variant: kit::ButtonVariant,
@@ -1791,8 +1922,6 @@ pub(super) fn confirm_buttons(
     let ConfirmSpec {
         key,
         ask_id,
-        cancel_id,
-        confirm_id,
         ask_label,
         confirm_label,
         ask_variant,
@@ -1801,6 +1930,8 @@ pub(super) fn confirm_buttons(
         command,
     } = spec;
     if !disabled && view.confirm_key.as_deref() == Some(key.as_str()) {
+        let cancel_id = SharedString::from(format!("{ask_id}-cancel"));
+        let confirm_id = SharedString::from(format!("{ask_id}-confirm"));
         let e_yes = cx.entity().downgrade();
         let e_no = e_yes.clone();
         div()
@@ -1919,6 +2050,15 @@ fn custom_font_text(raw: &str) -> String {
     }
 }
 
+fn reset_line_text(input: &mut SingleLine, text: String, cx: &mut Context<SingleLine>) {
+    let end = text.len();
+    input.draft.text = text;
+    input.draft.set_selection(end..end);
+    input.draft.mark = None;
+    input.draft.error = None;
+    cx.notify();
+}
+
 fn font_line_entity(english: bool, initial: &str, cx: &mut Context<SingleLine>) -> SingleLine {
     let mut line = SingleLine::new(Purpose::Search { english }, cx);
     line.draft.text = initial.to_owned();
@@ -1929,15 +2069,9 @@ fn font_line_entity(english: bool, initial: &str, cx: &mut Context<SingleLine>) 
 
 fn set_line_if_unfocused(entity: &Entity<SingleLine>, value: &str, window: &Window, cx: &mut App) {
     entity.update(cx, |input, cx| {
-        if input.focus.is_focused(window) || input.draft.text == value {
-            return;
+        if !input.focus.is_focused(window) && input.draft.text != value {
+            reset_line_text(input, value.to_owned(), cx);
+            window.notify_text_input_changed(&input.focus);
         }
-        input.draft.text = value.to_owned();
-        let end = input.draft.text.len();
-        input.draft.set_selection(end..end);
-        input.draft.mark = None;
-        input.draft.error = None;
-        window.notify_text_input_changed(&input.focus);
-        cx.notify();
     });
 }

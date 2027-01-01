@@ -170,57 +170,13 @@ fn each_action_has_a_stable_control_and_translated_labels() {
 
 #[test]
 fn vault_wired_trial_exercises_system_retention_and_stale_delete_protection() {
-    use crate::platform::credentials::{decode_envelope, encode_envelope, slot_key};
-    use std::{
-        collections::BTreeMap,
-        sync::{Arc, Mutex},
-    };
-
-    #[derive(Clone, Default)]
-    struct SharedVault(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
-
-    impl CredentialVault for SharedVault {
-        fn store(&self, slot: Slot, secret: &[u8]) -> Result<(), VaultError> {
-            let encoded = encode_envelope(slot.credential, secret)?;
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(slot_key(slot), encoded);
-            Ok(())
-        }
-        fn load(&self, slot: Slot) -> Result<Option<(Id, Vec<u8>)>, VaultError> {
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&slot_key(slot))
-                .map(|raw| decode_envelope(raw))
-                .transpose()
-        }
-        fn remove_if_matches(&self, slot: Slot) -> Result<bool, VaultError> {
-            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            let key = slot_key(slot);
-            let Some(raw) = guard.get(&key) else {
-                return Ok(false);
-            };
-            let (stored, _) = decode_envelope(raw)?;
-            if stored != slot.credential {
-                return Err(VaultError::ChangedOrUnreadable);
-            }
-            Ok(guard.remove(&key).is_some())
-        }
-    }
+    use crate::ui::account::TestVault;
 
     let now = Instant::now();
-    let shared = SharedVault::default();
+    let shared = TestVault::default();
     let mut client = Client::with_vault(1, 2, Box::new(shared.clone())).unwrap();
     // Construction never probes or writes to the vault.
-    assert!(
-        shared
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-    );
+    assert!(shared.is_empty());
 
     assert_eq!(client.act(Google, now), SystemStored);
     let iris_lease = client
@@ -240,10 +196,10 @@ fn vault_wired_trial_exercises_system_retention_and_stale_delete_protection() {
     // Grant & revoke external repo and source independently.
     assert_eq!(client.act(GrantRepo, now), SystemStored);
     assert_eq!(client.act(GrantSource, now), SystemStored);
-    assert_eq!(shared.0.lock().unwrap_or_else(|e| e.into_inner()).len(), 3);
+    assert_eq!(shared.len(), 3);
     assert_eq!(client.act(RevokeRepo, now), Revoked);
     assert_eq!(client.act(RevokeSource, now), Revoked);
-    assert_eq!(shared.0.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+    assert_eq!(shared.len(), 1);
 
     // Simulate a newer login overwriting the same slot before this client signs out.
     let newer_slot = Slot {
@@ -259,11 +215,5 @@ fn vault_wired_trial_exercises_system_retention_and_stale_delete_protection() {
     );
     // Matching deletion clears it cleanly.
     assert_eq!(shared.remove_if_matches(newer_slot), Ok(true));
-    assert!(
-        shared
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-    );
+    assert!(shared.is_empty());
 }

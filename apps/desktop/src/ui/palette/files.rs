@@ -35,34 +35,21 @@ enum Issue {
 
 impl Issue {
     fn label(self, a: crate::ui::kit::Appearance) -> &'static str {
-        match self {
-            Self::Cancelled => a.label("已取消。", "Cancelled."),
-            Self::Selection => a.label(
-                "无法选择文件或文件夹。",
-                "Could not select a file or folder.",
-            ),
-            Self::NonLocal => a.label("请选择本地文件或文件夹。", "Choose a local file or folder."),
-            Self::TooLarge => a.label("快捷键文件过大。", "The shortcut file is too large."),
-            Self::Scope => a.label(
-                "方案或内容类别不匹配。请使用同一方案，在对应类别下导入或导出。",
-                "Use the same scheme and select the matching content type for import or export.",
-            ),
-            Self::Invalid => a.label(
-                "快捷键文件或绑定无效，当前设置未更改。",
-                "Invalid file or shortcut. Your current settings are unchanged.",
-            ),
-            Self::Exists => a.label(
-                "文件已存在或目标已更换，请选择其他文件夹。",
-                "The file exists or the destination changed. Choose another folder.",
-            ),
-            Self::Write => a.label(
-                "无法在所选文件夹新建快捷键文件。",
-                "Could not create a shortcut file in that folder.",
-            ),
-            Self::Read => a.label(
-                "无法读取快捷键文件。请选择不超过 256 KiB 的普通 JSON 文件。",
-                "Could not read the shortcut file. Choose a regular JSON file up to 256 KiB.",
-            ),
+        macro_rules! issues {
+            ($($v:ident => ($zh:literal, $en:literal);)+) => {
+                match self { $(Self::$v => a.label($zh, $en),)+ }
+            };
+        }
+        issues! {
+            Cancelled => ("已取消。", "Cancelled.");
+            Selection => ("无法选择文件或文件夹。", "Could not select a file or folder.");
+            NonLocal => ("请选择本地文件或文件夹。", "Choose a local file or folder.");
+            TooLarge => ("快捷键文件过大。", "The shortcut file is too large.");
+            Scope => ("方案或内容类别不匹配。请使用同一方案，在对应类别下导入或导出。", "Use the same scheme and select the matching content type for import or export.");
+            Invalid => ("快捷键文件或绑定无效，当前设置未更改。", "Invalid file or shortcut. Your current settings are unchanged.");
+            Exists => ("文件已存在或目标已更换，请选择其他文件夹。", "The file exists or the destination changed. Choose another folder.");
+            Write => ("无法在所选文件夹新建快捷键文件。", "Could not create a shortcut file in that folder.");
+            Read => ("无法读取快捷键文件。请选择不超过 256 KiB 的普通 JSON 文件。", "Could not read the shortcut file. Choose a regular JSON file up to 256 KiB.");
         }
     }
 }

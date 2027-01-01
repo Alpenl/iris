@@ -25,33 +25,19 @@ pub(super) enum Problem {
 
 impl Problem {
     pub(super) fn label(self, en: bool) -> &'static str {
-        match (self, en) {
-            (Self::Cancelled, false) => "已取消。",
-            (Self::Cancelled, true) => "Cancelled.",
-            (Self::Busy, false) => "资料忙，请稍后重试。",
-            (Self::Busy, true) => "The profile is busy. Try again shortly.",
-            (Self::Missing, false) => "尚无可备份的偏好。请先在普通资料中保存偏好。",
-            (Self::Missing, true) => {
-                "No supported preferences have been saved yet. Save a preference in this profile first."
-            }
-            (Self::Unreadable, false) => "无法安全读取当前资料。请保留原件并检查资料目录。",
-            (Self::Unreadable, true) => {
-                "Unable to read this profile safely. Keep the originals and check the profile folder."
-            }
-            (Self::Destination, false) => {
-                "请在资料和已有备份以外选择独立的本地空目录。现有文件不会被替换。"
-            }
-            (Self::Destination, true) => {
-                "Choose an empty local folder outside profiles and existing backups. Existing files are never replaced."
-            }
-            (Self::Changed, false) => "资料、偏好或目标目录已变化。请重新核对。",
-            (Self::Changed, true) => {
-                "The profile, preferences or destination changed. Review again."
-            }
-            (Self::Write, false) => "无法创建备份。请检查写入权限和剩余空间。",
-            (Self::Write, true) => {
-                "Could not create the backup. Check write permission and available space."
-            }
+        macro_rules! msg {
+            ($($v:ident => ($zh:literal, $eng:literal);)+) => {
+                match self { $(Self::$v => if en { $eng } else { $zh },)+ }
+            };
+        }
+        msg! {
+            Cancelled => ("已取消。", "Cancelled.");
+            Busy => ("资料忙，请稍后重试。", "The profile is busy. Try again shortly.");
+            Missing => ("尚无可备份的偏好。请先在普通资料中保存偏好。", "No supported preferences have been saved yet. Save a preference in this profile first.");
+            Unreadable => ("无法安全读取当前资料。请保留原件并检查资料目录。", "Unable to read this profile safely. Keep the originals and check the profile folder.");
+            Destination => ("请在资料和已有备份以外选择独立的本地空目录。现有文件不会被替换。", "Choose an empty local folder outside profiles and existing backups. Existing files are never replaced.");
+            Changed => ("资料、偏好或目标目录已变化。请重新核对。", "The profile, preferences or destination changed. Review again.");
+            Write => ("无法创建备份。请检查写入权限和剩余空间。", "Could not create the backup. Check write permission and available space.");
         }
     }
 }

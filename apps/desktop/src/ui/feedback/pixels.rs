@@ -13,12 +13,48 @@ pub(crate) fn dimensions(bytes: &[u8]) -> Option<[u32; 2]> {
 /// Re-encode exactly the visible result on white. RGB in transparent areas
 /// and hidden alpha channels cannot survive into a user's attachment.
 pub(crate) fn flatten(bytes: &mut [u8]) {
-    for pixel in bytes.as_chunks_mut::<4>().0 {
-        let alpha = u32::from(pixel[3]);
-        for channel in &mut pixel[..3] {
-            *channel = ((u32::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+    macro_rules! blend_px {
+        ($px:expr) => {{
+            let a = $px[3];
+            if a != 255 {
+                if a == 0 {
+                    *$px = [255, 255, 255, 255];
+                } else {
+                    let alpha = u32::from(a);
+                    let bias = 255 * (255 - alpha) + 128;
+                    let r = u32::from($px[0]) * alpha + bias;
+                    let g = u32::from($px[1]) * alpha + bias;
+                    let b = u32::from($px[2]) * alpha + bias;
+                    *$px = [
+                        ((r + (r >> 8)) >> 8) as u8,
+                        ((g + (g >> 8)) >> 8) as u8,
+                        ((b + (b >> 8)) >> 8) as u8,
+                        255,
+                    ];
+                }
+            }
+        }};
+    }
+    let (blocks, tail) = bytes.as_chunks_mut::<32>();
+    for block in blocks {
+        if (block[3]
+            & block[7]
+            & block[11]
+            & block[15]
+            & block[19]
+            & block[23]
+            & block[27]
+            & block[31])
+            == 255
+        {
+            continue;
         }
-        pixel[3] = 255;
+        for pixel in block.as_chunks_mut::<4>().0 {
+            blend_px!(pixel);
+        }
+    }
+    for pixel in tail.as_chunks_mut::<4>().0 {
+        blend_px!(pixel);
     }
 }
 
@@ -64,5 +100,15 @@ mod tests {
             pixel.swap(0, 2);
         }
         assert_eq!(&bytes[4..8], &[9, 6, 4, 255]);
+        // Exhaustively prove bit-exact parity with integer division across all 65,536 (c, alpha) pairs.
+        for a in 0..=255u8 {
+            for c in 0..=255u8 {
+                let mut px = [c, c, c, a];
+                flatten(&mut px);
+                let alpha = u32::from(a);
+                let expected = ((u32::from(c) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+                assert_eq!(px, [expected, expected, expected, 255]);
+            }
+        }
     }
 }

@@ -162,9 +162,9 @@ impl Desktop {
         if let Some(panel) = self.palette.as_mut()
             && let Some(row) = panel.rows.iter().find(|r| r.focus.is_focused(window))
         {
-            // Busy rows have no GPUI focus target. The original handle is
-            // meaningful only while this exact list remains mounted.
-            panel.video_resume = Some(row.focus.clone());
+            // Busy rows have no GPUI focus target. Track the item identity so
+            // filtering or remounting rows while busy still restores focus cleanly.
+            panel.video_resume = Some(row.result.item);
             window.focus(&panel.back, cx);
         }
     }
@@ -198,13 +198,13 @@ impl Desktop {
         }
     }
 
-    fn video_focus(&self, window: &Window, resume: Option<FocusHandle>) -> Option<FocusHandle> {
+    fn video_focus(&self, window: &Window, resume: Option<Item>) -> Option<FocusHandle> {
         let panel = self.palette.as_ref()?;
         for row in &panel.rows {
             if row.focus.is_focused(window) && !self.row_enabled(row.result.item) {
                 return Some(panel.back.clone());
             }
-            if Some(&row.focus) == resume.as_ref() && self.row_enabled(row.result.item) {
+            if Some(row.result.item) == resume && self.row_enabled(row.result.item) {
                 return Some(row.focus.clone());
             }
         }

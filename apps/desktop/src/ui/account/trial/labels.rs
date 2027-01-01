@@ -1,66 +1,33 @@
 use super::{Choice, Client, Error, Instant, Methods, Outcome, Provider, repository, source};
 
-impl Choice {
-    pub(in crate::ui) const ALL: [Self; 13] = [
-        Self::Google,
-        Self::GitHub,
-        Self::SignOut,
-        Self::CancelLogin,
-        Self::ReturnLogin,
-        Self::SendEdit,
-        Self::ReturnEdit,
-        Self::Bind,
-        Self::Remove,
-        Self::GrantRepo,
-        Self::RevokeRepo,
-        Self::GrantSource,
-        Self::RevokeSource,
-    ];
-
-    pub(in crate::ui) fn names(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Google => ("模拟登录 A · Google", "Simulate sign-in A · Google"),
-            Self::GitHub => ("模拟登录 B · GitHub", "Simulate sign-in B · GitHub"),
-            Self::SignOut => ("退出模拟账号", "Sign out of mock account"),
-            Self::CancelLogin => (
-                "取消一次 A 登录，保留回执",
-                "Cancel sign-in A and hold reply",
-            ),
-            Self::ReturnLogin => ("送回旧登录回执", "Deliver late sign-in reply"),
-            Self::SendEdit => ("发送一条模拟收藏修改", "Send one mock favorite change"),
-            Self::ReturnEdit => ("送回收藏回执", "Deliver favorite reply"),
-            Self::Bind => (
-                "尝试绑定同邮箱的另一账号",
-                "Try linking a different account with the same email",
-            ),
-            Self::Remove => (
-                "尝试移除最后一种登录方式",
-                "Try removing the last sign-in method",
-            ),
-            Self::GrantRepo => ("授权模拟私库", "Allow mock private repository"),
-            Self::RevokeRepo => ("撤回私库授权", "Revoke repository access"),
-            Self::GrantSource => ("授权模拟来源", "Allow mock source"),
-            Self::RevokeSource => ("撤回来源授权", "Revoke source access"),
+macro_rules! define_trial_choices {
+    ($count:literal; $( $variant:ident => ($id:literal, $zh:literal, $en:literal) ),+ $(,)?) => {
+        impl Choice {
+            pub(in crate::ui) const ALL: [Self; $count] = [ $( Self::$variant ),+ ];
+            pub(in crate::ui) fn names(self) -> (&'static str, &'static str) {
+                match self { $( Self::$variant => ($zh, $en) ),+ }
+            }
+            pub(in crate::ui) fn id(self) -> &'static str {
+                match self { $( Self::$variant => $id ),+ }
+            }
         }
-    }
+    };
+}
 
-    pub(in crate::ui) fn id(self) -> &'static str {
-        match self {
-            Self::Google => "trial-google",
-            Self::GitHub => "trial-github",
-            Self::SignOut => "trial-logout",
-            Self::CancelLogin => "trial-cancel",
-            Self::ReturnLogin => "trial-login-reply",
-            Self::SendEdit => "trial-edit",
-            Self::ReturnEdit => "trial-edit-reply",
-            Self::Bind => "trial-link",
-            Self::Remove => "trial-unlink",
-            Self::GrantRepo => "trial-repository",
-            Self::RevokeRepo => "trial-revoke-repository",
-            Self::GrantSource => "trial-source",
-            Self::RevokeSource => "trial-revoke-source",
-        }
-    }
+define_trial_choices! { 13;
+    Google => ("trial-google", "模拟登录 A · Google", "Simulate sign-in A · Google"),
+    GitHub => ("trial-github", "模拟登录 B · GitHub", "Simulate sign-in B · GitHub"),
+    SignOut => ("trial-logout", "退出模拟账号", "Sign out of mock account"),
+    CancelLogin => ("trial-cancel", "取消一次 A 登录，保留回执", "Cancel sign-in A and hold reply"),
+    ReturnLogin => ("trial-login-reply", "送回旧登录回执", "Deliver late sign-in reply"),
+    SendEdit => ("trial-edit", "发送一条模拟收藏修改", "Send one mock favorite change"),
+    ReturnEdit => ("trial-edit-reply", "送回收藏回执", "Deliver favorite reply"),
+    Bind => ("trial-link", "尝试绑定同邮箱的另一账号", "Try linking a different account with the same email"),
+    Remove => ("trial-unlink", "尝试移除最后一种登录方式", "Try removing the last sign-in method"),
+    GrantRepo => ("trial-repository", "授权模拟私库", "Allow mock private repository"),
+    RevokeRepo => ("trial-revoke-repository", "撤回私库授权", "Revoke repository access"),
+    GrantSource => ("trial-source", "授权模拟来源", "Allow mock source"),
+    RevokeSource => ("trial-revoke-source", "撤回来源授权", "Revoke source access"),
 }
 
 impl Outcome {

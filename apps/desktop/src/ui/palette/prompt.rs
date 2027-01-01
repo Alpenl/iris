@@ -43,29 +43,37 @@ pub(super) struct Prompt {
     scroll: ScrollHandle,
 }
 
+fn is_bare_modifier(key: &str) -> bool {
+    matches!(
+        key,
+        "shift" | "control" | "alt" | "platform" | "super" | "meta" | "fn"
+    )
+}
+
 fn edit_error(a: Appearance, error: Error) -> &'static str {
-    match error {
-        Error::Protected(_) => a.label(
+    let (zh, en) = match error {
+        Error::Protected(_) => (
             "该按键由系统或焦点导航保留，请换一个按键。",
             "The system or focus navigation reserves that key. Try another.",
         ),
-        Error::TooMany => a.label(
+        Error::TooMany => (
             "备用按键已满，请先清除不需要的绑定。",
             "Remove a shortcut before adding another.",
         ),
-        Error::Unavailable => a.label(
+        Error::Unavailable => (
             "该按键或命令暂不可用，请换一个按键。",
             "This shortcut or command is unavailable. Try another key.",
         ),
-        Error::Stale => a.label(
+        Error::Stale => (
             "键位已变更，请重新预览。",
             "The shortcuts have changed. Review them again.",
         ),
-        Error::Invalid | Error::Scoped => a.label(
+        Error::Invalid | Error::Scoped => (
             "无法使用该组合键，请重新录制。",
             "Invalid shortcut. Record another one.",
         ),
-    }
+    };
+    a.label(zh, en)
 }
 
 impl Desktop {
@@ -317,7 +325,7 @@ impl Desktop {
                 add,
             } = prompt.intent =>
             {
-                if !event.is_held {
+                if !event.is_held && !is_bare_modifier(&key.key) {
                     let proposal =
                         Chord::from_parts(&key.key, m.platform, m.control, m.alt, m.shift)
                             .and_then(|key| {
@@ -487,5 +495,25 @@ impl Desktop {
                 )
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_modifier_keydowns_are_ignored_while_recording_chords() {
+        for modifier in ["shift", "control", "alt", "platform", "super", "meta", "fn"] {
+            assert!(is_bare_modifier(modifier), "{modifier}");
+        }
+        for actual_key in ["k", "space", "f1", "escape", "tab"] {
+            assert!(!is_bare_modifier(actual_key), "{actual_key}");
+        }
+        assert!(edit_error(Appearance::default(), Error::Invalid).contains("重新录制"));
+        assert!(
+            edit_error(Appearance::default().with_english(true), Error::Invalid)
+                .contains("Record another")
+        );
     }
 }

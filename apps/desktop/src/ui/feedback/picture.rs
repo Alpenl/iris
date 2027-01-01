@@ -22,20 +22,16 @@ pub(super) enum SelectionError {
 
 impl SelectionError {
     pub(super) fn message(self, a: Appearance) -> &'static str {
-        match self {
-            Self::Invalid => a.label(
-                "请选择一张不超过 2 MiB 的静态 PNG 截图。",
-                "Choose a static PNG screenshot up to 2 MiB.",
-            ),
-            Self::TooLarge => a.label(
-                "截图尺寸过大或编码后超过 2 MiB，请裁剪后重试。",
-                "The image is too large or exceeds 2 MiB after conversion. Crop it and try again.",
-            ),
-            Self::Cancelled => a.label("已取消截图选择。", "Screenshot selection cancelled."),
-            Self::Picker => a.label(
-                "无法选择截图，请重新选择本机 PNG 文件。",
-                "Could not select a screenshot. Try a local PNG file.",
-            ),
+        macro_rules! msg {
+            ($($v:ident => ($zh:literal, $en:literal);)+) => {
+                match self { $(Self::$v => a.label($zh, $en),)+ }
+            };
+        }
+        msg! {
+            Invalid => ("请选择一张不超过 2 MiB 的静态 PNG 截图。", "Choose a static PNG screenshot up to 2 MiB.");
+            TooLarge => ("截图尺寸过大或编码后超过 2 MiB，请裁剪后重试。", "The image is too large or exceeds 2 MiB after conversion. Crop it and try again.");
+            Cancelled => ("已取消截图选择。", "Screenshot selection cancelled.");
+            Picker => ("无法选择截图，请重新选择本机 PNG 文件。", "Could not select a screenshot. Try a local PNG file.");
         }
     }
 }
@@ -123,8 +119,8 @@ fn decode(bytes: &[u8], token: &CancelToken) -> Result<Selection, SelectionError
     if token.is_cancelled() {
         return Err(SelectionError::Cancelled);
     }
-    for pixel in image.pixels_mut() {
-        pixel.0.swap(0, 2);
+    for px in image.as_mut().as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
     }
     Ok(Selection {
         bgra: image,
