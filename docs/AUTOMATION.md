@@ -30,6 +30,8 @@ Windows 作业先查普通程序的 DLL 导入，再链接开发版探针。[mac
 
 M0-3a 的 `linux-headless` 检查 `iris-core` 与 `iris-app` 的真实测试输出。`Next macOS (macos-15)`、`Next macOS (macos-15-intel)` 和 `Next Windows` 检查桌面启动及会话。官方包仍按固定环境复建或比对，示例与契约夹具检查非空。旧版宿主忽略用例、照片实窗与账号流程只在冻结检出回放。未覆盖的能力依验收表保留待验。
 
+Intel macOS 运行器上曾出现随附插件首次调用超时。该作业用 `RUST_TEST_THREADS=2` 限制同时执行的 Rust 测试数，减少多个用例并行启动原生工作线程和编译 Wasm 时的争用。它不改变 Cargo 编译并行度、插件时限或测试范围。更换运行器后，先以默认并发复测冷启动和工作区，再评估移除此设置。
+
 现有[分类器](../scripts/ci-changes.py)在 PR 合并结果上与第一父提交比较，要求两个父提交可用。重命名同时考虑删除与新增。本地使用 [dev.py](../scripts/dev.py) 检查索引、未暂存和未跟踪改动。带 `--base` 时还比较已提交差异。本地始终运行项目检查。GitHub 上原 Checks 对纯文档可以跳过主要步骤，独立文档作业给出明确结果。
 
 现有[文档工作流](../.github/workflows/documentation.yml)调用与[本地相同的测试](GOVERNANCE.md#本地检查)，覆盖任务依赖、冻结的动作和字段、复验节点及状态反例。运行通过只证明结构一致。按[交付决定](decisions/0003-delivery-boundaries.md)区分必需的贡献验证、受信发行检查与可单独启用的协作自动化。

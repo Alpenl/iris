@@ -482,6 +482,9 @@ jobs:
           rustup default 1.100.0
           TOOLCHAIN="$(python -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])')"
           echo "RUSTUP_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+          # Leave CPU time for cold Wasm compilation on Intel runners. Each
+          # test can start its own workers with a real wall-clock deadline.
+          echo "RUST_TEST_THREADS=2" >> "$GITHUB_ENV"
       - name: Cache Cargo dependencies and build artifacts
         id: cargo-cache
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.scripts_only != 'true' && matrix.runner != 'macos-15-intel'
