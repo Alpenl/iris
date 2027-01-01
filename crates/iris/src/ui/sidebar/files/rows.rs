@@ -136,6 +136,10 @@ fn entry_text(text: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+// This explicit action ID tells Iris that the source owns its own server-side
+// favorite state. Do not also render Iris' local-library favorite star.
+const PIPIGX_FAVORITE_ACTION_ID: &str = "pipigx_favorite_toggle";
+
 fn entry_action_buttons(
     model: &Entity<WindowShell>,
     id_prefix: &'static str,
@@ -162,7 +166,7 @@ fn entry_action_buttons(
     entry
         .actions
         .iter()
-        .take(3)
+        .take(4)
         .map(|action| {
             let pid = plugin_id.clone();
             let sid = source_id.clone();
@@ -171,8 +175,16 @@ fn entry_action_buttons(
             let aid = action.id.clone();
             let row_uri = uri.clone();
             let comment_button = action.icon.as_deref() == Some("message-circle");
+            let pipigx_favorite_button = action.id == PIPIGX_FAVORITE_ACTION_ID;
+            let is_pipigx_favorited = pipigx_favorite_button && action.label == "已收藏";
             let svg_path = if comment_button {
                 icon_path(Icon::MessageCircle)
+            } else if pipigx_favorite_button {
+                icon_path(if is_pipigx_favorited {
+                    Icon::StarFill
+                } else {
+                    Icon::Star
+                })
             } else {
                 action
                     .icon
@@ -183,8 +195,8 @@ fn entry_action_buttons(
             div()
                 .id(directory_action_id(id_prefix, uri, &action.id))
                 .size(px(ENTRY_ACTION_BTN_SIZE))
-                .when(comment_button, |d| {
-                    d.w(px(50.))
+                .when(comment_button || pipigx_favorite_button, |d| {
+                    d.w(px(if pipigx_favorite_button { 64. } else { 50. }))
                         .px(px(4.))
                         .gap(px(3.))
                         .text_size(t.text_xs)
@@ -215,6 +227,9 @@ fn entry_action_buttons(
                 }))
                 .child(svg().path(svg_path).size(t.icon_sm).text_color(t.text_dim))
                 .when(comment_button, |d| d.child("评论"))
+                .when(pipigx_favorite_button, |d| {
+                    d.child(if is_pipigx_favorited { "已收藏" } else { "收藏" })
+                })
                 .into_any_element()
         })
         .collect()
@@ -505,18 +520,27 @@ fn media_item_row(
     let entry = source_entry(m, item.row_uri());
     let entry_desc = entry.and_then(|e| entry_text(e.description.as_deref()));
     let entry_badge = entry.and_then(|e| entry_text(e.badge.as_deref()));
-    let star_btn = favorite_star(model, &item, store.is_favorite(&item.uri), ctx.t);
+    let plugin_owns_favorite = entry.is_some_and(|entry| {
+        entry
+            .actions
+            .iter()
+            .any(|action| action.id == PIPIGX_FAVORITE_ACTION_ID)
+    });
+    let star_btn = (!plugin_owns_favorite)
+        .then(|| favorite_star(model, &item, store.is_favorite(&item.uri), ctx.t));
     let badge_el = entry_badge.map(|b| badge_pill(b, false, ctx.t, cx).into_any_element());
     let action_btns = entry_action_buttons(model, "dir-media-act", item.row_uri(), m, entry, ctx.t);
     let trailing = if badge_el.is_none() && action_btns.is_empty() {
         star_btn
     } else {
-        hstack(SPACE_XS)
-            .flex_none()
-            .children(badge_el)
-            .children(action_btns)
-            .child(star_btn)
-            .into_any_element()
+        Some(
+            hstack(SPACE_XS)
+                .flex_none()
+                .children(badge_el)
+                .children(action_btns)
+                .children(star_btn)
+                .into_any_element(),
+        )
     };
     #[cfg(any(debug_assertions, feature = "devtools"))]
     let cover = thumbnail.as_ref().map(|image| image.id.0);
