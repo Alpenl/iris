@@ -1,6 +1,7 @@
 //! Real libmpv transport. The known marker schedule is independent of the
 //! decoder. See tests/probes/media for the reversible synthetic input.
 mod chapters;
+mod sync_group;
 
 use super::{Playback, Update};
 use iris_core::{Action, Session, State};
