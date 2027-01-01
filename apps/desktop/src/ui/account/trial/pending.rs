@@ -112,10 +112,37 @@ impl Device {
             .ok_or(Error::Disabled)
     }
 
-    pub(super) fn export(&self, now: Instant, output: impl std::io::Write) -> Result<(), Error> {
+    pub(super) fn retained(&self, now: Instant) -> impl Iterator<Item = Space> {
+        let active = self.space(now).ok();
+        let owner = active.or_else(|| {
+            self.retained_review
+                .and_then(|(owner, expiry)| (now < expiry).then_some(owner))
+        });
+        self.edits
+            .replicas
+            .iter()
+            .filter_map(move |(&space, replica)| {
+                let owner = owner?;
+                (owner.service == space.service
+                    && owner.account == space.account
+                    && space.space <= owner.space
+                    && Some(space) != active
+                    && !replica.items.is_empty())
+                .then_some(space)
+            })
+    }
+
+    pub(super) fn export(
+        &self,
+        space: Space,
+        now: Instant,
+        output: impl std::io::Write,
+    ) -> Result<(), Error> {
         // A readable local copy does not require a remote unlock, quota or
         // connection. Never infer the owner from another device or snapshot.
-        let space = self.space(now)?;
+        if self.space(now).ok() != Some(space) && !self.retained(now).any(|old| old == space) {
+            return Err(Error::Disabled);
+        }
         let replica = self.edits.replicas.get(&space).ok_or(Error::Disabled)?;
         if replica.items.is_empty() {
             return Err(Error::Disabled);
@@ -131,12 +158,12 @@ impl Device {
         serde_json::to_writer(output, &rows).map_err(|_| Error::Unavailable)
     }
 
-    pub(super) fn verify_export(&self, now: Instant) -> Result<(), Error> {
+    pub(super) fn verify_export(&self, space: Space, now: Instant) -> Result<(), Error> {
         let mut stream = Vec::new();
-        self.export(now, &mut stream)?;
+        self.export(space, now, &mut stream)?;
         let rows: Vec<ExportRow> =
             serde_json::from_slice(&stream).map_err(|_| Error::Unavailable)?;
-        let items = &self.edits.replicas[&self.space(now)?].items;
+        let items = &self.edits.replicas[&space].items;
         if rows.len() != items.len()
             || !rows
                 .iter()

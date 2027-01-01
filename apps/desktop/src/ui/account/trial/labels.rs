@@ -17,7 +17,7 @@ macro_rules! choices {
     };
 }
 
-choices! { 50;
+choices! { 51;
     Google => ("trial-google", "模拟登录 A · Google", "Simulate sign-in A · Google"),
     GitHub => ("trial-github", "模拟登录 B · GitHub", "Simulate sign-in B · GitHub"),
     LinkedLogin => ("trial-linked-login", "用已绑定的另一 GitHub 身份登录", "Sign in with the linked GitHub identity"),
@@ -27,6 +27,7 @@ choices! { 50;
     Disconnect => ("trial-offline", "模拟这台设备断网", "Disconnect this mock device"),
     Reconnect => ("trial-reconnect", "重连并核对远端撤销", "Reconnect and verify revocations"),
     ExportPreview => ("trial-export", "核对本机记录和冲突副本的导出内容", "Check local export with conflict copies"),
+    RetainedPreview => ("trial-retained", "核对旧空间留在本机的副本", "Check local copies of retired spaces"),
     CreateSpace => ("trial-create", "创建模拟空间并保管恢复码", "Create mock space and retain recovery code"),
     Recover => ("trial-recover", "使用模拟恢复码解锁并换码", "Unlock and rotate the mock recovery code"),
     SupplyCode => ("trial-supply-code", "模拟持有人另行提供恢复码...", "Have the holder provide a recovery code..."),
@@ -104,6 +105,7 @@ outcomes! {
     Reconnected => ("已重连并核对授权，未上传修改。", "Reconnected and checked access. No edits uploaded."),
     AccessLost => ("此设备的远端授权已失效。本机副本保留。", "Remote access ended. Local copies remain."),
     ExportReady => ("已核对本机导出内容，未写入文件。", "Local export verified in memory. No file was written."),
+    RetainedReady => ("已核对旧空间的本机副本，未恢复远端授权或写入文件。", "Local copies verified. No access restored or files written."),
     Created => ("已保管模拟恢复码。请选择同步范围。", "Mock recovery code retained. Choose what to sync."),
     WarnCode => ("需要持有人提供当前恢复码。继续将信任这台设备并使旧码失效。", "The holder must supply the current code. This trusts the device and invalidates the old code."),
     Recovered => ("已解锁，原模拟恢复码失效。", "Unlocked. The previous recovery code has expired."),

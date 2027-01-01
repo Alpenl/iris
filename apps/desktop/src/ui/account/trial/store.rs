@@ -24,7 +24,7 @@ pub(super) struct Store {
     pub data: Snapshot,
     pub limit: u64,
     pub recovery: ring::digest::Digest,
-    pub backup: Option<Snapshot>,
+    pub backup: Option<(Instant, Snapshot)>,
     history: Vec<(Instant, Vec<Sealed>)>,
 }
 
@@ -56,11 +56,9 @@ impl Store {
         if self.history.len() > MAX_HISTORY {
             self.history.drain(..self.history.len() - MAX_HISTORY);
         }
-        if self
-            .backup
-            .as_ref()
-            .is_some_and(|backup| self.expired(backup.revision))
-        {
+        if self.backup.as_ref().is_some_and(|(at, backup)| {
+            now.saturating_duration_since(*at) >= RETENTION || self.expired(backup.revision)
+        }) {
             self.backup = None;
         }
     }
@@ -76,7 +74,7 @@ impl Store {
 
     pub fn restore(&mut self, now: Instant) -> Result<(), Error> {
         self.trim(now);
-        let mut next = self.backup.clone().ok_or(Error::Stale)?;
+        let (_, mut next) = self.backup.clone().ok_or(Error::Stale)?;
         for (_, batch) in &self.history {
             if batch[0].revision <= next.revision {
                 continue;

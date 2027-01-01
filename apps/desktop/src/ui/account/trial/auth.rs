@@ -336,6 +336,9 @@ impl Device {
         );
         match result {
             Ok(retention) => {
+                if matches!(exchange.request.action(), Action::Login(_)) {
+                    self.retained_review = None;
+                }
                 let grant = service
                     .grants
                     .get(&exchange.credential)

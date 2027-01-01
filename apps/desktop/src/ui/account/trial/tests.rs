@@ -835,7 +835,11 @@ fn an_offline_export_contains_both_rewatch_positions_and_no_service_state() {
     let temp = tempfile::tempdir().unwrap();
     let output = temp.path().join("synthetic-local.json");
     c.active
-        .export(now, std::fs::File::create_new(&output).unwrap())
+        .export(
+            c.active.space(now).unwrap(),
+            now,
+            std::fs::File::create_new(&output).unwrap(),
+        )
         .unwrap();
     let rows: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
@@ -870,6 +874,70 @@ fn an_offline_export_contains_both_rewatch_positions_and_no_service_state() {
     assert_eq!(c.act(SignOut, now), SignedOut);
     assert_eq!(c.act(GitHub, now), SessionOnly);
     let mut empty = Vec::new();
-    assert_eq!(c.active.export(now, &mut empty), Err(Error::Disabled));
+    assert_eq!(
+        c.active.export(space, now, &mut empty),
+        Err(Error::Disabled)
+    );
     assert!(empty.is_empty());
+}
+
+#[test]
+fn archive_can_be_reviewed_after_clearing_or_closing_but_not_after_switching_owner() {
+    let now = Instant::now();
+    let mut c = seeded(now);
+    let first = c.active.space(now).unwrap();
+    assert!(!c.allows(RetainedPreview, now));
+    assert_eq!(c.act(Clear, now), WarnClear);
+    assert_eq!(c.act(ConfirmClear, now), Cleared);
+    assert_eq!(c.act(RetainedPreview, now), RetainedReady);
+    assert_eq!(
+        c.act(RetainedPreview, now + LIFETIME),
+        Rejected(Error::Stale)
+    );
+    assert_eq!(c.act(Google, now + LIFETIME), SessionOnly);
+    let now = now + LIFETIME;
+    assert_eq!(c.act(RetainedPreview, now), RetainedReady);
+    assert_eq!(c.act(ExportPreview, now), Rejected(Error::Stale));
+    let next = c.active.space(now).unwrap();
+    assert_eq!(c.act(CreateSpace, now), Created);
+    assert_eq!(c.act(Samples, now), Edited);
+    assert_eq!(c.act(Close, now), WarnClose);
+    assert_eq!(c.act(ConfirmClose, now), AccountRemoved);
+    let calls = c.service.calls;
+    assert_eq!(c.act(RetainedPreview, now), RetainedReady);
+    for space in [first, next] {
+        let mut stream = Vec::new();
+        c.active.export(space, now, &mut stream).unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&stream).unwrap();
+        assert_eq!(rows.len(), 4);
+    }
+    assert_eq!(c.service.calls, calls);
+    assert!(c.service.spaces.is_empty());
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert!(!c.allows(RetainedPreview, now));
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert_eq!(c.act(GitHub, now), SessionOnly);
+    assert!(!c.allows(RetainedPreview, now));
+    let mut stream = Vec::new();
+    assert_eq!(
+        c.active.export(first, now, &mut stream),
+        Err(Error::Disabled)
+    );
+    assert!(stream.is_empty());
+    assert_eq!(c.act(SignOut, now), SignedOut);
+    assert!(!c.allows(RetainedPreview, now));
+}
+
+#[test]
+fn an_idle_backup_expires_even_when_no_client_moves_the_cursor() {
+    let now = Instant::now();
+    let mut c = seeded(now);
+    let space = c.active.space(now).unwrap();
+    assert_eq!(c.act(Backup, now), BackedUp);
+    let store = c.service.spaces.get_mut(&space).unwrap();
+    let end = now + Duration::from_secs(30 * 86_400);
+    assert_eq!(store.restore(end - Duration::from_secs(1)), Ok(()));
+    assert_eq!(store.restore(end), Err(Error::Stale));
+    assert!(store.backup.is_none());
+    assert_eq!(store.data.rows.len(), 4);
 }

@@ -107,6 +107,9 @@ impl Service {
 struct Device {
     account: Account,
     offline: bool,
+    // A fresh local review directly following clear/delete. Never restores
+    // a cloud grant or carries over to a subsequent sign in.
+    retained_review: Option<(Space, Instant)>,
     // In-process cancellation capabilities never carry a login secret.
     // Keep only the exact handle returned with each mock grant.
     tickets: Vec<Rc<Slot>>,
@@ -124,6 +127,7 @@ impl Device {
     fn new(local: Local, opening: Id, vault: Box<dyn CredentialVault>) -> Self {
         Self {
             offline: false,
+            retained_review: None,
             tickets: Vec::new(),
             withdrawals: Vec::new(),
             account: Account::for_profile(ProfileMode::Normal, local, opening, Some(id(5))),
@@ -261,6 +265,7 @@ impl Client {
                     | Samples
                     | RemoveFavorite
                     | ExportPreview
+                    | RetainedPreview
             )
         {
             return false;
@@ -292,6 +297,7 @@ impl Client {
             }
             Reconnect => d.offline,
             ExportPreview => replica.is_some_and(|replica| !replica.items.is_empty()),
+            RetainedPreview => d.retained(now).next().is_some(),
             SignOut => signed,
             Bind | Remove => d
                 .account
@@ -379,8 +385,14 @@ impl Client {
             }
             Reconnect => return d.reconnect(service, now),
             ExportPreview => {
-                d.verify_export(now)?;
+                d.verify_export(d.space(now)?, now)?;
                 return Ok(Outcome::ExportReady);
+            }
+            RetainedPreview => {
+                for space in d.retained(now) {
+                    d.verify_export(space, now)?;
+                }
+                return Ok(Outcome::RetainedReady);
             }
             CancelLogin => {
                 let login = d.exchange(

@@ -171,6 +171,7 @@ impl Client {
         self.service.remove_space(space, close)?;
         self.recovery.remove(&space);
         self.active.clear_stale_access(&self.service, now)?;
+        self.active.retained_review = Some((space, now + LIFETIME));
         Ok(if close {
             Outcome::AccountRemoved
         } else {
@@ -187,7 +188,7 @@ impl Client {
         let store = self.service.store(slot, now)?;
         let outcome = match choice {
             Choice::Backup => {
-                store.backup = Some(store.data.clone());
+                store.backup = Some((now, store.data.clone()));
                 Outcome::BackedUp
             }
             Choice::Restore => {
