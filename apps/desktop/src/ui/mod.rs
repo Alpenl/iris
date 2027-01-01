@@ -513,7 +513,9 @@ impl Desktop {
             windows::timeline_visibility_from_str(&prefs.timeline_visibility);
         self.player
             .set_playback_mode(windows::playback_mode_from_str(&prefs.end_behavior));
-        self.speed.apply_preferences(prefs);
+        if self.speed.apply_preferences(prefs) {
+            self.cancel_speed(cx);
+        }
         self.details.apply_preferences(prefs);
         self.set_photo_prefs(
             prefs.photo_default_view == "actual",

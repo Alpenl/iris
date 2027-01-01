@@ -102,23 +102,21 @@ impl Item {
 }
 
 impl Speed {
-    pub(super) fn apply_preferences(&mut self, prefs: &iris_data::config::Preferences) {
+    /// Return whether the window must cancel a right-arrow hold. Keep the
+    /// active gesture intact until cancel_speed can restore the player's rate.
+    pub(super) fn apply_preferences(&mut self, prefs: &iris_data::config::Preferences) -> bool {
         self.step = STEPS
             .iter()
             .position(|&s| s == prefs.speed_step as i16)
             .unwrap_or(2);
-        match prefs.hold_speed {
-            0 => {
-                self.right = false;
-                if matches!(self.hold, Hold::Pending(_) | Hold::Active(Key::Right)) {
-                    self.disarm();
-                }
-            }
-            rate => {
-                self.right = true;
-                self.rate = RATES.iter().position(|&r| r == rate).unwrap_or(0);
-            }
+        self.right = prefs.hold_speed != 0;
+        if self.right {
+            self.rate = RATES
+                .iter()
+                .position(|&rate| rate == prefs.hold_speed)
+                .unwrap_or(0);
         }
+        !self.right && matches!(self.hold, Hold::Pending(_) | Hold::Active(Key::Right))
     }
 
     pub(super) fn step_points(&self) -> i16 {
@@ -760,6 +758,43 @@ mod tests {
         custom.apply_preferences(&prefs);
         assert!(custom.right);
         assert_eq!(RATES[custom.rate], 300);
+    }
+
+    #[test]
+    fn a_preference_update_cannot_consume_the_restore_for_an_active_right_hold() {
+        let mut speed = Speed::default();
+        let now = Instant::now();
+        assert_eq!(speed.hold.press(Key::Right, false, true, now), Effect::Arm);
+        assert_eq!(speed.hold.timeout(now), Effect::Boost);
+        let prefs = iris_data::config::Preferences {
+            hold_speed: 0,
+            ..Default::default()
+        };
+        assert!(speed.apply_preferences(&prefs));
+        assert_eq!(speed.hold.release(Key::Right, now + DELAY), Effect::Restore);
+    }
+
+    #[test]
+    fn disabling_the_right_arrow_cancels_its_timer_but_not_a_different_held_shortcut() {
+        let mut speed = Speed::default();
+        let now = Instant::now();
+        let prefs = iris_data::config::Preferences {
+            hold_speed: 0,
+            ..Default::default()
+        };
+        assert_eq!(speed.hold.press(Key::Right, false, true, now), Effect::Arm);
+        assert!(!speed.apply_preferences(&Default::default()));
+        assert!(speed.apply_preferences(&prefs));
+        speed.disarm();
+        assert_eq!(speed.hold.timeout(now), Effect::Pass);
+        assert_eq!(speed.hold.release(Key::Right, now), Effect::Consume);
+        assert!(!speed.apply_preferences(&prefs));
+        assert_eq!(
+            speed.hold.press(Key::Direct, false, true, now),
+            Effect::Boost
+        );
+        assert!(!speed.apply_preferences(&prefs));
+        assert_eq!(speed.hold.release(Key::Direct, now), Effect::Restore);
     }
 
     #[test]
