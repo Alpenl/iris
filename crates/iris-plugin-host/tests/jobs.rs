@@ -127,6 +127,98 @@ fn finishing_local_counts_rechecks_the_retained_archive_after_the_last_slice() {
 }
 
 #[test]
+fn changed_package_blocks_checkpoint_review_and_delivery_even_during_the_final_commit() {
+    use iris_plugin_host::jobs::Journal;
+
+    struct SwapOnCommit {
+        records: Records,
+        retained: std::path::PathBuf,
+    }
+    impl Journal for SwapOnCommit {
+        fn load(&self, profile: u64, id: u64) -> Result<Option<(u64, Vec<u8>)>, Error> {
+            self.records.load(profile, id)
+        }
+
+        fn commit(
+            &mut self,
+            profile: u64,
+            id: u64,
+            expected: Option<u64>,
+            value: &[u8],
+        ) -> Result<u64, Error> {
+            let rev = self.records.commit(profile, id, expected, value)?;
+            std::fs::write(&self.retained, b"changed after review").unwrap();
+            Ok(rev)
+        }
+    }
+
+    for during_commit in [false, true] {
+        let mut fx = Fixture::new();
+        let owner = fx.register("sample.changed");
+        let mut queue = jobs();
+        Sample::new(LOUD).install(&fx, &mut queue, &owner);
+        let audio = Sample::audio(120, 1);
+        let request = audio.request(&owner, 6);
+        let mut source = fx.authorize(&request);
+        let mut records = Records::default();
+        queue
+            .start(
+                &fx.host(),
+                &mut source,
+                request,
+                Persistence::Create {
+                    journal: &mut records,
+                    recipient: Some(17),
+                },
+            )
+            .unwrap();
+        queue.advance(&fx.host(), Pressure::Idle).unwrap().unwrap();
+        let review = queue.review(&fx.host(), 6, &source, SCOPE).unwrap();
+        let mut outbound = Session::enabled(owner.clone(), SCOPE);
+        for grant in review.grants() {
+            outbound
+                .grant(&fx.index, Requester::User, grant, expires())
+                .unwrap();
+        }
+        let selected = fx.host().store.selected(owner.id()).unwrap().unwrap();
+        let retained = fx
+            .temp
+            .join("plugins")
+            .join(hex_encode(&selected.sha256()))
+            .join("package.irisplugin");
+        if !during_commit {
+            std::fs::write(&retained, b"changed before checkpoint").unwrap();
+            assert_eq!(
+                queue.checkpoint(&fx.host(), 6, &mut records),
+                Err(Error::Denied)
+            );
+            assert!(matches!(
+                queue.review(&fx.host(), 6, &source, SCOPE),
+                Err(Error::Denied)
+            ));
+        }
+        let mut journal = SwapOnCommit { records, retained };
+        let result = queue.send(
+            &fx.host(),
+            Dispatch {
+                source: &mut source,
+                outbound: &mut outbound,
+                scope: SCOPE,
+                journal: &mut journal,
+            },
+            review,
+            |_, _| panic!("a stale package may never reach the transport"),
+        );
+        if during_commit {
+            assert_eq!(result, Ok(DeliveryOutcome::Rejected));
+        } else {
+            assert_eq!(result, Err(Error::Denied));
+            assert_eq!(journal.records.rows[&(1, 6)].0, 1);
+        }
+    }
+}
+
+#[test]
 fn suspending_one_inference_preserves_progress_but_no_authority_over_its_successor() {
     let mut fx = Fixture::new();
     let first = fx.register("sample.interactive");

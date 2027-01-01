@@ -262,9 +262,10 @@ impl Jobs {
     ) -> Result<(), Error> {
         let i = self.position(id)?;
         let work = &mut self.work[i];
-        if !work.live() || !host.trusted(&work.selection) || work.record.revision.is_none() {
+        if work.record.revision.is_none() {
             return Err(Error::Denied);
         }
+        work.revalidate(host)?;
         work.record.save(journal)
     }
 
@@ -279,10 +280,6 @@ impl Jobs {
         let (i, work) = self.ready_work(host, id, session, scope)?;
         if work.record.definition.recipient.is_some()
             || work.record.revision.is_some() != journal.is_some()
-            || !work
-                .selection
-                .release
-                .same_selection(&host.current(&work.selection.owner)?)
         {
             return Err(Error::Denied);
         }

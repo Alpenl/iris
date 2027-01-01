@@ -63,13 +63,7 @@ impl Jobs {
         let work = &mut self.work[i];
         work.record.local_checkpoint()?;
         control.set_paused(true);
-        if !work.live() {
-            return Err(Error::Denied);
-        }
-        let current = host.current(&work.selection.owner)?;
-        if !work.selection.release.same_selection(&current) || !work.live() {
-            return Err(Error::Denied);
-        }
+        work.revalidate(host)?;
         work.record.status = Status::Paused;
         if let Err(error) = work.record.save(journal) {
             work.record.status = Status::Running;

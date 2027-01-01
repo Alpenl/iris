@@ -188,21 +188,33 @@ impl Work {
         self.call.is_live()
     }
 
+    /// Slice scheduling checks the selected release. Before a result leaves
+    /// the queue or becomes durable, also re-open the retained archive. Its
+    /// bytes can change without changing the selection record.
+    fn revalidate(&self, host: &Host<'_, impl ReleaseVerifier>) -> Result<(), Error> {
+        if !self.live() {
+            return Err(Error::Denied);
+        }
+        let current = host.current(&self.selection.owner)?;
+        (self.selection.release.same_selection(&current) && self.live())
+            .then_some(())
+            .ok_or(Error::Denied)
+    }
+
     fn check(
         &self,
         host: &Host<'_, impl ReleaseVerifier>,
         session: &Session,
         scope: Scope,
     ) -> Result<(), Error> {
-        (self.live()
-            && scope == self.scope
-            && host.trusted(&self.selection)
+        (scope == self.scope
             && session.is_enabled(&self.selection.owner)
             && session
                 .bind(host.index, self.binding.access())
                 .is_ok_and(|b| b.same_grant(&self.binding)))
         .then_some(())
-        .ok_or(Error::Denied)
+        .ok_or(Error::Denied)?;
+        self.revalidate(host)
     }
 
     fn ready(&self) -> bool {
