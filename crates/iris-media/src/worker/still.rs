@@ -67,7 +67,7 @@ enum Purpose {
     Reference,
 }
 
-// The clocked codecs and JPEG XL both own potentially large workspaces.
+// Animations, JPEG XL and packed bitmap previews share this budget.
 // Background tiles must leave room for one foreground decode across windows.
 const SINGLE_WORKSPACE: usize = 200 << 20;
 static RESERVED: AtomicUsize = AtomicUsize::new(0);
@@ -423,6 +423,7 @@ fn read_image(
         return Ok(None);
     }
     file.rewind().map_err(|_| Error::Open)?;
+    let _workspace = bmp::workspace(header, revision.len(), purpose)?;
     let bytes = snapshot(&mut file, revision.len(), stop)?;
     if !bytes.starts_with(header) {
         return Err(Error::Open);
@@ -450,7 +451,7 @@ fn read_image(
     } else if is_jxl {
         (jxl::decode(&bytes, purpose, stop)?, None)
     } else {
-        let Some(pixels) = decode.ok_or(Error::Open)?(&bytes, stop)? else {
+        let Some(pixels) = decode.ok_or(Error::Open)?(&bytes, purpose, stop)? else {
             return Ok(None);
         };
         (pixels, None)

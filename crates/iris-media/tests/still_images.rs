@@ -129,6 +129,53 @@ fn bitmap_v4_panorama_preserves_source_geometry_and_downsamples_to_the_display_l
 }
 
 #[test]
+fn packed_bitmap_thumbnail_uses_native_rows_without_a_display_sized_intermediate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("packed.bmp");
+    let palette = [[0, 0, 0, 0], [255, 255, 255, 0]];
+    let data = bitmap(16384, 2047, 1, 40, &palette, &vec![0x55; 2048 * 2047]);
+    std::fs::write(&path, &data).unwrap();
+    let stop = iris_base::rt::CancelToken::new();
+    let tile = iris_media::thumbnail::load(&path, None, &stop)
+        .unwrap()
+        .unwrap();
+    assert_eq!((tile.width, tile.height), (160, 20));
+    // A 102.4-pixel interval covers 51 to 51.4 white pixels.
+    // Reducing via the display surface would first average the stripes away.
+    assert_eq!(&tile.bgra[..4], [127, 127, 127, 255]);
+    assert_eq!(&tile.bgra[8..12], [128, 128, 128, 255]);
+    assert_eq!(
+        iris_media::thumbnail::decode_bytes(&data, &stop).unwrap(),
+        (160, 20, tile.bgra)
+    );
+}
+
+#[test]
+fn packed_bitmap_at_the_expansion_ceiling_still_has_a_small_gallery_tile() {
+    let palette = [[0, 0, 0, 0], [255, 255, 255, 0]];
+    let bytes = bitmap(8192, 6400, 1, 40, &palette, &vec![0x55; 1024 * 6400]);
+    let (w, h, bgra) =
+        iris_media::thumbnail::decode_bytes(&bytes, &iris_base::rt::CancelToken::new()).unwrap();
+    assert_eq!((w, h), (160, 125));
+    assert_eq!(bgra.len(), 160 * 125 * 4);
+    assert_eq!(&bgra[..4], [126, 126, 126, 255]);
+    assert_eq!(&bgra[8..12], [128, 128, 128, 255]);
+}
+
+#[test]
+fn streamed_bitmap_chooses_alpha_across_all_rows_before_area_averaging() {
+    let stop = iris_base::rt::CancelToken::new();
+    for (alpha, expected) in [(0, [128, 0, 128, 255]), (255, [0, 0, 255, 128])] {
+        let rows = [[255, 0, 0, 0].repeat(320), [0, 0, 255, alpha].repeat(320)].concat();
+        let bytes = bitmap(320, -2, 32, 40, &[], &rows);
+        assert_eq!(
+            iris_media::thumbnail::decode_bytes(&bytes, &stop).unwrap(),
+            (160, 1, expected.repeat(160))
+        );
+    }
+}
+
+#[test]
 fn bitmap_rejects_missing_rows_bad_palette_and_huge_dimensions_before_allocation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("invalid.bmp");

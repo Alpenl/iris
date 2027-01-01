@@ -1,19 +1,28 @@
 //! Area sampling in source coordinates. Keep the original EXIF transform
 //! until after reduction, when the existing orientation pass is inexpensive.
+use std::borrow::Cow;
+
 pub const EDGE: usize = 160;
+
+pub fn tile_size((width, height): (u32, u32)) -> (u32, u32) {
+    let longest = width.max(height) as usize;
+    if longest <= EDGE {
+        return (width, height);
+    }
+    let scale = |v: u32| ((v as usize * EDGE + longest / 2) / longest).max(1) as u32;
+    (scale(width), scale(height))
+}
 
 pub fn reduce(
     (width, height): (u32, u32),
     raw: Vec<u8>,
     cancelled: impl Fn() -> bool,
 ) -> Option<((u32, u32), Vec<u8>)> {
-    let longest = width.max(height) as usize;
-    if longest <= EDGE {
+    let size = tile_size((width, height));
+    if size == (width, height) {
         channels((width, height), &raw)?;
         return (!cancelled()).then_some(((width, height), raw));
     }
-    let scale = |v: u32| ((v as usize * EDGE + longest / 2) / longest).max(1) as u32;
-    let size = (scale(width), scale(height));
     resample((width, height), &raw, size, cancelled).map(|raw| (size, raw))
 }
 
@@ -155,16 +164,19 @@ fn reduce_spans<const N: usize, P: Copy>(
 }
 
 #[inline(always)]
-fn resample_channels<const N: usize>(
-    h: usize,
-    (dw, dh): (usize, usize),
+fn resample_channels<'a, const N: usize>(
+    (h, dw, dh): (usize, usize, usize),
     spans: &[Span],
     mut out: Vec<u8>,
     cancelled: &impl Fn() -> bool,
-    reduce_row: impl Fn(usize, &[Span], &mut [[u64; N]]),
+    mut read: impl FnMut(usize, &mut Cow<'a, [u8]>) -> Option<()>,
+    reduce_row: impl Fn(&[u8], &[Span], &mut [[u64; N]]),
     emit_pixel: impl Fn([u64; N]) -> [u8; 4],
 ) -> Option<Vec<u8>> {
     let (mut line, mut hrow, mut cached_sy) = (vec![[0_u64; N]; dw], vec![[0_u64; N]; dw], None);
+    // Already-decoded sources lend a slice. Packed sources reuse one
+    // expanded row, even when a span crosses two destination rows.
+    let mut scan = Cow::Borrowed(&[][..]);
     for y in 0..dh {
         line.fill([0; N]);
         let (y0, y1) = (y * h, (y + 1) * h);
@@ -174,7 +186,8 @@ fn resample_channels<const N: usize>(
             }
             let wy = (((sy + 1) * dh).min(y1) - (sy * dh).max(y0)) as u64;
             if cached_sy != Some(sy) {
-                reduce_row(sy, spans, &mut hrow);
+                read(sy, &mut scan)?;
+                reduce_row(&scan, spans, &mut hrow);
                 cached_sy = Some(sy);
             }
             for (acc, row) in line.iter_mut().zip(&hrow) {
@@ -192,10 +205,37 @@ fn resample_channels<const N: usize>(
 pub fn resample(
     (width, height): (u32, u32),
     raw: &[u8],
-    (to_width, to_height): (u32, u32),
+    target: (u32, u32),
     cancelled: impl Fn() -> bool,
 ) -> Option<Vec<u8>> {
     let ch = channels((width, height), raw)?;
+    let stride = width as usize * ch;
+    sample((width, height), target, ch, cancelled, |sy, scan| {
+        *scan = Cow::Borrowed(&raw[sy * stride..(sy + 1) * stride]);
+        Some(())
+    })
+}
+
+pub fn sample_rgba_rows(
+    size: (u32, u32),
+    target: (u32, u32),
+    cancelled: impl Fn() -> bool,
+    mut unpack: impl FnMut(usize, &mut [[u8; 4]]) -> Option<()>,
+) -> Option<Vec<u8>> {
+    sample(size, target, 4, cancelled, |sy, scan| {
+        let row = scan.to_mut();
+        row.resize(size.0 as usize * 4, 0);
+        unpack(sy, row.as_chunks_mut::<4>().0)
+    })
+}
+
+fn sample<'a>(
+    (width, height): (u32, u32),
+    (to_width, to_height): (u32, u32),
+    ch: usize,
+    cancelled: impl Fn() -> bool,
+    read: impl FnMut(usize, &mut Cow<'a, [u8]>) -> Option<()>,
+) -> Option<Vec<u8>> {
     let (w, h, dw, dh) = (
         width as usize,
         height as usize,
@@ -224,29 +264,25 @@ pub fn resample(
 
     match ch {
         1 => resample_channels::<1>(
-            h,
-            (dw, dh),
+            (h, dw, dh),
             &spans,
             out,
             &cancelled,
-            |sy, s, hrow| {
-                reduce_spans(&raw[sy * w..(sy + 1) * w], s, dw_u64, hrow, |v| {
-                    [u32::from(v)]
-                })
-            },
+            read,
+            |row, s, hrow| reduce_spans(row, s, dw_u64, hrow, |v| [u32::from(v)]),
             |[v]| {
                 let g = div.round_u8(v);
                 [g, g, g, 255]
             },
         ),
         2 => resample_channels::<2>(
-            h,
-            (dw, dh),
+            (h, dw, dh),
             &spans,
             out,
             &cancelled,
-            |sy, s, hrow| {
-                let row = raw[sy * w * 2..(sy + 1) * w * 2].as_chunks::<2>().0;
+            read,
+            |row, s, hrow| {
+                let row = row.as_chunks::<2>().0;
                 reduce_spans(row, s, dw_u64, hrow, |[v, a]| {
                     [u32::from(a) * u32::from(v), u32::from(a)]
                 })
@@ -257,25 +293,25 @@ pub fn resample(
             },
         ),
         3 => resample_channels::<3>(
-            h,
-            (dw, dh),
+            (h, dw, dh),
             &spans,
             out,
             &cancelled,
-            |sy, s, hrow| {
-                let row = raw[sy * w * 3..(sy + 1) * w * 3].as_chunks::<3>().0;
+            read,
+            |row, s, hrow| {
+                let row = row.as_chunks::<3>().0;
                 reduce_spans(row, s, dw_u64, hrow, |rgb| rgb.map(u32::from))
             },
             |[r, g, b]| [div.round_u8(r), div.round_u8(g), div.round_u8(b), 255],
         ),
         4 => resample_channels::<4>(
-            h,
-            (dw, dh),
+            (h, dw, dh),
             &spans,
             out,
             &cancelled,
-            |sy, s, hrow| {
-                let row = raw[sy * w * 4..(sy + 1) * w * 4].as_chunks::<4>().0;
+            read,
+            |row, s, hrow| {
+                let row = row.as_chunks::<4>().0;
                 reduce_spans(row, s, dw_u64, hrow, |[r, g, b, a]| {
                     let a = u32::from(a);
                     [a * u32::from(r), a * u32::from(g), a * u32::from(b), a]
@@ -298,6 +334,36 @@ pub fn resample(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn unpacked_rows_are_reused_and_only_read_once_at_fractional_boundaries() {
+        let mut next = 0;
+        let mut address = None;
+        let pixels = sample_rgba_rows(
+            (321, 51),
+            (160, 25),
+            || false,
+            |y, row| {
+                assert_eq!(y, next);
+                next += 1;
+                assert_eq!(row.len(), 321);
+                assert_eq!(*address.get_or_insert(row.as_ptr()), row.as_ptr());
+                row.fill([21, 53, 87, 178]);
+                Some(())
+            },
+        );
+        assert_eq!(next, 51);
+        assert_eq!(pixels.unwrap(), [21, 53, 87, 178].repeat(160 * 25));
+        assert!(
+            sample_rgba_rows(
+                (321, 51),
+                (160, 25),
+                || false,
+                |y, _| (y < 50).then_some(())
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn transparent_blue_does_not_contaminate_adjacent_red() {

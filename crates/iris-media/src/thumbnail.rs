@@ -10,6 +10,7 @@ use std::{ffi::OsStr, io::Cursor, path::Path};
 #[path = "thumbnail/raster.rs"]
 mod raster;
 pub(in crate::worker) use raster::resample;
+pub(super) use raster::{sample_rgba_rows, tile_size};
 
 /// GPUI-compatible pixels with the identity of the source file. Ordinary
 /// gallery tiles are at most 160 pixels on the long edge.
@@ -20,7 +21,7 @@ pub struct Thumbnail {
     pub bgra: Vec<u8>,
 }
 
-type Decoder = fn(&[u8], &CancelToken) -> Result<Option<Pixels>, Error>;
+type Decoder = fn(&[u8], Purpose, &CancelToken) -> Result<Option<Pixels>, Error>;
 
 /// Canonical suffix for a local still that can be decoded as its own image.
 /// Embedded previews and animation posters are never original stills.
@@ -36,8 +37,8 @@ pub fn still_extension(ext: &OsStr) -> Option<&'static str> {
 /// single-image decoders run. Never hand a movie to a preview decoder.
 pub(super) fn decoder(header: &[u8]) -> Option<Decoder> {
     match header {
-        [137, 80, 78, 71, 13, 10, 26, 10, ..] => Some(png),
-        [255, 216, 255, ..] => Some(jpeg),
+        [137, 80, 78, 71, 13, 10, 26, 10, ..] => Some(|data, _, stop| png(data, stop)),
+        [255, 216, 255, ..] => Some(|data, _, stop| jpeg(data, stop)),
         [b'B', b'M', ..] => Some(bmp::decode),
         [
             b'R',
@@ -53,7 +54,7 @@ pub(super) fn decoder(header: &[u8]) -> Option<Decoder> {
             b'B',
             b'P',
             ..,
-        ] => Some(webp),
+        ] => Some(|data, _, stop| webp(data, stop)),
         _ => None,
     }
 }
@@ -162,10 +163,13 @@ pub fn decode_bytes(bytes: &[u8], stop: &CancelToken) -> Result<(u32, u32, Vec<u
     )? {
         return animation_tile(plan, bytes, stop);
     }
-    let decode: Decoder = decoder(bytes)
-        .or_else(|| super::tiff::signature(bytes).then_some(super::tiff::decode))
-        .ok_or(Error::Open)?;
-    let pixels = decode(bytes, stop)?.ok_or(Error::Open)?;
+    let _workspace = bmp::workspace(bytes, bytes.len() as u64, Purpose::Tile)?;
+    let pixels = if super::tiff::signature(bytes) {
+        super::tiff::decode(bytes, stop)?
+    } else {
+        decoder(bytes).ok_or(Error::Open)?(bytes, Purpose::Tile, stop)?
+    }
+    .ok_or(Error::Open)?;
     finish_bgra(pixels, true, stop)
 }
 
