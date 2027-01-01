@@ -200,6 +200,11 @@ class GalleryReadback(unittest.TestCase):
         ]:
             self.assertFalse(run.band(pixels, False, 100))
             self.assertFalse(run.band(pixels, False, None))
+        # A card of the other photo beside the photo neither hides nor proves it.
+        photo, card = [0xff00ff] * 13 + [0] * 20, [0x00ff00] * 9
+        rows = [photo + card] * 9 + [photo + [0] * 9] * 13
+        self.assertTrue(run.band(rows, False, None))
+        self.assertFalse(run.band(rows, True, None))
 
     def test_framebuffer_lifetime_and_private_keyboard_guard(self):
         display = Mock()

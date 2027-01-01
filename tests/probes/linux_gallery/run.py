@@ -72,6 +72,9 @@ def selection(tree, strip):
     return container, row
 
 
+LINES = 12
+
+
 def tint(pixel):
     red, green, blue = (pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255
     if min(red, blue) >= 175 and green <= 80:
@@ -83,7 +86,8 @@ def tint(pixel):
 
 def band(rows, inverse, percent):
     # At 1:1 the fixture has a 480-pixel-wide magenta band. The inverse
-    # photo has a green one. Eight adjacent sample lines exclude thumbnails.
+    # photo has a green one. A card in the list is 72 pixels high, so a photo
+    # needs more adjacent sample lines than that.
     expected = "green" if inverse else "magenta"
     low, high = {None: (72, 152), 100: (464, 496), 119: (552, 592)}[percent]
     consecutive = [0, 0]
@@ -96,9 +100,9 @@ def band(rows, inverse, percent):
                 longest[index] = max(longest[index], 8 * sum(1 for _ in group))
         for i, ok in enumerate((low <= longest[0] <= high, longest[1] >= 72)):
             consecutive[i] = consecutive[i] + 1 if ok else 0
-        if consecutive[1] >= 8:
+        if consecutive[1] >= LINES:
             return False
-        seen |= consecutive[0] >= 8
+        seen |= consecutive[0] >= LINES
     return seen
 
 
