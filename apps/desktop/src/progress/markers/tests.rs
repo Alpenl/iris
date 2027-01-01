@@ -74,7 +74,7 @@ fn real_profile_marker_cas_survives_restart_and_never_overwrites_a_different_cut
             } else {
                 Some(
                     history
-                        .begin(&player, target, &open, false, |_| None)
+                        .begin(&player, target, &open, None, false, |_| None)
                         .unwrap()
                         .await
                         .unwrap(),

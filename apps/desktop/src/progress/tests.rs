@@ -31,7 +31,7 @@ async fn open(history: &mut History) -> (Player, Target, Tracking) {
         .target(ProfileMode::Normal, key(&history.client), request.id())
         .unwrap();
     let tracking = history
-        .begin(&player, target, &request, true, |_| None)
+        .begin(&player, target, &request, None, true, |_| None)
         .unwrap()
         .await
         .unwrap();
@@ -83,7 +83,9 @@ fn open_delivery_order_cannot_reverse_two_explicit_user_opens() {
             let t = history
                 .target(ProfileMode::Normal, key(&history.client), request.id())
                 .unwrap();
-            let task = history.begin(&player, t, &request, true, |_| None).unwrap();
+            let task = history
+                .begin(&player, t, &request, None, true, |_| None)
+                .unwrap();
             (player, t, task)
         };
         let (mut first, a, slow) = prepare();
@@ -567,7 +569,7 @@ fn a_late_open_cannot_overwrite_a_rewatch_after_the_newer_window_closed() {
         // The slow window was still checking its path. Its opening did not
         // hold a live progress row while the new window was playing.
         let mut delayed = history
-            .begin(&slow, old, &first, true, |_| None)
+            .begin(&slow, old, &first, None, true, |_| None)
             .unwrap()
             .await
             .unwrap();
@@ -587,13 +589,34 @@ fn a_late_open_cannot_overwrite_a_rewatch_after_the_newer_window_closed() {
 }
 
 async fn local(history: &mut History, path: &Path) -> (Player, Target, Tracking) {
+    open_media(history, path, key(&history.client)).await
+}
+
+async fn open_media(
+    history: &mut History,
+    path: &Path,
+    media: MediaKey,
+) -> (Player, Target, Tracking) {
     let mut player = Player::default();
     let request = player.open(path.to_owned()).unwrap();
     let target = history
-        .target(ProfileMode::Normal, key(&history.client), request.id())
+        .target(ProfileMode::Normal, media, request.id())
         .unwrap();
+    let standalone = if media.is_loose() {
+        crate::library::resolve_position(
+            &history.client,
+            path.to_owned(),
+            iris_base::rt::CancelToken::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .1
+    } else {
+        None
+    };
     let mut tracking = history
-        .begin(&player, target, &request, true, |_| None)
+        .begin(&player, target, &request, standalone, true, |_| None)
         .unwrap()
         .await
         .unwrap();
@@ -692,7 +715,7 @@ fn clear_progress_invalidates_live_rows_unresolved_opens_and_prepared_first_writ
         assert!(first.finish(&a, ta).is_none());
         assert!(
             history
-                .begin(&slow, slow_target, &request, true, |_| None)
+                .begin(&slow, slow_target, &request, None, true, |_| None)
                 .is_none()
         );
         assert!(recent(&worker).await.is_empty());
@@ -750,4 +773,186 @@ fn superseded_close_cannot_republish_a_previous_path_after_relink() {
         drop(history);
         worker.shutdown().unwrap();
     });
+}
+
+#[test]
+fn authorized_scan_binds_a_playing_file_before_import_and_delayed_saves_use_the_same_row() {
+    use iris_app::resume::progress_key;
+    use iris_base::rt::CancelToken;
+    use iris_data::library::LibraryIndex;
+    for seeded in [false, true] {
+        let root = TempDir::new().unwrap();
+        let folder = root.path().canonicalize().unwrap().join("media");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("one.mp4");
+        std::fs::write(&path, b"verified bytes").unwrap();
+        block_on(async {
+            let worker = start_worker(&root).await;
+            let client = worker.client();
+            let mut history = History::new(client.clone());
+            let loose = crate::library::loose(&client, &path).unwrap();
+            let (mut a, ta, mut first) = open_media(&mut history, &path, loose).await;
+            if seeded {
+                assert_eq!(seek(&mut first, &mut a, ta, 12).await, Ok(true));
+            }
+            let pending = seek(&mut first, &mut a, ta, 42);
+            let (_, keys) = crate::library::prepare(&client, folder, CancelToken::new())
+                .await
+                .unwrap()
+                .publish(&client)
+                .await
+                .unwrap();
+            let indexed = keys[1].unwrap();
+            assert!(!indexed.is_loose());
+            assert_eq!(first.row.file.indexed(), Some(indexed));
+            let stored = || {
+                client
+                    .submit(move |db| {
+                        let indexed_key = progress_key(indexed);
+                        let record = db.get(Collection::Progress, &indexed_key).unwrap();
+                        assert!(
+                            db.get(Collection::Progress, &progress_key(loose))
+                                .unwrap()
+                                .is_none()
+                        );
+                        let library = LibraryIndex::open(db).unwrap();
+                        assert!(library.view().get(indexed).is_some());
+                        let files = db.recent().unwrap();
+                        if let Some(r) = record.as_ref() {
+                            assert_eq!(files.len(), 1);
+                            assert_eq!(files[0].1.as_ref(), Some(&r.value));
+                        }
+                        record.map(|r| {
+                            (
+                                r.revision,
+                                iris_app::resume::saved(&r.value)
+                                    .unwrap()
+                                    .position
+                                    .as_secs(),
+                            )
+                        })
+                    })
+                    .unwrap()
+            };
+            assert_eq!(stored().recv().await.unwrap(), seeded.then_some((2, 12)));
+            assert_eq!(pending.await, Ok(true));
+            assert_eq!(
+                stored().recv().await.unwrap(),
+                Some((2 + u64::from(seeded), 42))
+            );
+            let late = seek(&mut first, &mut a, ta, 401);
+            let (mut b, tb, mut second) = open_media(&mut history, &path, indexed).await;
+            assert!(Rc::ptr_eq(&first.row, &second.row));
+            assert_eq!(seek(&mut second, &mut b, tb, 17).await, Ok(true));
+            assert_eq!(late.await, Ok(false));
+            assert_eq!(
+                stored().recv().await.unwrap(),
+                Some((3 + u64::from(seeded), 17))
+            );
+            assert_eq!(seek(&mut first, &mut a, ta, 9).await, Ok(true));
+            assert_eq!(
+                stored().recv().await.unwrap(),
+                Some((4 + u64::from(seeded), 9))
+            );
+            drop(history);
+            worker.shutdown().unwrap();
+            let reopened = start_worker(&root).await;
+            let mut history = History::new(reopened.client());
+            let (p, t, tracked) = open_media(&mut history, &path, indexed).await;
+            assert_eq!(
+                tracked.progress(&p, t).unwrap().position,
+                Duration::from_secs(9)
+            );
+            drop(history);
+            reopened.shutdown().unwrap();
+        });
+    }
+}
+
+#[test]
+fn a_negative_lookup_cannot_outlive_registration() {
+    use iris_base::rt::CancelToken;
+    let root = TempDir::new().unwrap();
+    let path = root.path().canonicalize().unwrap().join("one.mp4");
+    std::fs::write(&path, b"one").unwrap();
+    block_on(async {
+        let worker = start_worker(&root).await;
+        let client = worker.client();
+        let mut history = History::new(client.clone());
+        let mut player = Player::default();
+        let request = player.open(path.clone()).unwrap();
+        let (loose, revision) =
+            crate::library::resolve_position(&client, path.clone(), CancelToken::new())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(loose.is_loose());
+        let old = history
+            .target(ProfileMode::Normal, loose, request.id())
+            .unwrap();
+        let delayed = history
+            .begin(&player, old, &request, revision, true, |_| None)
+            .unwrap();
+        let indexed = crate::library::add(&client, path.clone(), CancelToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(delayed.await, Err(DbError::Stale)));
+        assert_eq!(db_revision(&worker).await, Ok(1));
+        let (mut b, tb, mut second) = open_media(&mut history, &path, indexed).await;
+        assert_eq!(seek(&mut second, &mut b, tb, 17).await, Ok(true));
+        assert_eq!(db_revision(&worker).await, Ok(2));
+        drop(history);
+        worker.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn a_delayed_lookup_cannot_reclaim_the_last_closed_window_after_indexing() {
+    use iris_base::rt::CancelToken;
+    for closed_first in [false, true] {
+        let root = TempDir::new().unwrap();
+        let path = root.path().canonicalize().unwrap().join("one.mp4");
+        std::fs::write(&path, b"one").unwrap();
+        block_on(async {
+            let worker = start_worker(&root).await;
+            let client = worker.client();
+            let mut history = History::new(client.clone());
+            let mut slow = Player::default();
+            let request = slow.open(path.clone()).unwrap();
+            let loose = crate::library::loose(&client, &path).unwrap();
+            let (mut a, ta, mut first) = open_media(&mut history, &path, loose).await;
+            if closed_first {
+                assert_eq!(seek(&mut first, &mut a, ta, 12).await, Ok(true));
+                drop(first);
+                a.close();
+            } else {
+                crate::library::add(&client, path.clone(), CancelToken::new())
+                    .await
+                    .unwrap();
+                assert_eq!(seek(&mut first, &mut a, ta, 12).await, Ok(true));
+                drop(first);
+                a.close();
+            }
+            let indexed = crate::library::add(&client, path, CancelToken::new())
+                .await
+                .unwrap();
+            let old = history
+                .target(ProfileMode::Normal, indexed, request.id())
+                .unwrap();
+            let mut late = history
+                .begin(&slow, old, &request, None, true, |_| None)
+                .unwrap()
+                .await
+                .unwrap();
+            let now = Instant::now();
+            for n in [0, 1] {
+                assert!(slow.observe(old.load, clock(400 + n)));
+                assert!(observe(&mut late, &mut slow, old, now + Duration::from_secs(n)).is_none());
+            }
+            assert!(late.finish(&slow, old).is_none());
+            assert_eq!(db_revision(&worker).await, Ok(2));
+            drop(history);
+            worker.shutdown().unwrap();
+        });
+    }
 }

@@ -115,15 +115,9 @@ impl Desktop {
         let identity = cx.background_executor().spawn(async move {
             let identity = match (history_enabled, verified) {
                 (false, _) => Ok(None),
-                (_, Some(media)) => Ok(Some(media)),
+                (_, Some(media)) => Ok(Some((media, None))),
                 (_, None) => {
-                    let found =
-                        crate::library::resolve(&client, path.clone(), worker_cancel.clone()).await;
-                    let loose = crate::library::loose(&client, &path);
-                    if let (Ok(Some(key)), Some(loose)) = (&found, loose) {
-                        crate::library::carry_progress(&client, loose, *key).await;
-                    }
-                    found.map(|key| key.or(loose))
+                    crate::library::resolve_position(&client, path, worker_cancel.clone()).await
                 }
             };
             let rule = match folder {
@@ -150,13 +144,17 @@ impl Desktop {
                 {
                     return None;
                 }
-                let media = result.as_ref().ok().copied().flatten()?;
+                let (media, standalone) = result.as_ref().ok().copied().flatten()?;
                 let mut history = view.history.as_ref()?.borrow_mut();
                 let target = history.target(ProfileMode::Normal, media, id)?;
-                let opening =
-                    history.begin(&view.player, target, &request, explicit_user, |parent| {
-                        snapshot.and_then(|rule| rule.lookup(parent))
-                    })?;
+                let opening = history.begin(
+                    &view.player,
+                    target,
+                    &request,
+                    standalone,
+                    explicit_user,
+                    |parent| snapshot.and_then(|rule| rule.lookup(parent)),
+                )?;
                 Some((target, opening))
             });
             let Ok(opening) = opening else {

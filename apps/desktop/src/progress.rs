@@ -16,7 +16,8 @@ use iris_app::{
 };
 use iris_data::{
     ProfileMode,
-    db::{Change, Collection, Database, DbError, Record},
+    db::{Change, Collection, Database, DbError, OpenFile, Record},
+    library::LibraryRevision,
 };
 use std::{
     cell::RefCell,
@@ -47,7 +48,7 @@ fn profile_error(error: SubmitError) -> DbError {
 pub struct History {
     client: ProfileClient,
     active: Arc<AtomicBool>,
-    rows: BTreeMap<MediaKey, Weak<Row>>,
+    rows: BTreeMap<MediaKey, Slot>,
     intents: IntentHistory,
     pub(crate) clears: Clears,
 }
@@ -80,10 +81,18 @@ struct Recent {
     saved: AtomicBool,
 }
 
+/// A closed standalone row keeps only the one-shot index publication
+/// until its intent order can follow the move. No path or clock is retained.
+struct Slot {
+    row: Weak<Row>,
+    file: OpenFile,
+}
+
 struct Row {
     client: ProfileClient,
     active: Arc<AtomicBool>,
     progress: Recording,
+    file: OpenFile,
     recent: HistoryCutoff,
     resume: RefCell<Resume>,
     // A later close/save waits for the previous acknowledgement, not just
@@ -131,6 +140,7 @@ impl History {
         player: &Player,
         target: Target,
         request: &OpenRequest,
+        standalone: Option<LibraryRevision>,
         explicit_user: bool,
         lookup: impl FnOnce(&Path) -> Option<FolderSkip>,
     ) -> Option<Opening> {
@@ -141,20 +151,51 @@ impl History {
             return None;
         }
         let progress = self.clears.progress.recording(request)?;
-        self.rows
-            .retain(|_, row| row.upgrade().is_some_and(|row| row.progress.current()));
-        let row = match self.rows.get(&target.media).and_then(Weak::upgrade) {
-            Some(row) => row,
+        let mut existing = None;
+        self.rows.retain(|media, slot| {
+            let indexed = slot.file.indexed();
+            if let Some(row) = slot.row.upgrade().filter(|row| row.progress.current()) {
+                if *media == target.media || indexed == Some(target.media) {
+                    existing = Some(row);
+                }
+                return true;
+            }
+            if let Some(indexed) = indexed {
+                self.intents.bind_indexed(*media, indexed);
+            }
+            media.is_loose() && indexed.is_none() && !slot.file.blocked()
+        });
+        let row = match existing {
+            Some(row) => {
+                if let Some(media) = row.file.indexed()
+                    && !row.resume.borrow_mut().bind_indexed(media)
+                {
+                    return None;
+                }
+                row
+            }
             None => {
+                let file = self
+                    .rows
+                    .get(&target.media)
+                    .map(|slot| slot.file.clone())
+                    .unwrap_or_default();
                 let row = Rc::new(Row {
                     client: self.client.clone(),
                     active: self.active.clone(),
                     progress,
+                    file: file.clone(),
                     recent: self.clears.recent.clone(),
                     resume: RefCell::new(Resume::pending(player, target, self.intents.clone())?),
                     serial: Mutex::new(()),
                 });
-                self.rows.insert(target.media, Rc::downgrade(&row));
+                self.rows.insert(
+                    target.media,
+                    Slot {
+                        row: Rc::downgrade(&row),
+                        file,
+                    },
+                );
                 row
             }
         };
@@ -168,7 +209,7 @@ impl History {
             None
         };
         Some(Box::pin(async move {
-            row.load(target).await?;
+            row.load(target, standalone).await?;
             Ok(Tracking {
                 target,
                 row,
@@ -194,7 +235,11 @@ fn valid(db: &Database<'_>, target: Target, active: Option<&AtomicBool>) -> bool
 }
 
 impl Row {
-    async fn load(&self, target: Target) -> Result<(), DbError> {
+    async fn load(
+        &self,
+        target: Target,
+        standalone: Option<LibraryRevision>,
+    ) -> Result<(), DbError> {
         let _writer = self.serial.lock().await;
         if !self.active.load(Ordering::Acquire) || !self.progress.current() {
             return Err(DbError::Stale);
@@ -204,11 +249,17 @@ impl Row {
             return Ok(());
         };
         let active = self.active.clone();
+        let file = self.file.clone();
         let pending = self
             .client
             .submit(move |db| {
                 if !valid(db, target, Some(&active)) {
                     return Err(DbError::Stale);
+                }
+                if target.media.is_loose() {
+                    standalone
+                        .ok_or(DbError::Stale)?
+                        .track_file(db, target.media, &file)?;
                 }
                 db.get(Collection::Progress, &key)
             })
@@ -243,9 +294,18 @@ impl Row {
                 }
                 let active = row.active.clone();
                 let progress = row.progress.clone();
-                let file = recent.clone();
+                let file = row.file.clone();
+                let entry = recent.clone();
                 let write = move |db: &mut Database<'_>| {
-                    let result = commit(db, target, &active, &progress, &save, file.as_deref());
+                    let result = commit(
+                        db,
+                        target,
+                        &active,
+                        &progress,
+                        &save,
+                        &file,
+                        entry.as_deref(),
+                    );
                     (save, result)
                 };
                 let pending = if closing {
@@ -295,22 +355,25 @@ fn commit(
     active: &AtomicBool,
     progress: &Recording,
     save: &Save,
+    file: &OpenFile,
     recent: Option<&Recent>,
 ) -> Result<Outcome, DbError> {
     if !valid(db, target, Some(active)) {
         return Err(DbError::Stale);
     }
-    let allowed = || progress.current() && save.current();
+    let allowed = || progress.current() && save.current() && !file.blocked();
     if !allowed() {
         return Ok(Outcome::Skipped);
     }
     let recent = recent.filter(|r| r.recording.current() && !r.saved.load(Ordering::Acquire));
     let mut conflict = None;
     let result = save.write(|session, key, expected, value| {
+        let indexed = file.indexed().map(iris_app::resume::progress_key);
+        let key = indexed.as_deref().unwrap_or(key);
         let change = Change {
             collection: Collection::Progress,
             key,
-            expected,
+            expected: file.expected(expected),
             value,
         };
         let file = recent.map(|r| {
@@ -413,7 +476,7 @@ impl Tracking {
     }
 
     pub(crate) fn recording(&self, player: &Player, target: Target) -> bool {
-        self.current(player, target) && self.row.progress.current()
+        self.current(player, target) && self.row.progress.current() && !self.row.file.blocked()
     }
 
     pub(crate) fn progress(

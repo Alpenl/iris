@@ -7,6 +7,8 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 use std::{collections::HashSet, fmt, io, path::Path};
 
 mod files;
+mod progress;
+pub use progress::OpenFile;
 mod schema;
 #[cfg(test)]
 mod tests;
@@ -113,6 +115,7 @@ pub struct Database<'p> {
     lease: files::Lease<'p>,
     stamp: Option<FileStamp>,
     read_only: bool,
+    open_files: progress::OpenFiles,
 }
 
 impl<'p> Database<'p> {
@@ -404,7 +407,7 @@ impl<'p> Database<'p> {
             .then_some(())
             .ok_or(DbError::Stale)?;
         validate(changes)?;
-        self.write_records(session, changes, None, preflight)
+        self.write_records(session, changes, None, &[], preflight)
     }
 
     /// Save a position and optionally promote its file in the recent list.
@@ -427,8 +430,22 @@ impl<'p> Database<'p> {
             session,
             &[position],
             recent.map(|(path, now)| (media, path, now)),
+            &[],
             preflight,
         )
+    }
+
+    pub(crate) fn commit_index(
+        &mut self,
+        session: u64,
+        changes: &[Change<'_>],
+        positions: progress::Positions,
+        preflight: impl FnOnce() -> Result<(), DbError>,
+    ) -> Result<u64, DbError> {
+        validate(changes)?;
+        let revision = self.write_records(session, changes, None, &positions.moves, preflight)?;
+        positions.committed(revision);
+        Ok(revision)
     }
 
     fn write_records(
@@ -436,6 +453,7 @@ impl<'p> Database<'p> {
         session: u64,
         changes: &[Change<'_>],
         recent: Option<(&str, &str, u64)>,
+        moves: &[progress::Move],
         preflight: impl FnOnce() -> Result<(), DbError>,
     ) -> Result<u64, DbError> {
         if let Some((media, path, _)) = recent {
@@ -447,7 +465,7 @@ impl<'p> Database<'p> {
             }
         }
         self.mutate_tx(session, |conn, profile, check| {
-            let rev = schema::commit(conn, profile, changes, recent, || {
+            let rev = schema::commit(conn, profile, changes, recent, moves, || {
                 preflight().and_then(|()| check())
             })?;
             Ok((rev, true))

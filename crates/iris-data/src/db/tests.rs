@@ -307,7 +307,7 @@ fn failed_last_owner_check_aborts_transaction_and_snapshot_publication() {
     let mut db = Database::open(&p).unwrap();
     let marker = put(Collection::TimeMarkers, "a", b"1");
     assert_eq!(
-        schema::commit(&mut db.conn, p.id(), &[marker], None, || Err(
+        schema::commit(&mut db.conn, p.id(), &[marker], None, &[], || Err(
             DbError::Stale
         )),
         Err(DbError::Stale)
@@ -600,7 +600,7 @@ impl Database<'_> {
         path: &str,
         now_ms: u64,
     ) -> Result<(), DbError> {
-        self.write_records(session, &[], Some((media, path, now_ms)), || Ok(()))
+        self.write_records(session, &[], Some((media, path, now_ms)), &[], || Ok(()))
             .map(drop)
     }
 }

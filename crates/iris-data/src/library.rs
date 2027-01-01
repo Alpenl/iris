@@ -242,6 +242,21 @@ impl LibraryRevision {
             .ok_or_else(|| DbError::Stale.into())
     }
 
+    /// The file was outside the index when the desktop resolved its path.
+    /// The writer must not start an independent row after another scan.
+    pub fn track_file(
+        self,
+        db: &mut Database<'_>,
+        media: MediaKey,
+        file: &crate::db::OpenFile,
+    ) -> Result<(), DbError> {
+        self.check(db).map_err(|e| match e {
+            IndexError::Database(err) => err,
+            _ => DbError::Stale,
+        })?;
+        db.watch_open_file(media, file)
+    }
+
     /// Off the playback path. Any enumeration or read error discards
     /// the batch. Only a complete listing can mark missing files offline.
     pub fn scan(
@@ -744,7 +759,7 @@ impl LibraryIndex {
         id: ResourceId,
         title: String,
     ) -> Result<MediaKey, IndexError> {
-        self.update(db, b, None, None, |lib| Ok(lib.observe_remote(id, title)?))
+        self.update(db, b, None, &[], |lib| Ok(lib.observe_remote(id, title)?))
     }
 
     /// For joining a committed scan to the caller's selected rows. Registered
@@ -802,7 +817,7 @@ impl LibraryIndex {
         db: &mut Database<'_>,
         base: LibraryRevision,
         cancel: Option<&CancelToken>,
-        approved: Option<(&Path, &FileStamp)>,
+        approved: &[(PathBuf, FileStamp)],
         edit: impl FnOnce(&mut Library) -> Result<T, IndexError>,
     ) -> Result<T, IndexError> {
         active(cancel)?;
@@ -813,9 +828,7 @@ impl LibraryIndex {
         let observation = self.base.observation.checked_add(1).ok_or(DbError::Limit)?;
         let (versions, mut committed_rows) = (&self.versions, None);
         let result = self.library.try_update(edit, |next, changed| {
-            if changed.is_empty() {
-                return Ok(());
-            }
+            let positions = db.positions(next, approved)?;
             let pending = changed
                 .iter()
                 .map(|&id| {
@@ -836,14 +849,29 @@ impl LibraryIndex {
                     .iter()
                     .map(|(id, key, val)| lib_change(key, val, versions.get(*id))),
             );
-            if let Some((path, stamp)) = approved {
+            let mut last_directory = None;
+            for (path, stamp) in approved {
                 active(cancel)?;
-                check_directory(path.parent().ok_or(LibraryError::Invalid)?)?;
+                let directory = path.parent().ok_or(LibraryError::Invalid)?;
+                if last_directory != Some(directory) {
+                    check_directory(directory)?;
+                    last_directory = Some(directory);
+                }
                 FileStamp::verify(path, Some(stamp))?;
             }
             active(cancel)?;
+            if changed.is_empty() && positions.empty() {
+                positions.committed(base.version.unwrap_or(0));
+                return Ok(());
+            }
             committed_rows = Some((
-                db.commit(base.session, &changes)?,
+                db.commit_index(base.session, &changes, positions, || {
+                    if cancel.is_some_and(CancelToken::is_cancelled) {
+                        Err(DbError::Stale)
+                    } else {
+                        Ok(())
+                    }
+                })?,
                 pending.into_iter().map(|(id, _, _)| id).collect::<Vec<_>>(),
             ));
             Ok(())
@@ -865,7 +893,12 @@ impl LibraryIndex {
         cancel: &CancelToken,
     ) -> Result<(), IndexError> {
         let base = scans.first().ok_or(LibraryError::Invalid)?.base;
-        self.update(db, base, Some(cancel), None, |library| {
+        let approved = scans
+            .iter()
+            .flat_map(Scan::file_stamps)
+            .map(|(path, stamp)| (path.to_owned(), stamp))
+            .collect::<Vec<_>>();
+        self.update(db, base, Some(cancel), &approved, |library| {
             let mut listings = Vec::with_capacity(scans.len());
             for scan in scans {
                 if scan.base != base || check_directory(&scan.directory)? != scan.modified {
@@ -874,7 +907,6 @@ impl LibraryIndex {
                 let mut files = Vec::with_capacity(scan.observations.len());
                 for obs in scan.observations {
                     active(Some(cancel))?;
-                    FileStamp::verify(&obs.file.path, Some(&obs.stamp))?;
                     files.push(obs.file);
                 }
                 listings.push((scan.directory, files));
@@ -892,7 +924,7 @@ impl LibraryIndex {
     ) -> Result<MediaKey, IndexError> {
         let path = file.path.clone();
         FileStamp::verify(&path, Some(&stamp))?;
-        self.update(db, self.base, Some(cancel), Some((&path, &stamp)), |lib| {
+        self.update(db, self.base, Some(cancel), &[(path, stamp)], |lib| {
             Ok(lib.add(file)?)
         })
     }
@@ -904,7 +936,7 @@ impl LibraryIndex {
         directory: &Path,
         cancel: &CancelToken,
     ) -> Result<(), IndexError> {
-        self.update(db, base, Some(cancel), None, |lib| {
+        self.update(db, base, Some(cancel), &[], |lib| {
             Ok(lib.rescan(directory, Vec::new())?)
         })
     }
@@ -955,13 +987,9 @@ impl LibraryIndex {
     ) -> Result<(), IndexError> {
         let Observation { file, stamp } = choice.candidate;
         let path = file.path.clone();
-        self.update(
-            db,
-            choice.base,
-            Some(cancel),
-            Some((&path, &stamp)),
-            |lib| Ok(lib.relink(choice.key, file)?),
-        )
+        self.update(db, choice.base, Some(cancel), &[(path, stamp)], |lib| {
+            Ok(lib.relink(choice.key, file)?)
+        })
     }
 
     /// Prepare only changed favorites, keeping the current header and row
@@ -1006,7 +1034,7 @@ impl LibraryIndex {
         mark: Mark,
         cancel: &CancelToken,
     ) -> Result<(), IndexError> {
-        self.update(db, base, Some(cancel), None, |library| {
+        self.update(db, base, Some(cancel), &[], |library| {
             Ok(library.mark(key, mark)?)
         })
     }
@@ -1023,7 +1051,7 @@ impl LibraryIndex {
         title: Option<String>,
         cancel: &CancelToken,
     ) -> Result<MediaKey, IndexError> {
-        self.update(db, base, Some(cancel), None, |library| {
+        self.update(db, base, Some(cancel), &[], |library| {
             Ok(library.relink_remote(key, new_id, title)?)
         })
     }
@@ -1223,6 +1251,47 @@ mod relink_tests {
         let row = reopened.view().get(key).unwrap();
         assert!(row.available && row.favorite);
         assert!(matches!(&row.location, Location::Local(local) if local.path == original));
+    }
+
+    #[test]
+    fn a_corrupt_standalone_position_cannot_be_moved_or_publish_its_index() {
+        let (_temp, root, profile) = setup();
+        let path = root.join("one.mp4");
+        fs::write(&path, b"one").unwrap();
+        let mut db = Database::open(&profile).unwrap();
+        let mut idx = LibraryIndex::open(&db).unwrap();
+        let stamp = FileStamp::follow(&path).unwrap();
+        let loose = MediaKey::loose(
+            ProfileId(db.profile_id()),
+            path.to_str().unwrap(),
+            stamp.revision_key(),
+        );
+        let key = iris_core::history::progress_key(loose);
+        let bad = Change {
+            collection: Collection::Progress,
+            key: &key,
+            expected: None,
+            value: b"unreadable",
+        };
+        assert_eq!(db.commit(db.session_id(), &[bad]), Ok(1));
+        let link = crate::db::OpenFile::default();
+        idx.revision().track_file(&mut db, loose, &link).unwrap();
+        let cancel = CancelToken::new();
+        let verified = VerifiedFile::read(path, &cancel).unwrap();
+        assert_eq!(
+            idx.add(&mut db, verified, &cancel),
+            Err(IndexError::Database(DbError::Corrupt))
+        );
+        assert!(idx.view().is_empty());
+        assert!(link.indexed().is_none() && !link.blocked());
+        drop(db);
+        let db = Database::open(&profile).unwrap();
+        assert_eq!(db.revision(), Ok(1));
+        assert_eq!(
+            db.get(Collection::Progress, &key).unwrap().unwrap().value,
+            bad.value
+        );
+        assert!(LibraryIndex::open(&db).unwrap().view().is_empty());
     }
 
     #[test]

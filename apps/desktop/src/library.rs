@@ -8,13 +8,10 @@ use crate::{profile::ProfileClient, startup};
 use directory::Directory;
 use iris_app::{
     LocalBatch, OpenIntent, file_intent,
-    resume::{MediaKey, ProfileId, progress_key},
+    resume::{MediaKey, ProfileId},
 };
 use iris_base::{fs_util::FileStamp, rt::CancelToken};
-use iris_data::{
-    db::{Change, Collection},
-    library::{IndexError, LibraryIndex, Scan, VerifiedFile},
-};
+use iris_data::library::{IndexError, LibraryIndex, LibraryRevision, Scan, VerifiedFile};
 use std::{collections::HashMap, io::ErrorKind, path::PathBuf};
 
 /// Resolve the label in the receiving window. A scan can outlive a language
@@ -145,39 +142,34 @@ pub(crate) async fn add(
         .map_err(|_| ReadError::Busy)?
 }
 
-/// A file played before it joined the library goes on from the same place.
-/// A position already kept for the library entry wins.
-pub(crate) async fn carry_progress(client: &ProfileClient, from: MediaKey, to: MediaKey) {
-    let (from, to) = (progress_key(from), progress_key(to));
-    let write = client.submit(move |db| {
-        if db.get(Collection::Progress, &to)?.is_some() {
-            return Ok(());
-        }
-        let Some(record) = db.get(Collection::Progress, &from)? else {
-            return Ok(());
-        };
-        db.commit(
-            db.session_id(),
-            &[Change {
-                collection: Collection::Progress,
-                key: &to,
-                expected: None,
-                value: &record.value,
-            }],
-        )
-        .map(drop)
-    });
-    // Losing this only means starting from the beginning once.
-    if let Ok(write) = write {
-        let _ = write.recv().await;
-    }
-}
-
 pub(crate) async fn resolve_entry(
     client: &ProfileClient,
     path: PathBuf,
     cancel: CancelToken,
 ) -> Result<Option<(LibraryIndex, MediaKey)>, ReadError> {
+    let (index, media) = lookup(client, path, cancel).await?;
+    Ok(media.map(|key| (index, key)))
+}
+
+/// Keep a negative lookup tied to its index revision until the progress
+/// writer has registered the opened standalone file.
+pub(crate) async fn resolve_position(
+    client: &ProfileClient,
+    path: PathBuf,
+    cancel: CancelToken,
+) -> Result<Option<(MediaKey, Option<LibraryRevision>)>, ReadError> {
+    let (index, verified) = lookup(client, path.clone(), cancel).await?;
+    Ok(match verified {
+        Some(media) => Some((media, None)),
+        None => loose(client, &path).map(|media| (media, Some(index.revision()))),
+    })
+}
+
+async fn lookup(
+    client: &ProfileClient,
+    path: PathBuf,
+    cancel: CancelToken,
+) -> Result<(LibraryIndex, Option<MediaKey>), ReadError> {
     if cancel.is_cancelled() {
         return Err(ReadError::Interrupted);
     }
@@ -189,7 +181,7 @@ pub(crate) async fn resolve_entry(
         .resolve_local(&path, &cancel)
         .map_err(|_| ReadError::Changed)?
     else {
-        return Ok(None);
+        return Ok((index, None));
     };
     let token = cancel.clone();
     let key = client
@@ -206,7 +198,7 @@ pub(crate) async fn resolve_entry(
     if cancel.is_cancelled() {
         return Err(ReadError::Interrupted);
     }
-    Ok(Some((index, key)))
+    Ok((index, Some(key)))
 }
 
 /// Run on a background executor with exactly one directory picker response.
@@ -324,6 +316,8 @@ impl Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iris_app::resume::progress_key;
+    use iris_data::db::{Change, Collection};
 
     #[test]
     fn folder_errors_follow_the_receiving_language_without_file_details() {
@@ -371,7 +365,11 @@ mod tests {
                 .unwrap();
             let client = worker.client();
             let before = loose(&client, &clip).unwrap();
-            let store = |key: MediaKey, value: &'static [u8]| {
+            let store = |key: MediaKey, seconds: u8| {
+                let mut bytes = [0_u8; 153];
+                bytes[0] = 1;
+                bytes[1] = seconds;
+                bytes[13] = 120;
                 let key = progress_key(key);
                 client
                     .submit(move |db| {
@@ -382,13 +380,13 @@ mod tests {
                             collection: Collection::Progress,
                             key: &key,
                             expected,
-                            value,
+                            value: &bytes,
                         };
                         db.commit(db.session_id(), &[change])
                     })
                     .unwrap()
             };
-            store(before, b"early").recv().await.unwrap().unwrap();
+            store(before, 12).recv().await.unwrap().unwrap();
             let key = add(&client, clip.clone(), CancelToken::new())
                 .await
                 .unwrap();
@@ -407,11 +405,20 @@ mod tests {
                     })
                     .unwrap()
             };
-            carry_progress(&client, before, key).await;
-            assert_eq!(read().recv().await.unwrap(), (1, b"early".to_vec()));
-            store(before, b"later").recv().await.unwrap().unwrap();
-            carry_progress(&client, before, key).await;
-            assert_eq!(read().recv().await.unwrap(), (1, b"early".to_vec()));
+            let (count, raw) = read().recv().await.unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(
+                iris_app::resume::saved(&raw).unwrap().position.as_secs(),
+                12
+            );
+            store(before, 55).recv().await.unwrap().unwrap();
+            assert_eq!(
+                add(&client, clip.clone(), CancelToken::new())
+                    .await
+                    .unwrap(),
+                key
+            );
+            assert_eq!(read().recv().await.unwrap(), (1, raw));
             worker.shutdown().unwrap();
         });
     }

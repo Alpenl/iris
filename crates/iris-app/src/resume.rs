@@ -419,11 +419,28 @@ impl Recording {
 #[derive(Default, Clone)]
 pub struct IntentHistory(Rc<RefCell<BTreeMap<MediaKey, u64>>>);
 
+impl IntentHistory {
+    /// Follow a verified index publication even when the row was already
+    /// released. A file lookup begun earlier may still be in flight.
+    pub fn bind_indexed(&self, loose: MediaKey, media: MediaKey) -> bool {
+        if !loose.is_loose() || media.is_loose() || media.profile != loose.profile {
+            return false;
+        }
+        let mut history = self.0.borrow_mut();
+        if let Some(order) = history.get(&loose).copied() {
+            let latest = history.entry(media).or_default();
+            *latest = (*latest).max(order);
+        }
+        true
+    }
+}
+
 pub struct Resume {
     intents: IntentHistory,
     session: u64,
     generation: u64,
     media: MediaKey,
+    indexed: Option<MediaKey>,
     key: String,
     loaded: bool,
     revision: Option<u64>,
@@ -466,6 +483,7 @@ impl Resume {
                 session: target.session,
                 generation,
                 media: target.media,
+                indexed: None,
                 key: progress_key(target.media),
                 loaded: false,
                 revision: None,
@@ -508,8 +526,22 @@ impl Resume {
         &self.candidates
     }
 
+    /// An authorized scan bound this still-playing file to an indexed cut.
+    /// Keep the original load and the new one on the same clock and writer.
+    pub fn bind_indexed(&mut self, media: MediaKey) -> bool {
+        if self.indexed.is_some_and(|existing| existing != media)
+            || !self.intents.bind_indexed(self.media, media)
+        {
+            return false;
+        }
+        self.indexed = Some(media);
+        true
+    }
+
     fn accepts(&self, player: &Player, target: Target) -> bool {
-        self.session == target.session && self.media == target.media && target.active(player)
+        self.session == target.session
+            && (self.media == target.media || self.indexed == Some(target.media))
+            && target.active(player)
     }
 
     fn owns(&self, player: &Player, target: Target, owner: Owner) -> bool {
@@ -587,7 +619,9 @@ impl Resume {
             return None;
         }
         let mut intents = self.intents.0.borrow_mut();
-        let last = intents.entry(self.media).or_default();
+        let last = intents
+            .entry(self.indexed.unwrap_or(self.media))
+            .or_default();
         if *last >= owner.order {
             return None;
         }

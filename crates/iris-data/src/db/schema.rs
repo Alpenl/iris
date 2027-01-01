@@ -155,6 +155,7 @@ pub(super) fn commit(
     profile: u64,
     changes: &[Change<'_>],
     recent: Option<(&str, &str, u64)>,
+    moves: &[super::progress::Move],
     before_commit: impl FnOnce() -> Result<(), DbError>,
 ) -> Result<u64, DbError> {
     advance_tx(conn, profile, before_commit, |tx, next| {
@@ -172,6 +173,26 @@ pub(super) fn commit(
             }
             if mrk.execute(params![col, c.key, next, exp])? != 1 {
                 return Err(DbError::Corrupt);
+            }
+        }
+        for item in moves {
+            let col = item.collection as i64;
+            let prior = sql_int(item.revision)?;
+            let copy = "INSERT INTO records(collection,key,revision,value)
+                        SELECT collection, ?3, ?4, value FROM records
+                        WHERE collection=?1 AND key=?2 AND revision=?5
+                        ON CONFLICT(collection,key) DO NOTHING";
+            let rename = "UPDATE changes SET key=?3, revision=?4, previous=?5 WHERE collection=?1 AND key=?2 AND revision=?5";
+            let remove = "DELETE FROM records WHERE collection=?1 AND key=?2 AND revision=?3";
+            let args = params![col, item.from, item.to, next, prior];
+            if tx.prepare_cached(copy)?.execute(args)? != 1
+                || tx.prepare_cached(rename)?.execute(args)? != 1
+                || tx
+                    .prepare_cached(remove)?
+                    .execute(params![col, item.from, prior])?
+                    != 1
+            {
+                return Err(DbError::Conflict);
             }
         }
         if let Some((media, path, time)) = recent {

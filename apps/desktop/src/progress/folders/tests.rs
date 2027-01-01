@@ -261,7 +261,7 @@ fn directory_open_uses_the_later_valid_resume_point_and_never_seeks_back() {
                 .target(ProfileMode::Normal, media, request.id())
                 .unwrap();
             let mut track = history
-                .begin(&player, target, &request, true, |parent| {
+                .begin(&player, target, &request, None, true, |parent| {
                     snapshot.lookup(parent)
                 })
                 .unwrap()

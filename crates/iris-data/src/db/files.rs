@@ -285,6 +285,7 @@ pub(super) fn existing(profile: &Profile, inspect: bool) -> Result<Database<'_>,
         lease,
         stamp: Some(stamp),
         read_only: inspect,
+        open_files: Default::default(),
     })
 }
 
@@ -323,6 +324,7 @@ pub(super) fn open<'p>(
         lease,
         stamp: Some(stamp),
         read_only: false,
+        open_files: Default::default(),
     })
 }
 
