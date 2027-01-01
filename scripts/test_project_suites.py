@@ -62,7 +62,7 @@ class ProjectSuiteTests(unittest.TestCase):
     def test_normal_gate_rejects_empty_discovery_and_renamed_baselines(self):
         required = (
             "test_package.py", "test_official_source.py", "test_iris_plugin_cli.py", "test_plugin_ui_harness.py",
-            "test_iris_handoff.py", "test_official_packages.py", "test_viewer_starter.py",
+            "test_iris_handoff.py", "test_iris_maintenance.py", "test_official_packages.py", "test_viewer_starter.py",
             "test_account_uia.py", "test_diagnostics_uia.py",
             "test_iris_governance.py", "test_iris_evidence.py", "test_user_docs.py",
             "test_next_workspace.py", "test_legacy_snapshot.py", "test_component_probe.py",
@@ -78,7 +78,7 @@ class ProjectSuiteTests(unittest.TestCase):
             "test_community_topics.py", "test_profile_maintenance.py", "test_probe_drivers.py",
             "test_bench_video_interaction.py", "test_ci_summary.py",
             "test_redelivery.py", "test_site_preview.py",
-            "test_next_install.py", "test_verify_payload.py",
+            "test_next_install.py", "test_next_candidate.py", "test_next_preview.py", "test_verify_payload.py",
             "test_community_plugins.py", "test_windows_uia.py", "test_timeline_probe.py", "test_fetch_media_sdk.py",
         )
         empty = self.project()
