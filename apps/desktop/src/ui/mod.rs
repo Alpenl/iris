@@ -1939,6 +1939,7 @@ impl Render for Desktop {
         let clock_pill = self.render_fullscreen_clock(window, stage_a, s);
         let stage = self
             .stage_gestures(stage, cx)
+            .children(self.plugin_overlay(stage_a, cx))
             .when_some(self.stats_overlay(), |v, overlay| v.child(overlay))
             .children(clock_pill)
             .when(video_canvas, |v| v.child(self.subtitle_lines(window)))

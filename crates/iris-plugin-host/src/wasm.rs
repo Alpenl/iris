@@ -14,8 +14,8 @@ use crate::{
     },
     manifest::{ManifestIndex, Registration},
     runtime::{
-        Completion, Invocation, PHOTO_COMPARE, Runtime, Subscription, declares_panel,
-        panel_requested,
+        Completion, Invocation, PHOTO_COMPARE, Runtime, Subscription, declares_overlay,
+        declares_panel, panel_requested,
     },
 };
 use guest::{Gate, Guest, State};
@@ -52,6 +52,7 @@ impl Ticker {
 enum Mode {
     Control,
     PreviewNotifications,
+    Overlay,
     HostPanel,
     Viewer,
 }
@@ -184,6 +185,15 @@ impl Executor {
         self.dispatch(package, trust, invocation, Mode::HostPanel)
     }
 
+    pub(crate) fn render_overlay(
+        &mut self,
+        package: &InstalledPackage,
+        trust: &impl ReleaseVerifier,
+        invocation: Invocation,
+    ) -> Completion {
+        self.dispatch(package, trust, invocation, Mode::Overlay)
+    }
+
     fn dispatch(
         &mut self,
         package: &InstalledPackage,
@@ -214,7 +224,8 @@ impl Executor {
         let gate = Gate::new(job.call(), &self.timer);
         let mut guest = match active.control.take() {
             Some((binding, mut guest))
-                if mode == Mode::Control && binding.same_grant(job.binding()) =>
+                if matches!(mode, Mode::Control | Mode::Overlay)
+                    && binding.same_grant(job.binding()) =>
             {
                 guest.rearm(gate)?;
                 guest
@@ -307,8 +318,11 @@ fn request(
         return Err(ErrorCode::Unsupported);
     }
     let allowed = match mode {
-        Mode::Control => true,
+        Mode::Control => job.capability() != Capability::UiOverlay,
         Mode::PreviewNotifications => job.capability() == Capability::Notifications,
+        Mode::Overlay => {
+            job.capability() == Capability::UiOverlay && declares_overlay(manifest, id)
+        }
         Mode::HostPanel => match job.capability() {
             Capability::UiModal => id == PHOTO_COMPARE,
             Capability::UiDockPanel => declares_panel(manifest, id),
@@ -431,7 +445,9 @@ fn response(
         }
         return Ok((bytes, false));
     }
-    let mut notices = Vec::new();
+    // One guest event can publish several independent surfaces. Verify their
+    // declarations, then expose only the effect the user actually approved.
+    let mut selected = Vec::new();
     for command in commands {
         if !command.authorized(&declared) {
             return Err(ErrorCode::Denied);
@@ -440,12 +456,14 @@ fn response(
             HostCommand::ShowToast { .. } | HostCommand::ShowOsd { .. }
                 if authority == Capability::Notifications =>
             {
-                notices.push(command);
+                selected.push(command);
             }
-            HostCommand::SetOverlay { .. }
-            | HostCommand::SetSidebar { .. }
-            | HostCommand::SetStatuses { .. }
-            | HostCommand::FocusSidebar { .. }
+            HostCommand::SetOverlay { .. } if mode == Mode::Overlay => selected.push(command),
+            HostCommand::ShowToast { .. } | HostCommand::ShowOsd { .. }
+                if mode == Mode::Overlay => {}
+            HostCommand::SetSidebar { .. } | HostCommand::SetStatuses { .. }
+                if matches!(mode, Mode::Overlay | Mode::PreviewNotifications) => {}
+            HostCommand::SetOverlay { .. } | HostCommand::FocusSidebar { .. }
                 if mode == Mode::PreviewNotifications => {}
             _ => return Err(ErrorCode::Denied),
         }
@@ -453,11 +471,11 @@ fn response(
     if mode == Mode::Control {
         return Ok((bytes, true));
     }
-    if notices.is_empty() {
+    if selected.is_empty() {
         return Err(ErrorCode::Unsupported);
     }
-    bounded_json::encode(&Reply::Ok { ok: notices }, MESSAGE_LIMIT)
-        .map(|b| (b, false))
+    bounded_json::encode(&Reply::Ok { ok: selected }, MESSAGE_LIMIT)
+        .map(|b| (b, mode == Mode::Overlay))
         .map_err(|_| ErrorCode::QuotaExceeded)
 }
 

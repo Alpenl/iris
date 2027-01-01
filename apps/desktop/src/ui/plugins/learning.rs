@@ -1,6 +1,7 @@
 //! The plugin center owns approval. The native panels receive only the
 //! selected, scoped contribution. A notification preview has no media grant.
 mod comparison;
+mod overlay;
 
 use super::{
     Action, Desktop, Page, PluginCenter,
@@ -67,6 +68,7 @@ struct Active {
     context: ContextKey,
     duration_ms: Option<u64>,
     comparison: Option<Approval>,
+    overlay: Option<overlay::Layer>,
     cancel: Option<CancelToken>,
     _watch: Subscription,
     _expiry: Task<()>,
@@ -106,6 +108,7 @@ enum Bound {
     Panel(PanelRequest, runner::Pending),
     Minutes(study::Contribution),
     Preview(runner::Pending),
+    Overlay(runner::Pending),
     ScriptCommand(ScriptPending<ScriptEffects>),
     ScriptPanel(String, Capability, ScriptPending<ScriptPanelRender>),
 }
@@ -154,6 +157,11 @@ impl Review {
                 wasm: Runner::supports(runner::Mode::PreviewNotifications, self.notification()),
                 capabilities: &[Notifications],
             },
+            Purpose::Overlay => HostSupport {
+                wasm: runner::Mode::overlay(self.scope)
+                    .is_some_and(|(mode, access)| Runner::supports(mode, access)),
+                capabilities: &[UiOverlay],
+            },
             Purpose::Compare => HostSupport {
                 wasm: self.offer.command == runner::PHOTO_COMPARE
                     && self.folder.is_some_and(|f| {
@@ -195,6 +203,9 @@ impl Review {
             Purpose::Notifications => {
                 (cap == Capability::Notifications).then(|| self.notification())
             }
+            Purpose::Overlay => runner::Mode::overlay(self.scope)
+                .map(|(_, access)| access)
+                .filter(|access| access.capability() == cap),
             Purpose::Compare => Some(self.folder?.access(match cap {
                 Capability::UiModal => culling::Use::Compare,
                 Capability::Annotations => culling::Use::Marks,
@@ -296,6 +307,8 @@ impl Desktop {
         };
         review.blocked = if comparison && folder.is_none() {
             Some("请先从已授权的资料库目录打开照片。")
+        } else if review.offer.purpose == Purpose::Overlay && !self.overlay_target() {
+            Some("请先打开视频或图片，再运行画面叠层命令。")
         } else if matches!(review.offer.purpose, Purpose::Study | Purpose::Highlights)
             && !review.offer.panel_command
         {
@@ -314,7 +327,10 @@ impl Desktop {
             })
         } else if matches!(
             review.offer.purpose,
-            Purpose::Notifications | Purpose::ScriptCommand | Purpose::ScriptPanel
+            Purpose::Notifications
+                | Purpose::Overlay
+                | Purpose::ScriptCommand
+                | Purpose::ScriptPanel
         ) {
             None
         } else if comparison {
@@ -507,6 +523,11 @@ impl Desktop {
         {
             return Err(CHANGED);
         }
+        if review.offer.purpose == Purpose::Overlay
+            && self.update_overlay(page, review, window, cx)?
+        {
+            return Ok(());
+        }
         let Started { lease, bound } = self.plugin_center.update(cx, |center, cx| {
             let result = center.start_review(&page.snapshot, review);
             if result.is_ok() {
@@ -524,7 +545,7 @@ impl Desktop {
             unreachable!()
         };
         let cancel = match &bound {
-            Bound::Preview(p) | Bound::Panel(_, p) => Some(p.cancel_token()),
+            Bound::Preview(p) | Bound::Overlay(p) | Bound::Panel(_, p) => Some(p.cancel_token()),
             Bound::ScriptCommand(p) => Some(p.cancel_token()),
             Bound::ScriptPanel(_, _, p) => Some(p.cancel_token()),
             Bound::Minutes(_) => None,
@@ -544,6 +565,7 @@ impl Desktop {
             purpose: review.offer.purpose,
             context: review.context,
             duration_ms: review.duration_ms,
+            overlay: None,
             comparison: review.folder.map(|folder| Approval {
                 folder,
                 command: review.offer.command.clone(),
@@ -556,6 +578,10 @@ impl Desktop {
         let mounted = match bound {
             Bound::Preview(p) => {
                 self.wait_preview(page, p, window, cx);
+                true
+            }
+            Bound::Overlay(p) => {
+                self.wait_overlay(page, &review.offer, p, window, cx);
                 true
             }
             Bound::Panel(entry, p) => return self.wait_panel(page, entry, p, window, cx),
@@ -848,6 +874,9 @@ impl PluginCenter {
         let bound = match review.offer.purpose {
             Purpose::Notifications => {
                 Bound::Preview(self.submit_preview(&lease, &mut session, selected, cmd)?)
+            }
+            Purpose::Overlay => {
+                Bound::Overlay(self.submit_overlay(profile, &lease, Some(&mut session), cmd)?)
             }
             Purpose::ScriptCommand => Bound::ScriptCommand(
                 self.submit_script_command(

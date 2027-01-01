@@ -637,6 +637,7 @@ impl Desktop {
 
     pub(in crate::ui) fn reset_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_preview(cx);
+        self.reset_plugin_overlay(cx);
         self.restore_workspace(window, cx);
         self.save_preferences(appearance_reset_changes(), cx);
     }

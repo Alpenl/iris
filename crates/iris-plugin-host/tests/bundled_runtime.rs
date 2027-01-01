@@ -2,7 +2,7 @@
 //! validation of all 21+ example manifests and 4 documented combinations,
 //! M3-2j frozen-input unknown-format viewer challenge, and M3-3f rollback checks.
 use iris_api::{
-    PLUGIN_API_VERSION,
+    OverlayNode, PLUGIN_API_VERSION,
     v2::{Capability, ErrorCode, HostCommand, ViewerResult, pack},
 };
 use iris_base::text::hex_encode;
@@ -16,10 +16,10 @@ use iris_plugin_host::{
         bundled::{Bundled, Package},
         viewers::Directory,
     },
-    grants::{Access, Requester, Scope},
+    grants::{Access, Binding, Requester, Scope},
     install::{InstallError, InstallStore, InstalledPackage},
     manifest::{ManifestIndex, parse_manifest},
-    runner::{Pending, Ready, Runner, ViewerRequest},
+    runner::{Command, Mode, Pending, Ready, Runner, ViewerRequest},
     runtime::Runtime,
     session::Session,
     wasm::Executor,
@@ -66,7 +66,7 @@ fn wait_ready(pending: Pending) -> Result<Ready, ErrorCode> {
             Poll::Pending => {
                 assert!(
                     Instant::now() < deadline,
-                    "runner timed out waiting for viewer"
+                    "runner timed out waiting for reply"
                 );
                 thread::park_timeout(Duration::from_millis(20));
             }
@@ -126,6 +126,7 @@ mod authority;
 
 struct OfficialFixture {
     root: PathBuf,
+    store: InstallStore,
     trust: LocalTrust,
 }
 
@@ -146,12 +147,14 @@ impl OfficialFixture {
             .iter()
             .find(|p| p.sha256() == sha256_bytes(&bytes))
             .unwrap();
+        let root = temp_dir("bundled");
+        fs::create_dir(root.join("store")).unwrap();
+        let store = InstallStore::open(&root.join("store"), ProfileMode::Normal).unwrap();
         let fixture = Self {
-            root: temp_dir("bundled"),
+            root,
+            store: store.clone(),
             trust: LocalTrust::default(),
         };
-        fs::create_dir(fixture.root.join("store")).unwrap();
-        let store = InstallStore::open(&fixture.root.join("store"), ProfileMode::Normal).unwrap();
         fixture.trust.restore_revocations(&store).unwrap();
         assert_eq!(
             requested.review_embedded(&store, &fixture.trust).err(),
@@ -167,6 +170,90 @@ impl OfficialFixture {
         assert_eq!(package.archive_bytes(), bytes);
         (fixture, package)
     }
+}
+
+#[test]
+fn frozen_guides_draw_all_modes_without_persistence_or_other_ui_effects() {
+    let (fx, package) = OfficialFixture::install_bundled("iris.guides.irisplugin", GUIDES_SHA);
+    let mut index = ManifestIndex::default();
+    let owner = index.register_installed(&package).unwrap();
+    let selected = fx.store.selected("iris.guides").unwrap().unwrap();
+    let scope = Scope::normal(1, 2, 3, 4);
+    let mut session = Session::enabled(owner.clone(), scope);
+    let (mode, access) = Mode::overlay(scope).unwrap();
+    assert!(session.bind(&index, access).is_err());
+    let issue = |session: &mut Session| {
+        session
+            .grant(&index, Requester::User, access, later())
+            .unwrap();
+        session.bind(&index, access).unwrap()
+    };
+    let mut runner = Runner::default();
+    let mut run = |session: &mut Session, grant: &Binding, id: &str| {
+        let pending = runner
+            .submit(
+                &index,
+                session,
+                (fx.store.clone(), selected.clone(), fx.trust.clone()),
+                Command {
+                    owner: &owner,
+                    id,
+                    binding: grant,
+                    scope,
+                    access,
+                    deadline: later(),
+                    mode,
+                },
+            )
+            .unwrap();
+        wait_ready(pending)
+            .unwrap()
+            .finish(&index, session, &selected, scope, access, |commands| {
+                let [HostCommand::SetOverlay { nodes }] = commands else {
+                    panic!("unexpected effect: {commands:?}")
+                };
+                nodes.clone()
+            })
+            .unwrap()
+    };
+    let grant = issue(&mut session);
+    use OverlayNode::*;
+    assert!(matches!(
+        run(&mut session, &grant, "cycle").as_slice(),
+        [Grid {
+            cols: 3,
+            rows: 3,
+            ..
+        }]
+    ));
+    assert!(matches!(
+        run(&mut session, &grant, "cycle").as_slice(),
+        [Line { .. }, Line { .. }, Line { .. }, Line { .. }]
+    ));
+    assert!(matches!(
+        run(&mut session, &grant, "cross").as_slice(),
+        [Crosshair { .. }]
+    ));
+    assert!(matches!(
+        run(&mut session, &grant, "cinema").as_slice(),
+        [Box { .. }, Text { .. }]
+    ));
+    assert!(matches!(
+        run(&mut session, &grant, "safe").as_slice(),
+        [Box { .. }, Box { .. }, Text { .. }]
+    ));
+    assert!(run(&mut session, &grant, "off").is_empty());
+    assert!(matches!(
+        run(&mut session, &grant, "thirds").as_slice(),
+        [Grid { .. }]
+    ));
+    session.revoke(Capability::UiOverlay);
+    let renewed = issue(&mut session);
+    assert!(matches!(
+        run(&mut session, &renewed, "cycle").as_slice(),
+        [Grid { .. }]
+    ));
+    runner.shutdown().unwrap();
 }
 
 #[test]

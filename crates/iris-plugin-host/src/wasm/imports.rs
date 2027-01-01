@@ -41,14 +41,14 @@ fn guest_memory(caller: &mut Caller<'_, State>) -> Option<wasmtime::Memory> {
     caller.get_export("memory").and_then(|e| e.into_memory())
 }
 
-/// A preview can report that its private settings were unavailable. Preserve
-/// the SDK's negative result for that case only. Nothing is read or written.
+/// Local UI commands can report that their private settings were unavailable.
+/// Preserve the SDK's negative result for that case only. Nothing is read or written.
 fn submit(mut caller: Caller<'_, State>, ptr: i32, len: i32) -> wasmtime::Result<i64> {
     let state = caller.data_mut();
     if let Err(error) = state.gate.check() {
         return Err(state.reject(error));
     }
-    if state.event.is_none() || state.mode != Mode::PreviewNotifications {
+    if state.event.is_none() || !matches!(state.mode, Mode::PreviewNotifications | Mode::Overlay) {
         return Err(state.reject(ErrorCode::Denied));
     }
     let Some(remaining) = state.remaining.checked_sub(len as u32 as usize) else {

@@ -248,8 +248,8 @@ impl Clock {
             let idle = !state.reserved && state.tickets.is_empty() && state.active.is_none();
             let left = IDLE.saturating_sub(state.last.elapsed());
             // A displayed viewer page and a mounted host panel retain the
-            // user's session, but neither retains a Wasm guest. A live script
-            // panel retains its JS callbacks until explicitly closed/revoked.
+            // user's session, but neither retains a Wasm guest. Live script
+            // panels and overlay command state end with their owning grant.
             if self.worker.is_cancelled()
                 || (idle && !state.keep_alive && (state.one_shot || left.is_zero()))
             {
@@ -321,7 +321,11 @@ impl Clock {
                         &mut script,
                         &mut cached_package,
                     );
-                    self.finish_active(false);
+                    self.finish_active(
+                        reply
+                            .as_ref()
+                            .is_ok_and(|ready| ready.completion.has_visible_overlay()),
+                    );
                     ticket.returned.store(true, Ordering::Release);
                     ticket.send_with(|slot| {
                         if let ReplySlot::Wasm(send) = slot {
@@ -423,6 +427,9 @@ impl Clock {
                 match wasm_action {
                     Action::Command(Mode::PreviewNotifications) => {
                         engine.preview_notifications(package, &trust, invocation)
+                    }
+                    Action::Command(Mode::Overlay { .. }) => {
+                        engine.render_overlay(package, &trust, invocation)
                     }
                     Action::Command(Mode::ComparePhotos { .. } | Mode::DockPanel { .. }) => {
                         engine.open_panel(package, &trust, invocation)

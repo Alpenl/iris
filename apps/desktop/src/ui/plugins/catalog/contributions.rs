@@ -16,6 +16,7 @@ use iris_plugin_host::{
 };
 use std::time::Instant;
 
+mod overlay;
 mod panel;
 #[cfg(test)]
 mod tests;
@@ -23,6 +24,7 @@ mod tests;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui::plugins) enum Purpose {
     Notifications,
+    Overlay,
     Compare,
     Highlights,
     Study,
@@ -34,6 +36,7 @@ pub(in crate::ui::plugins) enum Purpose {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::ui::plugins) struct Offer {
     pub command: String,
+    pub title: String,
     pub purpose: Purpose,
     pub required: Vec<Capability>,
     pub optional: Vec<Capability>,
@@ -95,6 +98,7 @@ fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
             {
                 offers.push(Offer {
                     command: item.id.clone(),
+                    title: item.title.clone(),
                     purpose: Purpose::ScriptCommand,
                     required: extras.clone(),
                     optional: Vec::new(),
@@ -116,6 +120,7 @@ fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
             }
             offers.push(Offer {
                 command: id.to_owned(),
+                title: title.to_owned(),
                 purpose: Purpose::ScriptPanel,
                 required,
                 optional: Vec::new(),
@@ -136,33 +141,48 @@ fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
         return offers;
     }
 
-    let mut add = |command: &str, purpose, required: &[Capability], optional: &[Capability]| {
-        if required.iter().all(has) {
-            let panel_command = matches!(purpose, Purpose::Study | Purpose::Highlights)
-                && runner::declares_panel(manifest, command);
-            let mut req = required.to_vec();
-            if purpose == Purpose::Highlights {
-                req.insert(0, UiDockPanel);
+    let mut add =
+        |command: &str, title: &str, purpose, required: &[Capability], optional: &[Capability]| {
+            if required.iter().all(has) {
+                let panel_command = matches!(purpose, Purpose::Study | Purpose::Highlights)
+                    && runner::declares_panel(manifest, command);
+                let mut req = required.to_vec();
+                if purpose == Purpose::Highlights {
+                    req.insert(0, UiDockPanel);
+                }
+                offers.push(Offer {
+                    command: command.to_owned(),
+                    title: title.to_owned(),
+                    purpose,
+                    panel_command,
+                    optional: optional
+                        .iter()
+                        .copied()
+                        .filter(|c| has(c) && !req.contains(c))
+                        .collect(),
+                    required: req,
+                });
             }
-            offers.push(Offer {
-                command: command.to_owned(),
-                purpose,
-                panel_command,
-                optional: optional
-                    .iter()
-                    .copied()
-                    .filter(|c| has(c) && !req.contains(c))
-                    .collect(),
-                required: req,
-            });
-        }
-    };
+        };
 
+    for item in &manifest.commands {
+        if runner::declares_overlay(manifest, &item.id)
+            && valid_script_ctrl(&item.id, &item.title, Some(UiOverlay))
+        {
+            add(&item.id, &item.title, Purpose::Overlay, &[UiOverlay], &[]);
+        }
+    }
     for item in &manifest.commands {
         if !valid_script_ctrl(&item.id, &item.title, None) {
             continue;
         }
-        add(&item.id, Purpose::Notifications, &[Notifications], &[]);
+        add(
+            &item.id,
+            &item.title,
+            Purpose::Notifications,
+            &[Notifications],
+            &[],
+        );
         if COMMANDS.contains(&item.id.as_str()) {
             let primary = if item.id == "note_highlight" {
                 ReadState
@@ -174,19 +194,32 @@ fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
             } else {
                 &[]
             };
-            add(&item.id, Purpose::Highlights, &[primary], extra);
+            add(
+                &item.id,
+                &item.title,
+                Purpose::Highlights,
+                &[primary],
+                extra,
+            );
         }
         if item.id == PHOTO_COMPARE
             && manifest.entry.as_deref() == Some("plugin.wasm")
             && manifest.settings_command_id.as_deref() != Some(PHOTO_COMPARE)
         {
-            add(&item.id, Purpose::Compare, &[UiModal], &[Annotations]);
+            add(
+                &item.id,
+                &item.title,
+                Purpose::Compare,
+                &[UiModal],
+                &[Annotations],
+            );
         }
     }
     for p in &manifest.dock_panels {
         if p.id == "study" && valid_script_ctrl(&p.id, &p.title, Some(UiDockPanel)) {
             add(
                 &p.id,
+                &p.title,
                 Purpose::Study,
                 &[UiDockPanel, ReadState],
                 &[ReadSubtitleCue, InsertVideoFrame, TranscribeAudio],
@@ -203,7 +236,7 @@ fn declared(index: &ManifestIndex, owner: &Registration) -> Vec<Offer> {
         .into_iter()
         .find(has)
     {
-        add("", Purpose::Minutes, &[cap], &[]);
+        add("", "", Purpose::Minutes, &[cap], &[]);
     }
     offers
 }

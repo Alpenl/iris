@@ -17,6 +17,7 @@ use std::{
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 mod comparison;
+mod overlay;
 mod panel;
 mod viewer;
 

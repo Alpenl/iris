@@ -736,6 +736,13 @@ fn purpose_copy(
     &'static str,
 ) {
     match purpose {
+        Purpose::Overlay => (
+            "画面叠层 · Overlay",
+            "在当前视频或图片上绘制静态图形和文字。插件不读取画面、文件或路径，不联网，不保存设置。可在插件中心撤销叠层权限，或恢复默认外观清除叠层。\nDraw a static layer on this video or image. No media access, network or saved settings. Revoke the permission or reset appearance to clear it.",
+            "本窗当前视频或图片的画面",
+            "Current video or image in this window",
+            "同意并运行叠层命令",
+        ),
         Purpose::Notifications => (
             "通知预览",
             "仅在本窗运行一次已安装的命令，最多 10 秒。只显示插件原有通知，不提供媒体内容，不保存结果或更改画面。",
@@ -807,6 +814,7 @@ fn run_review(
     }
     if !offer.command.is_empty() {
         effects.push(format!("声明标识 · {}", offer.command));
+        effects.push(format!("插件命令 · {}", offer.title));
     }
     let mut consent_lines: Vec<String> = Vec::new();
     if let Some(item) = current_item
@@ -849,7 +857,7 @@ fn run_review(
         about.push((item.owner.id().to_owned().into(), false));
     }
     if !offer.command.is_empty() {
-        about.push((offer.command.clone().into(), false));
+        about.push((format!("{} · {}", offer.title, offer.command).into(), false));
     }
     let mut text = reading("plugins-run-effects", effects.join("\n"), &page.list, t)
         .child(heading(title, about, t))

@@ -20,6 +20,52 @@ const EMPTY: &[u8] = br#"{"ok":[]}"#;
 const TOAST: &[u8] = br#"{"ok":[{"command":"show_toast","message":"Done"}]}"#;
 
 #[test]
+fn an_overlay_reply_is_one_bounded_passive_layer_for_the_approved_command() {
+    let grid = r#"{"kind":"grid","cols":3,"rows":3}"#;
+    let command = Some("grid");
+    let overlay = Capability::UiOverlay;
+    let layer = |nodes: &str| format!(r#"{{"command":"set_overlay","nodes":[{nodes}]}}"#);
+    let reply = |items: &str| format!(r#"{{"ok":[{items}]}}"#).into_bytes();
+    let valid = reply(&layer(grid));
+    assert!(decode(&valid, overlay, command).is_ok());
+    assert!(decode(&reply(&layer("")), overlay, command).is_ok());
+    assert!(decode(&valid, Capability::Notifications, command).is_err());
+    assert!(decode(&valid, overlay, None).is_err());
+    let dense = grid.replace('3', "32");
+    let full = vec![dense.as_str(); 32].join(",");
+    assert!(decode(&reply(&layer(&full)), overlay, command).is_ok());
+    assert_eq!(
+        decode(&reply(&layer(&format!("{full},{grid}"))), overlay, command).err(),
+        Some(ErrorCode::QuotaExceeded)
+    );
+    for nodes in [
+        grid.replace("3", "0"),
+        grid.replace("3", "255"),
+        r#"{"kind":"line","x1":0.0,"y1":0.0,"x2":1.1,"y2":0.0}"#.to_owned(),
+        r#"{"kind":"crosshair","x":0.5,"y":0.5,"size":0.1,"opacity":1.5}"#.to_owned(),
+        r#"{"kind":"text","x":0.1,"y":0.1,"text":"ab\u202ecd"}"#.to_owned(),
+        r#"{"kind":"text","x":0.1,"y":0.1,"text":"ab\u2029cd"}"#.to_owned(),
+        r#"{"kind":"circle","x":0.1,"y":0.1,"r":-0.5}"#.to_owned(),
+        r#"{"kind":"polyline","points":[[0.5,0.1],[0.6,1.1]]}"#.to_owned(),
+        r#"{"kind":"bars","x":0.1,"y":0.1,"w":0.1,"h":0.1,"values":[-0.1]}"#.to_owned(),
+        r#"{"kind":"button","x":0,"y":0,"id":"go","action_id":"go","label":"Go"}"#.to_owned(),
+        vec![grid; 1024].join(","),
+    ] {
+        assert!(decode(&reply(&layer(&nodes)), overlay, command).is_err());
+    }
+    for effects in [
+        String::new(),
+        format!("{},{}", layer(grid), layer("")),
+        format!(
+            r#"{},{{"command":"show_toast","message":"no"}}"#,
+            layer(grid)
+        ),
+    ] {
+        assert!(decode(&reply(&effects), overlay, command).is_err());
+    }
+}
+
+#[test]
 fn only_one_empty_comparison_modal_is_a_request_and_only_for_ui_modal() {
     let open = r#"{"command":"open_modal","modal":{"id":"photo_compare","title":"Photos"}}"#;
     let reply = |items: &str| format!(r#"{{"ok":[{items}]}}"#).into_bytes();

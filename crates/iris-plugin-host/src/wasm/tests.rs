@@ -196,7 +196,12 @@ fn old_modes_have_no_blob_access_even_inside_a_well_formed_event() {
     ] {
         let wasm = module(import, &format!("{attempt} drop i64.const 0"));
         let code = guest::compile(engine, &wasm).unwrap();
-        for mode in [Mode::Control, Mode::PreviewNotifications, Mode::HostPanel] {
+        for mode in [
+            Mode::Control,
+            Mode::PreviewNotifications,
+            Mode::Overlay,
+            Mode::HostPanel,
+        ] {
             let mut guest = Guest::open(engine, &code, gate(&executor), mode).unwrap();
             assert_eq!(guest.invoke(b"{}"), Err(ErrorCode::Denied));
         }

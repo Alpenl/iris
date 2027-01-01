@@ -3,6 +3,7 @@
 //! The trusted adapter supplies a transport only after checking its installation.
 mod chunks;
 mod events;
+mod overlay;
 pub use chunks::{ChunkMode, Chunks};
 pub use events::Subscription;
 pub use iris_api::QueueOrder;
@@ -34,6 +35,14 @@ pub fn declares_panel(manifest: &Manifest, id: &str) -> bool {
         && manifest.subscribe_events.iter().any(|e| e == "dock_panel")
         && manifest.commands.iter().any(|c| c.id == id)
         && manifest.dock_panels.iter().any(|p| p.id == id)
+}
+
+/// Opening a settings surface is never an instruction to draw over media.
+pub fn declares_overlay(manifest: &Manifest, id: &str) -> bool {
+    PackageEntry::from_manifest(manifest) == Ok(PackageEntry::Wasm)
+        && manifest.settings_command_id.as_deref() != Some(id)
+        && manifest.permissions.contains(&Capability::UiOverlay)
+        && manifest.commands.iter().any(|c| c.id == id)
 }
 
 pub fn declares_script_command(manifest: &Manifest, id: &str) -> bool {
@@ -198,7 +207,7 @@ impl Runtime {
         self.expire(index);
         if matches!(
             actual.capability,
-            Capability::UiModal | Capability::UiDockPanel
+            Capability::UiModal | Capability::UiDockPanel | Capability::UiOverlay
         ) {
             return Err(ErrorCode::Denied);
         }
@@ -283,6 +292,7 @@ impl Invocation {
             actual.capability,
             Capability::ReadState | Capability::Notifications | Capability::MediaEnhance
         ) || (actual.capability == Capability::UiModal && id == PHOTO_COMPARE)
+            || (actual.capability == Capability::UiOverlay && declares_overlay(manifest, id))
             || (actual.capability == Capability::UiDockPanel && declares_panel(manifest, id));
         if !allowed {
             return Err(ErrorCode::Denied);
@@ -433,6 +443,10 @@ pub struct Completion {
 }
 
 impl Completion {
+    pub(crate) fn has_visible_overlay(&self) -> bool {
+        matches!(self.reply.as_deref(), Ok([HostCommand::SetOverlay { nodes }]) if !nodes.is_empty())
+    }
+
     pub(crate) fn call(&self) -> &Call {
         self.invocation.call()
     }
@@ -489,6 +503,16 @@ fn decode(
         return Err(ErrorCode::QuotaExceeded);
     }
     let grants = BTreeSet::from([capability]);
+    if capability == Capability::UiOverlay {
+        let [HostCommand::SetOverlay { nodes }] = ok.as_slice() else {
+            return Err(ErrorCode::Denied);
+        };
+        if command_id.is_none() || !ok[0].authorized(&grants) {
+            return Err(ErrorCode::Denied);
+        }
+        overlay::validate(nodes)?;
+        return Ok(ok);
+    }
     if capability == Capability::ReadSelectedResource {
         let [HostCommand::ViewerResult { request_id, result }] = ok.as_slice() else {
             return Err(ErrorCode::Denied);

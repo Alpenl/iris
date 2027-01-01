@@ -31,6 +31,7 @@ impl Desktop {
         active.cancel.as_ref()?;
         match active.purpose {
             Purpose::Compare => Some("照片比较 · Compare photos"),
+            Purpose::Overlay => Some("画面叠层 · Overlay"),
             Purpose::Highlights => Some("高能片段 · Highlights"),
             Purpose::Study => Some("媒体笔记 · Media notes"),
             Purpose::ScriptCommand => Some("脚本命令 · Script command"),

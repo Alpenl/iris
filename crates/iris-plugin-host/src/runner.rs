@@ -12,7 +12,7 @@ pub use viewer::ViewerRequest;
 #[cfg(test)]
 mod tests;
 pub use crate::runtime::{
-    PHOTO_COMPARE, declares_panel, declares_script_command, declares_script_panel,
+    PHOTO_COMPARE, declares_overlay, declares_panel, declares_script_command, declares_script_panel,
 };
 use crate::{
     Capability,
@@ -31,6 +31,7 @@ pub use iris_api::v2::{
     CHUNK_LIMIT, ErrorCode, HostCommand, VIEWER_MAX_BYTES, VIEWER_MAX_READS, ViewerResult,
     ViewerSpec,
 };
+pub use iris_api::{Color, OverlayNode, TextAlign};
 use iris_base::rt::{CancelToken, Deadline};
 use lane::Lane;
 use std::{
@@ -47,11 +48,33 @@ pub type Installation = (InstallStore, SelectedRelease, LocalTrust);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     PreviewNotifications,
+    Overlay { media: u64, view: u64 },
     ComparePhotos { source: u64, revision: u64 },
     DockPanel { media: u64, revision: u64 },
 }
 
 impl Mode {
+    fn media_target(scope: Scope) -> Option<(u64, u64)> {
+        let Scope::Normal {
+            profile,
+            window,
+            media,
+            view,
+        } = scope
+        else {
+            return None;
+        };
+        (![profile, window, media, view].contains(&0)).then_some((media, view))
+    }
+
+    /// An overlay is authorized for one visible media load in one view.
+    pub fn overlay(scope: Scope) -> Option<(Self, Access)> {
+        let (media, view) = Self::media_target(scope)?;
+        let mode = Self::Overlay { media, view };
+        let access = Access::local(Capability::UiOverlay, Requester::User, media, view);
+        Some((mode, access))
+    }
+
     pub fn comparison(folder: crate::culling::Folder) -> Self {
         Self::ComparePhotos {
             source: folder.source,
@@ -60,23 +83,16 @@ impl Mode {
     }
 
     fn accepts(self, scope: Scope, id: &str) -> bool {
-        let Scope::Normal {
-            profile,
-            window,
-            view,
-            media,
-        } = scope
-        else {
-            return false;
-        };
-        let target = match self {
-            Self::PreviewNotifications => return true,
-            Self::ComparePhotos { .. } => id == PHOTO_COMPARE,
-            Self::DockPanel {
-                media: approved, ..
-            } => media == approved,
-        };
-        target && ![profile, window, view, media].contains(&0)
+        match self {
+            Self::PreviewNotifications => matches!(scope, Scope::Normal { .. }),
+            Self::Overlay { media, view } => Self::media_target(scope) == Some((media, view)),
+            Self::ComparePhotos { .. } => {
+                id == PHOTO_COMPARE && Self::media_target(scope).is_some()
+            }
+            Self::DockPanel { media, .. } => {
+                Self::media_target(scope).is_some_and(|(target, _)| target == media)
+            }
+        }
     }
 }
 
@@ -108,6 +124,7 @@ impl Runner {
                     && access.capability == Capability::Notifications;
             }
             Mode::ComparePhotos { source, revision } => (Capability::UiModal, source, revision),
+            Mode::Overlay { media, view } => (Capability::UiOverlay, media, view),
             Mode::DockPanel { media, revision } => (Capability::UiDockPanel, media, revision),
         };
         resource != 0
@@ -404,7 +421,10 @@ impl Job {
 
     fn is_one_shot(&self) -> bool {
         match self {
-            Self::Wasm(job) => !matches!(job.action, Action::Command(Mode::PreviewNotifications)),
+            Self::Wasm(job) => !matches!(
+                job.action,
+                Action::Command(Mode::PreviewNotifications | Mode::Overlay { .. })
+            ),
             Self::Script(job) => matches!(
                 job.action,
                 script::ScriptAction::Command { .. }
