@@ -1,4 +1,5 @@
 //! Notes beside the player: the panel, its grip and keeping input apart.
+use super::super::NotesView;
 use crate::ui::{
     Desktop, kit,
     sides::{CARD_EDGE, Form, Seat, TOOLS},
@@ -8,8 +9,6 @@ use gpui::{
     AccessibleAction, Context, CursorStyle, Div, Entity, FocusHandle, MouseButton, MouseDownEvent,
     MouseMoveEvent, Orientation, Role, Stateful, Window, div, prelude::*, px,
 };
-
-use super::super::NotesView;
 
 const STEP: f32 = 16.;
 
@@ -34,13 +33,11 @@ impl Desktop {
         self.gallery.seats(window)[TOOLS]
     }
 
-    /// Keys typed into docked notes never reach the player, except for the
-    /// shortcuts that work while typing anywhere.
     pub(in crate::ui) fn notes_focused(&self, window: &Window, cx: &gpui::App) -> bool {
         self.notes
             .panel
             .as_ref()
-            .is_some_and(|panel| panel.focus.contains_focused(window, cx))
+            .is_some_and(|p| p.focus.contains_focused(window, cx))
     }
 
     pub(in crate::ui) fn draw_notes_focus(&mut self, window: &Window, cx: &gpui::App) {
@@ -94,7 +91,6 @@ impl Desktop {
                 })
                 .when(over, |el| el.shadow(t.elevation_shadow()))
                 .occlude()
-                // A press here must neither pull the window nor reach the player.
                 .on_any_mouse_down(|_, _, cx| {
                     crate::ui::window_drag::keep_press();
                     cx.stop_propagation();
@@ -112,9 +108,8 @@ impl Desktop {
         a: kit::Appearance,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let t = a.tokens();
+        let (t, dragging) = (a.tokens(), self.notes.width.resizing());
         let right = self.gallery.on_right(TOOLS);
-        let dragging = self.notes.width.resizing();
         let mut grip = div()
             .id("notes-width")
             .track_focus(&panel.grip)
@@ -141,41 +136,38 @@ impl Desktop {
             .when(dragging, |el| el.bg(t.accent_tint))
             .when(!dragging, |el| el.hover(move |el| el.bg(t.line_strong)))
             .focus_visible(move |el| el.bg(t.accent))
-            .on_key_down(
-                cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
-                    let stroke = &event.keystroke;
-                    if stroke.modifiers.modified() {
-                        return;
+            .on_key_down(cx.listener(move |v, e: &gpui::KeyDownEvent, w, cx| {
+                if e.keystroke.modifiers.modified() {
+                    return;
+                }
+                let Some(seat) = v.notes_seat(w) else {
+                    return;
+                };
+                let width = &mut v.notes.width;
+                match (e.keystroke.key.as_str(), right) {
+                    ("home", _) => width.auto(),
+                    ("up", _) | ("left", true) | ("right", false) => {
+                        width.set(seat.width + STEP, seat);
                     }
-                    let Some(seat) = view.notes_seat(window) else {
-                        return;
-                    };
-                    let width = &mut view.notes.width;
-                    match (stroke.key.as_str(), right) {
-                        ("home", _) => width.auto(),
-                        ("up", _) | ("left", true) | ("right", false) => {
-                            width.set(seat.width + STEP, seat);
-                        }
-                        ("down", _) | ("right", true) | ("left", false) => {
-                            width.set(seat.width - STEP, seat);
-                        }
-                        _ => return,
+                    ("down", _) | ("right", true) | ("left", false) => {
+                        width.set(seat.width - STEP, seat);
                     }
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
+                    _ => return,
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|view, event: &MouseDownEvent, window, cx| {
+                cx.listener(|v, e: &MouseDownEvent, w, cx| {
                     crate::ui::window_drag::keep_press();
-                    if let Some(panel) = &view.notes.panel {
-                        window.focus(&panel.grip, cx);
+                    if let Some(panel) = &v.notes.panel {
+                        w.focus(&panel.grip, cx);
                     }
-                    if event.click_count == 2 {
-                        view.notes.width.auto();
-                    } else if let Some(seat) = view.notes_seat(window) {
-                        view.notes.width.begin(event.position.x.into(), seat);
+                    if e.click_count == 2 {
+                        v.notes.width.auto();
+                    } else if let Some(seat) = v.notes_seat(w) {
+                        v.notes.width.begin(e.position.x.into(), seat);
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -187,20 +179,20 @@ impl Desktop {
             AccessibleAction::SetValue,
         ] {
             let weak = cx.weak_entity();
-            grip = grip.on_a11y_action(action, move |value, window, cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    let Some(seat) = view.notes_seat(window) else {
+            grip = grip.on_a11y_action(action, move |value, w, cx| {
+                _ = weak.update(cx, |v, cx| {
+                    let Some(seat) = v.notes_seat(w) else {
                         return;
                     };
                     let wanted = match (action, value) {
                         (AccessibleAction::Increment, _) => seat.width + STEP,
                         (AccessibleAction::Decrement, _) => seat.width - STEP,
-                        (AccessibleAction::SetValue, Some(ActionData::NumericValue(v))) => {
-                            *v as f32
+                        (AccessibleAction::SetValue, Some(ActionData::NumericValue(n))) => {
+                            *n as f32
                         }
                         _ => return,
                     };
-                    view.notes.width.set(wanted, seat);
+                    v.notes.width.set(wanted, seat);
                     cx.notify();
                 });
             });
@@ -208,14 +200,14 @@ impl Desktop {
         grip
     }
 
-    /// Follows the pointer over the whole window while the grip is held.
     pub(in crate::ui) fn notes_drag_layer(&self, cx: &Context<Self>) -> Option<Div> {
+        self.notes.panel.as_ref()?;
         if !self.notes.width.resizing() {
             return None;
         }
         let finish =
-            |view: &mut Self, _: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
-                view.notes.width.finish();
+            |v: &mut Self, _: &gpui::MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
+                v.notes.width.finish();
                 cx.notify();
             };
         Some(
@@ -224,12 +216,12 @@ impl Desktop {
                 .inset_0()
                 .occlude()
                 .cursor(CursorStyle::ResizeLeftRight)
-                .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
-                    if event.dragging() {
-                        let right = view.gallery.on_right(TOOLS);
-                        view.notes.width.drag(event.position.x.into(), right);
+                .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
+                    if e.dragging() {
+                        let right = v.gallery.on_right(TOOLS);
+                        v.notes.width.drag(e.position.x.into(), right);
                     } else {
-                        view.notes.width.finish();
+                        v.notes.width.finish();
                     }
                     cx.notify();
                 }))
@@ -255,7 +247,7 @@ impl Desktop {
             })
             .aria_expanded(open)
             .on_a11y_action(action, move |_, window, cx| {
-                let _ = weak.update(cx, |view, cx| view.open_notes(window, cx));
+                _ = weak.update(cx, |view, cx| view.open_notes(window, cx));
             });
         kit::style_title_button(button, kit::Glyph::Notes, open, t)
             .tooltip(kit::tooltip_view(t, label, None))

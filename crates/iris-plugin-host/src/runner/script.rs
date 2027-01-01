@@ -1,7 +1,10 @@
 //! Sandboxed script command, panel, interactive callback, and viewer submission
 //! on the existing `Runner` / `Lane` worker pool (`ThreadRole::PluginPoolWorker`).
 
-use super::{Installation, Job, MAX_TIME, ReplySlot, Runner, Ticket, lane, trusted};
+use super::{
+    Installation, Job, MAX_TIME, ReplySlot, Runner, Ticket, lane, trusted,
+    viewer::validate_viewer_request,
+};
 use crate::{
     Capability,
     catalog::{
@@ -9,7 +12,7 @@ use crate::{
         viewers::{Input, Offer},
     },
     grants::{Access, Binding, Requester, Scope},
-    install::SelectedRelease,
+    install::{InstalledPackage, SelectedRelease},
     manifest::{Manifest, ManifestIndex, PackageEntry, Registration, supports_viewer},
     runner::ViewerRequest,
     runtime::{declares_script_command, declares_script_panel},
@@ -20,18 +23,13 @@ use crate::{
     },
     session::{Call, Session, SessionId},
 };
-use iris_api::v2::{ErrorCode, MESSAGE_LIMIT};
-use iris_base::{
-    bounded_json,
-    rt::{CancelToken, Deadline},
-};
+use iris_api::v2::ErrorCode;
+use iris_base::rt::{CancelToken, Deadline};
 use iris_core::resource::ReadError;
-use std::{
-    sync::{Arc, Mutex, atomic::AtomicBool},
-    time::Instant,
-};
+use std::{sync::Arc, time::Instant};
 
 pub(super) type ScriptReceipt<T> = Result<ScriptReady<T>, ScriptRuntimeError>;
+type WrapReply<T> = fn(async_channel::Sender<ScriptReceipt<T>>) -> ReplySlot;
 
 /// Request to execute a verified script package's `run(iris)` or `activate(context)` export.
 pub struct ScriptCommandRequest<'a> {
@@ -83,57 +81,21 @@ pub(super) enum ScriptAction {
     },
 }
 
-pub(super) struct ScriptCallGuard {
-    call: Call,
-    assigned: bool,
-    dispatched: bool,
-}
-
-impl ScriptCallGuard {
-    fn new(call: Call) -> Self {
-        Self {
-            call,
-            assigned: false,
-            dispatched: false,
-        }
-    }
-
-    pub(super) fn assigned(&mut self) {
-        self.assigned = true;
-    }
-
-    pub(super) fn dispatched(&mut self) {
-        self.dispatched = true;
-    }
-
-    pub(super) fn call(&self) -> &Call {
-        &self.call
-    }
-
-    pub(super) fn into_call(mut self) -> Call {
-        self.dispatched = true;
-        self.call.clone()
-    }
-}
-
-impl Drop for ScriptCallGuard {
-    fn drop(&mut self) {
-        if !self.dispatched {
-            self.call.cancel_token().cancel();
-            if self.call.starts_worker() && !self.assigned {
-                self.call.worker().cancel();
-            }
-        }
+fn cancel_unassigned_call(call: &Call, assigned: bool) {
+    call.cancel_token().cancel();
+    if call.starts_worker() && !assigned {
+        call.worker().cancel();
     }
 }
 
 pub(super) struct ScriptJob {
     pub(super) identity: SessionId,
     pub(super) owner: Registration,
-    pub(super) declaration: ring::digest::Digest,
+    pub(super) declaration: [u8; 32],
     pub(super) installation: Installation,
     pub(super) scope: Scope,
-    pub(super) call: ScriptCallGuard,
+    pub(super) call: Call,
+    pub(super) dispatched: bool,
     pub(super) primary_access: Access,
     pub(super) extra_grants: Vec<(Access, Binding)>,
     pub(super) grants: PermissionGrant,
@@ -144,9 +106,18 @@ pub(super) struct ScriptJob {
 }
 
 impl ScriptJob {
-    pub(super) fn manifest_matches(&self, manifest: &Manifest) -> bool {
-        manifest_fingerprint(manifest)
-            .is_ok_and(|digest| digest.as_ref() == self.declaration.as_ref())
+    pub(super) fn manifest_matches(&self, package: &InstalledPackage) -> bool {
+        package
+            .manifest_fingerprint()
+            .is_ok_and(|digest| digest == self.declaration)
+    }
+}
+
+impl Drop for ScriptJob {
+    fn drop(&mut self) {
+        if !self.dispatched {
+            cancel_unassigned_call(&self.call, true);
+        }
     }
 }
 
@@ -162,25 +133,24 @@ impl<T> ScriptPending<T> {
         self.cancel.clone()
     }
 
-    pub async fn recv(mut self) -> ScriptReceipt<T> {
-        let ready = self
-            .recv
-            .recv()
-            .await
-            .map_err(|_| ScriptRuntimeError::Host(ErrorCode::Internal))??;
+    fn finish_recv(
+        &mut self,
+        res: Result<ScriptReceipt<T>, async_channel::RecvError>,
+    ) -> ScriptReceipt<T> {
+        let ready = res.map_err(|_| ScriptRuntimeError::Host(ErrorCode::Internal))??;
         ready.check()?;
         self.received = true;
         Ok(ready)
     }
 
+    pub async fn recv(mut self) -> ScriptReceipt<T> {
+        let res = self.recv.recv().await;
+        self.finish_recv(res)
+    }
+
     pub fn recv_blocking(mut self) -> ScriptReceipt<T> {
-        let ready = self
-            .recv
-            .recv_blocking()
-            .map_err(|_| ScriptRuntimeError::Host(ErrorCode::Internal))??;
-        ready.check()?;
-        self.received = true;
-        Ok(ready)
+        let res = self.recv.recv_blocking();
+        self.finish_recv(res)
     }
 }
 
@@ -232,6 +202,7 @@ impl<T> ScriptReady<T> {
         scope: Scope,
     ) -> Result<T, ScriptRuntimeError> {
         if self.viewer_input.is_some() {
+            session.cancel(&self.call);
             return Err(ErrorCode::Denied.into());
         }
         self.apply(index, session, current, scope)
@@ -244,35 +215,35 @@ impl<T> ScriptReady<T> {
         current: &SelectedRelease,
         scope: Scope,
     ) -> Result<T, ScriptRuntimeError> {
-        if !self.identity.belongs_to(session) || !self.selected.same_selection(current) {
-            session.cancel(&self.call);
-            return Err(ErrorCode::StaleHandle.into());
-        }
-        if let Some(token) = &self.callback_token {
-            if !token.is_live() {
-                session.cancel(&self.call);
-                return Err(ScriptError::Closed.into());
-            }
-            if !token.matches(session, current, scope) {
-                session.cancel(&self.call);
+        let valid = (|| -> Result<(), ScriptRuntimeError> {
+            if !self.identity.belongs_to(session) || !self.selected.same_selection(current) {
                 return Err(ErrorCode::StaleHandle.into());
             }
-        }
-        if let Err(err) = self.check() {
+            if let Some(token) = &self.callback_token {
+                if !token.is_live() {
+                    return Err(ScriptError::Closed.into());
+                }
+                if !token.matches(session, current, scope) {
+                    return Err(ErrorCode::StaleHandle.into());
+                }
+            }
+            self.check()?;
+            if index.get(&self.owner).is_none() {
+                if session.is_enabled(&self.owner) {
+                    session.disable();
+                }
+                return Err(ErrorCode::StaleHandle.into());
+            }
+            for (access, binding) in &self.extra_grants {
+                if !session.holds(index, *access, binding) {
+                    return Err(ErrorCode::Denied.into());
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = valid {
             session.cancel(&self.call);
             return Err(err);
-        }
-        if index.get(&self.owner).is_none() {
-            if session.is_enabled(&self.owner) {
-                session.disable();
-            }
-            return Err(ErrorCode::StaleHandle.into());
-        }
-        for (access, binding) in &self.extra_grants {
-            if !session.holds(index, *access, binding) {
-                session.cancel(&self.call);
-                return Err(ErrorCode::Denied.into());
-            }
         }
         let execution = self
             .execution
@@ -326,12 +297,6 @@ impl ScriptReady<ScriptViewerResult> {
         }
         self.apply(index, session, current, input.scope())
     }
-}
-
-fn manifest_fingerprint(manifest: &Manifest) -> Result<ring::digest::Digest, ErrorCode> {
-    let bytes =
-        bounded_json::encode(manifest, MESSAGE_LIMIT).map_err(|_| ErrorCode::QuotaExceeded)?;
-    Ok(ring::digest::digest(&ring::digest::SHA256, &bytes))
 }
 
 fn is_normal_window_scope(scope: Scope) -> bool {
@@ -408,10 +373,86 @@ fn validate_panel_declaration(manifest: &Manifest, panel_id: &str, primary: Capa
     }
 }
 
+fn script_manifest<'a>(
+    index: &'a ManifestIndex,
+    owner: &Registration,
+) -> Result<(&'a Manifest, Result<[u8; 32], ErrorCode>), ScriptRuntimeError> {
+    let (manifest, declaration) = index
+        .get_with_fingerprint(owner)
+        .ok_or(ErrorCode::StaleHandle)?;
+    if PackageEntry::from_manifest(manifest) != Ok(PackageEntry::Script) {
+        return Err(ErrorCode::Unsupported.into());
+    }
+    Ok((manifest, declaration))
+}
+
+struct ScriptCallArgs<'a> {
+    owner: &'a Registration,
+    scope: Scope,
+    primary: (Access, &'a Binding),
+    extra_grants: &'a [(Access, Binding)],
+    deadline: Instant,
+    limits: Limits,
+}
+
+macro_rules! call_args {
+    ($req:expr) => {
+        ScriptCallArgs {
+            owner: $req.owner,
+            scope: $req.scope,
+            primary: $req.primary,
+            extra_grants: $req.extra_grants,
+            deadline: $req.deadline,
+            limits: $req.limits,
+        }
+    };
+}
+
 impl Runner {
     /// Access the runner's per-`(plugin_id, window_id, load_gen)` temporary media state store.
     pub fn media_state(&self) -> &MediaStateStore {
         &self.media_state
+    }
+
+    fn submit_script_action<T>(
+        &mut self,
+        ctx: (&ManifestIndex, &mut Session, Installation),
+        args: ScriptCallArgs<'_>,
+        policy: (fn(Capability) -> bool, bool),
+        check_manifest: impl FnOnce(&Manifest) -> Result<(), ScriptRuntimeError>,
+        action: ScriptAction,
+        wrap_reply: WrapReply<T>,
+    ) -> Result<ScriptPending<T>, ScriptRuntimeError> {
+        let (index, session, installation) = ctx;
+        let (allow_primary, require_existing) = policy;
+        let (manifest, declaration) = script_manifest(index, args.owner)?;
+        check_manifest(manifest)?;
+        let grants = collect_grants(
+            index,
+            session,
+            args.owner,
+            args.primary,
+            args.extra_grants,
+            allow_primary,
+        )?;
+        let declaration = declaration?;
+        let existing = self.route(index, session, &installation, args.owner)?;
+        if require_existing && existing.is_none() {
+            return Err(ScriptError::Closed.into());
+        }
+        let call = session.begin(
+            index,
+            args.primary.1,
+            args.scope,
+            args.primary.0,
+            Deadline::at(args.deadline).min_duration(MAX_TIME).instant(),
+        )?;
+        self.enqueue_script(
+            (session, installation, existing, call),
+            (args, declaration, grants),
+            action,
+            wrap_reply,
+        )
     }
 
     /// Submit a verified `entry: "plugin.js"` command (`run(iris)` or `activate(context)`).
@@ -422,58 +463,26 @@ impl Runner {
         installation: Installation,
         request: ScriptCommandRequest<'_>,
     ) -> Result<ScriptPending<ScriptEffects>, ScriptRuntimeError> {
-        let ScriptCommandRequest {
-            owner,
-            command_id,
-            entry,
-            scope,
-            primary,
-            extra_grants,
-            deadline,
-            limits,
-        } = request;
         session.expire();
-        if matches!(entry, Some(EntryExport::Panel | EntryExport::Open)) {
+        if matches!(request.entry, Some(EntryExport::Panel | EntryExport::Open)) {
             return Err(ErrorCode::Unsupported.into());
         }
-        if !is_normal_window_scope(scope) {
+        if !is_normal_window_scope(request.scope) {
             return Err(ErrorCode::Denied.into());
         }
-        let manifest = index.get(owner).ok_or(ErrorCode::StaleHandle)?;
-        if PackageEntry::from_manifest(manifest) != Ok(PackageEntry::Script) {
-            return Err(ErrorCode::Unsupported.into());
-        }
-        if !declares_script_command(manifest, command_id) {
-            return Err(ErrorCode::Unsupported.into());
-        }
-        let grants = collect_grants(
-            index,
-            session,
-            owner,
-            primary,
-            extra_grants,
-            is_script_command_capability,
-        )?;
-        let declaration = manifest_fingerprint(manifest)?;
-        let existing = self.route(index, session, &installation, owner)?;
-        let deadline = Deadline::at(deadline).min_duration(MAX_TIME).instant();
-        let call = session.begin(index, primary.1, scope, primary.0, deadline)?;
-        let (send, recv) = async_channel::bounded(1);
-        self.enqueue_script(
-            session,
-            owner.clone(),
-            declaration,
-            installation,
-            scope,
-            existing,
-            call,
-            primary.0,
-            extra_grants.to_vec(),
-            grants,
-            limits,
-            ScriptAction::Command { entry },
-            ReplySlot::ScriptCommand(send),
-            recv,
+        self.submit_script_action(
+            (index, session, installation),
+            call_args!(request),
+            (is_script_command_capability, false),
+            |m| {
+                declares_script_command(m, request.command_id)
+                    .then_some(())
+                    .ok_or_else(|| ErrorCode::Unsupported.into())
+            },
+            ScriptAction::Command {
+                entry: request.entry,
+            },
+            ReplySlot::ScriptCommand,
         )
     }
 
@@ -486,54 +495,22 @@ impl Runner {
         installation: Installation,
         request: ScriptPanelRequest<'_>,
     ) -> Result<ScriptPending<ScriptPanelRender>, ScriptRuntimeError> {
-        let ScriptPanelRequest {
-            owner,
-            panel_id,
-            scope,
-            primary,
-            extra_grants,
-            deadline,
-            limits,
-        } = request;
         session.expire();
-        if !is_normal_window_scope(scope) {
+        if !is_normal_window_scope(request.scope) {
             return Err(ErrorCode::Denied.into());
         }
-        let manifest = index.get(owner).ok_or(ErrorCode::StaleHandle)?;
-        if PackageEntry::from_manifest(manifest) != Ok(PackageEntry::Script) {
-            return Err(ErrorCode::Unsupported.into());
-        }
-        if !validate_panel_declaration(manifest, panel_id, primary.0.capability()) {
-            return Err(ErrorCode::Unsupported.into());
-        }
-        let grants = collect_grants(
-            index,
-            session,
-            owner,
-            primary,
-            extra_grants,
-            is_script_panel_capability,
-        )?;
-        let declaration = manifest_fingerprint(manifest)?;
-        let existing = self.route(index, session, &installation, owner)?;
-        let deadline = Deadline::at(deadline).min_duration(MAX_TIME).instant();
-        let call = session.begin(index, primary.1, scope, primary.0, deadline)?;
-        let (send, recv) = async_channel::bounded(1);
-        self.enqueue_script(
-            session,
-            owner.clone(),
-            declaration,
-            installation,
-            scope,
-            existing,
-            call,
-            primary.0,
-            extra_grants.to_vec(),
-            grants,
-            limits,
+        let primary_cap = request.primary.0.capability();
+        self.submit_script_action(
+            (index, session, installation),
+            call_args!(request),
+            (is_script_panel_capability, false),
+            |m| {
+                validate_panel_declaration(m, request.panel_id, primary_cap)
+                    .then_some(())
+                    .ok_or_else(|| ErrorCode::Unsupported.into())
+            },
             ScriptAction::RenderPanel,
-            ReplySlot::ScriptPanel(send),
-            recv,
+            ReplySlot::ScriptPanel,
         )
     }
 
@@ -546,61 +523,27 @@ impl Runner {
         installation: Installation,
         request: ScriptCallbackRequest<'_>,
     ) -> Result<ScriptPending<ScriptEffects>, ScriptRuntimeError> {
-        let ScriptCallbackRequest {
-            owner,
-            token,
-            callback_id,
-            scope,
-            primary,
-            extra_grants,
-            deadline,
-            limits,
-        } = request;
         session.expire();
-        if !token.is_live() {
+        if !request.token.is_live() {
             return Err(ScriptError::Closed.into());
         }
-        if !token.matches(session, &installation.1, scope) {
+        if !request
+            .token
+            .matches(session, &installation.1, request.scope)
+        {
             return Err(ErrorCode::StaleHandle.into());
         }
-        let manifest = index.get(owner).ok_or(ErrorCode::StaleHandle)?;
-        if PackageEntry::from_manifest(manifest) != Ok(PackageEntry::Script) {
-            return Err(ErrorCode::Unsupported.into());
-        }
-        let grants = collect_grants(
-            index,
-            session,
-            owner,
-            primary,
-            extra_grants,
-            is_script_panel_capability,
-        )?;
-        let declaration = manifest_fingerprint(manifest)?;
         // Callbacks MUST target the existing live lane; never spawn a fresh instance.
-        let Some(existing) = self.route(index, session, &installation, owner)? else {
-            return Err(ScriptError::Closed.into());
-        };
-        let deadline = Deadline::at(deadline).min_duration(MAX_TIME).instant();
-        let call = session.begin(index, primary.1, scope, primary.0, deadline)?;
-        let (send, recv) = async_channel::bounded(1);
-        self.enqueue_script(
-            session,
-            owner.clone(),
-            declaration,
-            installation,
-            scope,
-            Some(existing),
-            call,
-            primary.0,
-            extra_grants.to_vec(),
-            grants,
-            limits,
+        self.submit_script_action(
+            (index, session, installation),
+            call_args!(request),
+            (is_script_panel_capability, true),
+            |_| Ok(()),
             ScriptAction::InvokeCallback {
-                token: token.clone(),
-                callback_id,
+                token: request.token.clone(),
+                callback_id: request.callback_id,
             },
-            ReplySlot::ScriptCommand(send),
-            recv,
+            ReplySlot::ScriptCommand,
         )
     }
 
@@ -626,28 +569,24 @@ impl Runner {
             read,
         } = request;
         session.expire();
-        let spec = offer.viewer().ok_or(ErrorCode::Unsupported)?;
-        let manifest = index.get(offer.owner()).ok_or(ErrorCode::StaleHandle)?;
+        let (spec, manifest) = validate_viewer_request(
+            index,
+            session,
+            &installation.1,
+            offer,
+            input,
+            binding,
+            extension.as_deref(),
+        )?;
         if PackageEntry::from_manifest(manifest) != Ok(PackageEntry::Script)
             || !supports_viewer(manifest)
         {
             return Err(ErrorCode::Unsupported.into());
         }
-        if !offer.current(index, &installation.1, input)
-            || !matches!(input.scope(), Scope::Normal { profile, window, view, .. }
-                if profile == input.identity().profile && window != 0 && view != 0)
-            || !session.is_enabled(offer.owner())
-            || !session.holds(index, offer.access(), binding)
-        {
-            return Err(ErrorCode::Denied.into());
-        }
-        if input.size() == 0
-            || input.size() < spec.prefix_len() as u64
-            || (spec.prefix_len() == 0 && !spec.matches(extension.as_deref(), &[]))
-        {
-            return Err(ErrorCode::Unsupported.into());
-        }
-        let declaration = manifest_fingerprint(manifest)?;
+        let declaration = index
+            .get_with_fingerprint(offer.owner())
+            .ok_or(ErrorCode::StaleHandle)?
+            .1?;
         let existing = self.route(index, session, &installation, offer.owner())?;
         let deadline = Deadline::at(input.expires())
             .min_duration(MAX_TIME)
@@ -665,63 +604,57 @@ impl Runner {
             session.cancel(&call);
             return Err(ErrorCode::Cancelled.into());
         }
-        let grants = PermissionGrant::from_capabilities([Capability::ReadSelectedResource]);
-        let (send, recv) = async_channel::bounded(1);
-        self.enqueue_script(
-            session,
-            offer.owner().clone(),
-            declaration,
-            installation,
-            input.scope(),
-            existing,
-            call,
-            offer.access(),
-            Vec::new(),
-            grants,
+        let args = ScriptCallArgs {
+            owner: offer.owner(),
+            scope: input.scope(),
+            primary: (offer.access(), binding),
+            extra_grants: &[],
+            deadline,
             limits,
+        };
+        self.enqueue_script(
+            (session, installation, existing, call),
+            (
+                args,
+                declaration,
+                PermissionGrant::from_capabilities([Capability::ReadSelectedResource]),
+            ),
             ScriptAction::Viewer {
                 reader,
                 input_token: input.token().clone(),
             },
-            ReplySlot::ScriptViewer(send),
-            recv,
+            ReplySlot::ScriptViewer,
         )
+    }
+
+    fn stop_lanes(&mut self, pred: impl Fn(&lane::Lane) -> bool) {
+        for lane in &self.lanes {
+            if pred(lane) {
+                lane.stop();
+            }
+        }
+        self.reap_lanes();
     }
 
     /// Immediately close a live script panel/session, cancelling in-flight execution
     /// and calling `ScriptInstance::close()` on its lane.
     pub fn close_script_session(&mut self, token: &ScriptSessionToken) {
         token.close_now();
-        for lane in &self.lanes {
-            if lane.matches_worker(token.worker()) {
-                lane.stop();
-            }
-        }
-        self.lanes.retain(|lane| !lane.finished());
+        self.stop_lanes(|lane| lane.matches_worker(token.worker()));
     }
 
     /// Close all lanes and clear all temporary media state for `window_id`,
     /// leaving sibling windows completely unaffected.
     pub fn close_window(&mut self, window_id: u64) {
-        for lane in &self.lanes {
-            if lane.matches_window(window_id) {
-                lane.stop();
-            }
-        }
         self.media_state.clear_window(window_id);
-        self.lanes.retain(|lane| !lane.finished());
+        self.stop_lanes(|lane| lane.matches_window(window_id));
     }
 
     /// Immediately terminate all active lanes and clear media state for a disabled,
     /// uninstalled, or revoked plugin ID across all windows.
     pub fn revoke_plugin(&mut self, plugin_id: &str) {
-        for lane in &self.lanes {
-            if lane.matches_plugin(plugin_id) {
-                lane.stop();
-            }
-        }
         self.media_state.clear_plugin(plugin_id);
-        self.lanes.retain(|lane| !lane.finished());
+        self.stop_lanes(|lane| lane.matches_plugin(plugin_id));
     }
 
     /// Clear older load-generation media state when `window_id` switches or reopens media.
@@ -729,66 +662,40 @@ impl Runner {
         self.media_state.advance_load(window_id, new_load_gen);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn enqueue_script<T>(
         &mut self,
-        session: &Session,
-        owner: Registration,
-        declaration: ring::digest::Digest,
-        installation: Installation,
-        scope: Scope,
-        existing: Option<lane::Reservation>,
-        call: Call,
-        primary_access: Access,
-        extra_grants: Vec<(Access, Binding)>,
-        grants: PermissionGrant,
-        limits: Limits,
+        ctx: (&Session, Installation, Option<lane::Reservation>, Call),
+        meta: (ScriptCallArgs<'_>, [u8; 32], PermissionGrant),
         action: ScriptAction,
-        reply: ReplySlot,
-        recv: async_channel::Receiver<ScriptReceipt<T>>,
+        wrap_reply: WrapReply<T>,
     ) -> Result<ScriptPending<T>, ScriptRuntimeError> {
-        let identity = session.identity();
+        let (session, installation, existing, call) = ctx;
+        let (args, declaration, grants) = meta;
         let worker = call.worker().clone();
         let cancel = call.cancel_token().clone();
         let deadline = call.deadline();
-        let mut guard = ScriptCallGuard::new(call);
-        let window_id = match scope {
-            Scope::Normal { window, .. } => window,
-            _ => 0,
-        };
-        let slot = match existing {
-            Some(slot) => slot,
-            None => {
-                let lane = lane::Lane::start(
-                    identity.clone(),
-                    installation.1.clone(),
-                    window_id,
-                    worker.clone(),
-                )?;
-                let slot = lane.reserve(session, &installation.1)?;
-                self.lanes.push(lane);
-                slot.ok_or(ErrorCode::Cancelled)?
+        let slot = match self.acquire_slot(session, &installation.1, args.scope, &worker, existing)
+        {
+            Ok(slot) => slot,
+            Err(err) => {
+                cancel_unassigned_call(&call, false);
+                return Err(err.into());
             }
         };
-        guard.assigned();
-        let ticket = Arc::new(Ticket {
-            deadline,
-            worker,
-            cancel: cancel.clone(),
-            returned: AtomicBool::new(false),
-            send: Mutex::new(Some(reply)),
-        });
+        let (send, recv) = async_channel::bounded(1);
+        let ticket = Ticket::new(deadline, worker, cancel.clone(), wrap_reply(send));
         slot.push(Job::Script(Box::new(ScriptJob {
-            identity,
-            owner,
+            identity: session.identity(),
+            owner: args.owner.clone(),
             declaration,
             installation,
-            scope,
-            call: guard,
-            primary_access,
-            extra_grants,
+            scope: args.scope,
+            call,
+            dispatched: false,
+            primary_access: args.primary.0,
+            extra_grants: args.extra_grants.to_vec(),
             grants,
-            limits,
+            limits: args.limits,
             media_state: self.media_state.clone(),
             ticket,
             action,

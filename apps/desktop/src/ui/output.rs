@@ -220,6 +220,9 @@ impl Desktop {
                 let backwards = matches!(key.key.as_str(), "up" | "left")
                     || (key.key == "tab" && key.modifiers.shift);
                 let n = dialog.controls.len();
+                if n == 0 {
+                    return;
+                }
                 let index = dialog.focused(window).unwrap_or_default();
                 let next = (index + if backwards { n - 1 } else { 1 }) % n;
                 dialog.resume = None;
@@ -534,6 +537,22 @@ impl Desktop {
         )
         .when_some(selected, |v, yes| v.aria_selected(yes));
 
+        let selectable_row = |el: gpui::Stateful<gpui::Div>| {
+            el.flex_1()
+                .min_w_0()
+                .border_1()
+                .bg(if active { t.selected } else { t.bg })
+                .flex()
+                .items_center()
+                .gap(t.sp_2)
+                .cursor_pointer()
+                .text_size(t.text_sm)
+                .text_color(if active { t.text } else { t.text_muted })
+                .hover(move |s| s.bg(t.hover).text_color(t.text))
+                .active(move |s| s.bg(t.selected))
+                .focus_visible(move |s| s.border_color(t.accent))
+        };
+
         match item {
             Item::Page(_) => kit::style_tab_item(button, active, t)
                 .child(div().min_w_0().truncate().child(caption)),
@@ -549,26 +568,13 @@ impl Desktop {
                 t,
             ))
             .child(caption),
-            Item::Device(_) => button
-                .flex_1()
-                .min_w_0()
+            Item::Device(_) => selectable_row(button)
                 .min_h(t.row_h + px(6.))
                 .px(px(10.))
                 .py(px(5.))
                 .rounded(t.r_md)
-                .border_1()
                 .border_color(t.line)
-                .bg(if active { t.selected } else { t.bg })
-                .flex()
-                .items_center()
                 .justify_between()
-                .gap(t.sp_2)
-                .cursor_pointer()
-                .text_size(t.text_sm)
-                .text_color(if active { t.text } else { t.text_muted })
-                .hover(move |s| s.bg(t.hover).text_color(t.text))
-                .active(move |s| s.bg(t.selected))
-                .focus_visible(move |s| s.border_color(t.accent))
                 .child(
                     kit::hstack(8.)
                         .flex_1()
@@ -584,24 +590,11 @@ impl Desktop {
                 .when(active, |d| {
                     d.child(icons::render(Glyph::Check, IconSize::Sm, t.accent, t))
                 }),
-            Item::Normalize | Item::Lfe => button
-                .flex_1()
-                .min_w_0()
+            Item::Normalize | Item::Lfe => selectable_row(button)
                 .h(t.control_h_md)
                 .px(px(8.))
                 .rounded(t.r_sm)
-                .border_1()
                 .border_color(t.line_strong)
-                .bg(if active { t.selected } else { t.bg })
-                .flex()
-                .items_center()
-                .gap(t.sp_2)
-                .cursor_pointer()
-                .text_size(t.text_sm)
-                .text_color(if active { t.text } else { t.text_muted })
-                .hover(move |s| s.bg(t.hover).text_color(t.text))
-                .active(move |s| s.bg(t.selected))
-                .focus_visible(move |s| s.border_color(t.accent))
                 .child(kit::check_indicator(active, t))
                 .child(kit::ellipsis_text(caption).flex_1()),
             Item::Channel(_) | Item::Pass(_) | Item::Preset(_) => {

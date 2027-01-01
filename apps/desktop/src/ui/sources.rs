@@ -17,7 +17,8 @@ mod save;
 mod session;
 #[cfg(test)]
 pub(in crate::ui) use session::{
-    Review as TestWebDavReview, Session as TestWebDavSession, tests::auth_loopback,
+    Session as TestWebDavSession,
+    tests::{TestMemoryVault, assert_auth_required, auth_loopback, listed_session},
 };
 
 #[cfg(all(test, feature = "devtools"))]

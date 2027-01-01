@@ -128,6 +128,14 @@ fn make_bindings(
         .collect()
 }
 
+pub(in crate::ui::plugins) struct ScriptPanelMount {
+    pub profile: (u64, u64),
+    pub lease: Lease,
+    pub panel_id: String,
+    pub primary_capability: Capability,
+    pub render: ScriptPanelRender,
+}
+
 impl Desktop {
     pub(in crate::ui::plugins) fn apply_script_command(
         &mut self,
@@ -184,17 +192,19 @@ impl Desktop {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(in crate::ui::plugins) fn mount_script_panel(
         &mut self,
-        profile: (u64, u64),
-        lease: Lease,
-        panel_id: String,
-        primary_capability: Capability,
-        render: ScriptPanelRender,
+        mount: ScriptPanelMount,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
+        let ScriptPanelMount {
+            profile,
+            lease,
+            panel_id,
+            primary_capability,
+            render,
+        } = mount;
         self.close_script_panel(window, cx);
         let window_id = self.script_window_id;
         let load_gen = self.script_load_gen;
@@ -429,6 +439,25 @@ impl Desktop {
         }
     }
 
+    fn script_panel_matches(
+        &self,
+        expected_window: u64,
+        expected_gen: u64,
+        cancel: &CancelToken,
+        cx: &Context<Self>,
+    ) -> Option<(u64, u64)> {
+        self.script_panel
+            .as_ref()
+            .filter(|panel| {
+                panel.window_id == expected_window
+                    && panel.mount_generation == expected_gen
+                    && panel.cancel.same_token(cancel)
+                    && !cancel.is_cancelled()
+                    && self.script_panel_current(panel, cx)
+            })
+            .map(|panel| panel.profile)
+    }
+
     fn finish_script_callback_step(
         &mut self,
         expected_window: u64,
@@ -438,27 +467,17 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let matches = self.script_panel.as_ref().is_some_and(|panel| {
-            panel.window_id == expected_window
-                && panel.mount_generation == expected_gen
-                && panel.cancel.same_token(cancel)
-                && !cancel.is_cancelled()
-                && self.script_panel_current(panel, cx)
-        });
-        if !matches {
+        let Some(profile) = self.script_panel_matches(expected_window, expected_gen, cancel, cx)
+        else {
             self.check_script_panel(window, cx);
             return;
-        }
-        let finished = match result {
-            Ok(ready) => {
-                let profile = self.script_panel.as_ref().expect("panel checked").profile;
-                self.plugin_center.update(cx, |center, _| {
-                    let lease = &self.script_panel.as_ref().expect("panel checked").lease;
-                    center.finish_script_callback(profile, lease, ready)
-                })
-            }
-            Err(err) => Err(err),
         };
+        let finished = result.and_then(|ready| {
+            self.plugin_center.update(cx, |center, _| {
+                let lease = &self.script_panel.as_ref().expect("panel checked").lease;
+                center.finish_script_callback(profile, lease, ready)
+            })
+        });
         match finished {
             Ok(effects) => {
                 self.apply_script_effects(&effects, cx);
@@ -499,25 +518,20 @@ impl Desktop {
                         return;
                     }
                     let _ = view.update_in(cx, |view, window, cx| {
-                        let current = view.script_panel.as_ref().is_some_and(|panel| {
-                            panel.window_id == expected_window
-                                && panel.mount_generation == expected_gen
-                                && panel.cancel.same_token(&cancel)
-                                && !cancel.is_cancelled()
-                                && view.script_panel_current(panel, cx)
-                        });
-                        if !current {
+                        if view
+                            .script_panel_matches(expected_window, expected_gen, &cancel, cx)
+                            .is_none()
+                        {
                             view.check_script_panel(window, cx);
                             return;
                         }
-                        let rendered = match result {
-                            Ok(ready) => view.plugin_center.update(cx, |center, _| {
+                        let rendered = result.and_then(|ready| {
+                            view.plugin_center.update(cx, |center, _| {
                                 let lease =
                                     &view.script_panel.as_ref().expect("panel checked").lease;
                                 center.finish_script_panel(profile, lease, ready)
-                            }),
-                            Err(err) => Err(err),
-                        };
+                            })
+                        });
                         match rendered {
                             Ok(render) => view.swap_script_panel_render(render, window, cx),
                             Err(err) => view.handle_script_panel_error(err, window, cx),

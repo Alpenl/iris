@@ -6,9 +6,13 @@ fn route(map: &Keymap, content: Content, key: &str) -> Route {
     map.resolve(content, Focus::Content, &Chord::parse(key).unwrap())
 }
 
-fn set(map: &mut Keymap, cmd: Command, content: Content, key: &str) {
-    let preview = map.edit(cmd, content, Edit::Replace(key)).unwrap();
+fn edit_ok(map: &mut Keymap, cmd: Command, content: Content, edit: Edit<'_>) {
+    let preview = map.edit(cmd, content, edit).unwrap();
     map.confirm(preview).unwrap();
+}
+
+fn set(map: &mut Keymap, cmd: Command, content: Content, key: &str) {
+    edit_ok(map, cmd, content, Edit::Replace(key));
 }
 
 #[test]
@@ -22,25 +26,30 @@ fn frozen_families_keep_their_distinct_keys_but_navigation_is_always_reachable()
             (Scheme::Iina, "tab", "i", "c", "up", ".", "secondary-right"),
         ] {
             let map = Keymap::new(host, scheme);
-            assert_eq!(ToggleDirectory.default_key(scheme), directory);
-            assert_eq!(ToggleInfo.default_key(scheme), info);
-            assert_eq!(CycleAspect.default_key(scheme), aspect);
-            assert_eq!(route(&map, Video, volume), Route::Command(VolumeUp));
-            assert_eq!(route(&map, Video, frame), Route::Command(FrameForward));
-            assert_eq!(route(&map, Audio, next), Route::Command(OpenNext));
-            assert_eq!(route(&map, Image, "space"), Route::Command(PhotoAdvance));
-            assert_eq!(route(&map, Video, "space"), Route::Command(TogglePause));
-            assert_eq!(route(&map, Audio, "space"), Route::Command(TogglePause));
-            assert_eq!(route(&map, Video, "tab"), Route::Host(HostKey::NextFocus));
             assert_eq!(
-                route(&map, Audio, "shift-tab"),
-                Route::Host(HostKey::PreviousFocus)
+                (
+                    ToggleDirectory.default_key(scheme),
+                    ToggleInfo.default_key(scheme),
+                    CycleAspect.default_key(scheme)
+                ),
+                (directory, info, aspect)
             );
-            assert_eq!(route(&map, Video, "f6"), Route::Host(HostKey::NextRegion));
-            assert_eq!(
-                route(&map, Video, "shift-f6"),
-                Route::Host(HostKey::PreviousRegion)
-            );
+            for (c, k, want) in [
+                (Video, volume, Route::Command(VolumeUp)),
+                (Video, frame, Route::Command(FrameForward)),
+                (Audio, next, Route::Command(OpenNext)),
+                (Image, "space", Route::Command(PhotoAdvance)),
+                (Video, "space", Route::Command(TogglePause)),
+                (Audio, "space", Route::Command(TogglePause)),
+                (Video, "tab", Route::Host(HostKey::NextFocus)),
+                (Audio, "shift-tab", Route::Host(HostKey::PreviousFocus)),
+                (Video, "f6", Route::Host(HostKey::NextRegion)),
+                (Video, "shift-f6", Route::Host(HostKey::PreviousRegion)),
+                (Video, "secondary-shift-p", Route::Command(OpenPalette)),
+                (Video, "secondary-i", Route::Command(ToggleInfo)),
+            ] {
+                assert_eq!(route(&map, c, k), want);
+            }
             let retired = if scheme == Scheme::PotPlayer {
                 ToggleInfo
             } else {
@@ -49,34 +58,26 @@ fn frozen_families_keep_their_distinct_keys_but_navigation_is_always_reachable()
             assert!(
                 map.conflicts()
                     .iter()
-                    .any(|conflict| conflict.command == retired
-                        && conflict.content == Video
-                        && conflict.key == "tab")
+                    .any(|c| c.command == retired && c.content == Video && c.key == "tab")
             );
             assert_eq!(
                 map.conflicts()
                     .iter()
-                    .any(|conflict| conflict.command == CycleAspect && conflict.key == "f6"),
+                    .any(|c| c.command == CycleAspect && c.key == "f6"),
                 scheme == Scheme::PotPlayer
             );
             assert!(
                 map.conflicts()
                     .iter()
-                    .all(|conflict| matches!(conflict.with, Blocker::Host(_)))
-            );
-            assert_eq!(
-                route(&map, Video, "secondary-shift-p"),
-                Route::Command(OpenPalette)
-            );
-            assert_eq!(
-                route(&map, Video, "secondary-i"),
-                Route::Command(ToggleInfo)
+                    .all(|c| matches!(c.with, Blocker::Host(_)))
             );
         }
     }
-    assert!(ToggleDirectory.matches("目录"));
-    assert!(ToggleInfo.matches("信息"));
-    assert!(CycleAspect.matches("aspect RATIO"));
+    assert!(
+        ToggleDirectory.matches("目录")
+            && ToggleInfo.matches("信息")
+            && CycleAspect.matches("aspect RATIO")
+    );
     for &cmd in Command::ALL {
         assert_eq!(Command::from_id(cmd.id()), Some(cmd));
         assert!(cmd.matches(cmd.zh()) && cmd.matches(cmd.en()));
@@ -87,25 +88,25 @@ fn frozen_families_keep_their_distinct_keys_but_navigation_is_always_reachable()
 fn video_edits_preview_without_stealing_photo_or_audio_bindings_and_reset_only_one_row() {
     let mut map = Keymap::default();
     let change = map.edit(TogglePause, Video, Edit::Replace("up")).unwrap();
-    assert_eq!(route(&map, Video, "space"), Route::Command(TogglePause));
-    assert_eq!(route(&map, Video, "up"), Route::Command(VolumeUp));
-    assert!(
-        change
-            .conflicts()
-            .iter()
-            .any(|conflict| conflict.content == Video
-                && conflict.command == VolumeUp
-                && conflict.with == Blocker::Command(TogglePause))
+    assert_eq!(
+        (route(&map, Video, "space"), route(&map, Video, "up")),
+        (Route::Command(TogglePause), Route::Command(VolumeUp))
     );
+    assert!(change.conflicts().iter().any(|c| c.content == Video
+        && c.command == VolumeUp
+        && c.with == Blocker::Command(TogglePause)));
     map.confirm(change).unwrap();
-    assert_eq!(route(&map, Video, "space"), Route::Unbound);
-    assert_eq!(route(&map, Video, "up"), Route::Command(TogglePause));
-    assert_eq!(route(&map, Audio, "space"), Route::Command(TogglePause));
-    assert_eq!(route(&map, Image, "space"), Route::Command(PhotoAdvance));
-    assert_eq!(route(&map, Audio, "up"), Route::Command(VolumeUp));
+    for (c, k, want) in [
+        (Video, "space", Route::Unbound),
+        (Video, "up", Route::Command(TogglePause)),
+        (Audio, "space", Route::Command(TogglePause)),
+        (Image, "space", Route::Command(PhotoAdvance)),
+        (Audio, "up", Route::Command(VolumeUp)),
+    ] {
+        assert_eq!(route(&map, c, k), want);
+    }
     set(&mut map, ToggleMute, Audio, "f8");
-    let reset = map.edit(TogglePause, Video, Edit::Reset).unwrap();
-    map.confirm(reset).unwrap();
+    edit_ok(&mut map, TogglePause, Video, Edit::Reset);
     assert_eq!(route(&map, Video, "space"), Route::Command(TogglePause));
     assert_eq!(route(&map, Video, "up"), Route::Command(VolumeUp));
     assert_eq!(route(&map, Audio, "f8"), Route::Command(ToggleMute));
@@ -113,8 +114,7 @@ fn video_edits_preview_without_stealing_photo_or_audio_bindings_and_reset_only_o
 
 #[test]
 fn same_file_same_values_and_other_windows_cannot_revive_a_stale_preview() {
-    let mut first = Keymap::default();
-    let mut other = Keymap::default();
+    let (mut first, mut other) = (Keymap::default(), Keymap::default());
     let wrong = first.edit(VolumeUp, Video, Edit::Replace("m")).unwrap();
     assert_eq!(other.confirm(wrong), Err(Error::Stale));
     let old = first.edit(VolumeUp, Video, Edit::Replace("m")).unwrap();
@@ -152,16 +152,24 @@ fn legacy_import_retains_reserved_and_unavailable_keys_and_suppresses_ambiguous_
             .any(|c| c.command == TogglePause && c.key == "f6")
     );
     map.confirm(preview).unwrap();
-    assert_eq!(map.scheme(), Scheme::PotPlayer);
-    assert_eq!(map.export().unwrap(), data);
-    assert_eq!(route(&map, Video, "tab"), Route::Host(HostKey::NextFocus));
-    assert_eq!(route(&map, Video, "f8"), Route::Blocked);
-    assert_eq!(route(&map, Video, "f10"), Route::Command(TogglePause));
-    assert_eq!(route(&map, Video, "m"), Route::Unbound);
-    assert_eq!(route(&map, Video, "f9"), Route::Unbound);
+    assert_eq!(
+        (map.scheme(), map.export().unwrap()),
+        (Scheme::PotPlayer, data)
+    );
+    for (k, want) in [
+        ("tab", Route::Host(HostKey::NextFocus)),
+        ("f8", Route::Blocked),
+        ("f10", Route::Command(TogglePause)),
+        ("m", Route::Unbound),
+        ("f9", Route::Unbound),
+    ] {
+        assert_eq!(route(&map, Video, k), want);
+    }
     set(&mut map, VolumeDown, Video, "f8");
-    assert_eq!(route(&map, Video, "f8"), Route::Command(VolumeDown));
-    assert_eq!(route(&map, Audio, "f8"), Route::Blocked);
+    assert_eq!(
+        (route(&map, Video, "f8"), route(&map, Audio, "f8")),
+        (Route::Command(VolumeDown), Route::Blocked)
+    );
     assert_eq!(map.export(), Err(Error::Scoped));
 }
 
@@ -200,17 +208,15 @@ fn shortcut_resolution_leaves_composition_editing_and_local_navigation_alone() {
             Route::Local
         );
     }
-    assert_eq!(route(&map, Video, "{"), Route::Command(PrevChapter));
-    assert_eq!(route(&map, Video, "shift-]"), Route::Command(NextChapter));
-    assert_eq!(
-        route(&map, Video, "ctrl-shift-l"),
-        Route::Command(CycleAbLoop)
-    );
-    assert_eq!(
-        route(&map, Video, "ctrl-shift-alt-l"),
-        Route::Command(ClearAbLoop)
-    );
-    assert_eq!(route(&map, Image, "+"), Route::Command(ZoomIn));
+    for (c, k, want) in [
+        (Video, "{", Route::Command(PrevChapter)),
+        (Video, "shift-]", Route::Command(NextChapter)),
+        (Video, "ctrl-shift-l", Route::Command(CycleAbLoop)),
+        (Video, "ctrl-shift-alt-l", Route::Command(ClearAbLoop)),
+        (Image, "+", Route::Command(ZoomIn)),
+    ] {
+        assert_eq!(route(&map, c, k), want);
+    }
 }
 
 #[test]
@@ -251,13 +257,13 @@ fn primary_modifiers_and_shifted_punctuation_normalize_for_the_actual_host() {
             route(&map, Image, &format!("{primary}-w")),
             Route::Host(HostKey::CloseWindow)
         );
-        // Both physical close chords are intercepted before keymap dispatch.
         let alternate = if host == Host::Mac { "control" } else { "cmd" };
         for key in ["w", "q"] {
-            assert!(matches!(
-                map.edit(OpenFile, Idle, Edit::Replace(&format!("{alternate}-{key}"))),
-                Err(Error::Protected(HostKey::System))
-            ));
+            assert_eq!(
+                map.edit(OpenFile, Idle, Edit::Replace(&format!("{alternate}-{key}")))
+                    .err(),
+                Some(Error::Protected(HostKey::System))
+            );
         }
         assert_eq!(
             map.keys(OpenFile, Idle),
@@ -267,17 +273,18 @@ fn primary_modifiers_and_shifted_punctuation_normalize_for_the_actual_host() {
         assert_eq!(map.keys(PhotoAdvance, Video), Vec::<String>::new());
     }
     let mpv = Keymap::new(Host::Other, Scheme::Mpv);
-    assert_eq!(route(&mpv, Audio, "ctrl--"), Route::Command(AudioDelayBack));
-    assert_eq!(
-        route(&mpv, Audio, "ctrl-shift-0"),
-        Route::Command(AudioDelayReset)
-    );
-    assert_eq!(route(&mpv, Video, ">"), Route::Command(OpenNext));
-    assert_eq!(route(&mpv, Image, "1"), Route::Command(ToggleImageSize));
-    assert_eq!(route(&mpv, Image, "ctrl-1"), Route::Command(RatePhoto1));
-    assert_eq!(route(&mpv, Audio, "pageup"), Route::Command(PrevChapter));
-    assert_eq!(route(&mpv, Video, "up"), Route::Command(SeekForwardLarge));
-    assert_eq!(route(&mpv, Video, "0"), Route::Command(VolumeUp));
+    for (c, k, want) in [
+        (Audio, "ctrl--", AudioDelayBack),
+        (Audio, "ctrl-shift-0", AudioDelayReset),
+        (Video, ">", OpenNext),
+        (Image, "1", ToggleImageSize),
+        (Image, "ctrl-1", RatePhoto1),
+        (Audio, "pageup", PrevChapter),
+        (Video, "up", SeekForwardLarge),
+        (Video, "0", VolumeUp),
+    ] {
+        assert_eq!(route(&mpv, c, k), Route::Command(want));
+    }
 }
 
 #[test]
@@ -300,9 +307,9 @@ fn malformed_records_and_extra_bindings_cannot_partially_install() {
     let mut data = Bindings::default();
     data.extra_bindings.insert(
         "toggle_pause".into(),
-        vec!["f1".into(), "f2".into(), "f3".into(), "f4".into()],
+        ["f1", "f2", "f3", "f4"].map(String::from).to_vec(),
     );
-    assert!(matches!(map.import(data), Err(Error::TooMany)));
+    assert_eq!(map.import(data).err(), Some(Error::TooMany));
     for reserved in [
         "tab",
         "shift-tab",
@@ -318,16 +325,19 @@ fn malformed_records_and_extra_bindings_cannot_partially_install() {
             Err(Error::Protected(_))
         ));
     }
-    assert!(matches!(
-        map.edit(PhotoAdvance, Video, Edit::Disable),
-        Err(Error::Unavailable)
-    ));
-    assert!(matches!(
-        map.edit(CycleAspect, Video, Edit::Replace("ctrl-alt-j")),
-        Err(Error::Unavailable)
-    ));
-    assert_eq!(route(&map, Image, "c"), Route::Blocked);
-    assert_eq!(route(&map, Video, "c"), Route::Command(CycleAspect));
+    assert_eq!(
+        map.edit(PhotoAdvance, Video, Edit::Disable).err(),
+        Some(Error::Unavailable)
+    );
+    assert_eq!(
+        map.edit(CycleAspect, Video, Edit::Replace("ctrl-alt-j"))
+            .err(),
+        Some(Error::Unavailable)
+    );
+    assert_eq!(
+        (route(&map, Image, "c"), route(&map, Video, "c")),
+        (Route::Blocked, Route::Command(CycleAspect))
+    );
     assert_eq!(map.export(), Ok(Bindings::default()));
 }
 
@@ -343,15 +353,18 @@ fn overlapping_claims_choose_the_narrower_custom_scope_and_preserve_neighboring_
         .insert("frame_forward".into(), vec!["f9".into()]);
     let mut map = Keymap::default();
     map.confirm(map.import(profile).unwrap()).unwrap();
-    assert_eq!(route(&map, Video, "f8"), Route::Command(FrameForward));
-    assert_eq!(route(&map, Audio, "f8"), Route::Command(TogglePause));
-    assert_eq!(route(&map, Document, "f8"), Route::Command(TogglePause));
-    assert_eq!(route(&map, Video, "f9"), Route::Command(FrameForward));
+    for (c, k, want) in [
+        (Video, "f8", FrameForward),
+        (Audio, "f8", TogglePause),
+        (Document, "f8", TogglePause),
+        (Video, "f9", FrameForward),
+    ] {
+        assert_eq!(route(&map, c, k), Route::Command(want));
+    }
     assert!(map.conflicts().iter().any(|c| c.command == TogglePause
         && c.content == Video
         && c.with == Blocker::Command(FrameForward)));
-    map.confirm(map.edit(FrameForward, Video, Edit::Reset).unwrap())
-        .unwrap();
+    edit_ok(&mut map, FrameForward, Video, Edit::Reset);
     assert_eq!(route(&map, Video, "f8"), Route::Command(TogglePause));
     assert_eq!(route(&map, Video, "."), Route::Command(FrameForward));
     assert_eq!(route(&map, Video, "f9"), Route::Unbound);
@@ -364,25 +377,25 @@ fn overlapping_claims_choose_the_narrower_custom_scope_and_preserve_neighboring_
 fn extras_are_bounded_and_disabled_rows_do_not_resurface_on_a_scheme_change() {
     let mut map = Keymap::default();
     for spec in ["f8", "f9", "f10"] {
-        map.confirm(map.edit(FrameForward, Video, Edit::Add(spec)).unwrap())
-            .unwrap();
+        edit_ok(&mut map, FrameForward, Video, Edit::Add(spec));
     }
-    assert!(matches!(
-        map.edit(FrameForward, Video, Edit::Add("f11")),
-        Err(Error::TooMany)
-    ));
-    map.confirm(map.edit(FrameForward, Video, Edit::Remove("f9")).unwrap())
-        .unwrap();
-    assert_eq!(route(&map, Video, "f9"), Route::Unbound);
-    assert_eq!(route(&map, Video, "f8"), Route::Command(FrameForward));
-    let saved = map.export().unwrap();
-    assert_eq!(saved.extra_bindings["frame_forward"], ["f8", "f10"]);
-    map.confirm(map.edit(FrameForward, Video, Edit::Disable).unwrap())
-        .unwrap();
+    assert_eq!(
+        map.edit(FrameForward, Video, Edit::Add("f11")).err(),
+        Some(Error::TooMany)
+    );
+    edit_ok(&mut map, FrameForward, Video, Edit::Remove("f9"));
+    assert_eq!(
+        (route(&map, Video, "f9"), route(&map, Video, "f8")),
+        (Route::Unbound, Route::Command(FrameForward))
+    );
+    assert_eq!(
+        map.export().unwrap().extra_bindings["frame_forward"],
+        ["f8", "f10"]
+    );
+    edit_ok(&mut map, FrameForward, Video, Edit::Disable);
     map.confirm(map.switch(Scheme::PotPlayer)).unwrap();
     assert_eq!(route(&map, Video, "f"), Route::Unbound);
-    map.confirm(map.edit(FrameForward, Video, Edit::Reset).unwrap())
-        .unwrap();
+    edit_ok(&mut map, FrameForward, Video, Edit::Reset);
     assert_eq!(route(&map, Video, "f"), Route::Command(FrameForward));
     assert_eq!(map.export().unwrap().scheme, Scheme::PotPlayer);
 }
@@ -393,8 +406,10 @@ fn exporting_a_scoped_edit_never_changes_an_unrelated_window_or_content() {
     set(&mut map, TogglePause, Video, "f10");
     assert_eq!(map.export(), Err(Error::Scoped));
     assert_eq!(map.export_for(Audio), Keymap::default().export_for(Audio));
-    let video = map.export_for(Video).unwrap();
-    assert_eq!(video.overrides["toggle_pause"], "f10");
+    assert_eq!(
+        map.export_for(Video).unwrap().overrides["toggle_pause"],
+        "f10"
+    );
     assert_eq!(route(&map, Video, "f10"), Route::Command(TogglePause));
     assert_eq!(route(&map, Audio, "space"), Route::Command(TogglePause));
     assert_eq!(route(&map, Document, "space"), Route::Command(TogglePause));
@@ -404,8 +419,7 @@ fn exporting_a_scoped_edit_never_changes_an_unrelated_window_or_content() {
 #[test]
 fn scoped_roundtrip_retains_a_user_disabled_opt_in_gesture() {
     let mut map = Keymap::default();
-    map.confirm(map.edit(HoldSpeedBoost, Video, Edit::Disable).unwrap())
-        .unwrap();
+    edit_ok(&mut map, HoldSpeedBoost, Video, Edit::Disable);
     assert_eq!(map.export(), Err(Error::Scoped));
     let projection = map.export_for(Video).unwrap();
     assert_eq!(
@@ -419,18 +433,21 @@ fn scoped_roundtrip_retains_a_user_disabled_opt_in_gesture() {
     restored
         .confirm(restored.import_for(Video, projection).unwrap())
         .unwrap();
-    assert!(restored.customized(HoldSpeedBoost, Video));
-    assert!(!restored.customized(HoldSpeedBoost, Audio));
-    assert!(matches!(
-        restored.import_for(
-            Audio,
-            Bindings {
-                scheme: Scheme::Iina,
-                ..Bindings::default()
-            }
-        ),
-        Err(Error::Scoped)
-    ));
+    assert!(
+        restored.customized(HoldSpeedBoost, Video) && !restored.customized(HoldSpeedBoost, Audio)
+    );
+    assert_eq!(
+        restored
+            .import_for(
+                Audio,
+                Bindings {
+                    scheme: Scheme::Iina,
+                    ..Bindings::default()
+                }
+            )
+            .err(),
+        Some(Error::Scoped)
+    );
 }
 
 #[test]
@@ -463,33 +480,32 @@ fn explicit_content_import_cannot_replace_unknown_targets_or_neighboring_edits()
     set(&mut map, PhotoAdvance, Image, "f9");
     map.confirm(map.import_for(Video, imported.clone()).unwrap())
         .unwrap();
-    assert_eq!(route(&map, Video, "f8"), Route::Command(TogglePause));
-    assert_eq!(route(&map, Video, "f10"), Route::Command(TogglePause));
-    assert_eq!(route(&map, Image, "f9"), Route::Command(PhotoAdvance));
-    assert_eq!(route(&map, Audio, "space"), Route::Command(TogglePause));
+    for (c, k, want) in [
+        (Video, "f8", TogglePause),
+        (Video, "f10", TogglePause),
+        (Image, "f9", PhotoAdvance),
+        (Audio, "space", TogglePause),
+    ] {
+        assert_eq!(route(&map, c, k), Route::Command(want));
+    }
     imported
         .overrides
         .insert("plugin:sample:action".into(), "f7".into());
-    assert!(matches!(
-        map.import_for(Video, imported),
-        Err(Error::Scoped)
-    ));
+    assert_eq!(map.import_for(Video, imported).err(), Some(Error::Scoped));
     assert_eq!(route(&map, Video, "f10"), Route::Command(TogglePause));
 }
 
 #[test]
 fn an_extra_does_not_promote_the_current_default_to_a_permanent_primary() {
     let mut map = Keymap::default();
-    map.confirm(map.edit(FrameForward, Video, Edit::Add("f8")).unwrap())
-        .unwrap();
+    edit_ok(&mut map, FrameForward, Video, Edit::Add("f8"));
     let saved = map.export().unwrap();
     assert!(!saved.overrides.contains_key("frame_forward"));
     assert_eq!(saved.extra_bindings["frame_forward"], ["f8"]);
     map.confirm(map.switch(Scheme::PotPlayer)).unwrap();
     assert_eq!(map.recorded(FrameForward, Video), ["f", "f8"]);
     assert_eq!(route(&map, Video, "."), Route::Command(SubDelayForward));
-    map.confirm(map.edit(FrameForward, Video, Edit::Remove("f8")).unwrap())
-        .unwrap();
+    edit_ok(&mut map, FrameForward, Video, Edit::Remove("f8"));
     assert_eq!(map.recorded(FrameForward, Video), ["f"]);
     assert!(!map.customized(FrameForward, Video));
 }
@@ -498,31 +514,29 @@ fn an_extra_does_not_promote_the_current_default_to_a_permanent_primary() {
 fn reset_all_clears_keyboard_customizations_and_keeps_scheme_and_gestures() {
     let mut map = Keymap::new(Host::CURRENT, Scheme::PotPlayer);
     assert!(!map.reset_all());
-
     let stale = map.edit(ToggleMute, Video, Edit::Replace("f8")).unwrap();
     set(&mut map, TogglePause, Video, "f9");
-    map.confirm(map.edit(FrameForward, Video, Edit::Add("f10")).unwrap())
-        .unwrap();
+    edit_ok(&mut map, FrameForward, Video, Edit::Add("f10"));
     map.confirm(
         map.edit_gesture(Video, Gesture::Middle, Some(GestureAction::Mute))
             .unwrap(),
     )
     .unwrap();
-    assert!(map.customized(TogglePause, Video));
-    assert!(map.customized(FrameForward, Video));
-
+    assert!(map.customized(TogglePause, Video) && map.customized(FrameForward, Video));
     let pending_after_edits = map.edit(ToggleMute, Audio, Edit::Replace("f11")).unwrap();
-    assert!(map.reset_all());
-    assert!(!map.reset_all());
-    assert_eq!(map.confirm(stale), Err(Error::Stale));
-    assert_eq!(map.confirm(pending_after_edits), Err(Error::Stale));
+    assert!(map.reset_all() && !map.reset_all());
+    assert_eq!(
+        (map.confirm(stale), map.confirm(pending_after_edits)),
+        (Err(Error::Stale), Err(Error::Stale))
+    );
     assert_eq!(map.scheme(), Scheme::PotPlayer);
-    assert!(!map.customized(TogglePause, Video));
-    assert!(!map.customized(FrameForward, Video));
+    assert!(!map.customized(TogglePause, Video) && !map.customized(FrameForward, Video));
     assert_eq!(route(&map, Video, "space"), Route::Command(TogglePause));
     assert_eq!(route(&map, Video, "f"), Route::Command(FrameForward));
-    assert_eq!(route(&map, Video, "f9"), Route::Unbound);
-    assert_eq!(route(&map, Video, "f10"), Route::Unbound);
+    assert_eq!(
+        (route(&map, Video, "f9"), route(&map, Video, "f10")),
+        (Route::Unbound, Route::Unbound)
+    );
     assert_eq!(
         map.gesture(Video, Gesture::Middle),
         Some(GestureAction::Mute)

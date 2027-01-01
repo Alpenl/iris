@@ -1295,3 +1295,542 @@ export function run() {
         Err(ScriptError::HeapLimitExceeded { limit: 16 * 1024 })
     );
 }
+
+#[test]
+#[ignore = "perf benchmark: run with --ignored --nocapture"]
+fn perf_bench_iris_script() {
+    use std::time::Instant;
+
+    // 1. Compile (lex + parse + validate) a realistic ~35KB JSX/ES script x 20
+    let mut big_src = String::with_capacity(40_000);
+    for i in 0..40 {
+        big_src.push_str(&format!(
+            r#"
+function Row{i}({{ id, label, count, onClick }}) {{
+  const title = `Item ${{id}}: ${{label}} (${{count}})`;
+  const clean = title.trim().replace(/\s+/g, " ");
+  return createElement("button", {{ id: `row-{i}-${{id}}`, label: clean, onClick }});
+}}
+"#
+        ));
+    }
+    big_src.push_str(
+        r#"
+export function panel(ui, iris) {
+  const n = iris.state.media.get("n", 0);
+  const items = [0, 1, 2, 3, 4, 5, 6, 7];
+  return createElement(
+    ui.Section,
+    { title: "Bench" },
+    items.map((x) => createElement(Row0, { id: x, label: "Item", count: n + x, onClick: () => iris.ui.toast(`t${x}`) }))
+  );
+}
+"#,
+    );
+    let limits = Limits::default();
+    let t0 = Instant::now();
+    for _ in 0..20 {
+        let m = CompiledModule::compile(&big_src, &limits).unwrap();
+        std::hint::black_box(m);
+    }
+    let compile_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // 2. Interpreter hot loop + object/array/closure/regex literal eval
+    let loop_src = r#"
+function stepObj(o, i) {
+  o.x = (o.x + i) & 65535;
+  o.y = o.x ^ (i * 3);
+  return o.x + o.y;
+}
+export function run(iris) {
+  const o = { x: 1, y: 2, tag: "bench" };
+  let acc = 0;
+  for (let i = 0; i < 4000; i++) {
+    acc += stepObj(o, i);
+  }
+  const arr = [];
+  for (let i = 0; i < 300; i++) arr.push(i);
+  const sum = arr
+    .map((v) => v * 2 + 1)
+    .filter((v) => (v & 3) === 1)
+    .reduce((a, b) => a + b, 0);
+  let reHits = 0;
+  for (let i = 0; i < 300; i++) {
+    if (/^item-\d+$/.test(`item-${i}`)) reHits++;
+  }
+  iris.state.media.set("res", acc + sum + reHits);
+}
+"#;
+    let loop_limits = Limits {
+        max_steps: 2_000_000,
+        timeout: Duration::from_secs(30),
+        ..Limits::default()
+    };
+    let loop_mod = CompiledModule::compile(loop_src, &loop_limits).unwrap();
+    let mut host = TestHost::new();
+    let mut loop_inst = ScriptInstance::new(&loop_mod, loop_limits, &mut host).unwrap();
+    let t1 = Instant::now();
+    loop_inst.run(&mut host).unwrap();
+    let eval_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    // 3. Regex SRT split + unanchored miss on realistic large SRT (400 blocks, ~24KB)
+    let mut srt = String::with_capacity(28_000);
+    for i in 1..=400 {
+        srt.push_str(&format!(
+            "{i}\r\n00:01:{:02},000 --> 00:01:{:02},500\r\nSubtitle line {i} with sample text.\r\n\r\n",
+            i % 60,
+            (i + 1) % 60
+        ));
+    }
+    let srt_src = r#"
+export async function open(view) {
+  const text = await view.resource.readText({ maxBytes: 256 * 1024 });
+  const blocks = text.trim().split(/\r?\n[ \t]*\r?\n+/).filter(Boolean);
+  const miss = /NOMATCH_TOKEN_XYZ/.test(text);
+  return { title: miss ? "hit" : "ok", blocks: blocks.map((b) => ({ kind: "text", text: b })) };
+}
+"#;
+    let srt_limits = Limits {
+        max_steps: 5_000_000,
+        max_heap_bytes: 16 * 1024 * 1024,
+        timeout: Duration::from_secs(30),
+        ..Limits::default()
+    };
+    let srt_mod = CompiledModule::compile(srt_src, &srt_limits).unwrap();
+    let mut srt_host = TestHost::with_text(srt);
+    let mut srt_inst = ScriptInstance::new(&srt_mod, srt_limits, &mut srt_host).unwrap();
+    let t2 = Instant::now();
+    let srt_out = srt_inst.open_viewer(&mut srt_host).unwrap();
+    let regex_srt_ms = t2.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(srt_out.blocks.len(), 400);
+
+    // 4. String indexing & slicing ops on 8KB ASCII string
+    let str_src = r#"
+export function run(iris) {
+  const s = "abcdefghij0123456789".repeat(400);
+  let acc = 0;
+  for (let i = 0; i < 300; i++) {
+    acc += s.length;
+    acc += s.charCodeAt(i * 17);
+    acc += s[i * 19].length;
+    acc += s.slice(i * 10, i * 10 + 32).length;
+    acc += s.substring(i * 10, i * 10 + 16).length;
+    acc += s.indexOf("56789", i * 5);
+  }
+  iris.state.media.set("s", acc);
+}
+"#;
+    let str_mod = CompiledModule::compile(str_src, &loop_limits).unwrap();
+    let mut str_inst = ScriptInstance::new(&str_mod, loop_limits, &mut host).unwrap();
+    let t3 = Instant::now();
+    str_inst.run(&mut host).unwrap();
+    let string_ops_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+    // 5. Repeated JSX panel render + JSON roundtrip + callback (100 renders of 25 controls)
+    let panel_src = r#"
+export function panel(ui, iris) {
+  const n = iris.state.media.get("n", 0);
+  const meta = JSON.parse(JSON.stringify({ n, tags: ["a", "b", "c", "d"], active: true }));
+  const items = [];
+  for (let i = 0; i < 25; i++) {
+    items.push(createElement(ui.Button, {
+      id: `btn-${i}`,
+      label: `Action ${i} (${meta.n})`,
+      description: `Run item ${i}`,
+      onClick: () => iris.state.media.update("n", 0, (v) => v + 1),
+    }));
+  }
+  return createElement(ui.Section, { title: "Bench Panel" }, items);
+}
+"#;
+    let panel_mod = CompiledModule::compile(panel_src, &limits).unwrap();
+    let mut panel_host = TestHost::new();
+    let mut panel_inst = ScriptInstance::new(&panel_mod, limits, &mut panel_host).unwrap();
+    let t4 = Instant::now();
+    for _ in 0..100 {
+        let out = panel_inst.render_panel_output(&mut panel_host).unwrap();
+        assert_eq!(out.controls.len(), 25);
+        if let ControlAction::Callback(cb) = out.controls[0].action {
+            panel_inst.invoke_callback(cb, &mut panel_host).unwrap();
+        }
+    }
+    let panel_json_ms = t4.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "BENCH iris-script: compile_35kb_x20={compile_ms:.2}ms eval_loop={eval_ms:.2}ms regex_srt_400={regex_srt_ms:.2}ms string_ops_8kb={string_ops_ms:.2}ms panel_jsx_json_x100={panel_json_ms:.2}ms"
+    );
+}
+
+#[test]
+fn regression_edge_cases_and_security_fixes() {
+    let src = r#"
+const shadowed = "outer";
+function testVarHoist() {
+  const before = typeof innerVar;
+  if (false) {
+    var innerVar = 42;
+  }
+  var shadowed = "inner";
+  return [before, innerVar === undefined, shadowed];
+}
+
+function testFinallyPreservesOuterThrow() {
+  let caught = "none";
+  try {
+    try {
+      throw new Error("outer-err");
+    } finally {
+      try {
+        throw new Error("inner-err");
+      } catch (_e) {}
+    }
+  } catch (e) {
+    caught = e.message;
+  }
+  return caught;
+}
+
+export function run(iris) {
+  // 1. Optional call preserves `this` receiver
+  const obj = { tag: "ok", getTag() { return this.tag; } };
+  const optThis = [
+    obj.getTag?.(),
+    obj.missing?.(),
+    "abc".toUpperCase?.(),
+    [1, 2, 3].join?.("-"),
+  ];
+
+  // 2. var hoisting shadows outer const & hoists from unexecuted blocks
+  const varHoist = testVarHoist();
+
+  // 3. pending_throw preserved across finally with nested try/catch
+  const finallyErr = testFinallyPreservesOuterThrow();
+
+  // 4. JSON.stringify(2**63) must not saturate to i64::MAX
+  const bigJson = JSON.stringify(9223372036854775808);
+
+  // 5. Number.prototype.toPrecision & format_int_radix edge cases
+  const numFmt = [
+    (123.456).toPrecision(2),
+    (123.456).toPrecision(4),
+    (0.0012345).toPrecision(2),
+    (0).toPrecision(3),
+    (-255).toString(16),
+    (1e40).toString(16) !== "7fffffffffffffffffffffffffffffff",
+  ];
+
+  // 6. String/Array lastIndexOf 2nd arg (incl. mid-surrogate UTF-16 & repeat emoji) + charAt/charCodeAt/repeat
+  const strArr = [
+    "banana".lastIndexOf("a", 3),
+    "banana".lastIndexOf("a", 2),
+    "banana".lastIndexOf("a", -5),
+    "banana".lastIndexOf("", 2),
+    "😀a".lastIndexOf("a", 1),
+    "😀a".lastIndexOf("a", 2),
+    "😀a".lastIndexOf("", 1),
+    "😀a".lastIndexOf("😀", 1),
+    "😀x😀".lastIndexOf("😀", 2),
+    [1, 2, 1, 2].lastIndexOf(2, 2),
+    [1, 2, 1, 2].lastIndexOf(2, -2),
+    [1, 2, 1, 2].lastIndexOf(1, -10),
+    "abc".charAt(NaN),
+    "abc".charAt(-0.5),
+    "abc".charCodeAt(NaN),
+    "abc".charCodeAt(-0.5),
+    "abc".charAt(-1),
+    Number.isNaN("abc".charCodeAt(-1)),
+    "".repeat(1e20),
+  ];
+
+  // 7. Regex case-insensitive range across Z..a, Unicode /i Kelvin & Long S, & sticky flag `y`
+  const stickyRe = /foo/y;
+  const stickyCtor = new RegExp("foo", "y");
+  const regexRes = [
+    /[A-z]/i.test("_"),
+    /[Z-a]/i.test("z"),
+    /[Z-a]/i.test("A"),
+    /k/i.test("\u212A"),
+    /[a-z]/i.test("\u212A"),
+    /s/i.test("\u017F"),
+    /[A-Z]/i.test("\u017F"),
+    stickyRe.sticky,
+    stickyCtor.sticky,
+    stickyRe.test("barfoo"),
+    stickyRe.test("foobar"),
+  ];
+
+  // 8. Template literal with actual CR+LF+LF bytes preserves both newlines
+  const tpl = `a__CRLF_LF__b`;
+
+  iris.state.media.set("out", {
+    optThis,
+    varHoist,
+    shadowed,
+    finallyErr,
+    bigJsonNotMax: bigJson !== "9223372036854775807",
+    numFmt,
+    strArr,
+    regexRes,
+    tplLen: tpl.length,
+    tplExact: tpl === "a\n\nb",
+  });
+}
+"#;
+    let src = src.replace("__CRLF_LF__", "\r\n\n");
+    let limits = Limits::default();
+    let module = CompiledModule::compile(&src, &limits).unwrap();
+    let mut host = TestHost::new();
+    let mut inst = ScriptInstance::new(&module, limits, &mut host).unwrap();
+    inst.run(&mut host).unwrap();
+    assert_eq!(
+        host.media_state.get("out"),
+        Some(&json!({
+            "optThis": ["ok", null, "ABC", "1-2-3"],
+            "varHoist": ["undefined", true, "inner"],
+            "shadowed": "outer",
+            "finallyErr": "outer-err",
+            "bigJsonNotMax": true,
+            "numFmt": ["1.2e+2", "123.5", "0.0012", "0.00", "-ff", true],
+            "strArr": [3, 1, -1, 2, -1, 2, 1, 0, 0, 1, 1, -1, "a", "a", 97, 97, "", true, ""],
+            "regexRes": [true, true, true, true, true, true, true, true, true, false, true],
+            "tplLen": 4,
+            "tplExact": true,
+        }))
+    );
+
+    // 9. Lexer unterminated unicode brace escape at EOF fails cleanly
+    assert!(matches!(
+        CompiledModule::compile("const s = \"\\u{41", &limits),
+        Err(ScriptError::Syntax { .. })
+    ));
+
+    // 10. Computed static template forbidden property key rejected at compile time
+    assert!(matches!(
+        CompiledModule::compile(
+            "export function run() { return { [`__proto__`]: 1 }; }",
+            &limits
+        ),
+        Err(ScriptError::ForbiddenProperty { .. })
+    ));
+
+    // 11. replaceAll pre-checks max_string_bytes cleanly
+    let tight_str = Limits {
+        max_string_bytes: 32,
+        ..Limits::default()
+    };
+    let rep_mod = CompiledModule::compile(
+        r#"export function run() { return "aaaaaaaaaa".replaceAll("a", "12345"); }"#,
+        &tight_str,
+    )
+    .unwrap();
+    let mut rep_inst = ScriptInstance::new(&rep_mod, tight_str, &mut host).unwrap();
+    assert!(matches!(
+        rep_inst.run(&mut host),
+        Err(ScriptError::StringLimitExceeded { limit: 32 })
+    ));
+
+    // 12. Viewer output enforces max_collection_len on combined body + blocks (limit >= 20 so host `ui` builds)
+    let tight_col = Limits {
+        max_collection_len: 20,
+        ..Limits::default()
+    };
+    let viewer_mod = CompiledModule::compile(
+        r#"
+export function open(view) {
+  const blocks = [];
+  for (let i = 0; i < 20; i++) blocks.push({ kind: "text", text: String(i) });
+  return { title: "v", body: "hi", blocks };
+}
+"#,
+        &tight_col,
+    )
+    .unwrap();
+    let mut viewer_inst = ScriptInstance::new(&viewer_mod, tight_col, &mut host).unwrap();
+    assert_eq!(
+        viewer_inst.open_viewer(&mut host),
+        Err(ScriptError::CollectionLimitExceeded { limit: 20 })
+    );
+
+    // 13. Wave 3 adversarial pass: padStart/padEnd exact UTF-8 & oversize rejection,
+    //     split(/a/y) unsticky, Array HOF thisArg, overflow-safe Math.hypot, arrow `new` rejection,
+    //     spread string collection limit, Object.fromEntries duplicate keys & panel layout limit.
+    let w3_mod = CompiledModule::compile(
+        r#"
+export function run(iris) {
+  const ctx = { bias: 10 };
+  const mapped = [1, 2, 3].map(function (x) { return x + this.bias; }, ctx);
+  const splitSticky = "ba".split(/a/y);
+  const hypotVal = Math.hypot(1e200, 1e200);
+  const redos = /^(a+)+$/.test("a".repeat(60) + "!");
+  let arrowNewThrew = false;
+  try {
+    new (() => {})();
+  } catch (_e) {
+    arrowNewThrew = true;
+  }
+  iris.state.media.set("w3", {
+    mapped,
+    splitSticky,
+    hypotFinite: Number.isFinite(hypotVal) && hypotVal > 1.4e200,
+    redos,
+    arrowNewThrew,
+  });
+}
+"#,
+        &limits,
+    )
+    .unwrap();
+    let mut w3_inst = ScriptInstance::new(&w3_mod, limits, &mut host).unwrap();
+    w3_inst.run(&mut host).unwrap();
+    assert_eq!(
+        host.media_state.get("w3"),
+        Some(&json!({
+            "mapped": [11, 12, 13],
+            "splitSticky": ["b", ""],
+            "hypotFinite": true,
+            "redos": false,
+            "arrowNewThrew": true,
+        }))
+    );
+
+    // Oversize ASCII padStart and 3-byte CJK padEnd both trip StringLimitExceeded cleanly
+    for pad_src in [
+        r#"export function run() { return "a".padStart(1000, "x"); }"#,
+        r#"export function run() { return "a".padEnd(15, "你"); }"#,
+    ] {
+        let pm = CompiledModule::compile(pad_src, &tight_str).unwrap();
+        let mut pi = ScriptInstance::new(&pm, tight_str, &mut host).unwrap();
+        assert_eq!(
+            pi.run(&mut host),
+            Err(ScriptError::StringLimitExceeded { limit: 32 }),
+            "expected StringLimitExceeded for `{pad_src}`"
+        );
+    }
+
+    // String spread enforces max_collection_len
+    let spread_mod = CompiledModule::compile(
+        r#"export function run() { return [..."abcdefghijklmnopqrstu"]; }"#,
+        &tight_col,
+    )
+    .unwrap();
+    let mut spread_inst = ScriptInstance::new(&spread_mod, tight_col, &mut host).unwrap();
+    assert_eq!(
+        spread_inst.run(&mut host),
+        Err(ScriptError::CollectionLimitExceeded { limit: 20 })
+    );
+
+    // Duplicate keys at exact max_collection_len capacity succeed (overwrite in place).
+    let dup_mod = CompiledModule::compile(
+        r#"
+export function run(iris) {
+  const o = {
+    k0:0, k1:1, k2:2, k3:3, k4:4, k5:5, k6:6, k7:7, k8:8, k9:9,
+    k10:10, k11:11, k12:12, k13:13, k14:14, k15:15, k16:16, k17:17, k18:18, k19:19,
+    k0:99,
+  };
+  const f = Object.fromEntries([["x", 1], ["y", 2], ["x", 7]]);
+  iris.state.media.set("dup", { k0: o.k0, len: Object.keys(o).length, fx: f.x });
+}
+"#,
+        &tight_col,
+    )
+    .unwrap();
+    let mut dup_inst = ScriptInstance::new(&dup_mod, tight_col, &mut host).unwrap();
+    dup_inst.run(&mut host).unwrap();
+    assert_eq!(
+        host.media_state.get("dup"),
+        Some(&json!({ "k0": 99, "len": 20, "fx": 7 }))
+    );
+
+    // Object.fromEntries oversized key trips StringLimitExceeded
+    let big_key_mod = CompiledModule::compile(
+        r#"export function run() { return Object.fromEntries([["k".repeat(30) + "zzzz", 1]]); }"#,
+        &tight_str,
+    )
+    .unwrap();
+    let mut big_key_inst = ScriptInstance::new(&big_key_mod, tight_str, &mut host).unwrap();
+    assert_eq!(
+        big_key_inst.run(&mut host),
+        Err(ScriptError::StringLimitExceeded { limit: 32 })
+    );
+
+    // 14. Wave 3 Pass 2: arrow parser backtracking DoS, Array.fill(start > end) panic,
+    //     string index usize::MAX overflow, canonical array indices, .at(Infinity),
+    //     Array.from thisArg, repeat(-0.5), Array(2**32), UTF-16 string comparison.
+    let nested_assign = format!(
+        "export function run() {{ let a = 0; return {}; }}",
+        "(a=".repeat(21) + "1" + &")".repeat(21)
+    );
+    let t0 = std::time::Instant::now();
+    let backtrack_mod = CompiledModule::compile(&nested_assign, &limits).unwrap();
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(250),
+        "arrow lookahead backtracking must stay polynomial, took {:?}",
+        t0.elapsed()
+    );
+    let mut bt_inst = ScriptInstance::new(&backtrack_mod, limits, &mut host).unwrap();
+    bt_inst.run(&mut host).unwrap();
+
+    let p2_mod = CompiledModule::compile(
+        r#"
+export function run(iris) {
+  const filled = [1, 2, 3].fill(9, 2, 1);
+  const maxIdx = "abc"["18446744073709551615"];
+  const bigCharAt = "abc".charAt(1e30);
+  const arr = [10, 20];
+  const plusZeroGet = arr["+0"];
+  const leadingZeroGet = arr["00"];
+  const plusZeroIn = "+0" in arr;
+  const plusZeroHasOwn = Object.hasOwn(arr, "+0");
+  const atInfArr = arr.at(Infinity);
+  const atInfStr = "abc".at(Infinity);
+  const fromCtx = Array.from([1, 2], function (x) { return x + this.bias; }, { bias: 5 });
+  const negHalfRepeat = "a".repeat(-0.5);
+  let hugeArrayThrew = false;
+  try {
+    Array(4294967296);
+  } catch (_e) {
+    hugeArrayThrew = true;
+  }
+  const utf16Cmp = "\u{10000}" < "\u{FFFF}";
+  iris.state.media.set("p2", {
+    filled,
+    maxIdxUndef: maxIdx === undefined,
+    bigCharAt,
+    plusZeroUndef: plusZeroGet === undefined,
+    leadingZeroUndef: leadingZeroGet === undefined,
+    plusZeroIn,
+    plusZeroHasOwn,
+    atInfArrUndef: atInfArr === undefined,
+    atInfStrUndef: atInfStr === undefined,
+    fromCtx,
+    negHalfRepeat,
+    hugeArrayThrew,
+    utf16Cmp,
+  });
+}
+"#,
+        &limits,
+    )
+    .unwrap();
+    let mut p2_inst = ScriptInstance::new(&p2_mod, limits, &mut host).unwrap();
+    p2_inst.run(&mut host).unwrap();
+    assert_eq!(
+        host.media_state.get("p2"),
+        Some(&json!({
+            "filled": [1, 2, 3],
+            "maxIdxUndef": true,
+            "bigCharAt": "",
+            "plusZeroUndef": true,
+            "leadingZeroUndef": true,
+            "plusZeroIn": false,
+            "plusZeroHasOwn": false,
+            "atInfArrUndef": true,
+            "atInfStrUndef": true,
+            "fromCtx": [6, 7],
+            "negHalfRepeat": "",
+            "hugeArrayThrew": true,
+            "utf16Cmp": true,
+        }))
+    );
+}

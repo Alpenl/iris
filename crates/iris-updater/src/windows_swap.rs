@@ -48,29 +48,34 @@ pub(crate) fn is_staged_helper_filename(name: &str) -> bool {
         && lower.len() > WINDOWS_HELPER_STAGE_PREFIX.len() + 4
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_drive_prefix(b: &[u8]) -> bool {
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || matches!(b[2], b'\\' | b'/'))
+}
+
 /// Strips safe Win32 verbatim prefixes (`\\?\C:...` -> `C:...` and `\\?\UNC\server\share...`
 /// -> `\\server\share...`) so volume comparisons, Inno Setup `/DIR="..."`, and registry
 /// `InstallLocation` checks agree across canonicalized and standard Win32 paths.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
     if let Some(rest) = path.strip_prefix(r"\\?\") {
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 2
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
-        {
+        let b = rest.as_bytes();
+        if is_drive_prefix(b) {
             return std::borrow::Cow::Borrowed(rest);
         }
-        if bytes.len() >= 3
-            && bytes[..3].eq_ignore_ascii_case(b"UNC")
-            && (bytes.len() == 3 || matches!(bytes[3], b'\\' | b'/'))
+        if b.len() >= 3
+            && b[..3].eq_ignore_ascii_case(b"UNC")
+            && (b.len() == 3 || matches!(b[3], b'\\' | b'/'))
         {
             let tail = rest[3..].trim_start_matches(['\\', '/']);
-            if tail.is_empty() {
-                return std::borrow::Cow::Borrowed(r"\\");
-            }
-            return std::borrow::Cow::Owned(format!(r"\\{tail}"));
+            return if tail.is_empty() {
+                std::borrow::Cow::Borrowed(r"\\")
+            } else {
+                std::borrow::Cow::Owned(format!(r"\\{tail}"))
+            };
         }
     }
     std::borrow::Cow::Borrowed(path)
@@ -120,12 +125,7 @@ pub(crate) fn format_inno_arguments(dst: &Path) -> Result<String, String> {
 pub(crate) fn windows_volume_root(normalized_path: &str) -> String {
     let unprefixed = strip_windows_verbatim_prefix(normalized_path.trim());
     let trimmed = unprefixed.trim_end_matches(['\\', '/']);
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'))
-    {
+    if is_drive_prefix(trimmed.as_bytes()) {
         return trimmed[..2].to_owned();
     }
     if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
@@ -231,10 +231,11 @@ mod win {
         canonical_dir_compare_key, format_inno_arguments, is_unsafe_cache_root, path_within_dir_ci,
         random_nonce_hex, strip_windows_verbatim_prefix, windows_volume_root,
     };
-    use crate::delta::{hex_encode, sanitize_delete_rel_path};
+    use crate::delta::{ensure_no_symlink_ancestors, hex_encode, sanitize_delete_rel_path};
     use crate::{is_protected_inno_uninstaller_name, open_regular_nofollow};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const MAX_DELETE_LIST_BYTES: usize = 4 * 1024 * 1024;
     const INNO_UNINSTALL_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{D8B2D853-0F4D-490C-B55E-61F686D0C1E8}_is1";
 
     struct OwnedHandle(HANDLE);
@@ -307,6 +308,9 @@ mod win {
                 .unwrap_or_else(|_| "0".to_owned())
                 .parse::<usize>()
                 .map_err(|_| "invalid IRIS_UPD_DELETE_BYTES".to_owned())?;
+            if delete_bytes > MAX_DELETE_LIST_BYTES {
+                return Err("IRIS_UPD_DELETE_BYTES exceeds 4 MiB safety limit".to_owned());
+            }
             let delete_sha256 = std::env::var("IRIS_UPD_DELETE_SHA256").unwrap_or_default();
             Ok(Self {
                 mode,
@@ -329,15 +333,8 @@ mod win {
         File { source: PathBuf, target: PathBuf },
     }
 
-    fn to_wide_null(s: &OsStr) -> Vec<u16> {
-        s.encode_wide().chain(std::iter::once(0)).collect()
-    }
-
-    fn to_wide_str_null(s: &str) -> Vec<u16> {
-        OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
+    fn to_wide_null(s: impl AsRef<OsStr>) -> Vec<u16> {
+        s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
     }
 
     fn full_path(path: &Path) -> PathBuf {
@@ -426,24 +423,21 @@ mod win {
 
     fn is_reparse_point(path: &Path) -> bool {
         fs::symlink_metadata(path)
-            .map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-            .unwrap_or(false)
+            .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+
+    fn nofollow_meta(path: &Path) -> Option<fs::Metadata> {
+        fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
     }
 
     fn is_regular_file_nofollow(path: &Path) -> bool {
-        fs::symlink_metadata(path)
-            .map(|m| {
-                m.file_type().is_file() && (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
-            })
-            .unwrap_or(false)
+        nofollow_meta(path).is_some_and(|m| m.file_type().is_file())
     }
 
     fn is_real_dir_nofollow(path: &Path) -> bool {
-        fs::symlink_metadata(path)
-            .map(|m| {
-                m.file_type().is_dir() && (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
-            })
-            .unwrap_or(false)
+        nofollow_meta(path).is_some_and(|m| m.file_type().is_dir())
     }
 
     fn move_file_replace(src: &Path, dst: &Path) -> io::Result<()> {
@@ -767,7 +761,10 @@ mod win {
                 continue;
             }
             let cand_str = cand.to_string_lossy();
-            if path_within_dir_ci(&cand_str, dst_full_with_sep) && is_regular_file_nofollow(&cand) {
+            if path_within_dir_ci(&cand_str, dst_full_with_sep)
+                && ensure_no_symlink_ancestors(&env.dst, Path::new(&norm)).is_ok()
+                && is_regular_file_nofollow(&cand)
+            {
                 let bak_path = file_backup_dir.join(&norm);
                 move_or_copy_file(&cand, &bak_path, same_vol).map_err(|e| {
                     format!("failed to back up deleted file {}: {e}", cand.display())
@@ -823,7 +820,7 @@ mod win {
         if version.is_empty() || !is_inno_dir {
             return;
         }
-        let subkey_w = to_wide_str_null(INNO_UNINSTALL_SUBKEY);
+        let subkey_w = to_wide_null(INNO_UNINSTALL_SUBKEY);
         let mut hkey: HKEY = ptr::null_mut();
         // SAFETY: Opens HKCU Uninstall key for reading/updating version metadata.
         let status = unsafe {
@@ -856,7 +853,7 @@ mod win {
     }
 
     fn read_reg_sz(hkey: HKEY, value_name: &str) -> Option<String> {
-        let name_w = to_wide_str_null(value_name);
+        let name_w = to_wide_null(value_name);
         let mut value_type: u32 = 0;
         let mut byte_len: u32 = 0;
         // SAFETY: First call queries required byte size.
@@ -899,8 +896,8 @@ mod win {
     }
 
     fn write_reg_sz(hkey: HKEY, value_name: &str, value: &str) {
-        let name_w = to_wide_str_null(value_name);
-        let val_w = to_wide_str_null(value);
+        let name_w = to_wide_null(value_name);
+        let val_w = to_wide_null(value);
         let byte_len = (val_w.len() * std::mem::size_of::<u16>()) as u32;
         // SAFETY: NUL-terminated UTF-16 string and exact byte count including NUL.
         unsafe {
@@ -923,7 +920,7 @@ mod win {
         wait_process: bool,
     ) -> Result<Option<u32>, String> {
         let file_w = to_wide_null(file.as_os_str());
-        let params_w = parameters.map(to_wide_str_null);
+        let params_w = parameters.map(to_wide_null);
         let dir_w = working_dir.map(|d| to_wide_null(d.as_os_str()));
         let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;

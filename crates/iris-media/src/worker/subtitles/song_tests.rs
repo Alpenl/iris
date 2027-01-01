@@ -18,6 +18,21 @@ fn add(session: &Session, deck: &mut Subtitles, slot: SubtitleSlot, track: Subti
     deck.apply(command)
 }
 
+fn add_track(session: &Session, deck: &mut Subtitles, slot: SubtitleSlot, fmt: &str, text: &str) {
+    assert!(add(
+        session,
+        deck,
+        slot,
+        SubtitleTrack::parse(fmt, text).unwrap()
+    ));
+}
+
+fn active_song() -> (Session, Subtitles) {
+    let (session, mut deck) = active();
+    deck.refresh_song(true, false);
+    (session, deck)
+}
+
 #[test]
 fn only_confirmed_audio_can_show_tags_lyrics_or_cover() {
     let (_, mut deck) = active();
@@ -99,21 +114,10 @@ fn plain_words_need_audio_and_embedded_text_does_not_reappear_after_removal() {
 
 #[test]
 fn centered_rows_follow_selection_offset_and_translation() {
-    let (session, mut deck) = active();
-    deck.refresh_song(true, false);
+    let (session, mut deck) = active_song();
     let lyrics = "[00:01]1\n[00:02]2\n[00:03]3\n[00:04]4\n[00:05]5\n[00:06]6\n[00:07]7";
-    assert!(add(
-        &session,
-        &mut deck,
-        Primary,
-        SubtitleTrack::parse("lrc", lyrics).unwrap()
-    ));
-    assert!(add(
-        &session,
-        &mut deck,
-        Secondary,
-        SubtitleTrack::parse("lrc", "[00:04]四").unwrap()
-    ));
+    add_track(&session, &mut deck, Primary, "lrc", lyrics);
+    add_track(&session, &mut deck, Secondary, "lrc", "[00:04]四");
     assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(200))));
     let at = deck.snapshot(Duration::from_millis(4240)).song.unwrap();
     assert_eq!(at.rows.len(), 5);
@@ -157,8 +161,7 @@ fn unknown_tags_do_not_supply_content_and_late_lyrics_respect_explicit_selection
     );
     deck.metadata("metadata/by-key/filename", Some("/unselected".into()));
     deck.refresh_song(true, false);
-    let picked = SubtitleTrack::parse("lrc", "[00:00]picked").unwrap();
-    assert!(add(&session, &mut deck, Primary, picked));
+    add_track(&session, &mut deck, Primary, "lrc", "[00:00]picked");
     let snapshot = deck.snapshot(Duration::ZERO).song.unwrap();
     assert!(snapshot.title.is_none());
     assert!(!snapshot.cover);
@@ -172,22 +175,11 @@ fn unknown_tags_do_not_supply_content_and_late_lyrics_respect_explicit_selection
 
 #[test]
 fn advanced_lyrics_keep_one_reachable_zero_target_and_the_actual_translation() {
-    let (session, mut deck) = active();
-    deck.refresh_song(true, false);
+    let (session, mut deck) = active_song();
     let main = "[00:00.0]over\n[00:00.4]first\n[00:01.5]second\n[00:02.0]third";
     let other = "[00:00.0]old translation\n[00:00.8]match\n[00:01.6]next";
-    assert!(add(
-        &session,
-        &mut deck,
-        Primary,
-        SubtitleTrack::parse("lrc", main).unwrap()
-    ));
-    assert!(add(
-        &session,
-        &mut deck,
-        Secondary,
-        SubtitleTrack::parse("lrc", other).unwrap()
-    ));
+    add_track(&session, &mut deck, Primary, "lrc", main);
+    add_track(&session, &mut deck, Secondary, "lrc", other);
     assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(-1000))));
     let at = |ms| deck.snapshot(Duration::from_millis(ms));
     let initial = at(0);
@@ -213,15 +205,9 @@ fn advanced_lyrics_keep_one_reachable_zero_target_and_the_actual_translation() {
 
 #[test]
 fn an_ended_cue_before_zero_cannot_be_reached_from_a_gap_or_a_later_verse() {
-    let (session, mut deck) = active();
-    deck.refresh_song(true, false);
+    let (session, mut deck) = active_song();
     let words = "00:00:00,000 --> 00:00:00,500\nearly\n\n00:00:01,000 --> 00:00:01,500\nlater";
-    assert!(add(
-        &session,
-        &mut deck,
-        Primary,
-        SubtitleTrack::parse("srt", words).unwrap()
-    ));
+    add_track(&session, &mut deck, Primary, "srt", words);
     assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(-500))));
     let at = |ms| deck.snapshot(Duration::from_millis(ms));
     assert_eq!(at(0).primary, None);
@@ -243,15 +229,9 @@ fn an_ended_cue_before_zero_cannot_be_reached_from_a_gap_or_a_later_verse() {
 
 #[test]
 fn a_clipped_overlap_must_use_the_line_visible_at_zero_after_the_other_ends() {
-    let (session, mut deck) = active();
-    deck.refresh_song(true, false);
+    let (session, mut deck) = active_song();
     let lines = "WEBVTT\n\n00:00.000 --> 00:02.000\nlong\n\n00:00.200 --> 00:00.800\nshort\n\n00:02.100 --> 00:03.000\nlast";
-    assert!(add(
-        &session,
-        &mut deck,
-        Secondary,
-        SubtitleTrack::parse("vtt", lines).unwrap()
-    ));
+    add_track(&session, &mut deck, Secondary, "vtt", lines);
     assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(-1000))));
     let now = deck.snapshot(Duration::from_millis(100));
     assert_eq!(now.secondary.as_deref(), Some("long"));
@@ -273,15 +253,9 @@ fn a_clipped_overlap_must_use_the_line_visible_at_zero_after_the_other_ends() {
 
 #[test]
 fn a_verse_hidden_at_zero_can_only_seek_to_its_actual_reappearance() {
-    let (session, mut deck) = active();
-    deck.refresh_song(true, false);
+    let (session, mut deck) = active_song();
     let lines = "00:00:00,000 --> 00:00:04,000\nlong\n\n00:00:00,200 --> 00:00:02,000\nshort\n\n00:00:04,500 --> 00:00:05,000\nlast";
-    assert!(add(
-        &session,
-        &mut deck,
-        Primary,
-        SubtitleTrack::parse("srt", lines).unwrap()
-    ));
+    add_track(&session, &mut deck, Primary, "srt", lines);
     assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(-1000))));
     let at = |ms| deck.snapshot(Duration::from_millis(ms));
     assert_eq!(at(0).primary.as_deref(), Some("short"));
@@ -300,15 +274,9 @@ fn a_verse_hidden_at_zero_can_only_seek_to_its_actual_reappearance() {
 
 #[test]
 fn simultaneous_cues_keep_distinct_seek_targets_when_the_longer_one_returns() {
-    let (session, mut deck) = active();
-    deck.refresh_song(true, false);
+    let (session, mut deck) = active_song();
     let lines = "00:00:00,000 --> 00:00:04,000\nlong\n\n00:00:00,000 --> 00:00:02,000\nshort";
-    assert!(add(
-        &session,
-        &mut deck,
-        Primary,
-        SubtitleTrack::parse("srt", lines).unwrap()
-    ));
+    add_track(&session, &mut deck, Primary, "srt", lines);
     assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(200))));
     let later = deck.snapshot(Duration::from_millis(2400));
     assert_eq!(later.previous, Some(Duration::from_millis(200)));
@@ -323,15 +291,9 @@ fn simultaneous_cues_keep_distinct_seek_targets_when_the_longer_one_returns() {
 
 #[test]
 fn file_advance_and_user_delay_cancel_before_clipping_the_first_cues() {
-    let (session, mut deck) = active();
-    deck.refresh_song(true, false);
+    let (session, mut deck) = active_song();
     let source = "[offset:+1000]\n[00:00.00]入口\n[00:00.50]走廊\n[00:01.50]出口";
-    assert!(add(
-        &session,
-        &mut deck,
-        Primary,
-        SubtitleTrack::parse("lrc", source).unwrap()
-    ));
+    add_track(&session, &mut deck, Primary, "lrc", source);
     let at = |deck: &Subtitles, ms| deck.snapshot(Duration::from_millis(ms));
     assert_eq!(at(&deck, 0).primary.as_deref(), Some("走廊"));
     assert_eq!(at(&deck, 0).next, Some(Duration::from_millis(500)));
@@ -352,12 +314,7 @@ fn file_advance_and_user_delay_cancel_before_clipping_the_first_cues() {
     assert_eq!(at(&deck, 0).primary.as_deref(), Some("走廊"));
     assert_eq!(at(&deck, 100).previous, None);
     let translation = "[offset:+1000]\n[00:00.70]Hall\n[00:01.00]Exit";
-    assert!(add(
-        &session,
-        &mut deck,
-        Secondary,
-        SubtitleTrack::parse("lrc", translation).unwrap()
-    ));
+    add_track(&session, &mut deck, Secondary, "lrc", translation);
     assert!(deck.apply(action(&session, SubtitleAction::DelayByMs(200))));
     let later = at(&deck, 1100).song.unwrap();
     let first = &later.rows[0];
@@ -369,25 +326,14 @@ fn file_advance_and_user_delay_cancel_before_clipping_the_first_cues() {
 
 #[test]
 fn clicking_a_bilingual_row_finds_both_displayed_lines_across_overlap_and_swap() {
-    let (session, mut deck) = active();
-    deck.refresh_song(true, false);
+    let (session, mut deck) = active_song();
     let main = r"[Script Info]
 [Events]
 Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\pos(10,20)}仓库\N东门
 Dialogue: 1,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\i1}短时关闭{\i0}";
     let other = "[00:00.00]East door\n[00:01.50]Check access\n[00:03]Open";
-    assert!(add(
-        &session,
-        &mut deck,
-        Primary,
-        SubtitleTrack::parse("ass", main).unwrap()
-    ));
-    assert!(add(
-        &session,
-        &mut deck,
-        Secondary,
-        SubtitleTrack::parse("lrc", other).unwrap()
-    ));
+    add_track(&session, &mut deck, Primary, "ass", main);
+    add_track(&session, &mut deck, Secondary, "lrc", other);
     let check = |deck: &Subtitles, now, target| {
         let view = deck.snapshot(Duration::from_millis(now));
         let song = view.song.unwrap();
@@ -417,21 +363,10 @@ Dialogue: 1,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\i1}短时关闭{\i0}";
 
 #[test]
 fn a_secondary_gap_does_not_summon_an_earlier_caption_on_click() {
-    let (session, mut deck) = active();
-    deck.refresh_song(true, false);
+    let (session, mut deck) = active_song();
     let words = "00:00:00,000 --> 00:00:01,000\n入口";
-    assert!(add(
-        &session,
-        &mut deck,
-        Primary,
-        SubtitleTrack::parse("lrc", "[00:00]Map").unwrap()
-    ));
-    assert!(add(
-        &session,
-        &mut deck,
-        Secondary,
-        SubtitleTrack::parse("srt", words).unwrap()
-    ));
+    add_track(&session, &mut deck, Primary, "lrc", "[00:00]Map");
+    add_track(&session, &mut deck, Secondary, "srt", words);
     let song = deck.snapshot(Duration::from_millis(1500)).song.unwrap();
     let row = &song.rows[0];
     assert_eq!(row.secondary, None);

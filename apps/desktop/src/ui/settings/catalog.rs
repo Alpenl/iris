@@ -5,124 +5,83 @@ use super::types::{Category, SettingsState, Subpage};
 use crate::ui::kit::builtin_themes;
 use iris_data::config::{Change, Preferences};
 
-/// Every persisted setting surfaced in the Settings window (49/49).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum SettingId {
-    // General (2)
-    Language,
-    StartWindow,
-    // Appearance hero (1)
-    Theme,
-    // Appearance main (6)
-    UiSize,
-    FramelessWindow,
-    DockStyle,
-    TimelineVisibility,
-    TimelineStyle,
-    SidebarSide,
-    // Appearance advanced (9)
-    AlwaysOnTopMode,
-    MusicModeFit,
-    SidebarEdgeReveal,
-    FineTools,
-    FullscreenHideMs,
-    OsdPosition,
-    FullscreenClock,
-    UiFont,
-    MonoFont,
-    // Playback main (10)
-    EndBehavior,
-    ResumePlayback,
-    SeekStep,
-    HoldSpeed,
-    SingleWindow,
-    FitWindowToVideo,
-    OpenWindowSize,
-    RememberWindowSize,
-    ScreenshotDir,
-    ScreenshotFormat,
-    // Playback advanced (8)
-    SpeedStep,
-    SimultaneousPlayback,
-    HardwareDecoding,
-    ScreenshotSubtitles,
-    ScreenshotClipboard,
-    PhotoDefaultView,
-    PhotoDblclick,
-    PhotoFilmstrip,
-    // Tracks main (7)
-    SubLang,
-    SubFont,
-    SubBorder,
-    SubShadow,
-    SubBgOpacity,
-    AudioPitch,
-    AudioPassthrough,
-    // Tracks advanced (7)
-    AssOverride,
-    SecondarySubPos,
-    AudioGain,
-    DownmixNormalize,
-    DownmixLfe,
-    DownmixCenter,
-    DownmixSurround,
+macro_rules! define_setting_ids {
+    ($( $variant:ident => $slug:literal ),+ $(,)?) => {
+        /// Every persisted setting surfaced in the Settings window (49/49).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub(crate) enum SettingId {
+            $( $variant, )+
+        }
+
+        impl SettingId {
+            pub(crate) const fn id(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $slug, )+
+                }
+            }
+        }
+    };
 }
 
-impl SettingId {
-    pub(crate) const fn id(self) -> &'static str {
-        match self {
-            Self::Language => "language",
-            Self::StartWindow => "start_window",
-            Self::Theme => "theme",
-            Self::UiSize => "ui_size",
-            Self::FramelessWindow => "frameless_window",
-            Self::DockStyle => "dock_style",
-            Self::TimelineVisibility => "timeline_visibility",
-            Self::TimelineStyle => "timeline_style",
-            Self::SidebarSide => "sidebar_side",
-            Self::AlwaysOnTopMode => "always_on_top_mode",
-            Self::MusicModeFit => "music_mode_fit",
-            Self::SidebarEdgeReveal => "sidebar_edge_reveal",
-            Self::FineTools => "fine_tools",
-            Self::FullscreenHideMs => "fullscreen_hide_ms",
-            Self::OsdPosition => "osd_position",
-            Self::FullscreenClock => "fullscreen_clock",
-            Self::UiFont => "ui_font",
-            Self::MonoFont => "mono_font",
-            Self::EndBehavior => "end_behavior",
-            Self::ResumePlayback => "resume_playback",
-            Self::SeekStep => "seek_step",
-            Self::HoldSpeed => "hold_speed",
-            Self::SingleWindow => "single_window",
-            Self::FitWindowToVideo => "fit_window_to_video",
-            Self::OpenWindowSize => "open_window_size",
-            Self::RememberWindowSize => "remember_window_size",
-            Self::ScreenshotDir => "screenshot_dir",
-            Self::ScreenshotFormat => "screenshot_format",
-            Self::SpeedStep => "speed_step",
-            Self::SimultaneousPlayback => "simultaneous_playback",
-            Self::HardwareDecoding => "hardware_decoding",
-            Self::ScreenshotSubtitles => "screenshot_subtitles",
-            Self::ScreenshotClipboard => "screenshot_clipboard",
-            Self::PhotoDefaultView => "photo_default_view",
-            Self::PhotoDblclick => "photo_dblclick",
-            Self::PhotoFilmstrip => "photo_filmstrip",
-            Self::SubLang => "sub_lang",
-            Self::SubFont => "sub_font",
-            Self::SubBorder => "sub_border",
-            Self::SubShadow => "sub_shadow",
-            Self::SubBgOpacity => "sub_bg_opacity",
-            Self::AudioPitch => "audio_pitch",
-            Self::AudioPassthrough => "audio_passthrough",
-            Self::AssOverride => "ass_override",
-            Self::SecondarySubPos => "secondary_sub_pos",
-            Self::AudioGain => "audio_gain",
-            Self::DownmixNormalize => "downmix_normalize",
-            Self::DownmixLfe => "downmix_lfe",
-            Self::DownmixCenter => "downmix_center",
-            Self::DownmixSurround => "downmix_surround",
-        }
-    }
+define_setting_ids! {
+    // General (2)
+    Language => "language",
+    StartWindow => "start_window",
+    // Appearance hero (1)
+    Theme => "theme",
+    // Appearance main (6)
+    UiSize => "ui_size",
+    FramelessWindow => "frameless_window",
+    DockStyle => "dock_style",
+    TimelineVisibility => "timeline_visibility",
+    TimelineStyle => "timeline_style",
+    SidebarSide => "sidebar_side",
+    // Appearance advanced (9)
+    AlwaysOnTopMode => "always_on_top_mode",
+    MusicModeFit => "music_mode_fit",
+    SidebarEdgeReveal => "sidebar_edge_reveal",
+    FineTools => "fine_tools",
+    FullscreenHideMs => "fullscreen_hide_ms",
+    OsdPosition => "osd_position",
+    FullscreenClock => "fullscreen_clock",
+    UiFont => "ui_font",
+    MonoFont => "mono_font",
+    // Playback main (10)
+    EndBehavior => "end_behavior",
+    ResumePlayback => "resume_playback",
+    SeekStep => "seek_step",
+    HoldSpeed => "hold_speed",
+    SingleWindow => "single_window",
+    FitWindowToVideo => "fit_window_to_video",
+    OpenWindowSize => "open_window_size",
+    RememberWindowSize => "remember_window_size",
+    ScreenshotDir => "screenshot_dir",
+    ScreenshotFormat => "screenshot_format",
+    // Playback advanced (8)
+    SpeedStep => "speed_step",
+    SimultaneousPlayback => "simultaneous_playback",
+    HardwareDecoding => "hardware_decoding",
+    ScreenshotSubtitles => "screenshot_subtitles",
+    ScreenshotClipboard => "screenshot_clipboard",
+    PhotoDefaultView => "photo_default_view",
+    PhotoDblclick => "photo_dblclick",
+    PhotoFilmstrip => "photo_filmstrip",
+    // Tracks main (7)
+    SubLang => "sub_lang",
+    SubFont => "sub_font",
+    SubBorder => "sub_border",
+    SubShadow => "sub_shadow",
+    SubBgOpacity => "sub_bg_opacity",
+    AudioPitch => "audio_pitch",
+    AudioPassthrough => "audio_passthrough",
+    // Tracks advanced (7)
+    AssOverride => "ass_override",
+    SecondarySubPos => "secondary_sub_pos",
+    AudioGain => "audio_gain",
+    DownmixNormalize => "downmix_normalize",
+    DownmixLfe => "downmix_lfe",
+    DownmixCenter => "downmix_center",
+    DownmixSurround => "downmix_surround",
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +93,13 @@ pub(crate) struct LocalizedText {
 impl LocalizedText {
     pub(crate) const fn new(zh: &'static str, en: &'static str) -> Self {
         Self { zh, en }
+    }
+
+    pub(crate) const fn same(label: &'static str) -> Self {
+        Self {
+            zh: label,
+            en: label,
+        }
     }
 
     pub(crate) const fn get(self, english: bool) -> &'static str {
@@ -153,21 +119,9 @@ const SECTION_AUDIO: LocalizedText = LocalizedText::new("音频", "Audio");
 const SECTION_DOWNMIX: LocalizedText = LocalizedText::new("多声道转立体声", "Downmix to stereo");
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SegmentOption {
-    pub(crate) zh: &'static str,
-    pub(crate) en: &'static str,
-}
-
-impl SegmentOption {
-    pub(crate) const fn label(self, english: bool) -> &'static str {
-        if english { self.en } else { self.zh }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
 pub(crate) enum ControlKind {
     Toggle,
-    Segmented(&'static [SegmentOption]),
+    Segmented(&'static [LocalizedText]),
     Stepper {
         min: f64,
         max: f64,
@@ -176,12 +130,10 @@ pub(crate) enum ControlKind {
         decimals: usize,
     },
     FontWithPreset {
-        placeholder_zh: &'static str,
-        placeholder_en: &'static str,
+        placeholder: LocalizedText,
     },
     FontOnly {
-        placeholder_zh: &'static str,
-        placeholder_en: &'static str,
+        placeholder: LocalizedText,
     },
     FolderPicker,
 }
@@ -218,13 +170,14 @@ pub(crate) enum SubpageLinkKind {
 
 impl SubpageLinkKind {
     pub(crate) const fn id(self) -> &'static str {
-        match self {
-            Self::Account => "nav-account",
-            Self::Files => "nav-files",
-            Self::Backup => "nav-backup",
-            Self::History => "nav-history",
-            Self::Presets => "nav-presets",
-        }
+        const IDS: [&str; 5] = [
+            "nav-account",
+            "nav-files",
+            "nav-backup",
+            "nav-history",
+            "nav-presets",
+        ];
+        IDS[self as usize]
     }
 
     pub(crate) fn to_subpage(self) -> Subpage {
@@ -238,1004 +191,318 @@ impl SubpageLinkKind {
     }
 }
 
-const OPT_LANG: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "跟随系统",
-        en: "System",
-    },
-    SegmentOption {
-        zh: "中文",
-        en: "中文",
-    },
-    SegmentOption {
-        zh: "English",
-        en: "English",
-    },
-];
+const fn opt(zh: &'static str, en: &'static str) -> LocalizedText {
+    LocalizedText::new(zh, en)
+}
 
-const OPT_START_WINDOW: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "继承上次状态",
-        en: "Restore previous",
-    },
-    SegmentOption {
-        zh: "默认尺寸居中",
-        en: "Default centered",
-    },
-];
+const fn same(label: &'static str) -> LocalizedText {
+    LocalizedText::same(label)
+}
 
-const OPT_UI_SIZE: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "小",
-        en: "Small",
-    },
-    SegmentOption {
-        zh: "标准",
-        en: "Standard",
-    },
-    SegmentOption {
-        zh: "大",
-        en: "Large",
-    },
-    SegmentOption {
-        zh: "特大",
-        en: "Extra large",
-    },
+const OPT_LANG: &[LocalizedText] = &[opt("跟随系统", "System"), same("中文"), same("English")];
+const OPT_START_WINDOW: &[LocalizedText] = &[
+    opt("继承上次状态", "Restore previous"),
+    opt("默认尺寸居中", "Default centered"),
 ];
-
-const OPT_FRAME: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "标准",
-        en: "Standard",
-    },
-    SegmentOption {
-        zh: "无边框",
-        en: "Frameless",
-    },
+const OPT_UI_SIZE: &[LocalizedText] = &[
+    opt("小", "Small"),
+    opt("标准", "Standard"),
+    opt("大", "Large"),
+    opt("特大", "Extra large"),
 ];
-
-const OPT_DOCK: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "贴底",
-        en: "Docked",
-    },
-    SegmentOption {
-        zh: "悬浮胶囊",
-        en: "Floating",
-    },
+const OPT_FRAME: &[LocalizedText] = &[opt("标准", "Standard"), opt("无边框", "Frameless")];
+const OPT_DOCK: &[LocalizedText] = &[opt("贴底", "Docked"), opt("悬浮胶囊", "Floating")];
+const OPT_TIMELINE_VIS: &[LocalizedText] = &[
+    opt("悬停", "Hover"),
+    opt("始终", "Always"),
+    opt("隐藏", "Hidden"),
 ];
-
-const OPT_TIMELINE_VIS: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "悬停",
-        en: "Hover",
-    },
-    SegmentOption {
-        zh: "始终",
-        en: "Always",
-    },
-    SegmentOption {
-        zh: "隐藏",
-        en: "Hidden",
-    },
+const OPT_TIMELINE_STYLE: &[LocalizedText] = &[opt("传统", "Standard"), opt("高能", "Energy")];
+const OPT_SIDEBAR_SIDE: &[LocalizedText] = &[opt("左侧", "Left"), opt("右侧", "Right")];
+const OPT_ON_TOP: &[LocalizedText] = &[
+    opt("从不", "Never"),
+    opt("始终", "Always"),
+    opt("仅播放时", "Playing"),
 ];
-
-const OPT_TIMELINE_STYLE: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "传统",
-        en: "Standard",
-    },
-    SegmentOption {
-        zh: "高能",
-        en: "Energy",
-    },
+const OPT_HIDE_MS: &[LocalizedText] = &[same("1.5s"), same("2s"), same("3s"), same("5s")];
+const OPT_OSD_POS: &[LocalizedText] = &[
+    opt("顶部居中", "Top center"),
+    opt("左上", "Top left"),
+    opt("右上", "Top right"),
+    opt("底部居中", "Bottom center"),
 ];
-
-const OPT_SIDEBAR_SIDE: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "左侧",
-        en: "Left",
-    },
-    SegmentOption {
-        zh: "右侧",
-        en: "Right",
-    },
+const OPT_CLOCK: &[LocalizedText] = &[opt("关闭", "Off"), same("HH:mm"), same("HH:mm:ss")];
+const OPT_END_BEHAVIOR: &[LocalizedText] = &[
+    opt("暂停", "Pause"),
+    opt("顺序连播", "Play next"),
+    opt("列表循环", "Repeat all"),
+    opt("单曲循环", "Loop"),
+    opt("随机", "Shuffle"),
 ];
-
-const OPT_ON_TOP: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "从不",
-        en: "Never",
-    },
-    SegmentOption {
-        zh: "始终",
-        en: "Always",
-    },
-    SegmentOption {
-        zh: "仅播放时",
-        en: "Playing",
-    },
+const OPT_SEEK_STEP: &[LocalizedText] = &[
+    same("3s"),
+    same("5s"),
+    same("10s"),
+    same("15s"),
+    same("30s"),
 ];
-
-const OPT_HIDE_MS: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "1.5s",
-        en: "1.5s",
-    },
-    SegmentOption { zh: "2s", en: "2s" },
-    SegmentOption { zh: "3s", en: "3s" },
-    SegmentOption { zh: "5s", en: "5s" },
+const OPT_HOLD_SPEED: &[LocalizedText] = &[opt("关", "Off"), same("2×"), same("2.5×"), same("3×")];
+const OPT_OPEN_SIZE: &[LocalizedText] = &[
+    opt("默认", "Default"),
+    same("50%"),
+    same("100%"),
+    same("150%"),
+    same("200%"),
+    opt("全屏", "Fullscreen"),
 ];
-
-const OPT_OSD_POS: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "顶部居中",
-        en: "Top center",
-    },
-    SegmentOption {
-        zh: "左上",
-        en: "Top left",
-    },
-    SegmentOption {
-        zh: "右上",
-        en: "Top right",
-    },
-    SegmentOption {
-        zh: "底部居中",
-        en: "Bottom center",
-    },
+const OPT_SCREENSHOT_FMT: &[LocalizedText] = &[same("PNG"), same("JPEG"), same("WebP")];
+const OPT_SPEED_STEP: &[LocalizedText] = &[same("0.01"), same("0.05"), same("0.1"), same("0.25")];
+const OPT_HWDEC: &[LocalizedText] = &[opt("自动", "Auto"), opt("软解", "Software")];
+const OPT_PHOTO_VIEW: &[LocalizedText] =
+    &[opt("适应窗口", "Fit window"), opt("原始 1:1", "Actual 1:1")];
+const OPT_PHOTO_DBL: &[LocalizedText] = &[
+    opt("切换 1:1", "Toggle 1:1"),
+    opt("跟随视频", "Follow video"),
 ];
-
-const OPT_CLOCK: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "关闭",
-        en: "Off",
-    },
-    SegmentOption {
-        zh: "HH:mm",
-        en: "HH:mm",
-    },
-    SegmentOption {
-        zh: "HH:mm:ss",
-        en: "HH:mm:ss",
-    },
+const OPT_SUB_LANG: &[LocalizedText] = &[
+    opt("简中", "zh-Hans"),
+    opt("繁中", "zh-Hant"),
+    opt("英文", "English"),
+    opt("自动", "Auto"),
 ];
-
-const OPT_END_BEHAVIOR: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "暂停",
-        en: "Pause",
-    },
-    SegmentOption {
-        zh: "顺序连播",
-        en: "Play next",
-    },
-    SegmentOption {
-        zh: "列表循环",
-        en: "Repeat all",
-    },
-    SegmentOption {
-        zh: "单曲循环",
-        en: "Loop",
-    },
-    SegmentOption {
-        zh: "随机",
-        en: "Shuffle",
-    },
+const OPT_ASS_OVERRIDE: &[LocalizedText] = &[
+    opt("保持原样", "Preserve"),
+    opt("仅缩放", "Scale only"),
+    opt("覆盖样式", "Override"),
+    opt("去除特效", "Strip FX"),
 ];
+const OPT_PASSTHROUGH: &[LocalizedText] =
+    &[opt("关闭", "Off"), same("AC-3 / DTS"), opt("全部", "All")];
 
-const OPT_SEEK_STEP: &[SegmentOption] = &[
-    SegmentOption { zh: "3s", en: "3s" },
-    SegmentOption { zh: "5s", en: "5s" },
-    SegmentOption {
-        zh: "10s",
-        en: "10s",
-    },
-    SegmentOption {
-        zh: "15s",
-        en: "15s",
-    },
-    SegmentOption {
-        zh: "30s",
-        en: "30s",
-    },
-];
+const STEPPER_BORDER: ControlKind = ControlKind::Stepper {
+    min: 0.0,
+    max: 10.0,
+    step: 0.5,
+    unit: "",
+    decimals: 1,
+};
+const STEPPER_DB: ControlKind = ControlKind::Stepper {
+    min: -12.0,
+    max: 12.0,
+    step: 0.5,
+    unit: " dB",
+    decimals: 1,
+};
+const STEPPER_BG_OPACITY: ControlKind = ControlKind::Stepper {
+    min: 0.0,
+    max: 100.0,
+    step: 10.0,
+    unit: "%",
+    decimals: 0,
+};
+const STEPPER_SECONDARY_POS: ControlKind = ControlKind::Stepper {
+    min: 0.0,
+    max: 150.0,
+    step: 5.0,
+    unit: "%",
+    decimals: 0,
+};
 
-const OPT_HOLD_SPEED: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "关",
-        en: "Off",
-    },
-    SegmentOption {
-        zh: "2×", en: "2×"
-    },
-    SegmentOption {
-        zh: "2.5×",
-        en: "2.5×",
-    },
-    SegmentOption {
-        zh: "3×", en: "3×"
-    },
-];
+macro_rules! opt_sec {
+    () => {
+        None
+    };
+    ($sec:ident) => {
+        Some($sec)
+    };
+}
+macro_rules! opt_desc {
+    () => {
+        None
+    };
+    (($zh:literal, $en:literal)) => {
+        Some(LocalizedText::new($zh, $en))
+    };
+}
+macro_rules! flag_adv {
+    () => {
+        false
+    };
+    (adv) => {
+        true
+    };
+}
+macro_rules! define_settings {
+    ($(
+        $id:ident in $cat:ident $(@$adv:ident)? $([$sec:ident])? : ($zh:literal, $en:literal)
+        $(desc ($dzh:literal, $den:literal))?
+        | $kw:literal => $kind:expr
+    );+ $(;)?) => {
+        pub(crate) const SETTINGS: &[SettingSpec] = {
+            use ControlKind::*;
+            &[
+                $(SettingSpec {
+                    id: SettingId::$id,
+                    category: Category::$cat,
+                    advanced: flag_adv!($($adv)?),
+                    section: opt_sec!($($sec)?),
+                    title: LocalizedText::new($zh, $en),
+                    desc: opt_desc!($(($dzh, $den))?),
+                    keywords: $kw,
+                    kind: $kind,
+                },)+
+            ]
+        };
+    };
+}
 
-const OPT_OPEN_SIZE: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "默认",
-        en: "Default",
-    },
-    SegmentOption {
-        zh: "50%",
-        en: "50%",
-    },
-    SegmentOption {
-        zh: "100%",
-        en: "100%",
-    },
-    SegmentOption {
-        zh: "150%",
-        en: "150%",
-    },
-    SegmentOption {
-        zh: "200%",
-        en: "200%",
-    },
-    SegmentOption {
-        zh: "全屏",
-        en: "Fullscreen",
-    },
-];
-
-const OPT_SCREENSHOT_FMT: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "PNG",
-        en: "PNG",
-    },
-    SegmentOption {
-        zh: "JPEG",
-        en: "JPEG",
-    },
-    SegmentOption {
-        zh: "WebP",
-        en: "WebP",
-    },
-];
-
-const OPT_SPEED_STEP: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "0.01",
-        en: "0.01",
-    },
-    SegmentOption {
-        zh: "0.05",
-        en: "0.05",
-    },
-    SegmentOption {
-        zh: "0.1",
-        en: "0.1",
-    },
-    SegmentOption {
-        zh: "0.25",
-        en: "0.25",
-    },
-];
-
-const OPT_HWDEC: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "自动",
-        en: "Auto",
-    },
-    SegmentOption {
-        zh: "软解",
-        en: "Software",
-    },
-];
-
-const OPT_PHOTO_VIEW: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "适应窗口",
-        en: "Fit window",
-    },
-    SegmentOption {
-        zh: "原始 1:1",
-        en: "Actual 1:1",
-    },
-];
-
-const OPT_PHOTO_DBL: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "切换 1:1",
-        en: "Toggle 1:1",
-    },
-    SegmentOption {
-        zh: "跟随视频",
-        en: "Follow video",
-    },
-];
-
-const OPT_SUB_LANG: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "简中",
-        en: "zh-Hans",
-    },
-    SegmentOption {
-        zh: "繁中",
-        en: "zh-Hant",
-    },
-    SegmentOption {
-        zh: "英文",
-        en: "English",
-    },
-    SegmentOption {
-        zh: "自动",
-        en: "Auto",
-    },
-];
-
-const OPT_ASS_OVERRIDE: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "保持原样",
-        en: "Preserve",
-    },
-    SegmentOption {
-        zh: "仅缩放",
-        en: "Scale only",
-    },
-    SegmentOption {
-        zh: "覆盖样式",
-        en: "Override",
-    },
-    SegmentOption {
-        zh: "去除特效",
-        en: "Strip FX",
-    },
-];
-
-const OPT_PASSTHROUGH: &[SegmentOption] = &[
-    SegmentOption {
-        zh: "关闭",
-        en: "Off",
-    },
-    SegmentOption {
-        zh: "AC-3 / DTS",
-        en: "AC-3 / DTS",
-    },
-    SegmentOption {
-        zh: "全部",
-        en: "All",
-    },
-];
-
-pub(crate) const SETTINGS: &[SettingSpec] = &[
+define_settings! {
     // General (2)
-    SettingSpec {
-        id: SettingId::Language,
-        category: Category::General,
-        advanced: false,
-        section: None,
-        title: LocalizedText::new("语言 / Language", "Language"),
-        desc: None,
-        keywords: "locale 中文 英文 system",
-        kind: ControlKind::Segmented(OPT_LANG),
-    },
-    SettingSpec {
-        id: SettingId::StartWindow,
-        category: Category::General,
-        advanced: false,
-        section: None,
-        title: LocalizedText::new("启动窗口", "Startup window"),
-        desc: None,
-        keywords: "launch startup restore centered",
-        kind: ControlKind::Segmented(OPT_START_WINDOW),
-    },
+    Language in General : ("语言 / Language", "Language") | "locale 中文 英文 system" => Segmented(OPT_LANG);
+    StartWindow in General : ("启动窗口", "Startup window") | "launch startup restore centered" => Segmented(OPT_START_WINDOW);
     // Appearance main (6)
-    SettingSpec {
-        id: SettingId::UiSize,
-        category: Category::Appearance,
-        advanced: false,
-        section: None,
-        title: LocalizedText::new("界面大小", "Interface size"),
-        desc: None,
-        keywords: "scale zoom density 缩放 字体大小",
-        kind: ControlKind::Segmented(OPT_UI_SIZE),
-    },
-    SettingSpec {
-        id: SettingId::FramelessWindow,
-        category: Category::Appearance,
-        advanced: false,
-        section: None,
-        title: LocalizedText::new("窗口", "Window"),
-        desc: None,
-        keywords: "frame chrome borderless 无边框",
-        kind: ControlKind::Segmented(OPT_FRAME),
-    },
-    SettingSpec {
-        id: SettingId::DockStyle,
-        category: Category::Appearance,
-        advanced: false,
-        section: None,
-        title: LocalizedText::new("控制栏", "Controls bar"),
-        desc: None,
-        keywords: "dock floating pill 悬浮 贴底",
-        kind: ControlKind::Segmented(OPT_DOCK),
-    },
-    SettingSpec {
-        id: SettingId::TimelineVisibility,
-        category: Category::Appearance,
-        advanced: false,
-        section: None,
-        title: LocalizedText::new("进度条显示", "Timeline display"),
-        desc: None,
-        keywords: "timeline scrub seekbar 进度条 悬停 隐藏",
-        kind: ControlKind::Segmented(OPT_TIMELINE_VIS),
-    },
-    SettingSpec {
-        id: SettingId::TimelineStyle,
-        category: Category::Appearance,
-        advanced: false,
-        section: None,
-        title: LocalizedText::new("进度条样式", "Timeline style"),
-        desc: Some(LocalizedText::new(
-            "高能用曲线显示热度或响度",
-            "Energy shows a heat or loudness curve",
-        )),
-        keywords: "curve heatmap loudness 高能 曲线 传统",
-        kind: ControlKind::Segmented(OPT_TIMELINE_STYLE),
-    },
-    SettingSpec {
-        id: SettingId::SidebarSide,
-        category: Category::Appearance,
-        advanced: false,
-        section: None,
-        title: LocalizedText::new("侧栏位置", "Sidebar side"),
-        desc: Some(LocalizedText::new(
-            "笔记在另一侧",
-            "Notes open on the other side",
-        )),
-        keywords: "sidebar left right 侧边栏 左侧 右侧",
-        kind: ControlKind::Segmented(OPT_SIDEBAR_SIDE),
-    },
+    UiSize in Appearance : ("界面大小", "Interface size") | "scale zoom density 缩放 字体大小" => Segmented(OPT_UI_SIZE);
+    FramelessWindow in Appearance : ("窗口", "Window") | "frame chrome borderless 无边框" => Segmented(OPT_FRAME);
+    DockStyle in Appearance : ("控制栏", "Controls bar") | "dock floating pill 悬浮 贴底" => Segmented(OPT_DOCK);
+    TimelineVisibility in Appearance : ("进度条显示", "Timeline display") | "timeline scrub seekbar 进度条 悬停 隐藏" => Segmented(OPT_TIMELINE_VIS);
+    TimelineStyle in Appearance : ("进度条样式", "Timeline style")
+        desc ("高能用曲线显示热度或响度", "Energy shows a heat or loudness curve")
+        | "curve heatmap loudness 高能 曲线 传统" => Segmented(OPT_TIMELINE_STYLE);
+    SidebarSide in Appearance : ("侧栏位置", "Sidebar side")
+        desc ("笔记在另一侧", "Notes open on the other side")
+        | "sidebar left right 侧边栏 左侧 右侧" => Segmented(OPT_SIDEBAR_SIDE);
     // Appearance advanced (9)
-    SettingSpec {
-        id: SettingId::AlwaysOnTopMode,
-        category: Category::Appearance,
-        advanced: true,
-        section: Some(SECTION_WINDOW),
-        title: LocalizedText::new("窗口置顶", "Always on top"),
-        desc: None,
-        keywords: "pin topmost float 置顶",
-        kind: ControlKind::Segmented(OPT_ON_TOP),
-    },
-    SettingSpec {
-        id: SettingId::MusicModeFit,
-        category: Category::Appearance,
-        advanced: true,
-        section: Some(SECTION_WINDOW),
-        title: LocalizedText::new("音乐模式贴合封面", "Fit window to album cover"),
-        desc: None,
-        keywords: "music audio cover fit 音乐 封面",
-        kind: ControlKind::Toggle,
-    },
-    SettingSpec {
-        id: SettingId::SidebarEdgeReveal,
-        category: Category::Appearance,
-        advanced: true,
-        section: Some(SECTION_WINDOW),
-        title: LocalizedText::new(
-            "窗口边缘悬停展开侧栏",
-            "Reveal sidebar on window edge hover",
-        ),
-        desc: None,
-        keywords: "edge hover reveal sidebar 悬停 侧栏",
-        kind: ControlKind::Toggle,
-    },
-    SettingSpec {
-        id: SettingId::FineTools,
-        category: Category::Appearance,
-        advanced: true,
-        section: Some(SECTION_CONTROLS),
-        title: LocalizedText::new("控制栏精修工具", "Dock precision tools"),
-        desc: Some(LocalizedText::new(
-            "显示逐帧和 A-B 循环按钮",
-            "Show frame-step and A-B loop buttons in dock",
-        )),
-        keywords: "frame step ab loop precision 逐帧 循环",
-        kind: ControlKind::Toggle,
-    },
-    SettingSpec {
-        id: SettingId::FullscreenHideMs,
-        category: Category::Appearance,
-        advanced: true,
-        section: Some(SECTION_CONTROLS),
-        title: LocalizedText::new("自动隐藏延迟", "Auto-hide delay"),
-        desc: None,
-        keywords: "hide timeout idle fullscreen 全屏 隐藏",
-        kind: ControlKind::Segmented(OPT_HIDE_MS),
-    },
-    SettingSpec {
-        id: SettingId::OsdPosition,
-        category: Category::Appearance,
-        advanced: true,
-        section: Some(SECTION_CONTROLS),
-        title: LocalizedText::new("OSD 提示位置", "OSD notice position"),
-        desc: None,
-        keywords: "osd toast anchor 提示 位置",
-        kind: ControlKind::Segmented(OPT_OSD_POS),
-    },
-    SettingSpec {
-        id: SettingId::FullscreenClock,
-        category: Category::Appearance,
-        advanced: true,
-        section: Some(SECTION_CONTROLS),
-        title: LocalizedText::new("全屏时钟", "Fullscreen clock"),
-        desc: None,
-        keywords: "clock time fullscreen 时钟 时间",
-        kind: ControlKind::Segmented(OPT_CLOCK),
-    },
-    SettingSpec {
-        id: SettingId::UiFont,
-        category: Category::Appearance,
-        advanced: true,
-        section: Some(SECTION_FONTS),
-        title: LocalizedText::new("界面字体", "Interface font"),
-        desc: None,
-        keywords: "font typeface ui 字体",
-        kind: ControlKind::FontWithPreset {
-            placeholder_zh: "默认：Space Grotesk",
-            placeholder_en: "Default: Space Grotesk",
-        },
-    },
-    SettingSpec {
-        id: SettingId::MonoFont,
-        category: Category::Appearance,
-        advanced: true,
-        section: Some(SECTION_FONTS),
-        title: LocalizedText::new("等宽字体", "Monospace font"),
-        desc: None,
-        keywords: "mono monospace font 等宽 字体",
-        kind: ControlKind::FontWithPreset {
-            placeholder_zh: "默认：IBM Plex Mono",
-            placeholder_en: "Default: IBM Plex Mono",
-        },
-    },
+    AlwaysOnTopMode in Appearance @adv [SECTION_WINDOW] : ("窗口置顶", "Always on top") | "pin topmost float 置顶" => Segmented(OPT_ON_TOP);
+    MusicModeFit in Appearance @adv [SECTION_WINDOW] : ("音乐模式贴合封面", "Fit window to album cover") | "music audio cover fit 音乐 封面" => Toggle;
+    SidebarEdgeReveal in Appearance @adv [SECTION_WINDOW] : ("窗口边缘悬停展开侧栏", "Reveal sidebar on window edge hover") | "edge hover reveal sidebar 悬停 侧栏" => Toggle;
+    FineTools in Appearance @adv [SECTION_CONTROLS] : ("控制栏精修工具", "Dock precision tools")
+        desc ("显示逐帧和 A-B 循环按钮", "Show frame-step and A-B loop buttons in dock")
+        | "frame step ab loop precision 逐帧 循环" => Toggle;
+    FullscreenHideMs in Appearance @adv [SECTION_CONTROLS] : ("自动隐藏延迟", "Auto-hide delay") | "hide timeout idle fullscreen 全屏 隐藏" => Segmented(OPT_HIDE_MS);
+    OsdPosition in Appearance @adv [SECTION_CONTROLS] : ("OSD 提示位置", "OSD notice position") | "osd toast anchor 提示 位置" => Segmented(OPT_OSD_POS);
+    FullscreenClock in Appearance @adv [SECTION_CONTROLS] : ("全屏时钟", "Fullscreen clock") | "clock time fullscreen 时钟 时间" => Segmented(OPT_CLOCK);
+    UiFont in Appearance @adv [SECTION_FONTS] : ("界面字体", "Interface font")
+        | "font typeface ui 字体" => FontWithPreset { placeholder: opt("默认：Space Grotesk", "Default: Space Grotesk") };
+    MonoFont in Appearance @adv [SECTION_FONTS] : ("等宽字体", "Monospace font")
+        | "mono monospace font 等宽 字体" => FontWithPreset { placeholder: opt("默认：IBM Plex Mono", "Default: IBM Plex Mono") };
     // Playback main (10)
-    SettingSpec {
-        id: SettingId::EndBehavior,
-        category: Category::Playback,
-        advanced: false,
-        section: Some(SECTION_PLAYBACK),
-        title: LocalizedText::new("播完后", "After playback ends"),
-        desc: None,
-        keywords: "eof loop repeat shuffle next 播完 循环 随机",
-        kind: ControlKind::Segmented(OPT_END_BEHAVIOR),
-    },
-    SettingSpec {
-        id: SettingId::ResumePlayback,
-        category: Category::Playback,
-        advanced: false,
-        section: Some(SECTION_PLAYBACK),
-        title: LocalizedText::new("记住播放进度", "Resume playback position"),
-        desc: None,
-        keywords: "resume progress history 进度 续播",
-        kind: ControlKind::Toggle,
-    },
-    SettingSpec {
-        id: SettingId::SeekStep,
-        category: Category::Playback,
-        advanced: false,
-        section: Some(SECTION_PLAYBACK),
-        title: LocalizedText::new("方向键跳转步长", "Arrow key seek step"),
-        desc: None,
-        keywords: "seek skip arrow seconds 跳转 快进 快退 步长",
-        kind: ControlKind::Segmented(OPT_SEEK_STEP),
-    },
-    SettingSpec {
-        id: SettingId::HoldSpeed,
-        category: Category::Playback,
-        advanced: false,
-        section: Some(SECTION_PLAYBACK),
-        title: LocalizedText::new("长按倍速", "Hold-to-boost speed"),
-        desc: None,
-        keywords: "hold boost speed 长按 倍速",
-        kind: ControlKind::Segmented(OPT_HOLD_SPEED),
-    },
-    SettingSpec {
-        id: SettingId::SingleWindow,
-        category: Category::Playback,
-        advanced: false,
-        section: Some(SECTION_WINDOW),
-        title: LocalizedText::new("单窗口模式", "Single window mode"),
-        desc: Some(LocalizedText::new(
-            "打开新文件时替换当前窗口",
-            "Replace current window when opening new files",
-        )),
-        keywords: "single replace window 单窗口",
-        kind: ControlKind::Toggle,
-    },
-    SettingSpec {
-        id: SettingId::FitWindowToVideo,
-        category: Category::Playback,
-        advanced: false,
-        section: Some(SECTION_WINDOW),
-        title: LocalizedText::new("窗口贴合视频", "Fit window to video"),
-        desc: None,
-        keywords: "aspect fit resize window 贴合 视频",
-        kind: ControlKind::Toggle,
-    },
-    SettingSpec {
-        id: SettingId::OpenWindowSize,
-        category: Category::Playback,
-        advanced: false,
-        section: Some(SECTION_WINDOW),
-        title: LocalizedText::new("打开时的窗口尺寸", "Window size on open"),
-        desc: None,
-        keywords: "open size scale 50% 100% 150% 200% fullscreen 窗口尺寸",
-        kind: ControlKind::Segmented(OPT_OPEN_SIZE),
-    },
-    SettingSpec {
-        id: SettingId::RememberWindowSize,
-        category: Category::Playback,
-        advanced: false,
-        section: Some(SECTION_WINDOW),
-        title: LocalizedText::new("记住窗口尺寸", "Remember window size"),
-        desc: None,
-        keywords: "remember window size geometry 记住尺寸",
-        kind: ControlKind::Toggle,
-    },
-    SettingSpec {
-        id: SettingId::ScreenshotDir,
-        category: Category::Playback,
-        advanced: false,
-        section: Some(SECTION_SCREENSHOTS),
-        title: LocalizedText::new("截图保存目录", "Screenshot folder"),
-        desc: None,
-        keywords: "screenshot folder directory save 截图 目录",
-        kind: ControlKind::FolderPicker,
-    },
-    SettingSpec {
-        id: SettingId::ScreenshotFormat,
-        category: Category::Playback,
-        advanced: false,
-        section: Some(SECTION_SCREENSHOTS),
-        title: LocalizedText::new("截图格式", "Screenshot format"),
-        desc: None,
-        keywords: "png jpeg webp screenshot 截图 格式",
-        kind: ControlKind::Segmented(OPT_SCREENSHOT_FMT),
-    },
+    EndBehavior in Playback [SECTION_PLAYBACK] : ("播完后", "After playback ends") | "eof loop repeat shuffle next 播完 循环 随机" => Segmented(OPT_END_BEHAVIOR);
+    ResumePlayback in Playback [SECTION_PLAYBACK] : ("记住播放进度", "Resume playback position") | "resume progress history 进度 续播" => Toggle;
+    SeekStep in Playback [SECTION_PLAYBACK] : ("方向键跳转步长", "Arrow key seek step") | "seek skip arrow seconds 跳转 快进 快退 步长" => Segmented(OPT_SEEK_STEP);
+    HoldSpeed in Playback [SECTION_PLAYBACK] : ("长按倍速", "Hold-to-boost speed") | "hold boost speed 长按 倍速" => Segmented(OPT_HOLD_SPEED);
+    SingleWindow in Playback [SECTION_WINDOW] : ("单窗口模式", "Single window mode")
+        desc ("打开新文件时替换当前窗口", "Replace current window when opening new files")
+        | "single replace window 单窗口" => Toggle;
+    FitWindowToVideo in Playback [SECTION_WINDOW] : ("窗口贴合视频", "Fit window to video") | "aspect fit resize window 贴合 视频" => Toggle;
+    OpenWindowSize in Playback [SECTION_WINDOW] : ("打开时的窗口尺寸", "Window size on open") | "open size scale 50% 100% 150% 200% fullscreen 窗口尺寸" => Segmented(OPT_OPEN_SIZE);
+    RememberWindowSize in Playback [SECTION_WINDOW] : ("记住窗口尺寸", "Remember window size") | "remember window size geometry 记住尺寸" => Toggle;
+    ScreenshotDir in Playback [SECTION_SCREENSHOTS] : ("截图保存目录", "Screenshot folder") | "screenshot folder directory save 截图 目录" => FolderPicker;
+    ScreenshotFormat in Playback [SECTION_SCREENSHOTS] : ("截图格式", "Screenshot format") | "png jpeg webp screenshot 截图 格式" => Segmented(OPT_SCREENSHOT_FMT);
     // Playback advanced (8)
-    SettingSpec {
-        id: SettingId::SpeedStep,
-        category: Category::Playback,
-        advanced: true,
-        section: Some(SECTION_PLAYBACK),
-        title: LocalizedText::new("倍速快捷键步长", "Speed shortcut step"),
-        desc: None,
-        keywords: "speed step rate 倍速 步长",
-        kind: ControlKind::Segmented(OPT_SPEED_STEP),
-    },
-    SettingSpec {
-        id: SettingId::SimultaneousPlayback,
-        category: Category::Playback,
-        advanced: true,
-        section: Some(SECTION_PLAYBACK),
-        title: LocalizedText::new("允许多窗口同时播放", "Simultaneous playback across windows"),
-        desc: None,
-        keywords: "multi window parallel simultaneous 多窗口 同时",
-        kind: ControlKind::Toggle,
-    },
-    SettingSpec {
-        id: SettingId::HardwareDecoding,
-        category: Category::Playback,
-        advanced: true,
-        section: Some(SECTION_PLAYBACK),
-        title: LocalizedText::new("硬件解码", "Hardware decoding"),
-        desc: Some(LocalizedText::new(
-            "画面花屏时改用软解",
-            "Use software decoding if video shows artifacts",
-        )),
-        keywords: "hwdec 硬解 软解 decoder",
-        kind: ControlKind::Segmented(OPT_HWDEC),
-    },
-    SettingSpec {
-        id: SettingId::ScreenshotSubtitles,
-        category: Category::Playback,
-        advanced: true,
-        section: Some(SECTION_SCREENSHOTS),
-        title: LocalizedText::new("截图包含字幕", "Include subtitles in screenshots"),
-        desc: None,
-        keywords: "screenshot subtitle caption 截图 字幕",
-        kind: ControlKind::Toggle,
-    },
-    SettingSpec {
-        id: SettingId::ScreenshotClipboard,
-        category: Category::Playback,
-        advanced: true,
-        section: Some(SECTION_SCREENSHOTS),
-        title: LocalizedText::new("截图同时复制到剪贴板", "Copy screenshots to clipboard"),
-        desc: None,
-        keywords: "screenshot clipboard copy 剪贴板 复制",
-        kind: ControlKind::Toggle,
-    },
-    SettingSpec {
-        id: SettingId::PhotoDefaultView,
-        category: Category::Playback,
-        advanced: true,
-        section: Some(SECTION_PHOTO),
-        title: LocalizedText::new("默认视图", "Default photo view"),
-        desc: None,
-        keywords: "photo fit 1:1 照片 视图",
-        kind: ControlKind::Segmented(OPT_PHOTO_VIEW),
-    },
-    SettingSpec {
-        id: SettingId::PhotoDblclick,
-        category: Category::Playback,
-        advanced: true,
-        section: Some(SECTION_PHOTO),
-        title: LocalizedText::new("双击照片", "Double-click photo"),
-        desc: None,
-        keywords: "photo double click 双击 照片",
-        kind: ControlKind::Segmented(OPT_PHOTO_DBL),
-    },
-    SettingSpec {
-        id: SettingId::PhotoFilmstrip,
-        category: Category::Playback,
-        advanced: true,
-        section: Some(SECTION_PHOTO),
-        title: LocalizedText::new("底部缩略图条", "Bottom thumbnail filmstrip"),
-        desc: None,
-        keywords: "photo filmstrip thumbnails 缩略图 照片",
-        kind: ControlKind::Toggle,
-    },
+    SpeedStep in Playback @adv [SECTION_PLAYBACK] : ("倍速快捷键步长", "Speed shortcut step") | "speed step rate 倍速 步长" => Segmented(OPT_SPEED_STEP);
+    SimultaneousPlayback in Playback @adv [SECTION_PLAYBACK] : ("允许多窗口同时播放", "Simultaneous playback across windows") | "multi window parallel simultaneous 多窗口 同时" => Toggle;
+    HardwareDecoding in Playback @adv [SECTION_PLAYBACK] : ("硬件解码", "Hardware decoding")
+        desc ("画面花屏时改用软解", "Use software decoding if video shows artifacts")
+        | "hwdec 硬解 软解 decoder" => Segmented(OPT_HWDEC);
+    ScreenshotSubtitles in Playback @adv [SECTION_SCREENSHOTS] : ("截图包含字幕", "Include subtitles in screenshots") | "screenshot subtitle caption 截图 字幕" => Toggle;
+    ScreenshotClipboard in Playback @adv [SECTION_SCREENSHOTS] : ("截图同时复制到剪贴板", "Copy screenshots to clipboard") | "screenshot clipboard copy 剪贴板 复制" => Toggle;
+    PhotoDefaultView in Playback @adv [SECTION_PHOTO] : ("默认视图", "Default photo view") | "photo fit 1:1 照片 视图" => Segmented(OPT_PHOTO_VIEW);
+    PhotoDblclick in Playback @adv [SECTION_PHOTO] : ("双击照片", "Double-click photo") | "photo double click 双击 照片" => Segmented(OPT_PHOTO_DBL);
+    PhotoFilmstrip in Playback @adv [SECTION_PHOTO] : ("底部缩略图条", "Bottom thumbnail filmstrip") | "photo filmstrip thumbnails 缩略图 照片" => Toggle;
     // Tracks main (7)
-    SettingSpec {
-        id: SettingId::SubLang,
-        category: Category::Tracks,
-        advanced: false,
-        section: Some(SECTION_SUBTITLES),
-        title: LocalizedText::new("字幕优先语言", "Preferred subtitle language"),
-        desc: None,
-        keywords: "subtitle slang language 字幕 语言",
-        kind: ControlKind::Segmented(OPT_SUB_LANG),
-    },
-    SettingSpec {
-        id: SettingId::SubFont,
-        category: Category::Tracks,
-        advanced: false,
-        section: Some(SECTION_SUBTITLES),
-        title: LocalizedText::new("字幕字体", "Subtitle font"),
-        desc: None,
-        keywords: "subtitle font 字幕 字体",
-        kind: ControlKind::FontOnly {
-            placeholder_zh: "默认：sans-serif",
-            placeholder_en: "Default: sans-serif",
-        },
-    },
-    SettingSpec {
-        id: SettingId::SubBorder,
-        category: Category::Tracks,
-        advanced: false,
-        section: Some(SECTION_SUBTITLES),
-        title: LocalizedText::new("描边粗细", "Outline width"),
-        desc: None,
-        keywords: "subtitle border outline 字幕 描边",
-        kind: ControlKind::Stepper {
-            min: 0.0,
-            max: 10.0,
-            step: 0.5,
-            unit: "",
-            decimals: 1,
-        },
-    },
-    SettingSpec {
-        id: SettingId::SubShadow,
-        category: Category::Tracks,
-        advanced: false,
-        section: Some(SECTION_SUBTITLES),
-        title: LocalizedText::new("阴影偏移", "Shadow offset"),
-        desc: None,
-        keywords: "subtitle shadow 字幕 阴影",
-        kind: ControlKind::Stepper {
-            min: 0.0,
-            max: 10.0,
-            step: 0.5,
-            unit: "",
-            decimals: 1,
-        },
-    },
-    SettingSpec {
-        id: SettingId::SubBgOpacity,
-        category: Category::Tracks,
-        advanced: false,
-        section: Some(SECTION_SUBTITLES),
-        title: LocalizedText::new("背景不透明度", "Background opacity"),
-        desc: None,
-        keywords: "subtitle background opacity 字幕 背景",
-        kind: ControlKind::Stepper {
-            min: 0.0,
-            max: 100.0,
-            step: 10.0,
-            unit: "%",
-            decimals: 0,
-        },
-    },
-    SettingSpec {
-        id: SettingId::AudioPitch,
-        category: Category::Tracks,
-        advanced: false,
-        section: Some(SECTION_AUDIO),
-        title: LocalizedText::new("变速时保持音调", "Preserve pitch when changing speed"),
-        desc: None,
-        keywords: "audio pitch speed 音调 变速",
-        kind: ControlKind::Toggle,
-    },
-    SettingSpec {
-        id: SettingId::AudioPassthrough,
-        category: Category::Tracks,
-        advanced: false,
-        section: Some(SECTION_AUDIO),
-        title: LocalizedText::new("杜比 / DTS 透传", "Dolby / DTS passthrough"),
-        desc: Some(LocalizedText::new(
-            "接功放或回音壁时开启",
-            "Enable when connected to an AV receiver or soundbar",
-        )),
-        keywords: "audio passthrough spdif dolby dts ac3 透传 杜比",
-        kind: ControlKind::Segmented(OPT_PASSTHROUGH),
-    },
+    SubLang in Tracks [SECTION_SUBTITLES] : ("字幕优先语言", "Preferred subtitle language") | "subtitle slang language 字幕 语言" => Segmented(OPT_SUB_LANG);
+    SubFont in Tracks [SECTION_SUBTITLES] : ("字幕字体", "Subtitle font")
+        | "subtitle font 字幕 字体" => FontOnly { placeholder: opt("默认：sans-serif", "Default: sans-serif") };
+    SubBorder in Tracks [SECTION_SUBTITLES] : ("描边粗细", "Outline width") | "subtitle border outline 字幕 描边" => STEPPER_BORDER;
+    SubShadow in Tracks [SECTION_SUBTITLES] : ("阴影偏移", "Shadow offset") | "subtitle shadow 字幕 阴影" => STEPPER_BORDER;
+    SubBgOpacity in Tracks [SECTION_SUBTITLES] : ("背景不透明度", "Background opacity") | "subtitle background opacity 字幕 背景" => STEPPER_BG_OPACITY;
+    AudioPitch in Tracks [SECTION_AUDIO] : ("变速时保持音调", "Preserve pitch when changing speed") | "audio pitch speed 音调 变速" => Toggle;
+    AudioPassthrough in Tracks [SECTION_AUDIO] : ("杜比 / DTS 透传", "Dolby / DTS passthrough")
+        desc ("接功放或回音壁时开启", "Enable when connected to an AV receiver or soundbar")
+        | "audio passthrough spdif dolby dts ac3 透传 杜比" => Segmented(OPT_PASSTHROUGH);
     // Tracks advanced (7)
-    SettingSpec {
-        id: SettingId::AssOverride,
-        category: Category::Tracks,
-        advanced: true,
-        section: Some(SECTION_SUBTITLES),
-        title: LocalizedText::new("ASS 样式覆盖", "ASS style override"),
-        desc: Some(LocalizedText::new(
-            "上面的字体和描边是否盖过 ASS 自带样式",
-            "Whether font and outline settings override embedded ASS styles",
-        )),
-        keywords: "subtitle ass ssa override 字幕 覆盖",
-        kind: ControlKind::Segmented(OPT_ASS_OVERRIDE),
-    },
-    SettingSpec {
-        id: SettingId::SecondarySubPos,
-        category: Category::Tracks,
-        advanced: true,
-        section: Some(SECTION_SUBTITLES),
-        title: LocalizedText::new("副字幕位置", "Secondary subtitle position"),
-        desc: Some(LocalizedText::new(
-            "副字幕独立显示时的垂直位置（0 为默认顶部）",
-            "Vertical position for secondary subtitle (0 uses default)",
-        )),
-        keywords: "secondary subtitle pos 副字幕 位置 第二字幕",
-        kind: ControlKind::Stepper {
-            min: 0.0,
-            max: 150.0,
-            step: 5.0,
-            unit: "%",
-            decimals: 0,
-        },
-    },
-    SettingSpec {
-        id: SettingId::AudioGain,
-        category: Category::Tracks,
-        advanced: true,
-        section: Some(SECTION_AUDIO),
-        title: LocalizedText::new("音频增益", "Audio gain"),
-        desc: None,
-        keywords: "audio gain volume db 增益 音量",
-        kind: ControlKind::Stepper {
-            min: -12.0,
-            max: 12.0,
-            step: 0.5,
-            unit: " dB",
-            decimals: 1,
-        },
-    },
-    SettingSpec {
-        id: SettingId::DownmixNormalize,
-        category: Category::Tracks,
-        advanced: true,
-        section: Some(SECTION_DOWNMIX),
-        title: LocalizedText::new("平衡混音音量", "Normalize downmix level"),
-        desc: None,
-        keywords: "downmix normalize stereo 混音 平衡",
-        kind: ControlKind::Toggle,
-    },
-    SettingSpec {
-        id: SettingId::DownmixLfe,
-        category: Category::Tracks,
-        advanced: true,
-        section: Some(SECTION_DOWNMIX),
-        title: LocalizedText::new("混入低音炮声道", "Include LFE channel"),
-        desc: None,
-        keywords: "downmix lfe bass subwoofer 低音炮",
-        kind: ControlKind::Toggle,
-    },
-    SettingSpec {
-        id: SettingId::DownmixCenter,
-        category: Category::Tracks,
-        advanced: true,
-        section: Some(SECTION_DOWNMIX),
-        title: LocalizedText::new("中央声道（对白）", "Center channel (dialogue)"),
-        desc: None,
-        keywords: "downmix center dialogue 中央 对白",
-        kind: ControlKind::Stepper {
-            min: -12.0,
-            max: 12.0,
-            step: 0.5,
-            unit: " dB",
-            decimals: 1,
-        },
-    },
-    SettingSpec {
-        id: SettingId::DownmixSurround,
-        category: Category::Tracks,
-        advanced: true,
-        section: Some(SECTION_DOWNMIX),
-        title: LocalizedText::new("环绕声道", "Surround channels"),
-        desc: None,
-        keywords: "downmix surround 环绕",
-        kind: ControlKind::Stepper {
-            min: -12.0,
-            max: 12.0,
-            step: 0.5,
-            unit: " dB",
-            decimals: 1,
-        },
-    },
-];
+    AssOverride in Tracks @adv [SECTION_SUBTITLES] : ("ASS 样式覆盖", "ASS style override")
+        desc ("上面的字体和描边是否盖过 ASS 自带样式", "Whether font and outline settings override embedded ASS styles")
+        | "subtitle ass ssa override 字幕 覆盖" => Segmented(OPT_ASS_OVERRIDE);
+    SecondarySubPos in Tracks @adv [SECTION_SUBTITLES] : ("副字幕位置", "Secondary subtitle position")
+        desc ("副字幕独立显示时的垂直位置（0 为默认顶部）", "Vertical position for secondary subtitle (0 uses default)")
+        | "secondary subtitle pos 副字幕 位置 第二字幕" => STEPPER_SECONDARY_POS;
+    AudioGain in Tracks @adv [SECTION_AUDIO] : ("音频增益", "Audio gain") | "audio gain volume db 增益 音量" => STEPPER_DB;
+    DownmixNormalize in Tracks @adv [SECTION_DOWNMIX] : ("平衡混音音量", "Normalize downmix level") | "downmix normalize stereo 混音 平衡" => Toggle;
+    DownmixLfe in Tracks @adv [SECTION_DOWNMIX] : ("混入低音炮声道", "Include LFE channel") | "downmix lfe bass subwoofer 低音炮" => Toggle;
+    DownmixCenter in Tracks @adv [SECTION_DOWNMIX] : ("中央声道（对白）", "Center channel (dialogue)") | "downmix center dialogue 中央 对白" => STEPPER_DB;
+    DownmixSurround in Tracks @adv [SECTION_DOWNMIX] : ("环绕声道", "Surround channels") | "downmix surround 环绕" => STEPPER_DB;
+}
+
+const fn subpage_link(
+    subpage_kind: SubpageLinkKind,
+    category: Category,
+    section: Option<LocalizedText>,
+    title: LocalizedText,
+    desc: LocalizedText,
+) -> SubpageLink {
+    SubpageLink {
+        subpage_kind,
+        category,
+        section,
+        title,
+        desc: Some(desc),
+    }
+}
 
 pub(crate) const GENERAL_SUBPAGE_LINKS: &[SubpageLink] = &[
-    SubpageLink {
-        subpage_kind: SubpageLinkKind::Account,
-        category: Category::General,
-        section: Some(SECTION_DATA),
-        title: LocalizedText::new("账号与本机诊断", "Account & Local Diagnostics"),
-        desc: Some(LocalizedText::new(
+    subpage_link(
+        SubpageLinkKind::Account,
+        Category::General,
+        Some(SECTION_DATA),
+        opt("账号与本机诊断", "Account & Local Diagnostics"),
+        opt(
             "离线运行状态与本机错误记录",
             "Offline status and local window diagnostics",
-        )),
-    },
-    SubpageLink {
-        subpage_kind: SubpageLinkKind::Files,
-        category: Category::General,
-        section: Some(SECTION_DATA),
-        title: LocalizedText::new("文件关联与缩略图", "File Associations & Thumbnails"),
-        desc: Some(LocalizedText::new(
+        ),
+    ),
+    subpage_link(
+        SubpageLinkKind::Files,
+        Category::General,
+        Some(SECTION_DATA),
+        opt("文件关联与缩略图", "File Associations & Thumbnails"),
+        opt(
             "设置系统默认打开方式与说明",
             "System default player guidance",
-        )),
-    },
-    SubpageLink {
-        subpage_kind: SubpageLinkKind::Backup,
-        category: Category::General,
-        section: Some(SECTION_DATA),
-        title: LocalizedText::new("备份与还原", "Backup & Restore"),
-        desc: Some(LocalizedText::new(
+        ),
+    ),
+    subpage_link(
+        SubpageLinkKind::Backup,
+        Category::General,
+        Some(SECTION_DATA),
+        opt("备份与还原", "Backup & Restore"),
+        opt(
             "导出或还原已校验的资料备份",
             "Export or restore verified profile archives",
-        )),
-    },
-    SubpageLink {
-        subpage_kind: SubpageLinkKind::History,
-        category: Category::General,
-        section: Some(SECTION_DATA),
-        title: LocalizedText::new("历史与数据", "History & Data"),
-        desc: Some(LocalizedText::new(
+        ),
+    ),
+    subpage_link(
+        SubpageLinkKind::History,
+        Category::General,
+        Some(SECTION_DATA),
+        opt("历史与数据", "History & Data"),
+        opt(
             "清除最近打开、播放进度或打开数据文件夹",
             "Clear recent files, playback positions, or reveal data folder",
-        )),
-    },
+        ),
+    ),
 ];
 
-pub(crate) const APPEARANCE_PRESETS_LINK: SubpageLink = SubpageLink {
-    subpage_kind: SubpageLinkKind::Presets,
-    category: Category::Appearance,
-    section: None,
-    title: LocalizedText::new("工作区预设", "Workspace Presets"),
-    desc: Some(LocalizedText::new(
+pub(crate) const APPEARANCE_PRESETS_LINK: SubpageLink = subpage_link(
+    SubpageLinkKind::Presets,
+    Category::Appearance,
+    None,
+    opt("工作区预设", "Workspace Presets"),
+    opt(
         "一次切换整套布局和播放设置",
         "Switch complete layout and playback presets",
-    )),
-};
+    ),
+);
 
 pub(crate) fn rows_for(
     category: Category,
@@ -1253,131 +520,105 @@ pub(crate) fn advanced_count(category: Category) -> usize {
         .count()
 }
 
-pub(crate) fn selected_index(id: SettingId, prefs: &Preferences) -> usize {
-    match id {
-        SettingId::Language => match prefs.language.as_str() {
-            "system" => 0,
-            "en" => 2,
-            _ => 1,
-        },
-        SettingId::StartWindow => usize::from(prefs.start_window == "default"),
-        SettingId::UiSize => match prefs.ui_size.as_str() {
-            "small" => 0,
-            "large" => 2,
-            "xlarge" => 3,
-            _ => 1,
-        },
-        SettingId::FramelessWindow => usize::from(prefs.frameless_window),
-        SettingId::DockStyle => usize::from(prefs.dock_style == "floating"),
-        SettingId::TimelineVisibility => match prefs.timeline_visibility.as_str() {
-            "hover" => 0,
-            "hidden" => 2,
-            _ => 1,
-        },
-        SettingId::TimelineStyle => usize::from(prefs.timeline_style == "energy"),
-        SettingId::SidebarSide => usize::from(prefs.sidebar_side == "right"),
-        SettingId::AlwaysOnTopMode => match prefs.always_on_top_mode.as_str() {
-            "always" => 1,
-            "while_playing" => 2,
-            _ => 0,
-        },
-        SettingId::FullscreenHideMs => match prefs.fullscreen_hide_ms {
-            0..=1749 => 0,
-            1750..=2499 => 1,
-            2500..=3999 => 2,
-            _ => 3,
-        },
-        SettingId::OsdPosition => match prefs.osd_position.as_str() {
-            "top_left" => 1,
-            "top_right" => 2,
-            "bottom_center" => 3,
-            _ => 0,
-        },
-        SettingId::FullscreenClock => match prefs.fullscreen_clock.as_str() {
-            "hm" => 1,
-            "hms" => 2,
-            _ => 0,
-        },
-        SettingId::UiFont => usize::from(prefs.ui_font == "system"),
-        SettingId::MonoFont => usize::from(prefs.mono_font == "system"),
-        SettingId::EndBehavior => match prefs.end_behavior.as_str() {
-            "next" => 1,
-            "repeat_all" => 2,
-            "loop" => 3,
-            "shuffle" => 4,
-            _ => 0,
-        },
-        SettingId::SeekStep => [3.0, 5.0, 10.0, 15.0, 30.0]
-            .iter()
-            .position(|v| (prefs.seek_step - v).abs() < 1e-6)
-            .unwrap_or(1),
-        SettingId::HoldSpeed => match prefs.hold_speed {
-            0 => 0,
-            250 => 2,
-            300 => 3,
-            _ => 1,
-        },
-        SettingId::OpenWindowSize => match prefs.open_window_size.as_str() {
-            "50%" => 1,
-            "100%" => 2,
-            "150%" => 3,
-            "200%" => 4,
-            "fullscreen" => 5,
-            _ => 0,
-        },
-        SettingId::ScreenshotFormat => match prefs.screenshot_format.as_str() {
-            "jpeg" => 1,
-            "webp" => 2,
-            _ => 0,
-        },
-        SettingId::SpeedStep => match prefs.speed_step {
-            1 => 0,
-            5 => 1,
-            25 => 3,
-            _ => 2,
-        },
-        SettingId::HardwareDecoding => usize::from(!prefs.hardware_decoding),
-        SettingId::PhotoDefaultView => usize::from(prefs.photo_default_view == "actual"),
-        SettingId::PhotoDblclick => usize::from(prefs.photo_dblclick == "follow"),
-        SettingId::SubLang => match prefs.sub_lang.as_str() {
-            "zh-Hans" => 0,
-            "zh-Hant" => 1,
-            "en" => 2,
-            _ => 3,
-        },
-        SettingId::AssOverride => match prefs.ass_override.as_str() {
-            "no" => 0,
-            "force" => 2,
-            "strip" => 3,
-            _ => 1,
-        },
-        SettingId::AudioPassthrough => match prefs.audio_passthrough.as_str() {
-            "ac3_dts" => 1,
-            "all" => 2,
-            _ => 0,
-        },
-        _ => 0,
-    }
+const VAL_HIDE_MS: &[u16] = &[1500, 2000, 3000, 5000];
+const VAL_SEEK_STEP: &[f64] = &[3.0, 5.0, 10.0, 15.0, 30.0];
+const VAL_HOLD_SPEED: &[u16] = &[0, 200, 250, 300];
+const VAL_SPEED_STEP: &[u16] = &[1, 5, 10, 25];
+
+macro_rules! define_string_segments {
+    ($( $id:ident => ($field:ident, $default:expr, [$($val:literal),+]) ),+ $(,)?) => {
+        pub(crate) fn selected_index(id: SettingId, prefs: &Preferences) -> usize {
+            match id {
+                $( SettingId::$id => [$($val),+].iter().position(|&v| v == prefs.$field).unwrap_or($default), )+
+                SettingId::FramelessWindow => usize::from(prefs.frameless_window),
+                SettingId::HardwareDecoding => usize::from(!prefs.hardware_decoding),
+                SettingId::FullscreenHideMs => match prefs.fullscreen_hide_ms {
+                    0..=1749 => 0,
+                    1750..=2499 => 1,
+                    2500..=3999 => 2,
+                    _ => 3,
+                },
+                SettingId::SeekStep => VAL_SEEK_STEP
+                    .iter()
+                    .position(|v| (prefs.seek_step - v).abs() < 1e-6)
+                    .unwrap_or(1),
+                SettingId::HoldSpeed => VAL_HOLD_SPEED.iter().position(|&v| v == prefs.hold_speed).unwrap_or(1),
+                SettingId::SpeedStep => VAL_SPEED_STEP.iter().position(|&v| v == prefs.speed_step).unwrap_or(2),
+                _ => 0,
+            }
+        }
+
+        pub(crate) fn change_for_segment(id: SettingId, index: usize) -> Option<Change> {
+            Some(match id {
+                $( SettingId::$id => Change::$id((*[$($val),+].get(index)?).to_owned()), )+
+                SettingId::FramelessWindow if index <= 1 => Change::FramelessWindow(index == 1),
+                SettingId::HardwareDecoding if index <= 1 => Change::HardwareDecoding(index == 0),
+                SettingId::FullscreenHideMs => Change::FullscreenHideMs(*VAL_HIDE_MS.get(index)?),
+                SettingId::SeekStep => Change::SeekStep(*VAL_SEEK_STEP.get(index)?),
+                SettingId::HoldSpeed => Change::HoldSpeed(*VAL_HOLD_SPEED.get(index)?),
+                SettingId::SpeedStep => Change::SpeedStep(*VAL_SPEED_STEP.get(index)?),
+                _ => return None,
+            })
+        }
+    };
 }
 
-pub(crate) fn toggle_value(id: SettingId, prefs: &Preferences) -> bool {
-    match id {
-        SettingId::MusicModeFit => prefs.music_mode_fit,
-        SettingId::SidebarEdgeReveal => prefs.sidebar_edge_reveal,
-        SettingId::FineTools => prefs.fine_tools,
-        SettingId::ResumePlayback => prefs.resume_playback,
-        SettingId::SingleWindow => prefs.single_window,
-        SettingId::FitWindowToVideo => prefs.fit_window_to_video,
-        SettingId::RememberWindowSize => prefs.remember_window_size,
-        SettingId::SimultaneousPlayback => prefs.simultaneous_playback,
-        SettingId::ScreenshotSubtitles => prefs.screenshot_subtitles,
-        SettingId::ScreenshotClipboard => prefs.screenshot_clipboard,
-        SettingId::PhotoFilmstrip => prefs.photo_filmstrip,
-        SettingId::AudioPitch => prefs.audio_pitch,
-        SettingId::DownmixNormalize => prefs.downmix_normalize,
-        SettingId::DownmixLfe => prefs.downmix_lfe,
-        _ => false,
-    }
+define_string_segments! {
+    Language => (language, 1, ["system", "zh", "en"]),
+    StartWindow => (start_window, 0, ["inherit", "default"]),
+    UiSize => (ui_size, 1, ["small", "standard", "large", "xlarge"]),
+    DockStyle => (dock_style, 0, ["docked", "floating"]),
+    TimelineVisibility => (timeline_visibility, 1, ["hover", "always", "hidden"]),
+    TimelineStyle => (timeline_style, 0, ["standard", "energy"]),
+    SidebarSide => (sidebar_side, 0, ["left", "right"]),
+    AlwaysOnTopMode => (always_on_top_mode, 0, ["never", "always", "while_playing"]),
+    OsdPosition => (osd_position, 0, ["top_center", "top_left", "top_right", "bottom_center"]),
+    FullscreenClock => (fullscreen_clock, 0, ["off", "hm", "hms"]),
+    UiFont => (ui_font, 0, ["iris", "system"]),
+    MonoFont => (mono_font, 0, ["iris", "system"]),
+    EndBehavior => (end_behavior, 0, ["pause", "next", "repeat_all", "loop", "shuffle"]),
+    OpenWindowSize => (open_window_size, 0, ["default", "50%", "100%", "150%", "200%", "fullscreen"]),
+    ScreenshotFormat => (screenshot_format, 0, ["png", "jpeg", "webp"]),
+    PhotoDefaultView => (photo_default_view, 0, ["fit", "actual"]),
+    PhotoDblclick => (photo_dblclick, 0, ["actual", "follow"]),
+    SubLang => (sub_lang, 3, ["zh-Hans", "zh-Hant", "en", "auto"]),
+    AssOverride => (ass_override, 1, ["no", "scale", "force", "strip"]),
+    AudioPassthrough => (audio_passthrough, 0, ["off", "ac3_dts", "all"]),
+}
+
+macro_rules! define_toggles {
+    ($( $id:ident => $field:ident ),+ $(,)?) => {
+        pub(crate) fn toggle_value(id: SettingId, prefs: &Preferences) -> bool {
+            match id {
+                $( SettingId::$id => prefs.$field, )+
+                _ => false,
+            }
+        }
+
+        pub(crate) fn change_for_toggle(id: SettingId, value: bool) -> Option<Change> {
+            Some(match id {
+                $( SettingId::$id => Change::$id(value), )+
+                _ => return None,
+            })
+        }
+    };
+}
+
+define_toggles! {
+    MusicModeFit => music_mode_fit,
+    SidebarEdgeReveal => sidebar_edge_reveal,
+    FineTools => fine_tools,
+    ResumePlayback => resume_playback,
+    SingleWindow => single_window,
+    FitWindowToVideo => fit_window_to_video,
+    RememberWindowSize => remember_window_size,
+    SimultaneousPlayback => simultaneous_playback,
+    ScreenshotSubtitles => screenshot_subtitles,
+    ScreenshotClipboard => screenshot_clipboard,
+    PhotoFilmstrip => photo_filmstrip,
+    AudioPitch => audio_pitch,
+    DownmixNormalize => downmix_normalize,
+    DownmixLfe => downmix_lfe,
 }
 
 pub(crate) fn stepper_value(id: SettingId, prefs: &Preferences) -> f64 {
@@ -1391,114 +632,6 @@ pub(crate) fn stepper_value(id: SettingId, prefs: &Preferences) -> f64 {
         SettingId::DownmixSurround => prefs.downmix_surround,
         _ => 0.0,
     }
-}
-
-pub(crate) fn change_for_segment(id: SettingId, index: usize) -> Option<Change> {
-    Some(match (id, index) {
-        (SettingId::Language, 0) => Change::Language("system".into()),
-        (SettingId::Language, 1) => Change::Language("zh".into()),
-        (SettingId::Language, 2) => Change::Language("en".into()),
-        (SettingId::StartWindow, 0) => Change::StartWindow("inherit".into()),
-        (SettingId::StartWindow, 1) => Change::StartWindow("default".into()),
-        (SettingId::UiSize, 0) => Change::UiSize("small".into()),
-        (SettingId::UiSize, 1) => Change::UiSize("standard".into()),
-        (SettingId::UiSize, 2) => Change::UiSize("large".into()),
-        (SettingId::UiSize, 3) => Change::UiSize("xlarge".into()),
-        (SettingId::FramelessWindow, 0) => Change::FramelessWindow(false),
-        (SettingId::FramelessWindow, 1) => Change::FramelessWindow(true),
-        (SettingId::DockStyle, 0) => Change::DockStyle("docked".into()),
-        (SettingId::DockStyle, 1) => Change::DockStyle("floating".into()),
-        (SettingId::TimelineVisibility, 0) => Change::TimelineVisibility("hover".into()),
-        (SettingId::TimelineVisibility, 1) => Change::TimelineVisibility("always".into()),
-        (SettingId::TimelineVisibility, 2) => Change::TimelineVisibility("hidden".into()),
-        (SettingId::TimelineStyle, 0) => Change::TimelineStyle("standard".into()),
-        (SettingId::TimelineStyle, 1) => Change::TimelineStyle("energy".into()),
-        (SettingId::SidebarSide, 0) => Change::SidebarSide("left".into()),
-        (SettingId::SidebarSide, 1) => Change::SidebarSide("right".into()),
-        (SettingId::AlwaysOnTopMode, 0) => Change::AlwaysOnTopMode("never".into()),
-        (SettingId::AlwaysOnTopMode, 1) => Change::AlwaysOnTopMode("always".into()),
-        (SettingId::AlwaysOnTopMode, 2) => Change::AlwaysOnTopMode("while_playing".into()),
-        (SettingId::FullscreenHideMs, 0) => Change::FullscreenHideMs(1500),
-        (SettingId::FullscreenHideMs, 1) => Change::FullscreenHideMs(2000),
-        (SettingId::FullscreenHideMs, 2) => Change::FullscreenHideMs(3000),
-        (SettingId::FullscreenHideMs, 3) => Change::FullscreenHideMs(5000),
-        (SettingId::OsdPosition, 0) => Change::OsdPosition("top_center".into()),
-        (SettingId::OsdPosition, 1) => Change::OsdPosition("top_left".into()),
-        (SettingId::OsdPosition, 2) => Change::OsdPosition("top_right".into()),
-        (SettingId::OsdPosition, 3) => Change::OsdPosition("bottom_center".into()),
-        (SettingId::FullscreenClock, 0) => Change::FullscreenClock("off".into()),
-        (SettingId::FullscreenClock, 1) => Change::FullscreenClock("hm".into()),
-        (SettingId::FullscreenClock, 2) => Change::FullscreenClock("hms".into()),
-        (SettingId::UiFont, 0) => Change::UiFont("iris".into()),
-        (SettingId::UiFont, 1) => Change::UiFont("system".into()),
-        (SettingId::MonoFont, 0) => Change::MonoFont("iris".into()),
-        (SettingId::MonoFont, 1) => Change::MonoFont("system".into()),
-        (SettingId::EndBehavior, 0) => Change::EndBehavior("pause".into()),
-        (SettingId::EndBehavior, 1) => Change::EndBehavior("next".into()),
-        (SettingId::EndBehavior, 2) => Change::EndBehavior("repeat_all".into()),
-        (SettingId::EndBehavior, 3) => Change::EndBehavior("loop".into()),
-        (SettingId::EndBehavior, 4) => Change::EndBehavior("shuffle".into()),
-        (SettingId::SeekStep, 0) => Change::SeekStep(3.0),
-        (SettingId::SeekStep, 1) => Change::SeekStep(5.0),
-        (SettingId::SeekStep, 2) => Change::SeekStep(10.0),
-        (SettingId::SeekStep, 3) => Change::SeekStep(15.0),
-        (SettingId::SeekStep, 4) => Change::SeekStep(30.0),
-        (SettingId::HoldSpeed, 0) => Change::HoldSpeed(0),
-        (SettingId::HoldSpeed, 1) => Change::HoldSpeed(200),
-        (SettingId::HoldSpeed, 2) => Change::HoldSpeed(250),
-        (SettingId::HoldSpeed, 3) => Change::HoldSpeed(300),
-        (SettingId::OpenWindowSize, 0) => Change::OpenWindowSize("default".into()),
-        (SettingId::OpenWindowSize, 1) => Change::OpenWindowSize("50%".into()),
-        (SettingId::OpenWindowSize, 2) => Change::OpenWindowSize("100%".into()),
-        (SettingId::OpenWindowSize, 3) => Change::OpenWindowSize("150%".into()),
-        (SettingId::OpenWindowSize, 4) => Change::OpenWindowSize("200%".into()),
-        (SettingId::OpenWindowSize, 5) => Change::OpenWindowSize("fullscreen".into()),
-        (SettingId::ScreenshotFormat, 0) => Change::ScreenshotFormat("png".into()),
-        (SettingId::ScreenshotFormat, 1) => Change::ScreenshotFormat("jpeg".into()),
-        (SettingId::ScreenshotFormat, 2) => Change::ScreenshotFormat("webp".into()),
-        (SettingId::SpeedStep, 0) => Change::SpeedStep(1),
-        (SettingId::SpeedStep, 1) => Change::SpeedStep(5),
-        (SettingId::SpeedStep, 2) => Change::SpeedStep(10),
-        (SettingId::SpeedStep, 3) => Change::SpeedStep(25),
-        (SettingId::HardwareDecoding, 0) => Change::HardwareDecoding(true),
-        (SettingId::HardwareDecoding, 1) => Change::HardwareDecoding(false),
-        (SettingId::PhotoDefaultView, 0) => Change::PhotoDefaultView("fit".into()),
-        (SettingId::PhotoDefaultView, 1) => Change::PhotoDefaultView("actual".into()),
-        (SettingId::PhotoDblclick, 0) => Change::PhotoDblclick("actual".into()),
-        (SettingId::PhotoDblclick, 1) => Change::PhotoDblclick("follow".into()),
-        (SettingId::SubLang, 0) => Change::SubLang("zh-Hans".into()),
-        (SettingId::SubLang, 1) => Change::SubLang("zh-Hant".into()),
-        (SettingId::SubLang, 2) => Change::SubLang("en".into()),
-        (SettingId::SubLang, 3) => Change::SubLang("auto".into()),
-        (SettingId::AssOverride, 0) => Change::AssOverride("no".into()),
-        (SettingId::AssOverride, 1) => Change::AssOverride("scale".into()),
-        (SettingId::AssOverride, 2) => Change::AssOverride("force".into()),
-        (SettingId::AssOverride, 3) => Change::AssOverride("strip".into()),
-        (SettingId::AudioPassthrough, 0) => Change::AudioPassthrough("off".into()),
-        (SettingId::AudioPassthrough, 1) => Change::AudioPassthrough("ac3_dts".into()),
-        (SettingId::AudioPassthrough, 2) => Change::AudioPassthrough("all".into()),
-        _ => return None,
-    })
-}
-
-pub(crate) fn change_for_toggle(id: SettingId, value: bool) -> Option<Change> {
-    Some(match id {
-        SettingId::MusicModeFit => Change::MusicModeFit(value),
-        SettingId::SidebarEdgeReveal => Change::SidebarEdgeReveal(value),
-        SettingId::FineTools => Change::FineTools(value),
-        SettingId::ResumePlayback => Change::ResumePlayback(value),
-        SettingId::SingleWindow => Change::SingleWindow(value),
-        SettingId::FitWindowToVideo => Change::FitWindowToVideo(value),
-        SettingId::RememberWindowSize => Change::RememberWindowSize(value),
-        SettingId::SimultaneousPlayback => Change::SimultaneousPlayback(value),
-        SettingId::ScreenshotSubtitles => Change::ScreenshotSubtitles(value),
-        SettingId::ScreenshotClipboard => Change::ScreenshotClipboard(value),
-        SettingId::PhotoFilmstrip => Change::PhotoFilmstrip(value),
-        SettingId::AudioPitch => Change::AudioPitch(value),
-        SettingId::DownmixNormalize => Change::DownmixNormalize(value),
-        SettingId::DownmixLfe => Change::DownmixLfe(value),
-        _ => return None,
-    })
 }
 
 pub(crate) fn change_for_stepper(id: SettingId, value: f64) -> Option<Change> {
@@ -1540,6 +673,7 @@ pub(crate) enum SearchTarget {
         subpage: Subpage,
     },
     Category(Category),
+    Gestures,
     ShortcutQuery(String),
 }
 
@@ -1551,52 +685,51 @@ pub(crate) struct SearchHit {
 }
 
 fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let bytes = haystack.as_bytes();
+    if needle_lower.len() > bytes.len() {
+        return false;
+    }
+    // Fast path for ASCII + CJK/symbols (no non-ASCII cased letters).
+    if bytes.len() <= 256 && haystack.chars().all(|c| c.is_ascii() || !c.is_uppercase()) {
+        let mut buf = [0_u8; 256];
+        let slice = &mut buf[..bytes.len()];
+        slice.copy_from_slice(bytes);
+        slice.make_ascii_lowercase();
+        return std::str::from_utf8(slice).is_ok_and(|s| s.contains(needle_lower));
+    }
     haystack.to_lowercase().contains(needle_lower)
 }
 
+fn any_ci(fields: &[&str], needle_lower: &str) -> bool {
+    fields.iter().any(|&s| contains_ci(s, needle_lower))
+}
+
+fn loc_ci(loc: LocalizedText, needle_lower: &str) -> bool {
+    contains_ci(loc.zh, needle_lower) || contains_ci(loc.en, needle_lower)
+}
+
 fn setting_matches(spec: &SettingSpec, needle_lower: &str) -> bool {
-    if contains_ci(spec.title.zh, needle_lower)
-        || contains_ci(spec.title.en, needle_lower)
+    loc_ci(spec.title, needle_lower)
         || contains_ci(spec.keywords, needle_lower)
-    {
-        return true;
-    }
-    if let Some(desc) = spec.desc
-        && (contains_ci(desc.zh, needle_lower) || contains_ci(desc.en, needle_lower))
-    {
-        return true;
-    }
-    if let Some(section) = spec.section
-        && (contains_ci(section.zh, needle_lower) || contains_ci(section.en, needle_lower))
-    {
-        return true;
-    }
-    if let ControlKind::Segmented(options) = spec.kind
-        && options
-            .iter()
-            .any(|opt| contains_ci(opt.zh, needle_lower) || contains_ci(opt.en, needle_lower))
-    {
-        return true;
-    }
-    false
+        || spec.desc.is_some_and(|d| loc_ci(d, needle_lower))
+        || spec.section.is_some_and(|s| loc_ci(s, needle_lower))
+        || matches!(spec.kind, ControlKind::Segmented(opts) if opts.iter().any(|&o| loc_ci(o, needle_lower)))
 }
 
 fn theme_matches(needle_lower: &str) -> bool {
-    contains_ci("主题", needle_lower)
-        || contains_ci("theme", needle_lower)
-        || builtin_themes().iter().any(|info| {
-            contains_ci(info.id, needle_lower)
-                || contains_ci(info.zh, needle_lower)
-                || contains_ci(info.en, needle_lower)
-                || contains_ci(info.desc_zh, needle_lower)
-                || contains_ci(info.desc_en, needle_lower)
-        })
+    any_ci(&["主题", "theme"], needle_lower)
+        || builtin_themes()
+            .iter()
+            .any(|i| any_ci(&[i.id, i.zh, i.en, i.desc_zh, i.desc_en], needle_lower))
 }
 
 fn breadcrumb(category: Category, advanced: bool, english: bool) -> String {
     let base = category.label(english);
     if advanced {
-        format!("{base} › {}", if english { "Advanced" } else { "高级" })
+        format!("{base} › {}", super::tr(english, "高级", "Advanced"))
     } else {
         base.to_owned()
     }
@@ -1615,10 +748,10 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
         || state
             .plugin_themes
             .iter()
-            .any(|pt| contains_ci(&pt.label, &needle) || contains_ci(&pt.plugin_id, &needle))
+            .any(|pt| any_ci(&[&pt.label, &pt.plugin_id], &needle))
     {
         hits.push(SearchHit {
-            title: if english { "Theme" } else { "主题" }.to_owned(),
+            title: super::tr(english, "主题", "Theme").to_owned(),
             breadcrumb: breadcrumb(Category::Appearance, false, english),
             target: SearchTarget::Setting {
                 id: SettingId::Theme,
@@ -1646,12 +779,7 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
         .iter()
         .chain(std::iter::once(&APPEARANCE_PRESETS_LINK))
     {
-        let matched = contains_ci(link.title.zh, &needle)
-            || contains_ci(link.title.en, &needle)
-            || link
-                .desc
-                .is_some_and(|d| contains_ci(d.zh, &needle) || contains_ci(d.en, &needle));
-        if matched {
+        if loc_ci(link.title, &needle) || link.desc.is_some_and(|d| loc_ci(d, &needle)) {
             let sub = link.subpage_kind.to_subpage();
             hits.push(SearchHit {
                 title: link.title.get(english).to_owned(),
@@ -1669,41 +797,26 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
     }
 
     for g in &state.gestures {
-        if contains_ci(&g.label_zh, &needle)
-            || contains_ci(&g.label_en, &needle)
-            || contains_ci("鼠标 手势 mouse gesture wheel", &needle)
-        {
+        if any_ci(
+            &[&g.label_zh, &g.label_en, "鼠标 手势 mouse gesture wheel"],
+            &needle,
+        ) {
             hits.push(SearchHit {
-                title: if english {
-                    g.label_en.clone()
-                } else {
-                    g.label_zh.clone()
-                },
+                title: super::tr(english, &g.label_zh, &g.label_en).to_owned(),
                 breadcrumb: format!(
                     "{} › {}",
                     Category::Playback.label(english),
-                    if english {
-                        "Advanced › Mouse & Gestures"
-                    } else {
-                        "高级 › 鼠标与手势"
-                    }
+                    super::tr(english, "高级 › 鼠标与手势", "Advanced › Mouse & Gestures")
                 ),
-                target: SearchTarget::Category(Category::Playback),
+                target: SearchTarget::Gestures,
             });
         }
     }
 
     for row in &state.shortcuts.rows {
         let keys = row.keys.join(" ");
-        if contains_ci(&row.label_zh, &needle)
-            || contains_ci(&row.label_en, &needle)
-            || contains_ci(&keys, &needle)
-        {
-            let title = if english {
-                row.label_en.clone()
-            } else {
-                row.label_zh.clone()
-            };
+        if any_ci(&[&row.label_zh, &row.label_en, &keys], &needle) {
+            let title = super::tr(english, &row.label_zh, &row.label_en).to_owned();
             hits.push(SearchHit {
                 title: title.clone(),
                 breadcrumb: Category::Shortcuts.label(english).to_owned(),
@@ -1713,10 +826,7 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
     }
 
     for p in &state.plugins.plugins {
-        if contains_ci(&p.name, &needle)
-            || contains_ci(&p.summary, &needle)
-            || contains_ci("插件 plugin", &needle)
-        {
+        if any_ci(&[&p.name, &p.summary, "插件 plugin"], &needle) {
             hits.push(SearchHit {
                 title: p.name.clone(),
                 breadcrumb: Category::Plugins.label(english).to_owned(),
@@ -1729,18 +839,18 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
     }
 
     for link in &state.about.links {
-        if contains_ci(&link.label_zh, &needle)
-            || contains_ci(&link.label_en, &needle)
-            || contains_ci(&link.desc_zh, &needle)
-            || contains_ci(&link.desc_en, &needle)
-            || contains_ci("关于 版本 about version", &needle)
-        {
+        if any_ci(
+            &[
+                &link.label_zh,
+                &link.label_en,
+                &link.desc_zh,
+                &link.desc_en,
+                "关于 版本 about version",
+            ],
+            &needle,
+        ) {
             hits.push(SearchHit {
-                title: if english {
-                    link.label_en.clone()
-                } else {
-                    link.label_zh.clone()
-                },
+                title: super::tr(english, &link.label_zh, &link.label_en).to_owned(),
                 breadcrumb: Category::About.label(english).to_owned(),
                 target: SearchTarget::Category(Category::About),
             });
@@ -1750,25 +860,40 @@ pub(crate) fn search(state: &SettingsState, query: &str, english: bool) -> Vec<S
     hits
 }
 
-/// Approximate 0-based child index inside the scrollable page container so a
-/// search jump scrolls the target row smoothly into view.
+fn count_group_slots(
+    category: Category,
+    advanced: bool,
+    target: Option<SettingId>,
+    slot: &mut usize,
+) -> bool {
+    let mut last_section = None;
+    let cat_en = category.label(true);
+    for spec in rows_for(category, advanced) {
+        let key = spec.section.map(|s| s.en);
+        if key != last_section {
+            last_section = key;
+            if spec.section.is_some_and(|s| s.en != cat_en) {
+                *slot += 1;
+            }
+        }
+        if target == Some(spec.id) {
+            return true;
+        }
+        *slot += 1;
+    }
+    false
+}
+
+/// 0-based child index inside the scrollable page container (excluding any
+/// top notice banner) so a search jump scrolls the target row into view.
 pub(crate) fn scroll_slot_for(id: SettingId, category: Category) -> usize {
-    let mut slot = usize::from(matches!(category, Category::Appearance | Category::Tracks));
     if id == SettingId::Theme {
         return 0;
     }
-    let mut last_section = None;
-    for spec in rows_for(category, false) {
-        if spec.section.map(|s| s.en) != last_section {
-            last_section = spec.section.map(|s| s.en);
-            if spec.section.is_some() {
-                slot += 1;
-            }
-        }
-        if spec.id == id {
-            return slot;
-        }
-        slot += 1;
+    // Page title (index 0) plus hero preview on Appearance / Tracks.
+    let mut slot = 1 + usize::from(matches!(category, Category::Appearance | Category::Tracks));
+    if count_group_slots(category, false, Some(id), &mut slot) {
+        return slot;
     }
     if category == Category::Appearance {
         slot += 1; // presets subpage link
@@ -1776,18 +901,15 @@ pub(crate) fn scroll_slot_for(id: SettingId, category: Category) -> usize {
     if advanced_count(category) > 0 {
         slot += 1; // collapsible Advanced header
     }
-    last_section = None;
-    for spec in rows_for(category, true) {
-        if spec.section.map(|s| s.en) != last_section {
-            last_section = spec.section.map(|s| s.en);
-            if spec.section.is_some() {
-                slot += 1;
-            }
-        }
-        if spec.id == id {
-            return slot;
-        }
-        slot += 1;
-    }
+    let _ = count_group_slots(category, true, Some(id), &mut slot);
+    slot
+}
+
+/// 0-based child index of the Mouse & Gestures heading under Playback → Advanced.
+pub(crate) fn gestures_scroll_slot() -> usize {
+    let mut slot = 1; // Playback page title
+    let _ = count_group_slots(Category::Playback, false, None, &mut slot);
+    slot += 1; // Advanced header
+    let _ = count_group_slots(Category::Playback, true, None, &mut slot);
     slot
 }

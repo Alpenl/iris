@@ -134,35 +134,43 @@ impl Rail {
     fn build_curve_paths(
         curve: &Curve,
         bounds: Bounds<Pixels>,
+        slice: std::ops::RangeInclusive<usize>,
     ) -> (Option<gpui::Path>, Option<gpui::Path>) {
         let width = f32::from(bounds.size.width);
-        let at = |ratio: f32| {
+        let lo = *slice.start();
+        let hi = (*slice.end()).min(CURVE_SAMPLES - 1);
+        if lo >= hi {
+            return (None, None);
+        }
+        let inv = 1. / (CURVE_SAMPLES - 1) as f32;
+        let at = |index: usize| {
             point(
-                bounds.origin.x + px(width * ratio),
-                bounds.origin.y + px(curve.crest_y(ratio)),
+                bounds.origin.x + px(width * (index as f32 * inv)),
+                bounds.origin.y + px(curve.crest_at(index)),
             )
         };
         let baseline_y = bounds.origin.y + px(CURVE_BASELINE_Y);
 
         let mut crest = PathBuilder::stroke(px(1.5));
         let mut silhouette = PathBuilder::fill();
-        let first = at(0.);
+        let first = at(lo);
         crest.move_to(first);
-        silhouette.move_to(point(bounds.origin.x, baseline_y));
+        silhouette.move_to(point(first.x, baseline_y));
         silhouette.line_to(first);
-        for i in 1..CURVE_SAMPLES {
-            let pt = at(i as f32 / (CURVE_SAMPLES - 1) as f32);
+        for i in (lo + 1)..=hi {
+            let pt = at(i);
             crest.line_to(pt);
             silhouette.line_to(pt);
         }
-        silhouette.line_to(point(bounds.origin.x + bounds.size.width, baseline_y));
+        let last_x = bounds.origin.x + px(width * (hi as f32 * inv));
+        silhouette.line_to(point(last_x, baseline_y));
         silhouette.close();
         (silhouette.build().ok(), crest.build().ok())
     }
 
     fn paint_curve(&self, curve: &Curve, bounds: Bounds<Pixels>, window: &mut Window) {
         let t = self.tokens;
-        let (rest_fill, rest_crest) = Self::build_curve_paths(curve, bounds);
+        let (rest_fill, rest_crest) = Self::build_curve_paths(curve, bounds, 0..=CURVE_SAMPLES - 1);
         if rest_fill.is_none() && rest_crest.is_none() {
             window.paint_quad(fill(
                 Bounds::new(
@@ -186,6 +194,7 @@ impl Rail {
             let played_fill_color =
                 with_alpha(t.timeline_fill, if t.is_light { 0.24 } else { 0.30 });
             let played_crest_color = with_alpha(t.timeline_fill, 0.96);
+            let last_idx = CURVE_SAMPLES - 1;
             for range in watched.ranges() {
                 let first = (range.start as f32 / Watched::BINS as f32).clamp(0., 1.);
                 let end = (range.end as f32 / Watched::BINS as f32).clamp(0., 1.);
@@ -198,7 +207,10 @@ impl Rail {
                         point(bounds.left() + bounds.size.width * end, bounds.bottom()),
                     ),
                 });
-                let (played_fill, played_crest) = Self::build_curve_paths(curve, bounds);
+                // Pad by one knot on each side so the stroke join matches identically across the mask edge.
+                let lo = ((first * last_idx as f32).floor() as usize).saturating_sub(1);
+                let hi = ((end * last_idx as f32).ceil() as usize + 1).min(last_idx);
+                let (played_fill, played_crest) = Self::build_curve_paths(curve, bounds, lo..=hi);
                 window.with_content_mask(mask, |window| {
                     if let Some(path) = played_fill {
                         window.paint_path(path, played_fill_color);

@@ -108,32 +108,12 @@ impl Contributions<'_> {
         PackageEntry::from_manifest(self.manifest).unwrap_or(PackageEntry::Declarative)
     }
 
-    fn require_entry(&self) -> Result<(), Unavailable> {
+    fn require_entry(&self, allow_script: bool) -> Result<(), Unavailable> {
         match PackageEntry::from_manifest(self.manifest) {
-            Ok(PackageEntry::Declarative) | Err(_) => Err(Unavailable::Missing),
-            Ok(PackageEntry::Wasm) => {
-                if self.host.wasm {
-                    Ok(())
-                } else {
-                    Err(Unavailable::Runtime)
-                }
-            }
-            Ok(PackageEntry::Script) => Ok(()),
-        }
-    }
-
-    fn require_wasm_entry(&self) -> Result<(), Unavailable> {
-        match PackageEntry::from_manifest(self.manifest) {
-            Ok(PackageEntry::Wasm) => {
-                if self.host.wasm {
-                    Ok(())
-                } else {
-                    Err(Unavailable::Runtime)
-                }
-            }
-            Ok(PackageEntry::Declarative | PackageEntry::Script) | Err(_) => {
-                Err(Unavailable::Missing)
-            }
+            Ok(PackageEntry::Wasm) if self.host.wasm => Ok(()),
+            Ok(PackageEntry::Wasm) => Err(Unavailable::Runtime),
+            Ok(PackageEntry::Script) if allow_script => Ok(()),
+            _ => Err(Unavailable::Missing),
         }
     }
 
@@ -150,7 +130,7 @@ impl Contributions<'_> {
             .iter()
             .find(|command| command.id == id)
             .ok_or(Unavailable::Missing)?;
-        self.require_entry()?;
+        self.require_entry(true)?;
         Ok(command)
     }
 
@@ -161,7 +141,7 @@ impl Contributions<'_> {
             .iter()
             .find(|source| source.id == id)
             .ok_or(Unavailable::Missing)?;
-        self.require_wasm_entry()?;
+        self.require_entry(false)?;
         self.require(Capability::MediaSource)?;
         Ok(source)
     }
@@ -176,7 +156,7 @@ impl Contributions<'_> {
         if !surface.supports(self.manifest) {
             return Err(Unavailable::Missing);
         }
-        self.require_entry()?;
+        self.require_entry(true)?;
         self.require(surface.capability())
     }
 
@@ -199,14 +179,12 @@ impl Contributions<'_> {
             }
             if layout.exclusive_sidebar == Some(true) {
                 let active = self
-                    .require_entry()
+                    .require_entry(true)
                     .and_then(|()| self.require(Capability::UiSidebar))
                     .and_then(|()| {
-                        if visible_sidebar == Some(self.registration) {
-                            Ok(())
-                        } else {
-                            Err(Unavailable::SidebarInactive)
-                        }
+                        (visible_sidebar == Some(self.registration))
+                            .then_some(())
+                            .ok_or(Unavailable::SidebarInactive)
                     });
                 if let Err(error) = active {
                     layout.exclusive_sidebar = None;

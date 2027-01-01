@@ -1,5 +1,20 @@
-use iris_app::{Phase, Player, Receipt};
+use iris_app::{Action, Phase, Player, Receipt, State};
 use std::path::PathBuf;
+use std::time::Duration;
+
+fn open_observed(name: &str, state: State) -> (Player, iris_app::LoadId) {
+    let mut player = Player::default();
+    let id = player.open(name.into()).unwrap().id();
+    assert!(player.observe(id, state));
+    (player, id)
+}
+
+fn at_speed(speed_percent: u16) -> State {
+    State {
+        speed_percent,
+        ..State::default()
+    }
+}
 
 #[test]
 fn a_reopened_path_gets_a_distinct_load_and_rejects_late_completion() {
@@ -31,7 +46,6 @@ fn closing_revokes_in_flight_work_before_backend_release() {
 
 #[test]
 fn two_windows_reject_each_others_frames_and_closed_results() {
-    use iris_app::{Action, State};
     let mut a = Player::default();
     let mut b = Player::default();
     let first = a.open("same.mp4".into()).unwrap();
@@ -56,17 +70,14 @@ fn two_windows_reject_each_others_frames_and_closed_results() {
 
 #[test]
 fn a_new_file_keeps_window_volume_even_before_a_pending_change_is_observed() {
-    use iris_app::{Action, State};
-    let mut a = Player::default();
-    let mut b = Player::default();
-    let first = a.open("a.mp4".into()).unwrap();
-    assert!(a.observe(
-        first.id(),
+    let (mut a, _) = open_observed(
+        "a.mp4",
         State {
             volume: 37,
             ..State::default()
-        }
-    ));
+        },
+    );
+    let mut b = Player::default();
     let next = a.open("b.mp4".into()).unwrap();
     assert_eq!(next.volume(), 37);
     assert!(a.observe(
@@ -85,14 +96,11 @@ fn a_new_file_keeps_window_volume_even_before_a_pending_change_is_observed() {
 
 #[test]
 fn rapid_steps_follow_the_last_queued_target_without_predicting_the_clock() {
-    use iris_app::{Action, State};
-    let mut player = Player::default();
-    let first = player.open("one.mp4".into()).unwrap().id();
     let state = State {
         volume: 37,
         ..State::default()
     };
-    assert!(player.observe(first, state));
+    let (mut player, first) = open_observed("one.mp4", state);
     let steps = [110, 120].map(|target| {
         let mut sent = None;
         assert!(player.submit(player.adjust_speed(10), |cmd| {
@@ -139,9 +147,6 @@ fn rapid_steps_follow_the_last_queued_target_without_predicting_the_clock() {
 
 #[test]
 fn frame_steps_and_relative_seeks_stay_bound_to_the_loaded_video() {
-    use iris_app::{Action, State};
-    use std::time::Duration;
-
     let mut player = Player::default();
     let id = player.open("clip.mkv".into()).unwrap().id();
     assert!(!player.submit(Action::FrameForward, |_| panic!("opening")));
@@ -200,7 +205,6 @@ fn frame_steps_and_relative_seeks_stay_bound_to_the_loaded_video() {
 
 #[test]
 fn a_hold_restores_the_last_accepted_speed_once_even_if_paused_or_busy() {
-    use iris_app::{Action, State};
     let mut player = Player::default();
     let id = player.open("clip.mkv".into()).unwrap().id();
     assert!(!player.begin_speed_boost(300, |_| panic!("opening")));
@@ -215,8 +219,7 @@ fn a_hold_restores_the_last_accepted_speed_once_even_if_paused_or_busy() {
             id,
             State {
                 paused: true,
-                speed_percent: rate,
-                ..State::default()
+                ..at_speed(rate)
             }
         ));
         assert_eq!(player.adjust_speed(-1), Action::SpeedPercent(136));
@@ -228,36 +231,15 @@ fn a_hold_restores_the_last_accepted_speed_once_even_if_paused_or_busy() {
         assert_eq!(player.state().speed_percent, rate, "wait for observation");
         assert!(player.end_speed_boost(|_| panic!("duplicate release")));
         assert!(!player.begin_speed_boost(rate, |_| panic!("paused")));
-        assert!(player.observe(
-            id,
-            State {
-                speed_percent: 137,
-                ..State::default()
-            }
-        ));
+        assert!(player.observe(id, at_speed(137)));
     }
 }
 
 #[test]
 fn an_explicit_speed_or_a_new_load_supersedes_a_pending_restore() {
-    use iris_app::{Action, State};
-    let mut player = Player::default();
-    let id = player.open("clip.mkv".into()).unwrap().id();
-    assert!(player.observe(
-        id,
-        State {
-            speed_percent: 137,
-            ..State::default()
-        }
-    ));
+    let (mut player, id) = open_observed("clip.mkv", at_speed(137));
     assert!(player.begin_speed_boost(300, |_| true));
-    assert!(player.observe(
-        id,
-        State {
-            speed_percent: 300,
-            ..State::default()
-        }
-    ));
+    assert!(player.observe(id, at_speed(300)));
     assert!(!player.submit(player.adjust_speed(5), |_| false));
     assert!(player.submit(player.adjust_speed(5), |cmd| cmd.action()
         == Action::SpeedPercent(142)));
@@ -272,24 +254,9 @@ fn an_explicit_speed_or_a_new_load_supersedes_a_pending_restore() {
 
 #[test]
 fn a_rejected_restore_retries_the_original_target_once_and_never_replays_an_old_hold() {
-    use iris_app::{Action, State};
-    let mut player = Player::default();
-    let id = player.open("clip.mkv".into()).unwrap().id();
-    assert!(player.observe(
-        id,
-        State {
-            speed_percent: 137,
-            ..State::default()
-        }
-    ));
+    let (mut player, id) = open_observed("clip.mkv", at_speed(137));
     assert!(player.begin_speed_boost(300, |_| true));
-    assert!(player.observe(
-        id,
-        State {
-            speed_percent: 300,
-            ..State::default()
-        }
-    ));
+    assert!(player.observe(id, at_speed(300)));
     let mut restore = None;
     assert!(player.end_speed_boost(|cmd| {
         restore = Some(cmd);

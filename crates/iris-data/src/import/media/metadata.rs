@@ -58,10 +58,8 @@ impl Marks {
         }
         let mut items = Vec::with_capacity(self.markers.len());
         for (id, point) in self.markers {
-            let ms = point
-                .position_ms
-                .parse::<u64>()
-                .map_err(|_| InvalidSource)?;
+            let ms =
+                iris_base::text::parse_canonical_u64(&point.position_ms).ok_or(InvalidSource)?;
             let item = TimeMarker {
                 id,
                 position_ms: ms,
@@ -69,12 +67,11 @@ impl Marks {
                 color: color(point.color)?,
             };
             if point.id != item.id
-                || point.position_ms != ms.to_string()
                 || !item.valid_fields()
-                || item.label.chars().any(|c| {
-                    (is_control_or_bidi(c) && !matches!(c, '\t' | '\n'))
-                        || matches!(c, '\u{2028}' | '\u{2029}')
-                })
+                || item
+                    .label
+                    .chars()
+                    .any(|c| iris_base::text::is_unsafe_line_char(c) && !matches!(c, '\t' | '\n'))
             {
                 return Err(InvalidSource);
             }

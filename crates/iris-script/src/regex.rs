@@ -8,6 +8,115 @@ const MAX_REGEX_DEPTH: usize = 32;
 const MAX_TOTAL_CLASS_ITEMS: usize = 4096;
 
 #[derive(Clone, Debug)]
+struct StartFilter {
+    /// True when the NFA cannot match empty at start and every initial transition consumes a char.
+    active: bool,
+    ascii: [u64; 2],
+    non_ascii: bool,
+}
+
+impl StartFilter {
+    #[inline]
+    fn allows_ascii(&self, b: u8) -> bool {
+        (self.ascii[(b >> 6) as usize] & (1u64 << (b & 63))) != 0
+    }
+
+    #[inline]
+    fn allows_char(&self, ch: char) -> bool {
+        if !self.active {
+            return true;
+        }
+        if ch.is_ascii() {
+            self.allows_ascii(ch as u8)
+        } else {
+            self.non_ascii
+        }
+    }
+}
+
+/// Reusable scratch buffers for repeated regex matches on the same string.
+#[derive(Default)]
+pub(crate) struct RegexScratch {
+    cur: Vec<usize>,
+    next: Vec<usize>,
+    visited: Vec<u32>,
+    eps_stack: Vec<usize>,
+    epoch: u32,
+}
+
+impl RegexScratch {
+    fn prepare(&mut self, state_count: usize) {
+        if self.visited.len() < state_count {
+            self.visited.resize(state_count, 0);
+        }
+    }
+
+    #[inline]
+    fn next_epoch(&mut self, state_count: usize) -> u32 {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.visited[..state_count].fill(0);
+            self.epoch = 1;
+        }
+        self.epoch
+    }
+}
+
+/// Pre-indexed input text for repeated regex operations (`split`, `replace`, `match`).
+pub(crate) enum RegexText<'a> {
+    Ascii(&'a [u8]),
+    Unicode {
+        len: usize,
+        chars: Vec<(usize, char)>,
+    },
+}
+
+impl<'a> RegexText<'a> {
+    pub(crate) fn new(text: &'a str) -> Self {
+        if text.is_ascii() {
+            Self::Ascii(text.as_bytes())
+        } else {
+            Self::Unicode {
+                len: text.len(),
+                chars: text.char_indices().collect(),
+            }
+        }
+    }
+
+    #[inline]
+    fn char_len(&self) -> usize {
+        match self {
+            Self::Ascii(b) => b.len(),
+            Self::Unicode { chars, .. } => chars.len(),
+        }
+    }
+
+    #[inline]
+    fn char_at(&self, idx: usize) -> char {
+        match self {
+            Self::Ascii(b) => b[idx] as char,
+            Self::Unicode { chars, .. } => chars[idx].1,
+        }
+    }
+
+    #[inline]
+    fn byte_offset(&self, idx: usize) -> usize {
+        match self {
+            Self::Ascii(b) => idx.min(b.len()),
+            Self::Unicode { len, chars } => chars.get(idx).map_or(*len, |&(b, _)| b),
+        }
+    }
+
+    #[inline]
+    fn index_from_byte(&self, start_byte: usize) -> usize {
+        match self {
+            Self::Ascii(b) => start_byte.min(b.len()),
+            Self::Unicode { chars, .. } => chars.partition_point(|&(b, _)| b < start_byte),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct CompiledRegex {
     pub pattern: String,
     pub flags: String,
@@ -15,6 +124,9 @@ pub(crate) struct CompiledRegex {
     pub ignore_case: bool,
     pub multiline: bool,
     pub dot_all: bool,
+    pub sticky: bool,
+    anchored_start: bool,
+    start_filter: StartFilter,
     states: Vec<State>,
     start: usize,
 }
@@ -63,10 +175,13 @@ impl Matcher {
                     ClassItem::Single(c) => char_eq(ch, *c, ignore_case),
                     ClassItem::Range(a, b) => {
                         if ignore_case {
-                            let cl = ch.to_ascii_lowercase();
-                            let al = a.to_ascii_lowercase();
-                            let bl = b.to_ascii_lowercase();
-                            (al..=bl).contains(&cl)
+                            (*a..=*b).contains(&ch)
+                                || (ch.is_ascii()
+                                    && ((*a..=*b).contains(&ch.to_ascii_lowercase())
+                                        || (*a..=*b).contains(&ch.to_ascii_uppercase())))
+                                || (!ch.is_ascii()
+                                    && (ch.to_lowercase().any(|c| (*a..=*b).contains(&c))
+                                        || ch.to_uppercase().any(|c| (*a..=*b).contains(&c))))
                         } else {
                             (*a..=*b).contains(&ch)
                         }
@@ -87,7 +202,7 @@ fn char_eq(a: char, b: char, ignore_case: bool) -> bool {
     } else if a.is_ascii() && b.is_ascii() {
         a.eq_ignore_ascii_case(&b)
     } else {
-        a.to_lowercase().eq(b.to_lowercase())
+        a.to_lowercase().eq(b.to_lowercase()) || a.to_uppercase().eq(b.to_uppercase())
     }
 }
 
@@ -109,51 +224,28 @@ impl CompiledRegex {
         span: Option<SourceSpan>,
     ) -> Result<Self, ScriptError> {
         if pattern.len() > MAX_PATTERN_BYTES {
-            return Err(ScriptError::Runtime {
-                message: "regular expression exceeds maximum length".into(),
+            return Err(ScriptError::runtime(
+                "regular expression exceeds maximum length",
                 span,
-            });
+            ));
         }
-        let mut global = false;
-        let mut ignore_case = false;
-        let mut multiline = false;
-        let mut dot_all = false;
         let mut seen = [false; 6];
         for ch in flags.chars() {
-            let idx = match ch {
-                'g' => {
-                    global = true;
-                    0
-                }
-                'i' => {
-                    ignore_case = true;
-                    1
-                }
-                'm' => {
-                    multiline = true;
-                    2
-                }
-                's' => {
-                    dot_all = true;
-                    3
-                }
-                'u' => 4,
-                'y' => 5,
-                _ => {
-                    return Err(ScriptError::Runtime {
-                        message: format!("unsupported regex flag `{ch}`"),
-                        span,
-                    });
-                }
+            let Some(idx) = "gimsuy".find(ch) else {
+                return Err(ScriptError::runtime(
+                    format!("unsupported regex flag `{ch}`"),
+                    span,
+                ));
             };
             if seen[idx] {
-                return Err(ScriptError::Runtime {
-                    message: format!("duplicate regex flag `{ch}`"),
+                return Err(ScriptError::runtime(
+                    format!("duplicate regex flag `{ch}`"),
                     span,
-                });
+                ));
             }
             seen[idx] = true;
         }
+        let [global, ignore_case, multiline, dot_all, _, sticky] = seen;
         let mut parser = RegexParser {
             chars: pattern.chars().collect(),
             pos: 0,
@@ -165,13 +257,15 @@ impl CompiledRegex {
         };
         let frag = parser.parse_alternation()?;
         if parser.pos < parser.chars.len() {
-            return Err(ScriptError::Runtime {
-                message: "unexpected `)` in regular expression".into(),
+            return Err(ScriptError::runtime(
+                "unexpected `)` in regular expression",
                 span,
-            });
+            ));
         }
         let match_id = parser.push_state(State::Match)?;
         parser.patch(frag.exits, match_id);
+        let anchored_start = !multiline && is_strictly_start_anchored(&parser.states, frag.start);
+        let start_filter = build_start_filter(&parser.states, frag.start, ignore_case);
         Ok(Self {
             pattern: pattern.to_owned(),
             flags: flags.to_owned(),
@@ -179,6 +273,9 @@ impl CompiledRegex {
             ignore_case,
             multiline,
             dot_all,
+            sticky,
+            anchored_start,
+            start_filter,
             states: parser.states,
             start: frag.start,
         })
@@ -212,69 +309,102 @@ impl CompiledRegex {
         &self,
         text: &str,
         start_byte: usize,
+        burn_step: impl FnMut() -> Result<(), ScriptError>,
+    ) -> Result<Option<(usize, usize)>, ScriptError> {
+        let mut scratch = RegexScratch::default();
+        let indexed = RegexText::new(text);
+        self.find_in_mode(&indexed, start_byte, self.sticky, &mut scratch, burn_step)
+    }
+
+    /// Find the leftmost-longest match in pre-indexed `text` reusing `scratch` buffers.
+    pub(crate) fn find_in(
+        &self,
+        text: &RegexText<'_>,
+        start_byte: usize,
+        scratch: &mut RegexScratch,
+        burn_step: impl FnMut() -> Result<(), ScriptError>,
+    ) -> Result<Option<(usize, usize)>, ScriptError> {
+        self.find_in_mode(text, start_byte, self.sticky, scratch, burn_step)
+    }
+
+    /// Find a match ignoring the sticky flag (required by `String.prototype.split`).
+    pub(crate) fn find_in_unsticky(
+        &self,
+        text: &RegexText<'_>,
+        start_byte: usize,
+        scratch: &mut RegexScratch,
+        burn_step: impl FnMut() -> Result<(), ScriptError>,
+    ) -> Result<Option<(usize, usize)>, ScriptError> {
+        self.find_in_mode(text, start_byte, false, scratch, burn_step)
+    }
+
+    fn find_in_mode(
+        &self,
+        text: &RegexText<'_>,
+        start_byte: usize,
+        sticky: bool,
+        scratch: &mut RegexScratch,
         mut burn_step: impl FnMut() -> Result<(), ScriptError>,
     ) -> Result<Option<(usize, usize)>, ScriptError> {
-        let chars: Vec<(usize, char)> = text.char_indices().collect();
-        let start_idx = chars
-            .iter()
-            .position(|&(b, _)| b >= start_byte)
-            .unwrap_or(chars.len());
-        let mut cur_states = Vec::new();
-        let mut next_states = Vec::new();
-        let mut visited = vec![0u32; self.states.len()];
-        let mut epoch = 0u32;
+        let char_len = text.char_len();
+        let start_idx = text.index_from_byte(start_byte);
+        let state_count = self.states.len();
+        scratch.prepare(state_count);
 
-        for candidate in start_idx..=chars.len() {
-            burn_step()?;
-            cur_states.clear();
-            epoch = epoch.wrapping_add(1);
-            if epoch == 0 {
-                visited.fill(0);
-                epoch = 1;
+        let end_candidate = if sticky {
+            start_idx.min(char_len)
+        } else if self.anchored_start {
+            if start_idx > 0 {
+                return Ok(None);
             }
-            self.add_epsilon(
-                self.start,
-                &chars,
-                candidate,
-                &mut cur_states,
-                &mut visited,
-                epoch,
-            );
-            let mut best_end: Option<usize> = None;
-            if cur_states
+            0
+        } else {
+            char_len
+        };
+
+        let mut skipped = 0usize;
+        for candidate in start_idx..=end_candidate {
+            if self.start_filter.active {
+                if candidate == char_len {
+                    break;
+                }
+                let ch = text.char_at(candidate);
+                if !self.start_filter.allows_char(ch) {
+                    skipped += 1;
+                    if (skipped & 63) == 0 {
+                        burn_step()?;
+                    }
+                    continue;
+                }
+            }
+            burn_step()?;
+            scratch.cur.clear();
+            let epoch = scratch.next_epoch(state_count);
+            self.add_epsilon(self.start, text, candidate, false, scratch, epoch);
+            let mut best_end = scratch
+                .cur
                 .iter()
                 .any(|&s| matches!(self.states[s], State::Match))
-            {
-                best_end = Some(candidate);
-            }
-            for idx in candidate..chars.len() {
-                if cur_states.is_empty() {
+                .then_some(candidate);
+            for idx in candidate..char_len {
+                if scratch.cur.is_empty() {
                     break;
                 }
                 burn_step()?;
-                let ch = chars[idx].1;
-                next_states.clear();
-                epoch = epoch.wrapping_add(1);
-                if epoch == 0 {
-                    visited.fill(0);
-                    epoch = 1;
-                }
-                for &s in &cur_states {
+                let ch = text.char_at(idx);
+                scratch.next.clear();
+                let epoch = scratch.next_epoch(state_count);
+                for i in 0..scratch.cur.len() {
+                    let s = scratch.cur[i];
                     if let State::Char(ref matcher, next) = self.states[s]
                         && matcher.matches(ch, self.ignore_case)
                     {
-                        self.add_epsilon(
-                            next,
-                            &chars,
-                            idx + 1,
-                            &mut next_states,
-                            &mut visited,
-                            epoch,
-                        );
+                        self.add_epsilon(next, text, idx + 1, true, scratch, epoch);
                     }
                 }
-                std::mem::swap(&mut cur_states, &mut next_states);
-                if cur_states
+                std::mem::swap(&mut scratch.cur, &mut scratch.next);
+                if scratch
+                    .cur
                     .iter()
                     .any(|&s| matches!(self.states[s], State::Match))
                 {
@@ -282,9 +412,10 @@ impl CompiledRegex {
                 }
             }
             if let Some(end_idx) = best_end {
-                let s_byte = chars.get(candidate).map_or(text.len(), |&(b, _)| b);
-                let e_byte = chars.get(end_idx).map_or(text.len(), |&(b, _)| b);
-                return Ok(Some((s_byte, e_byte)));
+                return Ok(Some((
+                    text.byte_offset(candidate),
+                    text.byte_offset(end_idx),
+                )));
             }
         }
         Ok(None)
@@ -293,52 +424,144 @@ impl CompiledRegex {
     fn add_epsilon(
         &self,
         initial: usize,
-        chars: &[(usize, char)],
+        text: &RegexText<'_>,
         pos: usize,
-        out: &mut Vec<usize>,
-        visited: &mut [u32],
+        to_next: bool,
+        scratch: &mut RegexScratch,
         epoch: u32,
     ) {
-        let mut stack = vec![initial];
-        while let Some(id) = stack.pop() {
-            if visited[id] == epoch {
+        let len = text.char_len();
+        let out = if to_next {
+            &mut scratch.next
+        } else {
+            &mut scratch.cur
+        };
+        scratch.eps_stack.clear();
+        scratch.eps_stack.push(initial);
+        while let Some(id) = scratch.eps_stack.pop() {
+            if scratch.visited[id] == epoch {
                 continue;
             }
-            visited[id] = epoch;
+            scratch.visited[id] = epoch;
             match self.states[id] {
-                State::Jump(next) => stack.push(next),
+                State::Jump(next) => scratch.eps_stack.push(next),
                 State::Split(a, b) => {
-                    stack.push(b);
-                    stack.push(a);
+                    scratch.eps_stack.push(b);
+                    scratch.eps_stack.push(a);
                 }
                 State::AnchorStart(next) => {
-                    let at_start = pos == 0
-                        || (self.multiline && pos > 0 && matches!(chars[pos - 1].1, '\n' | '\r'));
-                    if at_start {
-                        stack.push(next);
+                    if pos == 0
+                        || (self.multiline
+                            && pos > 0
+                            && matches!(text.char_at(pos - 1), '\n' | '\r'))
+                    {
+                        scratch.eps_stack.push(next);
                     }
                 }
                 State::AnchorEnd(next) => {
-                    let at_end = pos == chars.len()
-                        || (self.multiline && matches!(chars[pos].1, '\n' | '\r'));
-                    if at_end {
-                        stack.push(next);
+                    if pos == len || (self.multiline && matches!(text.char_at(pos), '\n' | '\r')) {
+                        scratch.eps_stack.push(next);
                     }
                 }
                 State::WordBoundary(negated, next) => {
-                    let prev = if pos > 0 {
-                        Some(chars[pos - 1].1)
-                    } else {
-                        None
-                    };
-                    let curr = chars.get(pos).map(|&(_, c)| c);
-                    let is_boundary = is_word_char(prev) != is_word_char(curr);
-                    if is_boundary ^ negated {
-                        stack.push(next);
+                    let prev = (pos > 0).then(|| text.char_at(pos - 1));
+                    let curr = (pos < len).then(|| text.char_at(pos));
+                    if (is_word_char(prev) != is_word_char(curr)) ^ negated {
+                        scratch.eps_stack.push(next);
                     }
                 }
                 State::Char(_, _) | State::Match => out.push(id),
             }
+        }
+    }
+}
+
+fn is_strictly_start_anchored(states: &[State], start: usize) -> bool {
+    let mut visited = vec![false; states.len()];
+    let mut stack = vec![start];
+    let mut saw_anchor = false;
+    while let Some(id) = stack.pop() {
+        if visited[id] {
+            continue;
+        }
+        visited[id] = true;
+        match states[id] {
+            State::Jump(next) => stack.push(next),
+            State::Split(a, b) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            State::AnchorStart(_) => saw_anchor = true,
+            State::Char(_, _) | State::Match | State::AnchorEnd(_) | State::WordBoundary(_, _) => {
+                return false;
+            }
+        }
+    }
+    saw_anchor
+}
+
+fn build_start_filter(states: &[State], start: usize, ignore_case: bool) -> StartFilter {
+    let mut visited = vec![false; states.len()];
+    let mut stack = vec![start];
+    let mut ascii = [0u64; 2];
+    let mut non_ascii = false;
+    let mut saw_char = false;
+    while let Some(id) = stack.pop() {
+        if visited[id] {
+            continue;
+        }
+        visited[id] = true;
+        match &states[id] {
+            State::Jump(next) => stack.push(*next),
+            State::Split(a, b) => {
+                stack.push(*b);
+                stack.push(*a);
+            }
+            State::AnchorStart(next) => stack.push(*next),
+            State::WordBoundary(_, next) => stack.push(*next),
+            State::Match | State::AnchorEnd(_) => {
+                return StartFilter {
+                    active: false,
+                    ascii: [u64::MAX; 2],
+                    non_ascii: true,
+                };
+            }
+            State::Char(matcher, _) => {
+                saw_char = true;
+                for b in 0u8..128 {
+                    if matcher.matches(b as char, ignore_case) {
+                        ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
+                    }
+                }
+                if !non_ascii {
+                    non_ascii = matcher_allows_non_ascii(matcher, ignore_case);
+                }
+            }
+        }
+    }
+    StartFilter {
+        active: saw_char,
+        ascii,
+        non_ascii,
+    }
+}
+
+fn matcher_allows_non_ascii(matcher: &Matcher, ignore_case: bool) -> bool {
+    match matcher {
+        Matcher::Any { .. } => true,
+        Matcher::Exact(c) => !c.is_ascii() || (ignore_case && c.is_ascii_alphabetic()),
+        Matcher::Class { negated, items } => {
+            *negated
+                || items.iter().any(|item| match item {
+                    ClassItem::Single(c) => {
+                        !c.is_ascii() || (ignore_case && c.is_ascii_alphabetic())
+                    }
+                    ClassItem::Range(a, b) => {
+                        !b.is_ascii() || (ignore_case && *a <= 'z' && *b >= 'A')
+                    }
+                    ClassItem::Digit(inv) | ClassItem::Word(inv) => *inv,
+                    ClassItem::Space(_) => true,
+                })
         }
     }
 }
@@ -366,10 +589,7 @@ struct RegexParser {
 
 impl RegexParser {
     fn err(&self, message: impl Into<String>) -> ScriptError {
-        ScriptError::Runtime {
-            message: message.into(),
-            span: self.span,
-        }
+        ScriptError::runtime(message, self.span)
     }
 
     fn charge_class_item(&mut self) -> Result<(), ScriptError> {
@@ -403,11 +623,42 @@ impl RegexParser {
         }
     }
 
-    fn empty_frag(&mut self) -> Result<Frag, ScriptError> {
-        let id = self.push_state(State::Jump(0))?;
+    fn single_frag(&mut self, state: State) -> Result<Frag, ScriptError> {
+        let id = self.push_state(state)?;
         Ok(Frag {
             start: id,
             exits: vec![(id, ExitSlot::Single)],
+        })
+    }
+
+    fn concat_frags(&mut self, parts: Vec<Frag>) -> Result<Frag, ScriptError> {
+        let mut iter = parts.into_iter();
+        let Some(mut acc) = iter.next() else {
+            return self.single_frag(State::Jump(0));
+        };
+        for next in iter {
+            self.patch(acc.exits, next.start);
+            acc.exits = next.exits;
+        }
+        Ok(acc)
+    }
+
+    fn wrap_optional(&mut self, frag: Frag) -> Result<Frag, ScriptError> {
+        let split = self.push_state(State::Split(frag.start, 0))?;
+        let mut exits = frag.exits;
+        exits.push((split, ExitSlot::SplitRight));
+        Ok(Frag {
+            start: split,
+            exits,
+        })
+    }
+
+    fn wrap_star(&mut self, frag: Frag, one_or_more: bool) -> Result<Frag, ScriptError> {
+        let split = self.push_state(State::Split(frag.start, 0))?;
+        self.patch(frag.exits, split);
+        Ok(Frag {
+            start: if one_or_more { frag.start } else { split },
+            exits: vec![(split, ExitSlot::SplitRight)],
         })
     }
 
@@ -435,16 +686,7 @@ impl RegexParser {
             }
             parts.push(self.parse_quantified()?);
         }
-        if parts.is_empty() {
-            return self.empty_frag();
-        }
-        let mut iter = parts.into_iter();
-        let mut acc = iter.next().unwrap();
-        for next in iter {
-            self.patch(acc.exits, next.start);
-            acc.exits = next.exits;
-        }
-        Ok(acc)
+        self.concat_frags(parts)
     }
 
     fn parse_quantified(&mut self) -> Result<Frag, ScriptError> {
@@ -455,96 +697,46 @@ impl RegexParser {
             return Ok(frag);
         };
         match q {
-            '*' => {
+            '*' | '+' | '?' => {
                 self.pos += 1;
                 if self.peek() == Some('?') {
                     self.pos += 1;
                 }
-                let split = self.push_state(State::Split(frag.start, 0))?;
-                self.patch(frag.exits, split);
-                Ok(Frag {
-                    start: split,
-                    exits: vec![(split, ExitSlot::SplitRight)],
-                })
-            }
-            '+' => {
-                self.pos += 1;
-                if self.peek() == Some('?') {
-                    self.pos += 1;
+                match q {
+                    '*' => self.wrap_star(frag, false),
+                    '+' => self.wrap_star(frag, true),
+                    _ => self.wrap_optional(frag),
                 }
-                let split = self.push_state(State::Split(frag.start, 0))?;
-                self.patch(frag.exits, split);
-                Ok(Frag {
-                    start: frag.start,
-                    exits: vec![(split, ExitSlot::SplitRight)],
-                })
-            }
-            '?' => {
-                self.pos += 1;
-                if self.peek() == Some('?') {
-                    self.pos += 1;
-                }
-                let split = self.push_state(State::Split(frag.start, 0))?;
-                let mut exits = frag.exits;
-                exits.push((split, ExitSlot::SplitRight));
-                Ok(Frag {
-                    start: split,
-                    exits,
-                })
             }
             '{' => {
-                if let Some((min, max)) = self.try_parse_brace_quantifier()? {
-                    if self.peek() == Some('?') {
-                        self.pos += 1;
-                    }
-                    let saved_pos = self.pos;
-                    let mut pieces = Vec::new();
-                    if min > 0 {
-                        pieces.push(frag);
-                        for _ in 1..min {
-                            pieces.push(self.reparse_atom(atom_start, atom_end)?);
-                        }
-                    } else {
-                        // Drop initial fragment; min == 0 means optional occurrences only.
-                        let _ = frag;
-                    }
-                    match max {
-                        Some(hi) => {
-                            for _ in min..hi {
-                                let opt = self.reparse_atom(atom_start, atom_end)?;
-                                let split = self.push_state(State::Split(opt.start, 0))?;
-                                let mut exits = opt.exits;
-                                exits.push((split, ExitSlot::SplitRight));
-                                pieces.push(Frag {
-                                    start: split,
-                                    exits,
-                                });
-                            }
-                        }
-                        None => {
-                            let rep = self.reparse_atom(atom_start, atom_end)?;
-                            let split = self.push_state(State::Split(rep.start, 0))?;
-                            self.patch(rep.exits, split);
-                            pieces.push(Frag {
-                                start: split,
-                                exits: vec![(split, ExitSlot::SplitRight)],
-                            });
-                        }
-                    }
-                    self.pos = saved_pos;
-                    if pieces.is_empty() {
-                        return self.empty_frag();
-                    }
-                    let mut iter = pieces.into_iter();
-                    let mut acc = iter.next().unwrap();
-                    for next in iter {
-                        self.patch(acc.exits, next.start);
-                        acc.exits = next.exits;
-                    }
-                    Ok(acc)
-                } else {
-                    Ok(frag)
+                let Some((min, max)) = self.try_parse_brace_quantifier()? else {
+                    return Ok(frag);
+                };
+                if self.peek() == Some('?') {
+                    self.pos += 1;
                 }
+                let saved_pos = self.pos;
+                let mut pieces = Vec::new();
+                if min > 0 {
+                    pieces.push(frag);
+                    for _ in 1..min {
+                        pieces.push(self.reparse_atom(atom_start, atom_end)?);
+                    }
+                }
+                match max {
+                    Some(hi) => {
+                        for _ in min..hi {
+                            let opt = self.reparse_atom(atom_start, atom_end)?;
+                            pieces.push(self.wrap_optional(opt)?);
+                        }
+                    }
+                    None => {
+                        let rep = self.reparse_atom(atom_start, atom_end)?;
+                        pieces.push(self.wrap_star(rep, false)?);
+                    }
+                }
+                self.pos = saved_pos;
+                self.concat_frags(pieces)
             }
             _ => Ok(frag),
         }
@@ -614,32 +806,14 @@ impl RegexParser {
             return Err(self.err("unexpected end of regular expression"));
         };
         match ch {
-            '.' => {
-                let id = self.push_state(State::Char(
-                    Matcher::Any {
-                        dot_all: self.dot_all,
-                    },
-                    0,
-                ))?;
-                Ok(Frag {
-                    start: id,
-                    exits: vec![(id, ExitSlot::Single)],
-                })
-            }
-            '^' => {
-                let id = self.push_state(State::AnchorStart(0))?;
-                Ok(Frag {
-                    start: id,
-                    exits: vec![(id, ExitSlot::Single)],
-                })
-            }
-            '$' => {
-                let id = self.push_state(State::AnchorEnd(0))?;
-                Ok(Frag {
-                    start: id,
-                    exits: vec![(id, ExitSlot::Single)],
-                })
-            }
+            '.' => self.single_frag(State::Char(
+                Matcher::Any {
+                    dot_all: self.dot_all,
+                },
+                0,
+            )),
+            '^' => self.single_frag(State::AnchorStart(0)),
+            '$' => self.single_frag(State::AnchorEnd(0)),
             '(' => {
                 self.depth += 1;
                 if self.depth > MAX_REGEX_DEPTH {
@@ -647,13 +821,10 @@ impl RegexParser {
                 }
                 if self.peek() == Some('?') {
                     self.pos += 1;
-                    match self.next() {
-                        Some(':') => {}
-                        _ => {
-                            return Err(self.err(
-                                "unsupported regex group modifier (only `(?:...)` supported)",
-                            ));
-                        }
+                    if self.next() != Some(':') {
+                        return Err(
+                            self.err("unsupported regex group modifier (only `(?:...)` supported)")
+                        );
                     }
                 }
                 let inner = self.parse_alternation()?;
@@ -666,13 +837,7 @@ impl RegexParser {
             '[' => self.parse_class(),
             '\\' => self.parse_escape_atom(),
             '*' | '+' | '?' => Err(self.err(format!("nothing to repeat before `{ch}`"))),
-            other => {
-                let id = self.push_state(State::Char(Matcher::Exact(other), 0))?;
-                Ok(Frag {
-                    start: id,
-                    exits: vec![(id, ExitSlot::Single)],
-                })
-            }
+            other => self.single_frag(State::Char(Matcher::Exact(other), 0)),
         }
     }
 
@@ -681,75 +846,23 @@ impl RegexParser {
             return Err(self.err("trailing `\\` in regular expression"));
         };
         let state = match ch {
-            'd' => {
-                self.charge_class_item()?;
-                State::Char(
-                    Matcher::Class {
-                        negated: false,
-                        items: vec![ClassItem::Digit(false)],
-                    },
-                    0,
-                )
-            }
-            'D' => {
-                self.charge_class_item()?;
-                State::Char(
-                    Matcher::Class {
-                        negated: false,
-                        items: vec![ClassItem::Digit(true)],
-                    },
-                    0,
-                )
-            }
-            'w' => {
-                self.charge_class_item()?;
-                State::Char(
-                    Matcher::Class {
-                        negated: false,
-                        items: vec![ClassItem::Word(false)],
-                    },
-                    0,
-                )
-            }
-            'W' => {
-                self.charge_class_item()?;
-                State::Char(
-                    Matcher::Class {
-                        negated: false,
-                        items: vec![ClassItem::Word(true)],
-                    },
-                    0,
-                )
-            }
-            's' => {
-                self.charge_class_item()?;
-                State::Char(
-                    Matcher::Class {
-                        negated: false,
-                        items: vec![ClassItem::Space(false)],
-                    },
-                    0,
-                )
-            }
-            'S' => {
-                self.charge_class_item()?;
-                State::Char(
-                    Matcher::Class {
-                        negated: false,
-                        items: vec![ClassItem::Space(true)],
-                    },
-                    0,
-                )
-            }
             'b' => State::WordBoundary(false, 0),
             'B' => State::WordBoundary(true, 0),
-            other => State::Char(Matcher::Exact(self.decode_char_escape(other)?), 0),
+            _ => match shorthand_class(ch) {
+                Some(item) => {
+                    self.charge_class_item()?;
+                    State::Char(
+                        Matcher::Class {
+                            negated: false,
+                            items: vec![item],
+                        },
+                        0,
+                    )
+                }
+                None => State::Char(Matcher::Exact(self.decode_char_escape(ch)?), 0),
+            },
         };
-        let id = self.push_state(state)?;
-        Ok(Frag {
-            start: id,
-            exits: vec![(id, ExitSlot::Single)],
-        })
+        self.single_frag(state)
     }
 
     fn decode_char_escape(&mut self, ch: char) -> Result<char, ScriptError> {
@@ -790,11 +903,7 @@ impl RegexParser {
         let mut items = Vec::new();
         while let Some(ch) = self.next() {
             if ch == ']' {
-                let id = self.push_state(State::Char(Matcher::Class { negated, items }, 0))?;
-                return Ok(Frag {
-                    start: id,
-                    exits: vec![(id, ExitSlot::Single)],
-                });
+                return self.single_frag(State::Char(Matcher::Class { negated, items }, 0));
             }
             let item = self.parse_class_atom(ch)?;
             if let ClassItem::Single(start_ch) = item
@@ -828,14 +937,9 @@ impl RegexParser {
         let Some(esc) = self.next() else {
             return Err(self.err("trailing `\\` in character class"));
         };
-        Ok(match esc {
-            'd' => ClassItem::Digit(false),
-            'D' => ClassItem::Digit(true),
-            'w' => ClassItem::Word(false),
-            'W' => ClassItem::Word(true),
-            's' => ClassItem::Space(false),
-            'S' => ClassItem::Space(true),
-            other => ClassItem::Single(self.decode_char_escape(other)?),
+        Ok(match shorthand_class(esc) {
+            Some(item) => item,
+            None => ClassItem::Single(self.decode_char_escape(esc)?),
         })
     }
 
@@ -848,4 +952,16 @@ impl RegexParser {
         self.pos += 1;
         Some(ch)
     }
+}
+
+fn shorthand_class(ch: char) -> Option<ClassItem> {
+    Some(match ch {
+        'd' => ClassItem::Digit(false),
+        'D' => ClassItem::Digit(true),
+        'w' => ClassItem::Word(false),
+        'W' => ClassItem::Word(true),
+        's' => ClassItem::Space(false),
+        'S' => ClassItem::Space(true),
+        _ => return None,
+    })
 }

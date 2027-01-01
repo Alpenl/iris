@@ -3,29 +3,21 @@ use super::{Editor, EditorEvent};
 use crate::model::{Motion, Selection};
 use gpui::{ClipboardItem, Context, KeyDownEvent, Window};
 
+const HORIZ: [[Motion; 2]; 2] = [
+    [Motion::Left, Motion::Right],
+    [Motion::WordLeft, Motion::WordRight],
+];
+
 impl Editor {
-    pub(super) fn key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn key(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         // The input method owns every key until it finishes.
-        if !self.model.marks().is_empty() {
-            return;
-        }
-        if self.handle(event, window, cx) {
-            window.prevent_default();
+        if self.model.marks.is_empty() && self.handle(event, w, cx) {
+            w.prevent_default();
             cx.stop_propagation();
         }
     }
 
-    fn handle(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    fn handle(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) -> bool {
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
         let mac = cx.platform_info().is_mac();
@@ -34,104 +26,90 @@ impl Editor {
         let lines = self.model.multiline;
 
         match key {
+            "left" | "right" | "home" | "end" | "a" | "e"
+                if (matches!(key, "left" | "right") && mac && main)
+                    || (matches!(key, "home" | "end") && !main)
+                    || (matches!(key, "a" | "e") && mac && mods.control) =>
+            {
+                let end = matches!(key, "right" | "end" | "e");
+                self.put(shift, w, cx, |e, s, w| {
+                    Selection::caret(e.row_edge(s.head, end, w))
+                });
+            }
             "left" | "right" => {
-                let right = key == "right";
-                if mac && main {
-                    self.go_row_edge(right, shift, window, cx);
-                } else {
-                    let motion = match (by_word, right) {
-                        (true, true) => Motion::WordRight,
-                        (true, false) => Motion::WordLeft,
-                        (false, true) => Motion::Right,
-                        (false, false) => Motion::Left,
-                    };
-                    self.model.go(motion, shift);
-                    self.moved(window, cx);
-                }
+                let m = HORIZ[usize::from(by_word)][usize::from(key == "right")];
+                self.step(w, cx, |d| d.go(m, shift));
             }
             "home" | "end" => {
-                let end = key == "end";
-                if main {
-                    self.model
-                        .go(if end { Motion::End } else { Motion::Start }, shift);
-                    self.moved(window, cx);
+                let m = if key == "end" {
+                    Motion::End
                 } else {
-                    self.go_row_edge(end, shift, window, cx);
-                }
+                    Motion::Start
+                };
+                self.step(w, cx, |d| d.go(m, shift));
             }
             "up" | "down" if lines => {
                 let down = key == "down";
                 if main && alt {
-                    self.add_caret(down, window, cx);
+                    self.add_caret(down, w, cx);
                 } else if alt && shift {
-                    self.edit(window, cx, |m| m.duplicate_lines());
+                    self.edit(w, cx, |m| m.duplicate_lines());
                 } else if alt {
-                    self.edit(window, cx, |m| m.move_lines(down));
+                    self.edit(w, cx, |m| m.move_lines(down));
                 } else if main && mac {
-                    self.model
-                        .go(if down { Motion::End } else { Motion::Start }, shift);
-                    self.moved(window, cx);
+                    let m = if down { Motion::End } else { Motion::Start };
+                    self.step(w, cx, |d| d.go(m, shift));
                 } else {
-                    self.by_rows(if down { 1 } else { -1 }, shift, window, cx);
+                    let rows = if down { 1 } else { -1 };
+                    self.put(shift, w, cx, |e, s, w| e.vertical(s, rows, w));
                 }
             }
             "pageup" | "pagedown" if lines => {
-                let page = self.frame.as_ref().map_or(1, |frame| {
-                    (frame.bounds.size.height / self.style.line_height) as isize - 2
-                });
+                let lh = self.style.line_height;
+                let p = self
+                    .frame
+                    .as_ref()
+                    .map_or(1, |f| (f.bounds.size.height / lh) as isize - 2);
                 let rows = if key == "pagedown" {
-                    page.max(1)
+                    p.max(1)
                 } else {
-                    -page.max(1)
+                    -p.max(1)
                 };
-                self.by_rows(rows, shift, window, cx);
+                self.put(shift, w, cx, |e, s, w| e.vertical(s, rows, w));
+            }
+            "backspace" | "delete" if mac && main => {
+                let end = key == "delete";
+                let ts: Vec<_> = self
+                    .model
+                    .selections
+                    .iter()
+                    .map(|s| (s.head, self.row_edge(s.head, end, w)))
+                    .collect();
+                let to = |_: &_, at| ts.iter().find(|(f, _)| *f == at).map_or(at, |t| t.1);
+                self.edit(w, cx, |m| m.delete_to(to));
             }
             "backspace" | "delete" => {
-                let forward = key == "delete";
-                if mac && main {
-                    let targets = self.edges(forward, window);
-                    self.edit(window, cx, |m| {
-                        m.delete_to(|_, at| {
-                            targets
-                                .iter()
-                                .find(|(from, _)| *from == at)
-                                .map_or(at, |t| t.1)
-                        })
-                    });
-                } else {
-                    let motion = match (by_word, forward) {
-                        (true, true) => Motion::WordRight,
-                        (true, false) => Motion::WordLeft,
-                        (false, true) => Motion::Right,
-                        (false, false) => Motion::Left,
-                    };
-                    self.edit(window, cx, |m| m.delete(motion));
-                }
+                let m = HORIZ[usize::from(by_word)][usize::from(key == "delete")];
+                self.edit(w, cx, |d| d.delete(m));
             }
             "enter" if !lines => cx.emit(EditorEvent::Submit { back: shift }),
-            "enter" if !main && !alt => self.edit(window, cx, |m| m.newline()),
+            "enter" if !main && !alt => self.edit(w, cx, |m| m.newline()),
             "tab" if lines && !main && !alt && !mods.control => {
-                self.edit(window, cx, |m| if shift { m.outdent() } else { m.indent() });
+                self.edit(w, cx, |m| if shift { m.outdent() } else { m.indent() });
             }
             "escape" => {
                 if self.find_bar.is_some() {
-                    self.close_find(window, cx);
-                } else if self.model.selections().len() > 1 {
-                    let keep = self.model.primary();
-                    self.model.select_one(keep);
-                    self.moved(window, cx);
+                    self.close_find(w, cx);
+                } else if self.model.selections.len() > 1 {
+                    self.step(w, cx, |m| m.select_one(m.primary()));
                 } else if lines && !self.model.primary().is_empty() {
-                    let head = self.model.primary().head;
-                    self.model.select_one(Selection::caret(head));
-                    self.moved(window, cx);
+                    self.step(w, cx, |m| m.select_one(Selection::caret(m.primary().head)));
                 } else {
                     cx.emit(EditorEvent::Cancel);
                     return false;
                 }
             }
-            "a" if mac && mods.control => self.go_row_edge(false, shift, window, cx),
-            "e" if mac && mods.control => self.go_row_edge(true, shift, window, cx),
-            _ if main => return self.command(key, alt, shift, window, cx),
+            _ if main => return self.command(key, alt, shift, w, cx),
             _ => return false,
         }
         true
@@ -142,155 +120,99 @@ impl Editor {
         key: &str,
         alt: bool,
         shift: bool,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let lines = self.model.multiline;
-        let mac = cx.platform_info().is_mac();
+        let (lines, mac) = (self.model.multiline, cx.platform_info().is_mac());
         match (key, alt, shift) {
             ("a", false, false) => {
-                self.model.select_all();
-                self.moved(window, cx);
+                self.step(w, cx, |m| m.select_all());
                 self.reveal = false;
             }
-            ("c", false, false) => self.copy(cx),
-            ("x", false, false) => {
-                self.copy(cx);
-                self.edit(window, cx, |m| {
-                    if m.copied().is_empty() {
-                        m.delete_lines()
-                    } else {
-                        m.delete(Motion::Left)
-                    }
-                });
-            }
+            ("c", false, false) => _ = self.copy(cx),
+            ("x", false, false) if self.copy(cx) => self.edit(w, cx, |m| {
+                if m.selections.iter().any(|s| !s.is_empty()) {
+                    m.delete_selected()
+                } else {
+                    m.delete_lines()
+                }
+            }),
+            ("x", false, false) => {}
             ("v", false, _) => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.edit(window, cx, |m| m.paste(&text));
+                if let Some(t) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    self.edit(w, cx, |m| m.paste(&t));
                 }
             }
             ("z", false, _) | ("y", false, false) => {
                 let redo = shift || key == "y";
-                self.edit(window, cx, |m| {
-                    if redo {
-                        m.redo()
-                    } else {
-                        m.undo()
-                    };
+                self.edit(w, cx, |m| {
+                    let _ = if redo { m.redo() } else { m.undo() };
                     true
                 });
             }
             _ if !lines => return false,
-            ("d", false, false) => {
-                self.model.select_next();
-                self.moved(window, cx);
-            }
+            ("d", false, false) => self.step(w, cx, |m| m.select_next()),
             ("l", false, true) => {
-                self.model.select_every();
-                self.moved(window, cx);
+                self.step(w, cx, |m| m.select_every());
                 self.reveal = false;
             }
-            ("l", false, false) => {
-                self.model.select_lines();
-                self.moved(window, cx);
-            }
-            ("k", false, true) => self.edit(window, cx, |m| m.delete_lines()),
-            ("b", false, false) => self.edit(window, cx, |m| m.toggle_wrap("**")),
-            ("i", false, false) => self.edit(window, cx, |m| m.toggle_wrap("*")),
-            ("]", false, false) => self.edit(window, cx, |m| m.indent()),
-            ("[", false, false) => self.edit(window, cx, |m| m.outdent()),
+            ("l", false, false) => self.step(w, cx, |m| m.select_lines()),
+            ("k", false, true) => self.edit(w, cx, |m| m.delete_lines()),
+            ("b", false, false) => self.edit(w, cx, |m| m.toggle_wrap("**")),
+            ("i", false, false) => self.edit(w, cx, |m| m.toggle_wrap("*")),
+            ("]", false, false) => self.edit(w, cx, |m| m.indent()),
+            ("[", false, false) => self.edit(w, cx, |m| m.outdent()),
             ("[" | "]", true, false) => {
                 let line = self.model.line_of(self.model.primary().head);
                 if self.model.is_folded(line) == (key == "]") {
-                    self.model.toggle_fold(line);
-                    self.moved(window, cx);
+                    self.step(w, cx, |m| m.toggle_fold(line));
                 }
             }
-            ("f", _, false) => self.open_find(window, cx),
-            ("h", false, false) if !mac => self.open_find(window, cx),
-            ("g", false, _) if self.find_bar.is_some() => self.step_find(shift, window, cx),
+            ("f", _, false) => self.open_find(w, cx),
+            ("h", false, false) if !mac => self.open_find(w, cx),
+            ("g", false, _) if self.find_bar.is_some() => self.step_find(shift, w, cx),
             _ => return false,
         }
         true
     }
 
-    /// Without a selection, copy the caret's whole line.
-    fn copy(&self, cx: &mut Context<Self>) {
-        let mut text = self.model.copied();
-        if text.is_empty() {
-            if !self.model.multiline {
-                return;
-            }
-            let line = self.model.line_of(self.model.primary().head);
-            text = format!("{}\n", self.model.line(line));
-        }
+    fn copy(&self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.model.copy_text() else {
+            return false;
+        };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
     }
 
-    fn edges(&self, end: bool, window: &Window) -> Vec<(usize, usize)> {
-        self.model
-            .selections()
-            .iter()
-            .map(|s| (s.head, self.row_edge(s.head, end, window)))
-            .collect()
-    }
-
-    fn go_row_edge(
+    fn put(
         &mut self,
-        end: bool,
         extend: bool,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
+        step: impl Fn(&Self, &Selection, &Window) -> Selection,
     ) {
-        let heads = self.edges(end, window);
-        self.put(
-            heads.into_iter().map(|(_, to)| Selection::caret(to)),
-            extend,
-        );
-        self.moved(window, cx);
+        let mut next = Vec::with_capacity(self.model.selections.len());
+        for s in &self.model.selections {
+            let mut head = step(self, s, w);
+            if extend {
+                head.anchor = s.anchor;
+            }
+            next.push(head);
+        }
+        let p = self.model.primary;
+        self.step(w, cx, |m| m.select(next, p));
     }
 
-    fn by_rows(&mut self, rows: isize, extend: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let heads: Vec<Selection> = self
-            .model
-            .selections()
-            .iter()
-            .map(|s| self.vertical(s, rows, window))
-            .collect();
-        self.put(heads.into_iter(), extend);
-        self.moved(window, cx);
-    }
-
-    fn put(&mut self, heads: impl Iterator<Item = Selection>, extend: bool) {
-        let primary = self.model.primary();
-        let old = self.model.selections();
-        let index = old.iter().position(|s| *s == primary).unwrap_or(0);
-        let next = old
-            .iter()
-            .zip(heads)
-            .map(|(s, mut head)| {
-                if extend {
-                    head.anchor = s.anchor;
-                }
-                head
-            })
-            .collect();
-        self.model.select(next, index);
-    }
-
-    /// One more caret above the first or below the last.
-    fn add_caret(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let mut all = self.model.selections().to_vec();
-        let edge = if down { all.last() } else { all.first() };
-        if let Some(edge) = edge.copied() {
-            let next = self.vertical(&edge, if down { 1 } else { -1 }, window);
-            // At the first or last row the caret has nowhere to go.
+    fn add_caret(&mut self, down: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let mut all = self.model.selections.clone();
+        if let Some(&edge) = if down { all.last() } else { all.first() } {
+            let next = self.vertical(&edge, if down { 1 } else { -1 }, w);
             if next.goal.is_some() {
                 all.push(next);
-                let primary = all.len() - 1;
-                self.model.select(all, primary);
+                let p = all.len() - 1;
+                self.model.select(all, p);
             }
         }
-        self.moved(window, cx);
+        self.moved(w, cx);
     }
 }

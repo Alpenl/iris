@@ -4,7 +4,7 @@
 use std::ffi::{c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr;
 use std::sync::{OnceLock, mpsc};
 
@@ -50,26 +50,27 @@ fn window_number(window: &gpui::Window) -> Result<u32, &'static str> {
 
 /// Call on the main thread and poll the receiver with a deadline on subsequent frames.
 pub(crate) fn sample(window: &gpui::Window) -> Result<mpsc::Receiver<Sample>, &'static str> {
-    let number = window_number(window)?;
-    let (tx, rx) = mpsc::sync_channel(1);
-    let ready = RcBlock::new(move |content: *mut c_void, error: *mut c_void| {
-        let result = guarded(|| {
-            if content.is_null() || !error.is_null() {
-                return Err("own-window lookup failed");
+    capture_window(
+        window,
+        |filter| {
+            // SAFETY: `filter` is a live `SCContentFilter`.
+            let bounds: Rect = unsafe { msg_send![filter, contentRect] };
+            let scale = (320.0 / bounds.w.max(bounds.h)).min(1.0);
+            let w = (bounds.w * scale).round() as usize;
+            let h = (bounds.h * scale).round() as usize;
+            if w.min(h) < SIDE || w.max(h) > 320 {
+                return Err("invalid window dimensions");
             }
-            // SAFETY: SCK lends this process's content for this callback only.
-            unsafe { request(content.cast(), number, tx.clone()) }
-        });
-        if let Err(error) = result {
-            let _ = tx.try_send(Err(error));
-        }
-    });
-    // SAFETY: The selector was checked below. SCK retains the copied completion block.
-    unsafe {
-        let _: () = msg_send![class!(SCShareableContent),
-            getCurrentProcessShareableContentWithCompletionHandler: std::ptr::from_ref(&*ready).cast::<c_void>()];
-    }
-    Ok(rx)
+            Ok((w, h))
+        },
+        "window sample unavailable",
+        |image| {
+            // SAFETY: The CGImage is borrowed only during this completion.
+            // Quartz bitmap coordinates start at the bottom. Return the center,
+            // then two separate markers in visual top-to-bottom order.
+            unsafe { Ok([tile(image, 2)?, tile(image, 3)?, tile(image, 1)?]) }
+        },
+    )
 }
 
 /// Capture this process's live GPUI window as a full-resolution Retina PNG without
@@ -78,8 +79,40 @@ pub(crate) fn capture_png(
     window: &gpui::Window,
     path: &Path,
 ) -> Result<mpsc::Receiver<Result<(), &'static str>>, &'static str> {
-    let number = window_number(window)?;
     let path = path.to_path_buf();
+    capture_window(
+        window,
+        |filter| {
+            // SAFETY: `filter` is a live `SCContentFilter`.
+            let bounds: Rect = unsafe { msg_send![filter, contentRect] };
+            let scale: f32 = unsafe { msg_send![filter, pointPixelScale] };
+            let factor = if scale.is_finite() && scale > 0.0 {
+                f64::from(scale)
+            } else {
+                1.0
+            };
+            let w = (bounds.w * factor).round() as usize;
+            let h = (bounds.h * factor).round() as usize;
+            if w == 0 || h == 0 || w > 8192 || h > 8192 {
+                return Err("invalid screenshot dimensions");
+            }
+            Ok((w, h))
+        },
+        "window screenshot unavailable",
+        move |image| {
+            // SAFETY: ImageIO borrows the CGImage before this completion returns.
+            unsafe { write_png(image, &path) }
+        },
+    )
+}
+
+fn capture_window<T: Send + 'static>(
+    window: &gpui::Window,
+    dimensions: impl Fn(Id) -> Result<(usize, usize), &'static str> + 'static,
+    missing_err: &'static str,
+    on_image: impl Fn(*mut c_void) -> Result<T, &'static str> + Clone + 'static,
+) -> Result<mpsc::Receiver<Result<T, &'static str>>, &'static str> {
+    let number = window_number(window)?;
     let (tx, rx) = mpsc::sync_channel(1);
     let ready = RcBlock::new(move |content: *mut c_void, error: *mut c_void| {
         let result = guarded(|| {
@@ -87,7 +120,16 @@ pub(crate) fn capture_png(
                 return Err("own-window lookup failed");
             }
             // SAFETY: SCK lends this process's content for this callback only.
-            unsafe { request_png(content.cast(), number, path.clone(), tx.clone()) }
+            unsafe {
+                request_capture(
+                    content.cast(),
+                    number,
+                    &dimensions,
+                    missing_err,
+                    on_image.clone(),
+                    tx.clone(),
+                )
+            }
         });
         if let Err(error) = result {
             let _ = tx.try_send(Err(error));
@@ -157,10 +199,13 @@ unsafe fn find_own_window(content: Id, number: u32) -> Result<Id, &'static str> 
     }
 }
 
-unsafe fn request(
+unsafe fn request_capture<T: Send + 'static>(
     content: Id,
     number: u32,
-    tx: mpsc::SyncSender<Sample>,
+    dimensions: &impl Fn(Id) -> Result<(usize, usize), &'static str>,
+    missing_err: &'static str,
+    on_image: impl Fn(*mut c_void) -> Result<T, &'static str> + 'static,
+    tx: mpsc::SyncSender<Result<T, &'static str>>,
 ) -> Result<(), &'static str> {
     // SAFETY: Caller passes a live current-process SCShareableContent.
     let item = unsafe { find_own_window(content, number)? };
@@ -168,12 +213,9 @@ unsafe fn request(
     let finished = RcBlock::new(move |image: *mut c_void, error: *mut c_void| {
         let result = guarded(|| {
             if image.is_null() || !error.is_null() {
-                return Err("window sample unavailable");
+                return Err(missing_err);
             }
-            // SAFETY: The CGImage is borrowed only during this completion.
-            // Quartz bitmap coordinates start at the bottom. Return the center,
-            // then two separate markers in visual top-to-bottom order.
-            unsafe { Ok([tile(image, 2)?, tile(image, 3)?, tile(image, 1)?]) }
+            on_image(image)
         });
         let _ = tx.try_send(result);
     });
@@ -194,71 +236,7 @@ unsafe fn request(
             return Err("missing window configuration");
         }
         let config = StrongPtr::new(config);
-        let bounds: Rect = msg_send![*filter, contentRect];
-        let scale = (320.0 / bounds.w.max(bounds.h)).min(1.0);
-        let w = (bounds.w * scale).round() as usize;
-        let h = (bounds.h * scale).round() as usize;
-        if w.min(h) < SIDE || w.max(h) > 320 {
-            return Err("invalid window dimensions");
-        }
-        let _: () = msg_send![*config, setWidth: w];
-        let _: () = msg_send![*config, setHeight: h];
-        let _: () = msg_send![*config, setIgnoreShadowsSingleWindow: YES];
-        let _: () = msg_send![*config, setIncludeChildWindows: NO];
-        let _: () = msg_send![*config, setShowsCursor: NO];
-        let _: () = msg_send![class!(SCScreenshotManager),
-            captureImageWithFilter: *filter configuration: *config completionHandler: std::ptr::from_ref(&*finished).cast::<c_void>()];
-    }
-    Ok(())
-}
-
-unsafe fn request_png(
-    content: Id,
-    number: u32,
-    path: PathBuf,
-    tx: mpsc::SyncSender<Result<(), &'static str>>,
-) -> Result<(), &'static str> {
-    // SAFETY: Caller passes a live current-process SCShareableContent.
-    let item = unsafe { find_own_window(content, number)? };
-
-    let finished = RcBlock::new(move |image: *mut c_void, error: *mut c_void| {
-        let result = guarded(|| {
-            if image.is_null() || !error.is_null() {
-                return Err("window screenshot unavailable");
-            }
-            // SAFETY: ImageIO borrows the CGImage before this completion returns.
-            unsafe { write_png(image, &path) }
-        });
-        let _ = tx.try_send(result);
-    });
-    // SAFETY: Single-window filter scoped strictly to this process's live window.
-    unsafe {
-        let filter: Id = msg_send![class!(SCContentFilter), alloc];
-        if filter.is_null() {
-            return Err("missing window filter");
-        }
-        let filter: Id = msg_send![filter, initWithDesktopIndependentWindow: item];
-        if filter.is_null() {
-            return Err("window filter unavailable");
-        }
-        let filter = StrongPtr::new(filter);
-        let config: Id = msg_send![class!(SCStreamConfiguration), new];
-        if config.is_null() {
-            return Err("missing window configuration");
-        }
-        let config = StrongPtr::new(config);
-        let bounds: Rect = msg_send![*filter, contentRect];
-        let scale: f32 = msg_send![*filter, pointPixelScale];
-        let factor = if scale.is_finite() && scale > 0.0 {
-            f64::from(scale)
-        } else {
-            1.0
-        };
-        let w = (bounds.w * factor).round() as usize;
-        let h = (bounds.h * factor).round() as usize;
-        if w == 0 || h == 0 || w > 8192 || h > 8192 {
-            return Err("invalid screenshot dimensions");
-        }
+        let (w, h) = dimensions(*filter)?;
         let _: () = msg_send![*config, setWidth: w];
         let _: () = msg_send![*config, setHeight: h];
         let _: () = msg_send![*config, setIgnoreShadowsSingleWindow: YES];

@@ -176,14 +176,23 @@ impl SubtitleTrack {
     /// Prefer the original cue start. If another line occupied that point
     /// (or the clipped origin), only its reappearance can seek to this text.
     pub(super) fn seek_point(&self, millis: i64, origin: i64) -> Option<(i64, bool)> {
+        self.seek_point_index(millis, origin)
+            .map(|(at, restored, _)| (at, restored))
+    }
+
+    pub(super) fn seek_point_index(&self, millis: i64, origin: i64) -> Option<(i64, bool, usize)> {
         let (since, index) = self.visible(millis)?;
         let start = self.cues[index].start;
         let target = start.max(origin);
         if since > target && self.visible(target)?.1 != index {
-            Some((since, true))
+            Some((since, true, index))
         } else {
-            Some((start, false))
+            Some((start, false, index))
         }
+    }
+
+    pub(super) fn cue_text(&self, index: usize) -> Arc<str> {
+        Arc::clone(&self.cues[index].text)
     }
 
     pub(super) fn at(&self, millis: i64) -> Option<Arc<str>> {

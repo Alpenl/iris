@@ -99,20 +99,7 @@ impl NewFile {
     }
 
     fn directory_id(&self) -> io::Result<(u64, u64)> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let meta = self.directory.metadata()?;
-            Ok((meta.dev(), meta.ino()))
-        }
-        #[cfg(windows)]
-        {
-            let meta = windows_info(&self.directory)?;
-            Ok((
-                u64::from(meta.dwVolumeSerialNumber),
-                (u64::from(meta.nFileIndexHigh) << 32) | u64::from(meta.nFileIndexLow),
-            ))
-        }
+        crate::fs_util::file_object_id(&self.directory)
     }
 
     fn open_retained(&self, path: &Path) -> io::Result<File> {
@@ -138,7 +125,7 @@ impl NewFile {
         {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-            OpenOptions::new()
+            std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -195,12 +182,11 @@ impl NewFile {
         })
     }
 
-    fn lock_checkpoint(
+    fn preflight_dir(
         &self,
         receipt: &FileCheckpoint,
-        check_space: bool,
-        mut allowed: impl FnMut() -> bool,
-    ) -> io::Result<(File, FileStamp)> {
+        allowed: &mut impl FnMut() -> bool,
+    ) -> io::Result<PathBuf> {
         if !allowed() {
             return Err(ErrorKind::Interrupted.into());
         }
@@ -208,14 +194,23 @@ impl NewFile {
         if self.directory_id()? != receipt.directory {
             return Err(changed());
         }
-        let path = self.folder().join(&receipt.leaf);
+        Ok(self.folder().join(&receipt.leaf))
+    }
+
+    fn lock_checkpoint(
+        &self,
+        receipt: &FileCheckpoint,
+        check_space: bool,
+        mut allowed: impl FnMut() -> bool,
+    ) -> io::Result<(File, FileStamp)> {
+        let path = self.preflight_dir(receipt, &mut allowed)?;
         let stamp = FileStamp::read(&path)?.ok_or(ErrorKind::NotFound)?;
         if stamp.object_id() != Some(receipt.object) || stamp.len() != receipt.confirmed {
             return Err(changed());
         }
         let file = self.open_retained(&path)?;
-        if is_symlink_or_reparse(&file.metadata()?)
-            || !single_link(&file)?
+        if crate::fs_util::is_symlink_or_reparse(&file.metadata()?)
+            || !has_single_link(&file)?
             || FileStamp::from_file(&file, &file.metadata()?)? != stamp
         {
             return Err(changed());
@@ -240,7 +235,7 @@ impl NewFile {
         }
         self.check()?;
         FileStamp::verify(&path, Some(&current))?;
-        if !single_link(&file)? || !allowed() {
+        if !has_single_link(&file)? || !allowed() {
             return Err(ErrorKind::Interrupted.into());
         }
         // Only take cleanup responsibility after the last verification. A
@@ -269,14 +264,7 @@ impl DiscardProbe<'_> {
     /// Only after the owning profile confirms this is still the reviewed
     /// receipt. Recheck identity and hash the prefix under the same lock.
     pub fn discard(self, mut allowed: impl FnMut() -> bool) -> io::Result<()> {
-        if !allowed() {
-            return Err(ErrorKind::Interrupted.into());
-        }
-        self.target.check()?;
-        if self.target.directory_id()? != self.receipt.directory {
-            return Err(changed());
-        }
-        let path = self.target.folder().join(&self.receipt.leaf);
+        let path = self.target.preflight_dir(self.receipt, &mut allowed)?;
         if let Some(locked) = self.locked {
             drop(self.target.open_checked(self.receipt, locked, allowed)?);
         }
@@ -296,13 +284,14 @@ impl PendingFile {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let (sha256, stamp) = self.verified(&mut allowed)?;
-        let file = self.file.as_ref().ok_or(ErrorKind::BrokenPipe)?;
-        let leaf = file
+        let leaf = self
+            .file()?
             .path()
             .file_name()
             .and_then(|s| s.to_str())
             .filter(|s| valid_scratch_name(s))
-            .ok_or(ErrorKind::InvalidData)?;
+            .ok_or(ErrorKind::InvalidData)?
+            .to_owned();
         if !allowed() {
             return Err(ErrorKind::Interrupted.into());
         }
@@ -310,7 +299,7 @@ impl PendingFile {
             target: self.destination.checkpoint_key(),
             binding,
             directory: self.destination.directory_id()?,
-            leaf: leaf.to_owned(),
+            leaf,
             object: stamp.object_id().ok_or(ErrorKind::Unsupported)?,
             size: self.size,
             confirmed: self.confirmed,

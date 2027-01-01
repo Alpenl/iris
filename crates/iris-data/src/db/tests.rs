@@ -21,16 +21,25 @@ fn change<'a>(
     }
 }
 
-#[test]
-fn stale_last_change_rolls_back_queue_and_revision() {
+fn setup() -> (TempDir, Profile) {
     let dir = TempDir::new().unwrap();
     let p = profile(&dir);
+    (dir, p)
+}
+
+fn put<'a>(collection: Collection, key: &'a str, value: &'a [u8]) -> Change<'a> {
+    change(collection, key, None, value)
+}
+
+#[test]
+fn stale_last_change_rolls_back_queue_and_revision() {
+    let (dir, p) = setup();
     let mut db = Database::open(&p).unwrap();
     assert!(matches!(Database::open(&p), Err(DbError::Busy)));
     let session = db.session_id();
-    let first = change(Collection::Progress, "a", None, b"10");
+    let first = put(Collection::Progress, "a", b"10");
     assert_eq!(db.commit(session, &[first]), Ok(1));
-    let queue = change(Collection::Queue, "selection", None, b"a");
+    let queue = put(Collection::Queue, "selection", b"a");
     assert_eq!(db.commit(session, &[queue, first]), Err(DbError::Conflict));
     assert_eq!(db.get(Collection::Queue, "selection"), Ok(None));
     assert_eq!(db.revision(), Ok(1));
@@ -60,11 +69,10 @@ fn stale_last_change_rolls_back_queue_and_revision() {
 
 #[test]
 fn invalid_batches_and_literal_prefixes() {
-    let dir = TempDir::new().unwrap();
-    let p = profile(&dir);
+    let (_dir, p) = setup();
     let mut db = Database::open(&p).unwrap();
     let session = db.session_id();
-    let row = |key| change(Collection::Library, key, None, b"x");
+    let row = |key| put(Collection::Library, key, b"x");
     assert_eq!(db.commit(session, &[]), Err(DbError::Invalid));
     for key in ["", "a\0b"] {
         assert_eq!(db.commit(session, &[row(key)]), Err(DbError::Invalid));
@@ -83,10 +91,12 @@ fn invalid_batches_and_literal_prefixes() {
     assert_eq!(db.list(Collection::Library, "A%_").unwrap().len(), 2);
     let page = db.list_page(Collection::Library, "A%_", None, 1).unwrap();
     assert_eq!(page[0].0, "A%_一");
-    let more = db
-        .list_page(Collection::Library, "A%_", Some(&page[0].0), 1)
-        .unwrap();
-    assert_eq!(more[0].0, "A%_二");
+    assert_eq!(
+        db.list_page(Collection::Library, "A%_", Some(&page[0].0), 1)
+            .unwrap()[0]
+            .0,
+        "A%_二"
+    );
     assert!(db.list(Collection::Notes, "").unwrap().is_empty());
     assert_eq!(
         db.list_page(Collection::Library, "", None, 0),
@@ -96,8 +106,7 @@ fn invalid_batches_and_literal_prefixes() {
 
 #[test]
 fn existing_empty_damaged_and_future_files_stay_untouched() {
-    let dir = TempDir::new().unwrap();
-    let p = profile(&dir);
+    let (_dir, p) = setup();
     let path = p.checked_file(FILE).unwrap();
     for content in [&b""[..], b"truncated"] {
         fs::write(&path, content).unwrap();
@@ -117,16 +126,18 @@ fn existing_empty_damaged_and_future_files_stay_untouched() {
 
 #[test]
 fn restore_is_consistent_same_profile_and_create_only() {
-    let dir = TempDir::new().unwrap();
-    let p = profile(&dir);
+    let (dir, p) = setup();
     let path = p.checked_file(FILE).unwrap();
     let snapshot = dir.path().join("snapshot.sqlite3");
     let mut db = Database::open(&p).unwrap();
-    let a = change(Collection::Notes, "summary", None, b"a");
-    db.commit(p.session_id(), &[a]).unwrap();
+    db.commit(p.session_id(), &[put(Collection::Notes, "summary", b"a")])
+        .unwrap();
     assert_eq!(db.backup(&snapshot), Ok(1));
-    let b = change(Collection::Notes, "summary", Some(1), b"b");
-    db.commit(p.session_id(), &[b]).unwrap();
+    db.commit(
+        p.session_id(),
+        &[change(Collection::Notes, "summary", Some(1), b"b")],
+    )
+    .unwrap();
     assert_eq!(db.backup(&snapshot), Err(DbError::Conflict));
     drop(db);
     assert!(matches!(
@@ -134,14 +145,12 @@ fn restore_is_consistent_same_profile_and_create_only() {
         Err(DbError::Conflict)
     ));
     assert_eq!(Database::open(&p).unwrap().revision(), Ok(2));
-    let other = TempDir::new().unwrap();
-    let other_profile = profile(&other);
+    let (_other, other_profile) = setup();
     assert!(matches!(
         Database::restore(&other_profile, &snapshot),
         Err(DbError::Stale)
     ));
     assert!(!other_profile.checked_file(FILE).unwrap().exists());
-
     fs::remove_file(&path).unwrap();
     let restored = Database::restore(&p, &snapshot).unwrap();
     assert_eq!(restored.revision(), Ok(1));
@@ -458,12 +467,13 @@ fn diagnostics_cannot_create_migrate_or_write_records() {
 
 #[test]
 fn clear_progress_and_recent_only_delete_their_namespaces_and_keep_schema_valid() {
-    let dir = TempDir::new().unwrap();
-    let profile = profile(&dir);
+    let (_dir, profile) = setup();
     let session = profile.session_id();
     let mut db = Database::open(&profile).unwrap();
-    assert_eq!(db.clear_progress(session), Ok(0));
-    assert_eq!(db.clear_recent(session), Ok(0));
+    assert_eq!(
+        (db.clear_progress(session), db.clear_recent(session)),
+        (Ok(0), Ok(0))
+    );
     assert_eq!(
         db.delete_prefix(session, Collection::Progress, ""),
         Err(DbError::Invalid)
@@ -475,30 +485,27 @@ fn clear_progress_and_recent_only_delete_their_namespaces_and_keep_schema_valid(
     db.commit(
         session,
         &[
-            change(Collection::Progress, "folder-skip/v1/abc", None, b"skip"),
-            change(Collection::Progress, "viewer-passage/v1/def", None, b"mark"),
-            change(Collection::Progress, "progress/1/1/1", None, b"p1"),
-            change(Collection::Queue, "selected", None, b"sel"),
-            change(Collection::Queue, "download/1", None, b"dl"),
-            change(Collection::Queue, "recent/a", None, b"ra"),
+            put(Collection::Progress, "folder-skip/v1/abc", b"skip"),
+            put(Collection::Progress, "viewer-passage/v1/def", b"mark"),
+            put(Collection::Progress, "progress/1/1/1", b"p1"),
+            put(Collection::Queue, "selected", b"sel"),
+            put(Collection::Queue, "download/1", b"dl"),
+            put(Collection::Queue, "recent/a", b"ra"),
         ],
     )
     .unwrap();
-    // Make a progress entry the highest revision so deletion exercises state.revision resync.
     db.commit(
         session,
-        &[change(Collection::Progress, "progress/1/2/1", None, b"p2")],
+        &[put(Collection::Progress, "progress/1/2/1", b"p2")],
     )
     .unwrap();
     assert_eq!(db.count_prefix(Collection::Progress, "progress/"), Ok(2));
     assert_eq!(db.count_prefix(Collection::Queue, "recent/"), Ok(1));
     assert_eq!(db.count_prefix(Collection::Progress, "prog%"), Ok(0));
     drop(db);
-
     let mut reader = Database::open_read_only(&profile).unwrap();
     assert_eq!(reader.clear_progress(session), Err(DbError::ReadOnly));
     drop(reader);
-
     let mut db = Database::open_current(&profile).unwrap();
     assert_eq!(db.clear_progress(session), Ok(2));
     assert_eq!(db.count_prefix(Collection::Progress, "progress/"), Ok(0));
@@ -519,8 +526,6 @@ fn clear_progress_and_recent_only_delete_their_namespaces_and_keep_schema_valid(
     assert!(db.get(Collection::Queue, "download/1").unwrap().is_some());
     assert_eq!(db.clear_progress(session), Ok(0));
     drop(db);
-
-    // Reopening verifies state.revision, max(records.revision), and changes FK consistency.
     let reopened = Database::open_current(&profile).unwrap();
     assert_eq!(reopened.revision(), Ok(1));
     assert_eq!(reopened.list(Collection::Progress, "").unwrap().len(), 2);
@@ -529,46 +534,37 @@ fn clear_progress_and_recent_only_delete_their_namespaces_and_keep_schema_valid(
 
 #[test]
 fn prune_missing_and_favorites_are_exact_transactional_and_fail_closed() {
-    let dir = TempDir::new().unwrap();
-    let profile = profile(&dir);
+    let (_dir, profile) = setup();
     let session = profile.session_id();
     let mut db = Database::open(&profile).unwrap();
     db.commit(
         session,
         &[
-            change(Collection::Queue, "recent/1", None, b"/missing/a.mkv"),
-            change(Collection::Queue, "recent/2", None, b"/live/b.mkv"),
-            change(
+            put(Collection::Queue, "recent/1", b"/missing/a.mkv"),
+            put(Collection::Queue, "recent/2", b"/live/b.mkv"),
+            put(
                 Collection::Queue,
                 "recent/3",
-                None,
                 b"https://example.invalid/stream.mp4",
             ),
-            change(
-                Collection::Progress,
-                "progress/1/1/1",
-                None,
-                b"\x01binary-resume",
-            ),
-            change(
+            put(Collection::Progress, "progress/1/1/1", b"\x01binary-resume"),
+            put(
                 Collection::Progress,
                 "progress/1/2/1",
-                None,
                 b"file:///missing/c.mkv",
             ),
-            change(
+            put(
                 Collection::Progress,
                 "folder-skip/v1/abc",
-                None,
                 b"/missing/d.mkv",
             ),
         ],
     )
     .unwrap();
-    let pruned = db
-        .prune_missing(session, |target| target.contains("/missing/"))
-        .unwrap();
-    assert_eq!(pruned, 2);
+    assert_eq!(
+        db.prune_missing(session, |t| t.contains("/missing/")),
+        Ok(2)
+    );
     assert_eq!(db.count_prefix(Collection::Queue, "recent/"), Ok(2));
     assert_eq!(db.count_prefix(Collection::Progress, "progress/"), Ok(1));
     assert!(
@@ -577,7 +573,7 @@ fn prune_missing_and_favorites_are_exact_transactional_and_fail_closed() {
             .is_some()
     );
     assert_eq!(
-        db.prune_missing(session, |target| target.contains("/missing/")),
+        db.prune_missing(session, |t| t.contains("/missing/")),
         Ok(0)
     );
     assert_eq!(
@@ -588,16 +584,17 @@ fn prune_missing_and_favorites_are_exact_transactional_and_fail_closed() {
     assert_eq!(db.set_favorite(session, "a.mkv", true), Ok(true));
     assert_eq!(db.set_favorite(session, "a.mkv", true), Ok(false));
     assert_eq!(db.set_favorite(session, "a.mkv2", true), Ok(true));
-    assert_eq!(db.is_favorite("a.mkv"), Ok(true));
-    assert_eq!(db.is_favorite("a.mkv2"), Ok(true));
     assert_eq!(
-        db.list_favorites().unwrap(),
-        vec!["a.mkv".to_owned(), "a.mkv2".to_owned()]
+        (db.is_favorite("a.mkv"), db.is_favorite("a.mkv2")),
+        (Ok(true), Ok(true))
     );
+    assert_eq!(db.list_favorites().unwrap(), vec!["a.mkv", "a.mkv2"]);
     assert_eq!(db.set_favorite(session, "a.mkv", false), Ok(true));
     assert_eq!(db.set_favorite(session, "a.mkv", false), Ok(false));
-    assert_eq!(db.is_favorite("a.mkv"), Ok(false));
-    assert_eq!(db.is_favorite("a.mkv2"), Ok(true));
+    assert_eq!(
+        (db.is_favorite("a.mkv"), db.is_favorite("a.mkv2")),
+        (Ok(false), Ok(true))
+    );
     assert_eq!(
         db.set_favorite(session, "bad\nuri", true),
         Err(DbError::Invalid)
@@ -607,37 +604,35 @@ fn prune_missing_and_favorites_are_exact_transactional_and_fail_closed() {
         Err(DbError::Stale)
     );
     drop(db);
-
-    let reopened = Database::open_current(&profile).unwrap();
     assert_eq!(
-        reopened.list_favorites().unwrap(),
-        vec!["a.mkv2".to_owned()]
+        Database::open_current(&profile)
+            .unwrap()
+            .list_favorites()
+            .unwrap(),
+        vec!["a.mkv2"]
     );
 }
 
 #[test]
 fn recent_files_are_ordered_unique_bounded_and_carry_progress() {
-    let dir = TempDir::new().unwrap();
-    let profile = profile(&dir);
+    let (_dir, profile) = setup();
     let session = profile.session_id();
     let mut db = Database::open(&profile).unwrap();
     db.commit(
         session,
-        &[change(Collection::Progress, "progress/1/2/3", None, b"p")],
+        &[put(Collection::Progress, "progress/1/2/3", b"p")],
     )
     .unwrap();
     db.touch_recent(session, "1/2/3", "/v/a.mkv", 100).unwrap();
     db.touch_recent(session, "1/4/5", "/v/b.mkv", 200).unwrap();
-    // The clock went back, and the file is already listed.
     db.touch_recent(session, "1/2/3", "/v/a.mkv", 50).unwrap();
     assert_eq!(
         db.recent().unwrap(),
         [
             ("/v/a.mkv".to_owned(), Some(b"p".to_vec())),
-            ("/v/b.mkv".to_owned(), None),
+            ("/v/b.mkv".to_owned(), None)
         ]
     );
-    // The same path with new contents replaces the old identity.
     db.touch_recent(session, "1/4/6", "/v/b.mkv", 300).unwrap();
     assert_eq!(db.count_prefix(Collection::Queue, "recent/"), Ok(2));
     for i in 0..30 {
@@ -645,7 +640,129 @@ fn recent_files_are_ordered_unique_bounded_and_carry_progress() {
             .unwrap();
     }
     let recent = db.recent().unwrap();
-    assert_eq!(recent.len(), RECENT_LIMIT);
-    assert_eq!(recent[0].0, "/v/29");
+    assert_eq!(
+        (recent.len(), recent[0].0.as_str()),
+        (RECENT_LIMIT, "/v/29")
+    );
     assert_eq!(db.clear_recent(session), Ok(RECENT_LIMIT));
+}
+
+#[test]
+fn touch_recent_uses_exact_media_segment_exact_key_delete_and_guards_u64_max() {
+    let (_dir, profile) = setup();
+    let session = profile.session_id();
+    let mut db = Database::open(&profile).unwrap();
+    db.touch_recent(session, "1/2/3", "/v/first.mkv", 100)
+        .unwrap();
+    let rev_before = db.revision().unwrap();
+    db.touch_recent(session, "2/3", "/v/second.mkv", 200)
+        .unwrap();
+    assert_eq!(db.revision().unwrap(), rev_before + 1);
+    assert_eq!(
+        db.recent().unwrap(),
+        [
+            ("/v/second.mkv".to_owned(), None),
+            ("/v/first.mkv".to_owned(), None)
+        ]
+    );
+    db.commit(
+        session,
+        &[
+            put(
+                Collection::Queue,
+                "recent/00000000000000000050/1/2",
+                b"/v/p1.mkv",
+            ),
+            put(
+                Collection::Queue,
+                "recent/00000000000000000050/1/20",
+                b"/v/p20.mkv",
+            ),
+        ],
+    )
+    .unwrap();
+    db.touch_recent(session, "1/2", "/v/p1-new.mkv", 300)
+        .unwrap();
+    let paths: Vec<_> = db.recent().unwrap().into_iter().map(|(p, _)| p).collect();
+    assert!(paths.iter().any(|p| p == "/v/p20.mkv") && paths.iter().any(|p| p == "/v/p1-new.mkv"));
+    assert!(!paths.iter().any(|p| p == "/v/p1.mkv"));
+    db.touch_recent(session, "9/9/9", "/v/max.mkv", u64::MAX)
+        .unwrap();
+    let rev_at_max = db.revision().unwrap();
+    assert_eq!(
+        db.touch_recent(session, "9/9/10", "/v/after-max.mkv", u64::MAX),
+        Err(DbError::Limit)
+    );
+    assert_eq!(db.revision().unwrap(), rev_at_max);
+    assert_eq!(
+        schema::inspect(&db.conn, profile.id()),
+        Ok((schema::VERSION, rev_at_max))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn set_favorite_remove_detaches_stale_handle_on_error() {
+    let (dir, p) = setup();
+    let (session, path) = (p.session_id(), p.checked_file(FILE).unwrap());
+    let mut db = Database::open(&p).unwrap();
+    assert_eq!(db.set_favorite(session, "film.mkv", true), Ok(true));
+    let replacement = dir.path().join("replaced-db");
+    fs::write(&replacement, b"untouched").unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    assert_eq!(
+        db.set_favorite(session, "film.mkv", false),
+        Err(DbError::Stale)
+    );
+    assert_eq!(db.revision(), Err(DbError::Stale));
+    assert_eq!(fs::read(&path).unwrap(), b"untouched");
+}
+
+#[test]
+fn prefix_upper_bound_and_revision_resync_are_exact_across_utf8_boundaries() {
+    for (prefix, expected) in [
+        ("", None),
+        ("recent/", Some("recent0")),
+        ("a\u{7F}", Some("a\u{80}")),
+        ("\u{D7FF}", Some("\u{E000}")),
+        ("\u{FFFF}", Some("\u{10000}")),
+        ("a\u{10FFFF}", Some("b")),
+        ("\u{10FFFF}\u{10FFFF}", None),
+    ] {
+        assert_eq!(schema::prefix_upper_bound(prefix).as_deref(), expected);
+    }
+    let (_dir, p) = setup();
+    let session = p.session_id();
+    let mut db = Database::open(&p).unwrap();
+    db.commit(
+        session,
+        &[
+            put(Collection::Library, "\u{D7FF}a", b"1"),
+            put(Collection::Library, "\u{E000}a", b"2"),
+            put(Collection::Library, "\u{10FFFF}a", b"3"),
+            put(Collection::Library, "\u{10FFFF}b", b"4"),
+        ],
+    )
+    .unwrap();
+    db.commit(session, &[put(Collection::Library, "top/keep", b"5")])
+        .unwrap();
+    assert_eq!(db.count_prefix(Collection::Library, "\u{D7FF}"), Ok(1));
+    assert_eq!(db.count_prefix(Collection::Library, "\u{10FFFF}"), Ok(2));
+    assert_eq!(
+        db.delete_prefix(session, Collection::Library, "\u{D7FF}"),
+        Ok(1)
+    );
+    assert_eq!(db.revision(), Ok(2));
+    assert_eq!(db.count_prefix(Collection::Library, "\u{E000}"), Ok(1));
+    assert_eq!(
+        db.delete_prefix(session, Collection::Library, "\u{10FFFF}"),
+        Ok(2)
+    );
+    assert_eq!(db.revision(), Ok(2));
+    assert_eq!(
+        db.delete_prefix(session, Collection::Library, "top/"),
+        Ok(1)
+    );
+    assert_eq!(db.revision(), Ok(1));
+    assert_eq!(schema::inspect(&db.conn, p.id()), Ok((schema::VERSION, 1)));
 }

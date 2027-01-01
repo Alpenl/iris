@@ -135,45 +135,104 @@ const MARK: &str = "INSERT INTO changes(collection,key,revision,previous) VALUES
                     SET revision=excluded.revision,previous=excluded.previous
                     WHERE changes.revision=excluded.previous";
 
+fn advance_tx<T>(
+    conn: &mut Connection,
+    profile: u64,
+    before_commit: impl FnOnce() -> Result<(), DbError>,
+    write: impl FnOnce(&rusqlite::Transaction<'_>, i64) -> Result<(T, bool), DbError>,
+) -> Result<T, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let previous = sql_int(revision(&tx, profile)?)?;
+    let next = previous.checked_add(1).ok_or(DbError::Limit)?;
+    let (value, dirty) = write(&tx, next)?;
+    if !dirty {
+        return Ok(value);
+    }
+    if tx
+        .prepare_cached("UPDATE state SET revision=?1 WHERE slot=1 AND revision=?2")?
+        .execute([next, previous])?
+        != 1
+    {
+        return Err(DbError::Conflict);
+    }
+    before_commit()?;
+    tx.commit()?;
+    Ok(value)
+}
+
 pub(super) fn commit(
     conn: &mut Connection,
     profile: u64,
     changes: &[Change<'_>],
     before_commit: impl FnOnce() -> Result<(), DbError>,
 ) -> Result<u64, DbError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let previous = sql_int(revision(&tx, profile)?)?;
-    let next = previous.checked_add(1).ok_or(DbError::Limit)?;
-    {
+    advance_tx(conn, profile, before_commit, |tx, next| {
         let mut insert = tx.prepare_cached(INSERT)?;
         let mut update = tx.prepare_cached(UPDATE)?;
         let mut mark = tx.prepare_cached(MARK)?;
         for change in changes {
             let collection = change.collection as i64;
-            let key = change.key;
             let expected = change.expected.map(sql_int).transpose()?;
             let changed = match expected {
-                None => insert.execute(params![collection, key, next, change.value])?,
-                Some(old) => update.execute(params![collection, key, next, change.value, old])?,
+                None => insert.execute(params![collection, change.key, next, change.value])?,
+                Some(old) => {
+                    update.execute(params![collection, change.key, next, change.value, old])?
+                }
             };
             if changed != 1 {
                 return Err(DbError::Conflict);
             }
-            if mark.execute(params![collection, key, next, expected])? != 1 {
+            if mark.execute(params![collection, change.key, next, expected])? != 1 {
                 return Err(DbError::Corrupt);
             }
         }
+        Ok((from_sql_int(next)?, true))
+    })
+}
+
+/// Smallest valid UTF-8 string strictly greater than every UTF-8 string
+/// starting with `prefix` under SQLite's `BINARY` collation, or `None` when
+/// `prefix` is empty or every character is `char::MAX`.
+pub(super) fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    for (idx, ch) in prefix.char_indices().rev() {
+        if ch < char::MAX {
+            let next = if ch == '\u{D7FF}' {
+                '\u{E000}'
+            } else {
+                char::from_u32(ch as u32 + 1).expect("valid Unicode scalar")
+            };
+            let mut upper = String::with_capacity(idx + next.len_utf8());
+            upper.push_str(&prefix[..idx]);
+            upper.push(next);
+            return Some(upper);
+        }
     }
-    if tx.execute(
-        "UPDATE state SET revision=?1 WHERE slot=1 AND revision=?2",
-        [next, previous],
-    )? != 1
-    {
-        return Err(DbError::Conflict);
+    None
+}
+
+fn delete_tx(
+    conn: &mut Connection,
+    profile: u64,
+    before_commit: impl FnOnce() -> Result<(), DbError>,
+    run: impl FnOnce(&rusqlite::Transaction<'_>, i64) -> Result<(usize, bool), DbError>,
+) -> Result<usize, DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let current = sql_int(revision(&tx, profile)?)?;
+    let (deleted, hit_max) = run(&tx, current)?;
+    if deleted == 0 {
+        return Ok(0);
+    }
+    if hit_max {
+        // `changes` mirrors every `(collection, key, revision)` without multi-MB blobs.
+        let highest: i64 = tx
+            .prepare_cached("SELECT coalesce(max(revision),0) FROM changes")?
+            .query_row([], |row| row.get(0))?;
+        tx.prepare_cached("UPDATE state SET revision=?1 WHERE slot=1")?
+            .execute([highest])?;
     }
     before_commit()?;
     tx.commit()?;
-    from_sql_int(next)
+    Ok(deleted)
 }
 
 pub(super) fn delete_prefix(
@@ -183,30 +242,32 @@ pub(super) fn delete_prefix(
     prefix: &str,
     before_commit: impl FnOnce() -> Result<(), DbError>,
 ) -> Result<usize, DbError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    let _ = revision(&tx, profile)?;
-    if version == VERSION {
-        tx.execute(
-            "DELETE FROM changes WHERE collection=?1 AND substr(key, 1, length(?2))=?2",
-            params![collection, prefix],
-        )?;
-    }
-    let deleted = tx.execute(
-        "DELETE FROM records WHERE collection=?1 AND substr(key, 1, length(?2))=?2",
-        params![collection, prefix],
-    )?;
-    if deleted == 0 {
-        return Ok(0);
-    }
-    let highest: i64 =
-        tx.query_row("SELECT coalesce(max(revision),0) FROM records", [], |row| {
-            row.get(0)
-        })?;
-    tx.execute("UPDATE state SET revision=?1 WHERE slot=1", [highest])?;
-    before_commit()?;
-    tx.commit()?;
-    Ok(deleted)
+    delete_tx(conn, profile, before_commit, |tx, current| {
+        let upper = prefix_upper_bound(prefix);
+        let (mut chg, mut rec, mut rows);
+        if let Some(end) = upper.as_deref() {
+            chg = tx
+                .prepare_cached("DELETE FROM changes WHERE collection=?1 AND key>=?2 AND key<?3")?;
+            rec = tx.prepare_cached(
+                "DELETE FROM records WHERE collection=?1 AND key>=?2 AND key<?3 RETURNING revision",
+            )?;
+            chg.execute(params![collection, prefix, end])?;
+            rows = rec.query(params![collection, prefix, end])?;
+        } else {
+            chg = tx.prepare_cached("DELETE FROM changes WHERE collection=?1 AND key>=?2")?;
+            rec = tx.prepare_cached(
+                "DELETE FROM records WHERE collection=?1 AND key>=?2 RETURNING revision",
+            )?;
+            chg.execute(params![collection, prefix])?;
+            rows = rec.query(params![collection, prefix])?;
+        }
+        let (mut count, mut hit_max) = (0usize, false);
+        while let Some(row) = rows.next()? {
+            count += 1;
+            hit_max |= row.get::<_, i64>(0)? == current;
+        }
+        Ok((count, hit_max))
+    })
 }
 
 pub(super) fn delete_keys(
@@ -218,34 +279,108 @@ pub(super) fn delete_keys(
     if targets.is_empty() {
         return Ok(0);
     }
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    let _ = revision(&tx, profile)?;
-    let mut deleted = 0usize;
-    {
-        let mut del_change = if version == VERSION {
-            Some(tx.prepare_cached("DELETE FROM changes WHERE collection=?1 AND key=?2")?)
-        } else {
-            None
-        };
-        let mut del_record =
-            tx.prepare_cached("DELETE FROM records WHERE collection=?1 AND key=?2")?;
+    delete_tx(conn, profile, before_commit, |tx, current| {
+        let mut del_change =
+            tx.prepare_cached("DELETE FROM changes WHERE collection=?1 AND key=?2")?;
+        let mut del_record = tx.prepare_cached(
+            "DELETE FROM records WHERE collection=?1 AND key=?2 RETURNING revision",
+        )?;
+        let (mut deleted, mut hit_max) = (0usize, false);
         for (collection, key) in targets {
-            if let Some(stmt) = del_change.as_mut() {
-                stmt.execute(params![collection, key])?;
+            del_change.execute(params![collection, key])?;
+            if let Some(rev) = del_record
+                .query_row(params![collection, key], |row| row.get::<_, i64>(0))
+                .optional()?
+            {
+                deleted += 1;
+                hit_max |= rev == current;
             }
-            deleted += del_record.execute(params![collection, key])?;
         }
-    }
-    if deleted == 0 {
+        Ok((deleted, hit_max))
+    })
+}
+
+/// Atomically insert a new `recent/` entry and evict any superseded or surplus
+/// `recent/` entries in one SQLite transaction. Because the new row receives
+/// `previous + 1`, `state.revision` advances directly without scanning `records`.
+pub(super) fn touch_recent_tx(
+    conn: &mut Connection,
+    profile: u64,
+    media: &str,
+    path: &[u8],
+    now_ms: u64,
+    before_commit: impl FnOnce() -> Result<(), DbError>,
+) -> Result<(), DbError> {
+    let collection = super::Collection::Queue as i64;
+    advance_tx(conn, profile, before_commit, |tx, next| {
+        let (mut latest, mut same, mut other) = (None::<u64>, Vec::new(), Vec::new());
+        let mut scan = tx.prepare_cached(
+            "SELECT key, value FROM records WHERE collection=?1 AND key>='recent/' AND key<'recent0' ORDER BY key",
+        )?;
+        let mut rows = scan.query([collection])?;
+        while let Some(row) = rows.next()? {
+            let key = row.get_ref(0)?.as_str().map_err(|_| DbError::Corrupt)?;
+            let value = row.get_ref(1)?.as_blob().map_err(|_| DbError::Corrupt)?;
+            if let Some(ts) = key.split('/').nth(1).and_then(|s| s.parse::<u64>().ok()) {
+                latest = Some(latest.map_or(ts, |cur| cur.max(ts)));
+            }
+            let bucket = if key.splitn(3, '/').nth(2) == Some(media) || value == path {
+                &mut same
+            } else {
+                &mut other
+            };
+            bucket.push(key.to_owned());
+        }
+        drop(rows);
+        drop(scan);
+        let min_at = latest.map_or(Ok(1), |ts| ts.checked_add(1).ok_or(DbError::Limit))?;
+        let new_key = format!("recent/{:020}/{media}", now_ms.max(min_at));
+        super::check_key(&new_key)?;
+        if path.len() > super::RECORD_BYTES {
+            return Err(DbError::Limit);
+        }
+        let surplus = (other.len() + 1).saturating_sub(super::RECENT_LIMIT);
+        let mut del_c = tx.prepare_cached("DELETE FROM changes WHERE collection=?1 AND key=?2")?;
+        let mut del_r = tx.prepare_cached("DELETE FROM records WHERE collection=?1 AND key=?2")?;
+        for old_key in same.into_iter().chain(other.into_iter().take(surplus)) {
+            del_c.execute(params![collection, old_key])?;
+            del_r.execute(params![collection, old_key])?;
+        }
+        let (mut insert, mut mark) = (tx.prepare_cached(INSERT)?, tx.prepare_cached(MARK)?);
+        if insert.execute(params![collection, &new_key, next, path])? == 0 {
+            return Err(DbError::Conflict);
+        }
+        if mark.execute(params![collection, &new_key, next, None::<i64>])? != 1 {
+            return Err(DbError::Corrupt);
+        }
+        Ok(((), true))
+    })
+}
+
+/// Atomically insert every absent key in `keys` with the same `value` in one
+/// transaction, skipping keys that already exist. Returns the number inserted.
+pub(super) fn insert_absent_tx(
+    conn: &mut Connection,
+    profile: u64,
+    collection: i64,
+    keys: &[String],
+    value: &[u8],
+    before_commit: impl FnOnce() -> Result<(), DbError>,
+) -> Result<usize, DbError> {
+    if keys.is_empty() {
         return Ok(0);
     }
-    let highest: i64 =
-        tx.query_row("SELECT coalesce(max(revision),0) FROM records", [], |row| {
-            row.get(0)
-        })?;
-    tx.execute("UPDATE state SET revision=?1 WHERE slot=1", [highest])?;
-    before_commit()?;
-    tx.commit()?;
-    Ok(deleted)
+    advance_tx(conn, profile, before_commit, |tx, next| {
+        let (mut insert, mut mark) = (tx.prepare_cached(INSERT)?, tx.prepare_cached(MARK)?);
+        let mut inserted = 0usize;
+        for key in keys {
+            if insert.execute(params![collection, key, next, value])? != 0 {
+                if mark.execute(params![collection, key, next, None::<i64>])? != 1 {
+                    return Err(DbError::Corrupt);
+                }
+                inserted += 1;
+            }
+        }
+        Ok((inserted, inserted > 0))
+    })
 }

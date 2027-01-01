@@ -69,6 +69,10 @@ impl ClientHub {
         }
     }
 
+    fn lock_clients(&self) -> std::sync::MutexGuard<'_, BTreeMap<usize, ClientState>> {
+        self.clients.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn watch(
         self: &Arc<Self>,
         socket: &TcpStream,
@@ -78,27 +82,20 @@ impl ClientHub {
             .next_token
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
             .map_err(|_| io::Error::other("relay client token exhausted"))?;
-        let cloned = socket.try_clone()?;
-        let mut stream = mio::net::TcpStream::from_std(cloned);
+        let mut stream = mio::net::TcpStream::from_std(socket.try_clone()?);
         let writable = Arc::new(WritableSignal::new());
-        self.clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                token,
-                ClientState {
-                    cancel,
-                    writable: writable.clone(),
-                },
-            );
+        self.lock_clients().insert(
+            token,
+            ClientState {
+                cancel,
+                writable: writable.clone(),
+            },
+        );
         if let Err(err) = self
             .registry
             .register(&mut stream, Token(token), Interest::READABLE)
         {
-            self.clients
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&token);
+            self.lock_clients().remove(&token);
             return Err(err);
         }
         Ok(ClientWatch {
@@ -118,27 +115,20 @@ impl ClientHub {
             || event.is_write_closed()
             || event.is_error()
         {
-            let client = self
-                .clients
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-            if let Some(client) = client {
+            if let Some(client) = self.lock_clients().remove(&id) {
                 client.cancel.cancel();
                 client.writable.notify();
             }
-        } else if event.is_writable() {
-            let writable = self
-                .clients
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&id)
-                .map(|c| c.writable.clone());
-            if let Some(writable) = writable {
-                writable.notify();
-            }
+        } else if event.is_writable()
+            && let Some(writable) = self.lock_clients().get(&id).map(|c| c.writable.clone())
+        {
+            writable.notify();
         }
     }
+}
+
+fn cancelled_err() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "relay cancelled")
 }
 
 pub struct ClientWatch {
@@ -166,37 +156,26 @@ impl ClientWatch {
         timeout: Duration,
     ) -> io::Result<()> {
         if cancel.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "relay cancelled",
-            ));
+            return Err(cancelled_err());
         }
         if let Err(err) = self.hub.registry.reregister(
             &mut self.stream,
             Token(self.token),
             Interest::READABLE | Interest::WRITABLE,
         ) {
-            if cancel.is_cancelled() {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "relay cancelled",
-                ));
-            }
-            return Err(err);
+            return Err(if cancel.is_cancelled() {
+                cancelled_err()
+            } else {
+                err
+            });
         }
         self.armed_writable = true;
         if cancel.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "relay cancelled",
-            ));
+            return Err(cancelled_err());
         }
         self.writable.wait_change(seen_gen, timeout);
         if cancel.is_cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "relay cancelled",
-            ));
+            return Err(cancelled_err());
         }
         Ok(())
     }
@@ -215,11 +194,7 @@ impl ClientWatch {
 
 impl Drop for ClientWatch {
     fn drop(&mut self) {
-        self.hub
-            .clients
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.token);
+        self.hub.lock_clients().remove(&self.token);
         let _ = self.hub.registry.deregister(&mut self.stream);
     }
 }
@@ -249,24 +224,22 @@ pub enum HttpRequestError {
 }
 
 impl HttpRequestError {
-    pub const fn status_code(self) -> u16 {
+    const fn status(self) -> (u16, &'static str) {
         match self {
-            Self::BadRequest => 400,
-            Self::Forbidden => 403,
-            Self::MethodNotAllowed => 405,
-            Self::PayloadTooLarge => 413,
-            Self::RangeNotSatisfiable => 416,
+            Self::BadRequest => (400, "Bad Request"),
+            Self::Forbidden => (403, "Forbidden"),
+            Self::MethodNotAllowed => (405, "Method Not Allowed"),
+            Self::PayloadTooLarge => (413, "Payload Too Large"),
+            Self::RangeNotSatisfiable => (416, "Range Not Satisfiable"),
         }
     }
 
+    pub const fn status_code(self) -> u16 {
+        self.status().0
+    }
+
     pub const fn reason_phrase(self) -> &'static str {
-        match self {
-            Self::BadRequest => "Bad Request",
-            Self::Forbidden => "Forbidden",
-            Self::MethodNotAllowed => "Method Not Allowed",
-            Self::PayloadTooLarge => "Payload Too Large",
-            Self::RangeNotSatisfiable => "Range Not Satisfiable",
-        }
+        self.status().1
     }
 }
 
@@ -298,16 +271,13 @@ pub fn parse_http_request<'a>(
         .filter(|p| !p.is_empty())
         .ok_or(HttpRequestError::BadRequest)?;
 
-    let mut host_seen = false;
-    let mut transfer_encoding = false;
-    let mut content_length_seen = false;
-    let mut content_length_err = None;
-    let mut range: Option<&'a str> = None;
-    let mut range_err = false;
-
+    let (mut host_seen, mut transfer_encoding, mut cl_seen, mut cl_err, mut range, mut range_err) =
+        (false, false, false, None, None::<&'a str>, false);
     for h in request.headers {
         if h.name.eq_ignore_ascii_case("origin")
-            || (h.name.len() >= 10 && h.name.as_bytes()[..10].eq_ignore_ascii_case(b"sec-fetch-"))
+            || h.name
+                .get(..10)
+                .is_some_and(|p| p.eq_ignore_ascii_case("sec-fetch-"))
         {
             return Err(HttpRequestError::Forbidden);
         }
@@ -319,26 +289,22 @@ pub fn parse_http_request<'a>(
         } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
             transfer_encoding = true;
         } else if h.name.eq_ignore_ascii_case("content-length") {
-            let value = h.value.trim_ascii();
-            if content_length_seen || value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
-                content_length_err = Some(HttpRequestError::BadRequest);
-            } else if value.iter().any(|&b| b != b'0') {
-                content_length_err.get_or_insert(HttpRequestError::PayloadTooLarge);
-            } else if value != b"0" {
-                content_length_err = Some(HttpRequestError::BadRequest);
+            let v = h.value.trim_ascii();
+            if cl_seen || v.is_empty() || !v.iter().all(u8::is_ascii_digit) {
+                cl_err = Some(HttpRequestError::BadRequest);
+            } else if v.iter().any(|&b| b != b'0') {
+                cl_err.get_or_insert(HttpRequestError::PayloadTooLarge);
+            } else if v != b"0" {
+                cl_err = Some(HttpRequestError::BadRequest);
             }
-            content_length_seen = true;
+            cl_seen = true;
         } else if h.name.eq_ignore_ascii_case("range") {
-            if range.is_some() {
-                range_err = true;
-            } else if let Ok(value) = std::str::from_utf8(h.value) {
-                range = Some(value);
-            } else {
-                range_err = true;
+            match (range.is_some(), std::str::from_utf8(h.value)) {
+                (false, Ok(value)) => range = Some(value),
+                _ => range_err = true,
             }
         }
     }
-
     if !host_seen {
         return Err(HttpRequestError::Forbidden);
     }
@@ -347,17 +313,13 @@ pub fn parse_http_request<'a>(
         "HEAD" => HttpMethod::Head,
         _ => return Err(HttpRequestError::MethodNotAllowed),
     };
-    if transfer_encoding {
-        return Err(HttpRequestError::BadRequest);
-    }
-    if let Some(err) = content_length_err {
+    if let Some(err) = transfer_encoding
+        .then_some(HttpRequestError::BadRequest)
+        .or(cl_err)
+        .or_else(|| (used != raw.len()).then_some(HttpRequestError::BadRequest))
+        .or_else(|| range_err.then_some(HttpRequestError::RangeNotSatisfiable))
+    {
         return Err(err);
-    }
-    if used != raw.len() {
-        return Err(HttpRequestError::BadRequest);
-    }
-    if range_err {
-        return Err(HttpRequestError::RangeNotSatisfiable);
     }
     Ok(ParsedHttpRequest {
         method,
@@ -374,28 +336,25 @@ pub fn read_request(
 ) -> io::Result<Vec<u8>> {
     socket.set_nonblocking(false)?;
     let deadline = Deadline::after(timeout);
-    let mut raw = Vec::with_capacity(2048);
-    let mut buf = [0u8; 2048];
+    let (mut raw, mut buf) = (Vec::with_capacity(2048), [0u8; 2048]);
+    let timeout_err = || io::Error::new(io::ErrorKind::TimedOut, "relay request timeout");
     loop {
         let left = deadline
             .remaining_capped(Duration::from_secs(60))
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "relay request timeout"))?;
+            .map_err(|_| timeout_err())?;
         socket.set_read_timeout(Some(left))?;
         let n = match socket.read(&mut buf) {
             Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err)
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
                 if matches!(
-                    err.kind(),
+                    e.kind(),
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "relay request timeout",
-                ));
+                return Err(timeout_err());
             }
-            Err(err) => return Err(err),
+            Err(e) => return Err(e),
         };
         if n == 0 || raw.len() + n > max_bytes {
             return Err(io::Error::new(
@@ -427,6 +386,14 @@ pub fn enter_nonblocking_body(socket: &mut TcpStream) -> io::Result<()> {
 
 const MAX_NONBLOCKING_WRITE: usize = 256 * 1024;
 
+struct DisarmGuard<'a>(&'a mut ClientWatch);
+
+impl Drop for DisarmGuard<'_> {
+    fn drop(&mut self) {
+        self.0.disarm_writable();
+    }
+}
+
 /// Writes `bytes` to a nonblocking loopback socket, waiting for `mio` writability
 /// and aborting promptly if `cancel` fires.
 pub fn write_all_cancellable(
@@ -435,7 +402,7 @@ pub fn write_all_cancellable(
     watch: &mut ClientWatch,
     cancel: &HttpCancel,
 ) -> io::Result<()> {
-    write_all_inner(socket, bytes, watch, cancel, None)
+    write_slices_inner(socket, &[bytes], watch, cancel, None)
 }
 
 /// Writes pre-body bytes (`headers` / status responses) to a nonblocking loopback
@@ -447,66 +414,81 @@ pub fn write_all_bounded(
     cancel: &HttpCancel,
     timeout: Duration,
 ) -> io::Result<()> {
-    write_all_inner(socket, bytes, watch, cancel, Some(Deadline::after(timeout)))
+    write_slices_inner(
+        socket,
+        &[bytes],
+        watch,
+        cancel,
+        Some(Deadline::after(timeout)),
+    )
 }
 
-fn write_all_inner(
+fn write_slices_inner(
     socket: &mut TcpStream,
-    mut bytes: &[u8],
+    parts: &[&[u8]],
     watch: &mut ClientWatch,
     cancel: &HttpCancel,
     deadline: Option<Deadline>,
 ) -> io::Result<()> {
-    while !bytes.is_empty() {
+    let watch = DisarmGuard(watch);
+    let (mut idx, mut off) = (0usize, 0usize);
+    let timeout_err = || io::Error::new(io::ErrorKind::TimedOut, "relay pre-body write timeout");
+    while idx < parts.len() {
+        if off >= parts[idx].len() {
+            (idx, off) = (idx + 1, 0);
+            continue;
+        }
         if cancel.is_cancelled() {
-            watch.disarm_writable();
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "relay cancelled",
-            ));
+            return Err(cancelled_err());
         }
         if deadline.is_some_and(Deadline::is_expired) {
-            watch.disarm_writable();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "relay pre-body write timeout",
-            ));
+            return Err(timeout_err());
         }
-        let epoch = watch.writable_gen();
-        let step = &bytes[..bytes.len().min(MAX_NONBLOCKING_WRITE)];
-        match socket.write(step) {
-            Ok(0) => {
-                watch.disarm_writable();
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "relay write zero"));
+        let epoch = watch.0.writable_gen();
+        let (mut budget, mut slices, mut count) =
+            (MAX_NONBLOCKING_WRITE, [IoSlice::new(&[]); 3], 0);
+        for (i, part) in parts.iter().enumerate().skip(idx) {
+            let rem = &part[if i == idx { off } else { 0 }..];
+            if rem.is_empty() || budget == 0 {
+                continue;
             }
-            Ok(n) => bytes = &bytes[n..],
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                let wait_dur = match deadline {
-                    Some(d) => match d.remaining_capped(Duration::from_millis(100)) {
-                        Ok(left) => left,
-                        Err(_) => {
-                            watch.disarm_writable();
-                            return Err(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "relay pre-body write timeout",
-                            ));
-                        }
-                    },
-                    None => Duration::from_millis(100),
-                };
-                if let Err(wait_err) = watch.wait_writable_for(epoch, cancel, wait_dur) {
-                    watch.disarm_writable();
-                    return Err(wait_err);
+            let take = rem.len().min(budget);
+            slices[count] = IoSlice::new(&rem[..take]);
+            count += 1;
+            budget -= take;
+        }
+        let written = if count == 1 {
+            socket.write(&slices[0])
+        } else {
+            socket.write_vectored(&slices[..count])
+        };
+        match written {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "relay write zero")),
+            Ok(mut n) => {
+                while idx < parts.len() && n > 0 {
+                    let rem = parts[idx].len() - off;
+                    if n >= rem {
+                        n -= rem;
+                        (idx, off) = (idx + 1, 0);
+                    } else {
+                        off += n;
+                        n = 0;
+                    }
                 }
             }
-            Err(err) => {
-                watch.disarm_writable();
-                return Err(err);
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                let wait = match deadline {
+                    Some(d) => d
+                        .remaining_capped(Duration::from_millis(100))
+                        .map_err(|_| timeout_err())?,
+                    None => Duration::from_millis(100),
+                };
+                watch.0.wait_writable_for(epoch, cancel, wait)?;
             }
+            Err(err) => return Err(err),
         }
     }
-    watch.disarm_writable();
     Ok(())
 }
 
@@ -542,68 +524,7 @@ pub fn write_chunk_cancellable(
     }
     let mut hdr_buf = [0u8; 20];
     let hdr = format_chunk_header(bytes.len(), &mut hdr_buf);
-    let parts: [&[u8]; 3] = [hdr, bytes, b"\r\n"];
-    let mut idx = 0usize;
-    let mut off = 0usize;
-    while idx < parts.len() {
-        if cancel.is_cancelled() {
-            watch.disarm_writable();
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "relay cancelled",
-            ));
-        }
-        let epoch = watch.writable_gen();
-        let mut budget = MAX_NONBLOCKING_WRITE;
-        let mut slices = [IoSlice::new(&[]); 3];
-        let mut count = 0usize;
-        for (i, part) in parts.iter().enumerate().skip(idx) {
-            if budget == 0 {
-                break;
-            }
-            let start = if i == idx { off } else { 0 };
-            let rem = &part[start..];
-            if rem.is_empty() {
-                continue;
-            }
-            let take = rem.len().min(budget);
-            slices[count] = IoSlice::new(&rem[..take]);
-            count += 1;
-            budget -= take;
-        }
-        match socket.write_vectored(&slices[..count]) {
-            Ok(0) => {
-                watch.disarm_writable();
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "relay write zero"));
-            }
-            Ok(mut written) => {
-                while idx < parts.len() && written > 0 {
-                    let rem = parts[idx].len() - off;
-                    if written >= rem {
-                        written -= rem;
-                        idx += 1;
-                        off = 0;
-                    } else {
-                        off += written;
-                        written = 0;
-                    }
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                if let Err(wait_err) = watch.wait_writable(epoch, cancel) {
-                    watch.disarm_writable();
-                    return Err(wait_err);
-                }
-            }
-            Err(err) => {
-                watch.disarm_writable();
-                return Err(err);
-            }
-        }
-    }
-    watch.disarm_writable();
-    Ok(())
+    write_slices_inner(socket, &[hdr, bytes, b"\r\n"], watch, cancel, None)
 }
 
 /// Returns `true` when `bytes` begins like an HLS (`#EXTM3U`) or XML/DASH (`<...`) manifest.

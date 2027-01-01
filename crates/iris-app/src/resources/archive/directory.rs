@@ -133,9 +133,8 @@ impl Directory {
         if data.len() != self.length {
             return Err(Invalid);
         }
-        let mut expanded = 0;
-        let mut paths = BTreeMap::new();
-        let mut entries = Vec::with_capacity(self.count);
+        let (mut expanded, mut paths, mut entries) =
+            (0, BTreeMap::new(), Vec::with_capacity(self.count));
         for _ in 0..self.count {
             check()?;
             let record = data.get(..46).ok_or(Invalid)?;

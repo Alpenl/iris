@@ -2,15 +2,15 @@
 //! filter, inline key recorder, conflict swap banner, reset-all
 //! confirmation, and JSON import/export.
 
-use super::{SettingsWindow, types::SettingsCommand};
+use super::{
+    ConfirmSpec, SettingsWindow, cmd_button, confirm_buttons, line_with_placeholder, muted_note,
+    on_activate, segment_item, status_box, tr, types::SettingsCommand,
+};
 use crate::ui::kit::{
-    self, BannerTone, Glyph, IconSize, ThemeTokens,
-    form::{segmented_bar, style_segment},
-    icons,
+    self, ButtonVariant, Glyph, IconSize, ThemeTokens, form::segmented_bar, icons,
 };
 use gpui::{
-    AccessibleAction, AnyElement, Context, FontWeight, KeyDownEvent, MouseButton, Role,
-    SharedString, Window, div, prelude::*, px,
+    AnyElement, Context, FontWeight, KeyDownEvent, Role, SharedString, Window, div, prelude::*, px,
 };
 
 pub(super) fn handle_recorder_key(
@@ -22,6 +22,11 @@ pub(super) fn handle_recorder_key(
     let Some(target_id) = view.recording_shortcut.clone() else {
         return false;
     };
+    if event.is_held {
+        window.prevent_default();
+        cx.stop_propagation();
+        return true;
+    }
     let key = event.keystroke.key.as_str();
     // Ignore bare modifier presses and Tab so keyboard navigation still works.
     if matches!(
@@ -68,34 +73,19 @@ pub(super) fn render_shortcuts_page(
     let mut items = Vec::new();
 
     if let Some(status) = &snap.status {
-        items.push(
-            div()
-                .w_full()
-                .flex_none()
-                .mb(px(12.))
-                .px(px(10.))
-                .py(px(4.))
-                .bg(t.bg)
-                .rounded(t.r_sm)
-                .child(kit::status_banner(
-                    "settings-shortcuts-status",
-                    status.clone(),
-                    BannerTone::Info,
-                    t,
-                ))
-                .into_any_element(),
-        );
+        items.push(status_box(
+            "settings-shortcuts-status",
+            status.clone(),
+            12.,
+            10.,
+            4.,
+            t,
+        ));
     }
 
     // Tools bar: search box + "只看改过的 N" + Import / Export / Reset all.
     let search_focused = view.shortcut_search.read(cx).focus.is_focused(window);
-    let show_ph = {
-        let d = &view.shortcut_search.read(cx).draft;
-        d.text.is_empty() && d.mark.is_none()
-    };
     let entity_mod = cx.entity().downgrade();
-    let entity_imp = entity_mod.clone();
-    let entity_exp = entity_mod.clone();
     let only_modified = view.shortcuts_only_modified;
     let modified_label = if english {
         format!("Modified only {}", snap.modified_count)
@@ -103,65 +93,24 @@ pub(super) fn render_shortcuts_page(
         format!("只看改过的 {}", snap.modified_count)
     };
 
-    let confirm_reset_all = view.confirm_key.as_deref() == Some("shortcuts-reset-all");
-    let reset_all_el: AnyElement = if confirm_reset_all {
-        let e_yes = cx.entity().downgrade();
-        let e_no = e_yes.clone();
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .child(
-                kit::Button::secondary(
-                    "settings-shortcuts-reset-all-cancel",
-                    if english { "Cancel" } else { "取消" },
-                    t,
-                )
-                .h(t.control_h_md)
-                .on_press(move |_, cx| {
-                    let _ = e_no.update(cx, |this, cx| {
-                        this.confirm_key = None;
-                        cx.notify();
-                    });
-                }),
-            )
-            .child(
-                kit::Button::danger(
-                    "settings-shortcuts-reset-all-confirm",
-                    if english { "Confirm" } else { "确认恢复" },
-                    t,
-                )
-                .h(t.control_h_md)
-                .on_press(move |window, cx| {
-                    let _ = e_yes.update(cx, |this, cx| {
-                        this.confirm_key = None;
-                        this.emit(SettingsCommand::ShortcutResetAll, window, cx);
-                        cx.notify();
-                    });
-                }),
-            )
-            .into_any_element()
-    } else {
-        let e_ask = cx.entity().downgrade();
-        kit::Button::secondary(
-            "settings-shortcuts-reset-all",
-            if english {
-                "Reset all"
-            } else {
-                "恢复全部默认"
-            },
-            t,
-        )
-        .h(t.control_h_md)
-        .disabled(snap.modified_count == 0)
-        .on_press(move |_, cx| {
-            let _ = e_ask.update(cx, |this, cx| {
-                this.confirm_key = Some("shortcuts-reset-all".into());
-                cx.notify();
-            });
-        })
-        .into_any_element()
-    };
+    let reset_all_el = confirm_buttons(
+        view,
+        ConfirmSpec {
+            key: "shortcuts-reset-all".into(),
+            ask_id: "settings-shortcuts-reset-all".into(),
+            cancel_id: "settings-shortcuts-reset-all-cancel".into(),
+            confirm_id: "settings-shortcuts-reset-all-confirm".into(),
+            ask_label: tr(english, "恢复全部默认", "Reset all"),
+            confirm_label: tr(english, "确认恢复", "Confirm"),
+            ask_variant: ButtonVariant::Secondary,
+            disabled: snap.modified_count == 0,
+            gap: 6.,
+            command: SettingsCommand::ShortcutResetAll,
+        },
+        t,
+        english,
+        cx,
+    );
 
     items.push(
         div()
@@ -186,32 +135,12 @@ pub(super) fn render_shortcuts_page(
                     .border_1()
                     .border_color(if search_focused { t.accent } else { t.line })
                     .child(icons::render(Glyph::Search, IconSize::Sm, t.text_dim, t))
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .when(show_ph, |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .top_0()
-                                        .bottom_0()
-                                        .left_0()
-                                        .right_0()
-                                        .flex()
-                                        .items_center()
-                                        .text_size(t.text_sm)
-                                        .text_color(t.text_dim)
-                                        .child(if english {
-                                            "Search name or key"
-                                        } else {
-                                            "搜索名称或按键"
-                                        }),
-                                )
-                            })
-                            .child(view.shortcut_search.clone()),
-                    ),
+                    .child(line_with_placeholder(
+                        view.shortcut_search.clone(),
+                        tr(english, "搜索名称或按键", "Search name or key"),
+                        t,
+                        cx,
+                    )),
             )
             .child(
                 kit::Button::secondary("settings-shortcuts-modified", modified_label, t)
@@ -224,186 +153,107 @@ pub(super) fn render_shortcuts_page(
                         });
                     }),
             )
-            .child(
-                kit::Button::secondary(
-                    "settings-shortcuts-import",
-                    if english { "Import" } else { "导入" },
-                    t,
-                )
-                .h(t.control_h_md)
-                .on_press(move |window, cx| {
-                    let _ = entity_imp.update(cx, |this, cx| {
-                        this.emit(SettingsCommand::ShortcutImport, window, cx);
-                    });
-                }),
-            )
-            .child(
-                kit::Button::secondary(
-                    "settings-shortcuts-export",
-                    if english { "Export" } else { "导出" },
-                    t,
-                )
-                .h(t.control_h_md)
-                .on_press(move |window, cx| {
-                    let _ = entity_exp.update(cx, |this, cx| {
-                        this.emit(SettingsCommand::ShortcutExport, window, cx);
-                    });
-                }),
-            )
+            .child(cmd_button(
+                "settings-shortcuts-import",
+                tr(english, "导入", "Import"),
+                ButtonVariant::Secondary,
+                false,
+                SettingsCommand::ShortcutImport,
+                t,
+                cx,
+            ))
+            .child(cmd_button(
+                "settings-shortcuts-export",
+                tr(english, "导出", "Export"),
+                ButtonVariant::Secondary,
+                false,
+                SettingsCommand::ShortcutExport,
+                t,
+                cx,
+            ))
             .child(reset_all_el)
             .into_any_element(),
     );
 
-    // Scheme selector row.
+    // Scheme and content-scope selector rows.
+    let seg_row = |bar_id: &'static str,
+                   row_id: &str,
+                   item_prefix: &'static str,
+                   title: &str,
+                   entries: &[(String, String, String)],
+                   current: &str,
+                   px_pad: f32,
+                   make_cmd: fn(String) -> SettingsCommand| {
+        let entity = cx.entity().downgrade();
+        let control = segmented_bar(t)
+            .id(bar_id)
+            .flex_none()
+            .role(Role::Group)
+            .aria_label(title.to_owned())
+            .children(entries.iter().enumerate().map(|(i, (id, zh, en))| {
+                let sid = id.clone();
+                let e = entity.clone();
+                segment_item(
+                    SharedString::from(format!("{item_prefix}-{i}")),
+                    tr(english, zh, en).to_owned(),
+                    *id == current,
+                    false,
+                    None,
+                    t,
+                    move |window, cx| {
+                        let _ = e.update(cx, |this, cx| {
+                            this.emit(make_cmd(sid.clone()), window, cx);
+                        });
+                    },
+                )
+                .h(t.control_h_md)
+                .px(px(px_pad))
+            }))
+            .into_any_element();
+        view.render_action_row(row_id, title, None, control, t)
+    };
     if !snap.schemes.is_empty() {
-        let entity_sc = cx.entity().downgrade();
-        let control = segmented_bar(t)
-            .id("settings-shortcut-schemes")
-            .flex_none()
-            .role(Role::Group)
-            .aria_label(if english {
-                "Keymap scheme"
-            } else {
-                "按键方案"
-            })
-            .children(snap.schemes.iter().enumerate().map(|(i, (id, zh, en))| {
-                let active = *id == snap.scheme;
-                let label = if english { en.clone() } else { zh.clone() };
-                let sid = id.clone();
-                let sid_ax = id.clone();
-                let e1 = entity_sc.clone();
-                let e2 = entity_sc.clone();
-                let seg_id = SharedString::from(format!("settings-scheme-{i}"));
-                let base = div()
-                    .id(seg_id.clone())
-                    .accessibility_id(seg_id)
-                    .role(Role::Button)
-                    .aria_label(label.clone())
-                    .aria_selected(active)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, window, cx| {
-                        if !active {
-                            let _ = e1.update(cx, |this, cx| {
-                                this.emit(SettingsCommand::ShortcutScheme(sid.clone()), window, cx);
-                            });
-                        }
-                    })
-                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                        if !active {
-                            let _ = e2.update(cx, |this, cx| {
-                                this.emit(
-                                    SettingsCommand::ShortcutScheme(sid_ax.clone()),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }
-                    })
-                    .child(label);
-                style_segment(base, active, false, t)
-                    .flex_none()
-                    .h(t.control_h_md)
-                    .px(px(11.))
-            }))
-            .into_any_element();
-        items.push(view.render_action_row(
+        items.push(seg_row(
+            "settings-shortcut-schemes",
             "settings-shortcuts-scheme-row",
-            if english {
-                "Keymap scheme"
-            } else {
-                "按键方案"
-            },
-            None,
-            control,
-            t,
+            "settings-scheme",
+            tr(english, "按键方案", "Keymap scheme"),
+            &snap.schemes,
+            &snap.scheme,
+            11.,
+            SettingsCommand::ShortcutScheme,
         ));
     }
-
-    // Content scope switcher row.
     if !snap.scopes.is_empty() {
-        let entity_scope = cx.entity().downgrade();
-        let control = segmented_bar(t)
-            .id("settings-shortcut-scopes")
-            .flex_none()
-            .role(Role::Group)
-            .aria_label(if english {
-                "Content scope"
-            } else {
-                "适用范围"
-            })
-            .children(snap.scopes.iter().enumerate().map(|(i, (id, zh, en))| {
-                let active = *id == snap.scope;
-                let label = if english { en.clone() } else { zh.clone() };
-                let sid = id.clone();
-                let sid_ax = id.clone();
-                let e1 = entity_scope.clone();
-                let e2 = entity_scope.clone();
-                let seg_id = SharedString::from(format!("settings-scope-{i}"));
-                let base = div()
-                    .id(seg_id.clone())
-                    .accessibility_id(seg_id)
-                    .role(Role::Button)
-                    .aria_label(label.clone())
-                    .aria_selected(active)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, window, cx| {
-                        if !active {
-                            let _ = e1.update(cx, |this, cx| {
-                                this.emit(SettingsCommand::ShortcutScope(sid.clone()), window, cx);
-                            });
-                        }
-                    })
-                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
-                        if !active {
-                            let _ = e2.update(cx, |this, cx| {
-                                this.emit(
-                                    SettingsCommand::ShortcutScope(sid_ax.clone()),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }
-                    })
-                    .child(label);
-                style_segment(base, active, false, t)
-                    .flex_none()
-                    .h(t.control_h_md)
-                    .px(px(10.))
-            }))
-            .into_any_element();
-        items.push(view.render_action_row(
+        items.push(seg_row(
+            "settings-shortcut-scopes",
             "settings-shortcuts-scope-row",
-            if english {
-                "Content scope"
-            } else {
-                "适用范围"
-            },
-            None,
-            control,
-            t,
+            "settings-scope",
+            tr(english, "适用范围", "Content scope"),
+            &snap.scopes,
+            &snap.scope,
+            10.,
+            SettingsCommand::ShortcutScope,
         ));
     }
 
-    items.push(
-        div()
-            .w_full()
-            .flex_none()
-            .pt(px(8.))
-            .text_size(t.text_sm)
-            .text_color(t.text_dim)
-            .child(if snap.persisted {
-                if english {
-                    "Scheme and custom bindings are saved to your profile automatically."
-                } else {
-                    "按键方案与自定义绑定会自动保存到当前资料。"
-                }
-            } else if english {
-                "Privacy or temporary window: shortcut changes apply to this window only."
-            } else {
-                "当前为隐私或临时窗口，快捷键更改仅在本次窗口内生效。"
-            })
-            .into_any_element(),
-    );
+    items.push(muted_note(
+        if snap.persisted {
+            tr(
+                english,
+                "按键方案与自定义绑定会自动保存到当前资料。",
+                "Scheme and custom bindings are saved to your profile automatically.",
+            )
+        } else {
+            tr(
+                english,
+                "当前为隐私或临时窗口，快捷键更改仅在本次窗口内生效。",
+                "Privacy or temporary window: shortcut changes apply to this window only.",
+            )
+        },
+        8.,
+        t,
+    ));
 
     // Filter rows by query and modified-only toggle.
     let needle = view.shortcut_query.trim().to_lowercase();
@@ -457,116 +307,83 @@ pub(super) fn render_shortcuts_page(
         let conflict = snap.conflict.as_ref().filter(|c| c.target_id == row.id);
 
         let right: AnyElement = if conflict.is_some() {
-            let e_swap = cx.entity().downgrade();
-            let e_cancel = e_swap.clone();
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(
-                    kit::Button::secondary(
-                        SharedString::from(format!("settings-key-swap-{idx}")),
-                        if english {
-                            "Use here"
-                        } else {
-                            "改用到这里"
-                        },
-                        t,
-                    )
-                    .h(t.control_h_md)
-                    .on_press(move |window, cx| {
-                        let _ = e_swap.update(cx, |this, cx| {
-                            this.emit(SettingsCommand::ShortcutApplyConflict, window, cx);
-                        });
-                    }),
-                )
-                .child(
-                    kit::Button::ghost(
-                        SharedString::from(format!("settings-key-cancel-{idx}")),
-                        if english { "Cancel" } else { "取消" },
-                        t,
-                    )
-                    .h(t.control_h_md)
-                    .on_press(move |window, cx| {
-                        let _ = e_cancel.update(cx, |this, cx| {
-                            this.emit(SettingsCommand::ShortcutCancelConflict, window, cx);
-                        });
-                    }),
-                )
+                .child(cmd_button(
+                    SharedString::from(format!("settings-key-swap-{idx}")),
+                    tr(english, "改用到这里", "Use here"),
+                    ButtonVariant::Secondary,
+                    false,
+                    SettingsCommand::ShortcutApplyConflict,
+                    t,
+                    cx,
+                ))
+                .child(cmd_button(
+                    SharedString::from(format!("settings-key-cancel-{idx}")),
+                    tr(english, "取消", "Cancel"),
+                    ButtonVariant::Ghost,
+                    false,
+                    SettingsCommand::ShortcutCancelConflict,
+                    t,
+                    cx,
+                ))
                 .into_any_element()
         } else {
             let rec_id = row.id.clone();
-            let rec_id_ax = row.id.clone();
             let e_rec = cx.entity().downgrade();
-            let e_rec_ax = e_rec.clone();
             let kbd_text = if is_rec {
-                if english {
-                    "Press new key".to_owned()
-                } else {
-                    "按下新按键".to_owned()
-                }
+                tr(english, "按下新按键", "Press new key").to_owned()
             } else if row.keys.is_empty() {
-                if english {
-                    "Unassigned".to_owned()
-                } else {
-                    "未设置".to_owned()
-                }
+                tr(english, "未设置", "Unassigned").to_owned()
             } else {
                 row.keys.join(" / ")
             };
             let btn_id = SharedString::from(format!("settings-key-rec-{idx}"));
-            let key_btn = div()
-                .id(btn_id.clone())
-                .accessibility_id(btn_id)
-                .role(Role::Button)
-                .aria_label(if english {
-                    format!("Change shortcut for {label}")
-                } else {
-                    format!("修改{label}的快捷键")
-                })
-                .cursor_pointer()
-                .min_w(px(32.))
-                .h(px(26.))
-                .px(px(8.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(t.r_sm)
-                .bg(t.bg)
-                .border_1()
-                .border_color(if is_rec { t.accent } else { gpui::rgba(0) })
-                .font_family(t.font_mono)
-                .text_size(t.text_sm)
-                .text_color(if !is_rec && row.keys.is_empty() {
-                    t.text_dim
-                } else {
-                    t.text
-                })
-                .hover(move |s| s.bg(t.hover))
-                .focus_visible(move |s| s.border_color(t.accent))
-                .on_click(move |_, _, cx| {
+            let key_btn = on_activate(
+                div()
+                    .id(btn_id.clone())
+                    .accessibility_id(btn_id)
+                    .role(Role::Button)
+                    .aria_label(if english {
+                        format!("Change shortcut for {label}")
+                    } else {
+                        format!("修改{label}的快捷键")
+                    })
+                    .cursor_pointer()
+                    .min_w(px(32.))
+                    .h(px(26.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(t.r_sm)
+                    .bg(t.bg)
+                    .border_1()
+                    .border_color(if is_rec { t.accent } else { gpui::rgba(0) })
+                    .font_family(t.font_mono)
+                    .text_size(t.text_sm)
+                    .text_color(if !is_rec && row.keys.is_empty() {
+                        t.text_dim
+                    } else {
+                        t.text
+                    })
+                    .hover(move |s| s.bg(t.hover))
+                    .focus_visible(move |s| s.border_color(t.accent)),
+                move |window, cx| {
                     let _ = e_rec.update(cx, |this, cx| {
-                        this.recording_shortcut =
-                            if this.recording_shortcut.as_deref() == Some(rec_id.as_str()) {
-                                None
-                            } else {
-                                Some(rec_id.clone())
-                            };
+                        let start = this.recording_shortcut.as_deref() != Some(rec_id.as_str());
+                        this.recording_shortcut = start.then(|| rec_id.clone());
+                        // Move focus off any text field so the next key reaches handle_recorder_key.
+                        if start {
+                            window.focus(&this.focus, cx);
+                        }
                         cx.notify();
                     });
-                })
-                .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
-                    let _ = e_rec_ax.update(cx, |this, cx| {
-                        this.recording_shortcut =
-                            if this.recording_shortcut.as_deref() == Some(rec_id_ax.as_str()) {
-                                None
-                            } else {
-                                Some(rec_id_ax.clone())
-                            };
-                        cx.notify();
-                    });
-                })
-                .child(kbd_text);
+                },
+            )
+            .child(kbd_text);
 
             key_btn.into_any_element()
         };
@@ -606,19 +423,11 @@ pub(super) fn render_shortcuts_page(
     }
 
     if shown == 0 {
-        items.push(
-            div()
-                .w_full()
-                .py(px(24.))
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(if english {
-                    "No matching shortcuts"
-                } else {
-                    "没有符合的快捷键"
-                })
-                .into_any_element(),
-        );
+        items.push(muted_note(
+            tr(english, "没有符合的快捷键", "No matching shortcuts"),
+            24.,
+            t,
+        ));
     }
 
     items

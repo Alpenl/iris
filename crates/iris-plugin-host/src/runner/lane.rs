@@ -1,16 +1,17 @@
 //! One serial worker per active grant holder, never per catalog entry.
 //! The epoch clock also releases waiters while another invocation is busy.
 use super::{
-    Action, CAPACITY, ErrorCode, Job, Mode, Ready, SelectedRelease, Session, SessionId, Ticket,
-    WasmJob,
+    Action, CAPACITY, ErrorCode, Job, Mode, Ready, ReplySlot, SelectedRelease, Session, SessionId,
+    Ticket, WasmJob,
     script::{ScriptAction, ScriptJob, ScriptReady},
 };
 use crate::{
     Capability,
+    install::{InstallStore, InstalledPackage},
     manifest::PackageEntry,
     script::{
-        Limits, MediaStateKey, PermissionGrant, ScriptCallContext, ScriptExecutor,
-        ScriptRuntimeError,
+        Limits, MediaStateKey, PermissionGrant, ScriptCallContext, ScriptExecution, ScriptExecutor,
+        ScriptRuntimeError, ScriptSessionToken,
     },
     wasm::{Executor, Ticker},
 };
@@ -57,13 +58,16 @@ impl Lane {
             .map_err(|_| ErrorCode::Internal)?;
         let commands = clock.clone();
         let closed = script_closed.clone();
-        let control = spawn_thread_named(ThreadRole::PluginPoolWorker, "control", move || {
+        let control = match spawn_thread_named(ThreadRole::PluginPoolWorker, "control", move || {
             commands.run(receiver, closed);
-        })
-        .map_err(|_| {
-            clock.close();
-            ErrorCode::Internal
-        })?;
+        }) {
+            Ok(handle) => handle,
+            Err(_) => {
+                clock.close();
+                let _ = timer.join();
+                return Err(ErrorCode::Internal);
+            }
+        };
         Ok(Self {
             identity,
             selected,
@@ -260,7 +264,7 @@ impl Clock {
                     ticker.stop();
                 }
                 for ticket in waiting.iter().filter_map(Weak::upgrade) {
-                    ticket.respond_error(ErrorCode::Cancelled);
+                    ticket.fail(ErrorCode::Cancelled, false);
                 }
                 return;
             }
@@ -284,11 +288,7 @@ impl Clock {
                             .active
                             .as_ref()
                             .is_some_and(|(current, _)| Arc::ptr_eq(&ticket, current));
-                    if expired_running {
-                        ticket.fault(error);
-                    } else {
-                        ticket.respond_error(error);
-                    }
+                    ticket.fail(error, expired_running);
                     ticket.cancel.cancel();
                 }
             }
@@ -298,52 +298,59 @@ impl Clock {
         }
     }
 
+    fn finish_active(&self, keep_alive: bool) {
+        let mut state = self.lock();
+        state.active = None;
+        state.last = Instant::now();
+        if keep_alive {
+            state.keep_alive = true;
+        }
+    }
+
     fn run(&self, receiver: Receiver<Job>, script_closed: Arc<AtomicBool>) {
         let mut executor = None;
         let mut script = ScriptExecutor::new(script_closed);
+        let mut cached_package: Option<InstalledPackage> = None;
         while let Ok(job) = receiver.recv_blocking() {
             let ticket = job.ticket().clone();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
                 Job::Wasm(wasm_job) => {
-                    let reply = self.invoke_wasm(*wasm_job, &mut executor, &mut script);
-                    {
-                        let mut state = self.lock();
-                        state.active = None;
-                        state.last = Instant::now();
-                    }
+                    let reply = self.invoke_wasm(
+                        *wasm_job,
+                        &mut executor,
+                        &mut script,
+                        &mut cached_package,
+                    );
+                    self.finish_active(false);
                     ticket.returned.store(true, Ordering::Release);
-                    ticket.respond_wasm(reply);
+                    ticket.send_with(|slot| {
+                        if let ReplySlot::Wasm(send) = slot {
+                            let _ = send.try_send(reply);
+                        }
+                    });
                     false
                 }
-                Job::Script(script_job) => self.invoke_script(*script_job, &mut script),
+                Job::Script(script_job) => {
+                    self.invoke_script(*script_job, &mut script, &mut cached_package)
+                }
             }));
-            {
-                let mut state = self.lock();
-                state.active = None;
-                state.last = Instant::now();
-            }
-            match outcome {
-                Ok(faulted) => {
-                    ticket.returned.store(true, Ordering::Release);
-                    drop(ticket);
-                    self.wake.notify_all();
-                    if faulted {
-                        self.lock().keep_alive = false;
-                        script.close();
-                        self.close();
-                        break;
-                    }
-                }
+            self.finish_active(false);
+            ticket.returned.store(true, Ordering::Release);
+            let faulted = match outcome {
+                Ok(faulted) => faulted,
                 Err(_) => {
-                    self.lock().keep_alive = false;
-                    script.close();
-                    ticket.returned.store(true, Ordering::Release);
-                    ticket.fault(ErrorCode::Internal);
-                    drop(ticket);
-                    self.close();
-                    break;
+                    ticket.fail(ErrorCode::Internal, true);
+                    true
                 }
+            };
+            drop(ticket);
+            if faulted {
+                self.lock().keep_alive = false;
+                script.close();
+                self.close();
+                break;
             }
+            self.wake.notify_all();
         }
         script.close();
         if let Some(mut executor) = executor {
@@ -356,6 +363,7 @@ impl Clock {
         job: WasmJob,
         executor: &mut Option<Executor>,
         script: &mut ScriptExecutor,
+        cached_package: &mut Option<InstalledPackage>,
     ) -> Result<Ready, ErrorCode> {
         let WasmJob {
             installation: (store, selected, trust),
@@ -365,12 +373,8 @@ impl Clock {
             action,
         } = job;
         ticket.check()?;
-        let package = store
-            .current(selected.id(), &trust)
-            .map_err(|_| ErrorCode::Denied)?
-            .ok_or(ErrorCode::StaleHandle)?;
-        if !package.matches_selection(&selected) || !invocation.manifest_matches(package.manifest())
-        {
+        let package = load_verified_package(cached_package, &store, &selected, &trust)?;
+        if !invocation.manifest_matches(package) {
             return Err(ErrorCode::StaleHandle);
         }
         ticket.check()?;
@@ -400,7 +404,7 @@ impl Clock {
                         initial_media: BTreeMap::new(),
                     };
                     let execution = script
-                        .open_viewer(&package, store_ref, trust_ref, &ctx, reader)
+                        .open_viewer(package, store_ref, trust_ref, &ctx, reader)
                         .map_err(|err| err.error_code())?;
                     encode_script_viewer_reply(
                         package.manifest().name.as_str(),
@@ -418,14 +422,14 @@ impl Clock {
                 self.lock().active = Some((ticket.clone(), Some(engine.ticker())));
                 match wasm_action {
                     Action::Command(Mode::PreviewNotifications) => {
-                        engine.preview_notifications(&package, &trust, invocation)
+                        engine.preview_notifications(package, &trust, invocation)
                     }
                     Action::Command(Mode::ComparePhotos { .. } | Mode::DockPanel { .. }) => {
-                        engine.open_panel(&package, &trust, invocation)
+                        engine.open_panel(package, &trust, invocation)
                     }
                     Action::Viewer(work, token) => {
                         viewer_input = Some(token);
-                        engine.view_resource(&package, &trust, invocation, work, &store, &selected)
+                        engine.view_resource(package, &trust, invocation, work, &store, &selected)
                     }
                     Action::ScriptViewer(..) => unreachable!(),
                 }
@@ -433,18 +437,10 @@ impl Clock {
         };
         self.lock().active = None;
         if let Some(error) = completion.transport_error() {
-            ticket.fault(error);
+            ticket.fail(error, true);
             return Err(error);
         }
-        ticket.check()?;
-        package.verify(&trust).map_err(|_| ErrorCode::Denied)?;
-        if !store
-            .selected(selected.id())
-            .map_err(|_| ErrorCode::StaleHandle)?
-            .is_some_and(|now| now.same_selection(&selected))
-        {
-            return Err(ErrorCode::StaleHandle);
-        }
+        verify_post_execution(&ticket, package, &store, &selected, &trust)?;
         Ok(Ready {
             identity,
             selected,
@@ -455,52 +451,66 @@ impl Clock {
         })
     }
 
+    fn finish_script_err(&self, ticket: &Ticket, err: ScriptRuntimeError) -> bool {
+        self.finish_active(false);
+        ticket.returned.store(true, Ordering::Release);
+        let fault = err.should_fault_instance();
+        ticket.fail(err, fault);
+        fault
+    }
+
+    fn finish_script<T>(
+        &self,
+        job: &ScriptJob,
+        package: &InstalledPackage,
+        tokens: (Option<ScriptSessionToken>, Option<CancelToken>),
+        res: Result<ScriptExecution<T>, ScriptRuntimeError>,
+        keep_alive_on_ok: bool,
+        respond: impl FnOnce(ReplySlot, Result<ScriptReady<T>, ScriptRuntimeError>),
+    ) -> bool {
+        let ready = res.and_then(|execution| {
+            let (store, selected, trust) = &job.installation;
+            verify_post_execution(&job.ticket, package, store, selected, trust)?;
+            Ok(ScriptReady {
+                identity: job.identity.clone(),
+                owner: job.owner.clone(),
+                selected: selected.clone(),
+                trust: trust.clone(),
+                call: job.call.clone(),
+                primary_access: job.primary_access,
+                extra_grants: job.extra_grants.clone(),
+                ticket: job.ticket.clone(),
+                callback_token: tokens.0,
+                viewer_input: tokens.1,
+                media_state: job.media_state.clone(),
+                execution: Some(execution),
+            })
+        });
+        match ready {
+            Ok(ready) => {
+                self.finish_active(keep_alive_on_ok);
+                job.ticket.returned.store(true, Ordering::Release);
+                job.ticket.send_with(|slot| respond(slot, Ok(ready)));
+                false
+            }
+            Err(err) => self.finish_script_err(&job.ticket, err),
+        }
+    }
+
     /// Returns `true` if the lane must fault and shut down after responding.
-    fn invoke_script(&self, mut job: ScriptJob, script: &mut ScriptExecutor) -> bool {
+    fn invoke_script(
+        &self,
+        mut job: ScriptJob,
+        script: &mut ScriptExecutor,
+        cached_package: &mut Option<InstalledPackage>,
+    ) -> bool {
         let ticket = job.ticket.clone();
         self.lock().active = Some((ticket.clone(), None));
-        let precheck = (|| -> Result<crate::install::InstalledPackage, ScriptRuntimeError> {
-            ticket.check()?;
-            let (store, selected, trust) = &job.installation;
-            let package = store
-                .current(selected.id(), trust)
-                .map_err(|_| ErrorCode::Denied)?
-                .ok_or(ErrorCode::StaleHandle)?;
-            if !package.matches_selection(selected)
-                || !job.manifest_matches(package.manifest())
-                || PackageEntry::from_manifest(package.manifest()) != Ok(PackageEntry::Script)
-            {
-                return Err(ErrorCode::StaleHandle.into());
-            }
-            ticket.check()?;
-            Ok(package)
-        })();
-        let package = match precheck {
+        let package = match precheck_script_job(&ticket, &job, cached_package) {
             Ok(pkg) => pkg,
-            Err(err) => {
-                {
-                    let mut state = self.lock();
-                    state.active = None;
-                    state.last = Instant::now();
-                }
-                ticket.returned.store(true, Ordering::Release);
-                let fault = err.should_fault_instance();
-                if fault {
-                    ticket.fault_script(err);
-                } else {
-                    match job.action {
-                        ScriptAction::Command { .. } | ScriptAction::InvokeCallback { .. } => {
-                            ticket.respond_script_command(Err(err));
-                        }
-                        ScriptAction::RenderPanel => ticket.respond_script_panel(Err(err)),
-                        ScriptAction::Viewer { .. } => ticket.respond_script_viewer(Err(err)),
-                    }
-                }
-                return fault;
-            }
+            Err(err) => return self.finish_script_err(&ticket, err),
         };
-
-        job.call.dispatched();
+        job.dispatched = true;
         let initial_media = MediaStateKey::from_scope(job.scope)
             .map(|key| {
                 job.media_state
@@ -513,207 +523,107 @@ impl Clock {
             owner: &job.owner,
             scope: job.scope,
             selected: &selected,
-            worker: job.call.call().worker(),
-            cancel: job.call.call().cancel_token(),
-            deadline: job.call.call().deadline(),
+            worker: job.call.worker(),
+            cancel: job.call.cancel_token(),
+            deadline: job.call.deadline(),
             grants: job.grants.clone(),
             limits: job.limits,
             initial_media,
         };
-
-        match job.action {
+        match std::mem::replace(&mut job.action, ScriptAction::RenderPanel) {
             ScriptAction::Command { entry } => {
-                let res = script
-                    .run_command(&package, store.clone(), trust.clone(), &ctx, entry)
-                    .and_then(|execution| {
-                        verify_post_script(&ticket, &package, &store, &selected, &trust)?;
-                        Ok(ScriptReady {
-                            identity: job.identity,
-                            owner: job.owner,
-                            selected,
-                            trust,
-                            call: job.call.into_call(),
-                            primary_access: job.primary_access,
-                            extra_grants: job.extra_grants,
-                            ticket: ticket.clone(),
-                            callback_token: None,
-                            viewer_input: None,
-                            media_state: job.media_state,
-                            execution: Some(execution),
-                        })
-                    });
-                {
-                    let mut state = self.lock();
-                    state.active = None;
-                    state.last = Instant::now();
-                }
-                ticket.returned.store(true, Ordering::Release);
-                match res {
-                    Ok(ready) => {
-                        ticket.respond_script_command(Ok(ready));
-                        false
+                let res = script.run_command(package, store, trust, &ctx, entry);
+                self.finish_script(&job, package, (None, None), res, false, |s, r| {
+                    if let ReplySlot::ScriptCommand(tx) = s {
+                        let _ = tx.try_send(r);
                     }
-                    Err(err) => {
-                        let fault = err.should_fault_instance();
-                        if fault {
-                            ticket.fault_script(err);
-                        } else {
-                            ticket.respond_script_command(Err(err));
-                        }
-                        fault
-                    }
-                }
+                })
             }
             ScriptAction::RenderPanel => {
-                let res = script
-                    .render_panel(&package, store.clone(), trust.clone(), &ctx)
-                    .and_then(|execution| {
-                        verify_post_script(&ticket, &package, &store, &selected, &trust)?;
-                        Ok(ScriptReady {
-                            identity: job.identity,
-                            owner: job.owner,
-                            selected,
-                            trust,
-                            call: job.call.into_call(),
-                            primary_access: job.primary_access,
-                            extra_grants: job.extra_grants,
-                            ticket: ticket.clone(),
-                            callback_token: None,
-                            viewer_input: None,
-                            media_state: job.media_state,
-                            execution: Some(execution),
-                        })
-                    });
-                {
-                    let mut state = self.lock();
-                    state.active = None;
-                    state.last = Instant::now();
-                    if res.is_ok() {
-                        state.keep_alive = true;
+                let res = script.render_panel(package, store, trust, &ctx);
+                self.finish_script(&job, package, (None, None), res, true, |s, r| {
+                    if let ReplySlot::ScriptPanel(tx) = s {
+                        let _ = tx.try_send(r);
                     }
-                }
-                ticket.returned.store(true, Ordering::Release);
-                match res {
-                    Ok(ready) => {
-                        ticket.respond_script_panel(Ok(ready));
-                        false
-                    }
-                    Err(err) => {
-                        let fault = err.should_fault_instance();
-                        if fault {
-                            ticket.fault_script(err);
-                        } else {
-                            ticket.respond_script_panel(Err(err));
-                        }
-                        fault
-                    }
-                }
+                })
             }
             ScriptAction::InvokeCallback { token, callback_id } => {
-                let res = script
-                    .invoke_callback(
-                        &package,
-                        store.clone(),
-                        trust.clone(),
-                        &ctx,
-                        &token,
-                        callback_id,
-                    )
-                    .and_then(|execution| {
-                        verify_post_script(&ticket, &package, &store, &selected, &trust)?;
-                        Ok(ScriptReady {
-                            identity: job.identity,
-                            owner: job.owner,
-                            selected,
-                            trust,
-                            call: job.call.into_call(),
-                            primary_access: job.primary_access,
-                            extra_grants: job.extra_grants,
-                            ticket: ticket.clone(),
-                            callback_token: Some(token),
-                            viewer_input: None,
-                            media_state: job.media_state,
-                            execution: Some(execution),
-                        })
-                    });
-                {
-                    let mut state = self.lock();
-                    state.active = None;
-                    state.last = Instant::now();
-                }
-                ticket.returned.store(true, Ordering::Release);
-                match res {
-                    Ok(ready) => {
-                        ticket.respond_script_command(Ok(ready));
-                        false
+                let res = script.invoke_callback(package, store, trust, &ctx, &token, callback_id);
+                self.finish_script(&job, package, (Some(token), None), res, false, |s, r| {
+                    if let ReplySlot::ScriptCommand(tx) = s {
+                        let _ = tx.try_send(r);
                     }
-                    Err(err) => {
-                        let fault = err.should_fault_instance();
-                        if fault {
-                            ticket.fault_script(err);
-                        } else {
-                            ticket.respond_script_command(Err(err));
-                        }
-                        fault
-                    }
-                }
+                })
             }
             ScriptAction::Viewer {
                 reader,
                 input_token,
             } => {
-                let res = script
-                    .open_viewer(&package, store.clone(), trust.clone(), &ctx, reader)
-                    .and_then(|execution| {
-                        verify_post_script(&ticket, &package, &store, &selected, &trust)?;
-                        Ok(ScriptReady {
-                            identity: job.identity,
-                            owner: job.owner,
-                            selected,
-                            trust,
-                            call: job.call.into_call(),
-                            primary_access: job.primary_access,
-                            extra_grants: job.extra_grants,
-                            ticket: ticket.clone(),
-                            callback_token: None,
-                            viewer_input: Some(input_token),
-                            media_state: job.media_state,
-                            execution: Some(execution),
-                        })
-                    });
-                {
-                    let mut state = self.lock();
-                    state.active = None;
-                    state.last = Instant::now();
-                }
-                ticket.returned.store(true, Ordering::Release);
-                match res {
-                    Ok(ready) => {
-                        ticket.respond_script_viewer(Ok(ready));
-                        false
-                    }
-                    Err(err) => {
-                        let fault = err.should_fault_instance();
-                        if fault {
-                            ticket.fault_script(err);
-                        } else {
-                            ticket.respond_script_viewer(Err(err));
+                let res = script.open_viewer(package, store, trust, &ctx, reader);
+                self.finish_script(
+                    &job,
+                    package,
+                    (None, Some(input_token)),
+                    res,
+                    false,
+                    |s, r| {
+                        if let ReplySlot::ScriptViewer(tx) = s {
+                            let _ = tx.try_send(r);
                         }
-                        fault
-                    }
-                }
+                    },
+                )
             }
         }
     }
 }
 
-fn verify_post_script(
+fn precheck_script_job<'a>(
     ticket: &Ticket,
-    package: &crate::install::InstalledPackage,
-    store: &crate::install::InstallStore,
+    job: &ScriptJob,
+    cached_package: &'a mut Option<InstalledPackage>,
+) -> Result<&'a InstalledPackage, ScriptRuntimeError> {
+    ticket.check()?;
+    let (store, selected, trust) = &job.installation;
+    let package = load_verified_package(cached_package, store, selected, trust)?;
+    if !job.manifest_matches(package)
+        || PackageEntry::from_manifest(package.manifest()) != Ok(PackageEntry::Script)
+    {
+        return Err(ErrorCode::StaleHandle.into());
+    }
+    ticket.check()?;
+    Ok(package)
+}
+
+fn load_verified_package<'a>(
+    cache: &'a mut Option<InstalledPackage>,
+    store: &InstallStore,
     selected: &SelectedRelease,
     trust: &crate::catalog::LocalTrust,
-) -> Result<(), ScriptRuntimeError> {
+) -> Result<&'a InstalledPackage, ErrorCode> {
+    let reuse = cache
+        .as_ref()
+        .is_some_and(|pkg| store.verify_cached(pkg, selected, trust).is_ok());
+    if !reuse {
+        *cache = None;
+        let loaded = store
+            .current(selected.id(), trust)
+            .map_err(|_| ErrorCode::Denied)?
+            .ok_or(ErrorCode::StaleHandle)?;
+        if !loaded.matches_selection(selected) {
+            return Err(ErrorCode::StaleHandle);
+        }
+        *cache = Some(loaded);
+    }
+    Ok(cache.as_ref().expect("verified cached package"))
+}
+
+fn verify_post_execution(
+    ticket: &Ticket,
+    package: &InstalledPackage,
+    store: &InstallStore,
+    selected: &SelectedRelease,
+    trust: &crate::catalog::LocalTrust,
+) -> Result<(), ErrorCode> {
     ticket.check()?;
     package.verify(trust).map_err(|_| ErrorCode::Denied)?;
     if !store
@@ -721,7 +631,7 @@ fn verify_post_script(
         .map_err(|_| ErrorCode::StaleHandle)?
         .is_some_and(|now| now.same_selection(selected))
     {
-        return Err(ErrorCode::StaleHandle.into());
+        return Err(ErrorCode::StaleHandle);
     }
     Ok(())
 }
@@ -737,12 +647,21 @@ fn encode_script_viewer_reply(
         .filter(|t| !t.trim().is_empty())
         .unwrap_or(fallback_title)
         .to_owned();
-    let text = output
+    let total_text = output
         .blocks
         .iter()
-        .map(|block| block.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+        .fold(0usize, |acc, b| acc.saturating_add(b.text.len()))
+        .saturating_add(output.blocks.len().saturating_sub(1).saturating_mul(2));
+    if total_text > MESSAGE_LIMIT {
+        return Err(ErrorCode::QuotaExceeded);
+    }
+    let mut text = String::with_capacity(total_text);
+    for (i, block) in output.blocks.iter().enumerate() {
+        if i > 0 {
+            text.push_str("\n\n");
+        }
+        text.push_str(&block.text);
+    }
     let locator = locator.unwrap_or("page-1").to_owned();
     let result = ViewerResult::Display {
         title,

@@ -137,6 +137,15 @@ impl Folder {
                 Ok(())
             }
         };
+        let map_http_err = |client_err: Option<&HttpClientError>, fallback: Error| match client_err
+        {
+            Some(HttpClientError::Cancelled) => Error::Cancelled,
+            Some(HttpClientError::Denied) => Error::Denied,
+            _ => match live() {
+                Err(cancelled) => cancelled,
+                Ok(()) => fallback,
+            },
+        };
         live()?;
         let mut headers = BTreeMap::from([
             ("Depth".into(), "1".into()),
@@ -145,50 +154,18 @@ impl Folder {
                 "application/xml; charset=utf-8".into(),
             ),
         ]);
-        let preemptive = auth.preemptive_header().map_err(|_| Error::Denied)?;
-        let sent_basic = preemptive.is_some();
-        if let Some(preemptive) = preemptive {
-            validate_header_pairs(std::iter::once(("Authorization", preemptive.as_str())))
+        let set_auth = |headers: &mut BTreeMap<String, String>, value: String| {
+            validate_header_pairs(std::iter::once(("Authorization", value.as_str())))
                 .map_err(|_| Error::Denied)?;
-            headers.insert("Authorization".into(), preemptive);
-        }
-        let mut stream = open_stream_hop(
-            Request {
-                method: "PROPFIND",
-                url: self.url.clone(),
-                headers: &headers,
-                body: Some(PROPERTIES),
-                range: None,
-            },
-            scope,
-            cancel,
-            deadline,
-        )
-        .map_err(|err| match err.downcast_ref::<HttpClientError>() {
-            Some(HttpClientError::Cancelled) => Error::Cancelled,
-            Some(HttpClientError::Denied) => Error::Denied,
-            _ => Error::Transport,
-        })?;
-
-        if stream.status == 401 && auth.is_authenticated() && !sent_basic {
-            let www_auth = stream.headers.get("www-authenticate").cloned();
-            drop(stream);
-            live()?;
-            let Some(www_auth) = www_auth else {
-                return Err(Error::AuthRequired);
-            };
-            let request_uri = http_request_target(&self.url, &HttpProxyMode::Direct);
-            let retry_auth = auth
-                .respond_to_challenge(&www_auth, "PROPFIND", &request_uri, 1)
-                .map_err(|_| Error::AuthRequired)?;
-            validate_header_pairs(std::iter::once(("Authorization", retry_auth.as_str())))
-                .map_err(|_| Error::Denied)?;
-            headers.insert("Authorization".into(), retry_auth);
-            stream = open_stream_hop(
+            headers.insert("Authorization".into(), value);
+            Ok(())
+        };
+        let send = |headers: &BTreeMap<String, String>| {
+            open_stream_hop(
                 Request {
                     method: "PROPFIND",
                     url: self.url.clone(),
-                    headers: &headers,
+                    headers,
                     body: Some(PROPERTIES),
                     range: None,
                 },
@@ -196,11 +173,26 @@ impl Folder {
                 cancel,
                 deadline,
             )
-            .map_err(|err| match err.downcast_ref::<HttpClientError>() {
-                Some(HttpClientError::Cancelled) => Error::Cancelled,
-                Some(HttpClientError::Denied) => Error::Denied,
-                _ => Error::Transport,
-            })?;
+            .map_err(|err| map_http_err(err.downcast_ref(), Error::Transport))
+        };
+        let preemptive = auth.preemptive_header().map_err(|_| Error::Denied)?;
+        let sent_basic = preemptive.is_some();
+        if let Some(preemptive) = preemptive {
+            set_auth(&mut headers, preemptive)?;
+        }
+        let mut stream = send(&headers)?;
+
+        if stream.status == 401 && auth.is_authenticated() && !sent_basic {
+            let www_auth = stream.headers.get("www-authenticate").cloned();
+            drop(stream);
+            live()?;
+            let www_auth = www_auth.ok_or(Error::AuthRequired)?;
+            let request_uri = http_request_target(&self.url, &HttpProxyMode::Direct);
+            let retry_auth = auth
+                .respond_to_challenge(&www_auth, "PROPFIND", &request_uri, 1)
+                .map_err(|_| Error::AuthRequired)?;
+            set_auth(&mut headers, retry_auth)?;
+            stream = send(&headers)?;
         }
 
         match stream.status {
@@ -220,7 +212,7 @@ impl Folder {
         // Budget one overflow byte for chunked/close-framed replies. Never
         // parse the prefix of an oversized listing as a complete directory.
         let body = read_bounded(&mut stream, MAX_XML_BYTES + 1, true, cancel, deadline)
-            .map_err(|_| Error::Response)?;
+            .map_err(|err| map_http_err(err.downcast_ref(), Error::Response))?;
         live()?;
         let entries = listing::parse(self, &body)?;
         live()?;

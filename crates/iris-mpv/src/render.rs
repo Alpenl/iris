@@ -48,6 +48,19 @@ impl RenderHandle {
 
 type UpdateFn = Box<dyn Fn() + Send + Sync>;
 
+const END_PARAM: sys::mpv_render_param = sys::mpv_render_param {
+    type_: sys::MPV_RENDER_PARAM_INVALID,
+    data: ptr::null_mut(),
+};
+
+fn param_ptr(type_: sys::mpv_render_param_type, data: *mut c_void) -> sys::mpv_render_param {
+    sys::mpv_render_param { type_, data }
+}
+
+fn param<T>(type_: sys::mpv_render_param_type, value: &mut T) -> sys::mpv_render_param {
+    param_ptr(type_, ptr::from_mut(value).cast())
+}
+
 pub struct RenderContext {
     ctx: *mut sys::mpv_render_context,
     update: Option<ptr::NonNull<UpdateFn>>,
@@ -77,22 +90,13 @@ impl RenderContext {
         };
         let mut advanced: c_int = 1;
         let mut params = [
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_API_TYPE,
-                data: sys::MPV_RENDER_API_TYPE_OPENGL.as_ptr() as *mut c_void,
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
-                data: &mut init as *mut _ as *mut c_void,
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_ADVANCED_CONTROL,
-                data: &mut advanced as *mut c_int as *mut c_void,
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_INVALID,
-                data: ptr::null_mut(),
-            },
+            param_ptr(
+                sys::MPV_RENDER_PARAM_API_TYPE,
+                sys::MPV_RENDER_API_TYPE_OPENGL.as_ptr().cast_mut().cast(),
+            ),
+            param(sys::MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, &mut init),
+            param(sys::MPV_RENDER_PARAM_ADVANCED_CONTROL, &mut advanced),
+            END_PARAM,
         ];
         // SAFETY: the caller supplies a GL context and resolver, and init lives through create.
         unsafe { Self::create(mpv, &mut params, "opengl") }
@@ -107,22 +111,13 @@ impl RenderContext {
         let mut init = sys::mpv_d3d11_init_params { device };
         let mut advanced: c_int = 1;
         let mut params = [
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_API_TYPE,
-                data: sys::MPV_RENDER_API_TYPE_D3D11.as_ptr() as *mut c_void,
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_D3D11_INIT_PARAMS,
-                data: &mut init as *mut _ as *mut c_void,
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_ADVANCED_CONTROL,
-                data: &mut advanced as *mut _ as *mut c_void,
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_INVALID,
-                data: ptr::null_mut(),
-            },
+            param_ptr(
+                sys::MPV_RENDER_PARAM_API_TYPE,
+                sys::MPV_RENDER_API_TYPE_D3D11.as_ptr().cast_mut().cast(),
+            ),
+            param(sys::MPV_RENDER_PARAM_D3D11_INIT_PARAMS, &mut init),
+            param(sys::MPV_RENDER_PARAM_ADVANCED_CONTROL, &mut advanced),
+            END_PARAM,
         ];
         // SAFETY: the caller supplies a compatible D3D11 device and init lives through create.
         unsafe { Self::create(mpv, &mut params, "d3d11") }
@@ -169,18 +164,9 @@ impl RenderContext {
         let mut fbo = sys::mpv_d3d11_fbo { tex: texture };
         let mut block: c_int = 0;
         let mut params = [
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_D3D11_FBO,
-                data: &mut fbo as *mut _ as *mut c_void,
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
-                data: &mut block as *mut _ as *mut c_void,
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_INVALID,
-                data: ptr::null_mut(),
-            },
+            param(sys::MPV_RENDER_PARAM_D3D11_FBO, &mut fbo),
+            param(sys::MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &mut block),
+            END_PARAM,
         ];
         // SAFETY: `self.ctx` is valid, `params` is `MPV_RENDER_PARAM_INVALID`-terminated, and the caller
         // guarantees `texture` is a valid D3D11 render target for the duration of the call.
@@ -203,13 +189,17 @@ impl RenderContext {
             }
         }
         let callback: UpdateFn = Box::new(f);
-        let data = Box::into_raw(Box::new(callback));
+        let data = ptr::NonNull::from(Box::leak(Box::new(callback)));
         // SAFETY: `self.ctx` is valid, `trampoline` matches libmpv's C ABI, and `data` stays
         // owned by `self.update` until replaced or dropped after unregistering.
         unsafe {
-            sys::mpv_render_context_set_update_callback(self.ctx, Some(trampoline), data.cast())
+            sys::mpv_render_context_set_update_callback(
+                self.ctx,
+                Some(trampoline),
+                data.as_ptr().cast(),
+            )
         };
-        if let Some(old) = self.update.replace(ptr::NonNull::new(data).unwrap()) {
+        if let Some(old) = self.update.replace(data) {
             // SAFETY: libmpv has replaced and finished using the previous callback pointer
             // that was created via `Box::into_raw` above.
             unsafe { drop(Box::from_raw(old.as_ptr())) };
@@ -256,18 +246,9 @@ impl RenderContext {
         let mut skip: c_int = 1;
         let mut block: c_int = 0;
         let mut params = [
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_SKIP_RENDERING,
-                data: (&mut skip as *mut c_int).cast(),
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
-                data: (&mut block as *mut c_int).cast(),
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_INVALID,
-                data: ptr::null_mut(),
-            },
+            param(sys::MPV_RENDER_PARAM_SKIP_RENDERING, &mut skip),
+            param(sys::MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &mut block),
+            END_PARAM,
         ];
         // SAFETY: The caller supplies the matching GL context if required, and
         // the terminated parameters request a skip without any target surface.
@@ -299,22 +280,10 @@ impl RenderContext {
         let mut flip: c_int = flip_y as c_int;
         let mut block: c_int = block_for_target as c_int;
         let mut params = [
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_OPENGL_FBO,
-                data: &mut target as *mut _ as *mut c_void,
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_FLIP_Y,
-                data: &mut flip as *mut c_int as *mut c_void,
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
-                data: &mut block as *mut c_int as *mut c_void,
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_INVALID,
-                data: ptr::null_mut(),
-            },
+            param(sys::MPV_RENDER_PARAM_OPENGL_FBO, &mut target),
+            param(sys::MPV_RENDER_PARAM_FLIP_Y, &mut flip),
+            param(sys::MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &mut block),
+            END_PARAM,
         ];
         // SAFETY: `self.ctx` is valid and `params` is `MPV_RENDER_PARAM_INVALID`-terminated.
         check(

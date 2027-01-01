@@ -2,11 +2,44 @@
 //! Honest offline plugin management only — no fake online store or dev mode.
 
 use super::{
-    SettingsWindow,
+    ConfirmSpec, SettingsWindow, cmd_button, confirm_buttons, muted_note, on_activate, status_box,
+    styled_button, tr,
     types::{Category, SettingsCommand, Subpage},
 };
-use crate::ui::kit::{self, BannerTone, ThemeTokens, form::toggle, icons};
-use gpui::{AccessibleAction, AnyElement, Context, Role, SharedString, div, prelude::*, px};
+use crate::ui::kit::{ButtonVariant, ThemeTokens, form::toggle, icons};
+use gpui::{AnyElement, Context, Role, SharedString, div, prelude::*, px};
+
+fn plugin_toggle(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    plugin_id: String,
+    enabled: bool,
+    t: ThemeTokens,
+    cx: &Context<SettingsWindow>,
+) -> AnyElement {
+    let entity = cx.entity().downgrade();
+    toggle(
+        id.into(),
+        label,
+        enabled,
+        None,
+        None,
+        t,
+        move |next, window, cx| {
+            let _ = entity.update(cx, |this, cx| {
+                this.emit(
+                    SettingsCommand::PluginToggle {
+                        id: plugin_id.clone(),
+                        enabled: *next,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        },
+    )
+    .into_any_element()
+}
 
 pub(super) fn render_plugins_page(
     view: &SettingsWindow,
@@ -19,63 +52,52 @@ pub(super) fn render_plugins_page(
     let mut items = Vec::new();
 
     if let Some(status) = &snap.status {
-        items.push(
-            div()
-                .w_full()
-                .flex_none()
-                .mb(px(12.))
-                .px(px(10.))
-                .py(px(4.))
-                .bg(t.bg)
-                .rounded(t.r_sm)
-                .child(kit::status_banner(
-                    "settings-plugins-status",
-                    status.clone(),
-                    BannerTone::Info,
-                    t,
-                ))
-                .into_any_element(),
-        );
+        items.push(status_box(
+            "settings-plugins-status",
+            status.clone(),
+            12.,
+            10.,
+            4.,
+            t,
+        ));
     }
 
     if !snap.available {
-        items.push(
-            div()
-                .w_full()
-                .py(px(18.))
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(if english {
-                    "Plugins are unavailable in privacy or safe mode windows."
-                } else {
-                    "隐私窗口或安全模式下无法管理插件。"
-                })
-                .into_any_element(),
-        );
+        items.push(muted_note(
+            tr(
+                english,
+                "隐私窗口或安全模式下无法管理插件。",
+                "Plugins are unavailable in privacy or safe mode windows.",
+            ),
+            18.,
+            t,
+        ));
         return items;
     }
 
-    // Toolbar matching `.tools` in `mock/index.html`.
     let total = snap.plugins.len();
     let error_count = snap
         .plugins
         .iter()
         .filter(|p| p.enabled && p.is_error)
         .count();
-    let summary = if english {
-        if error_count > 0 {
-            format!("{total} installed, {error_count} need attention")
-        } else {
-            format!("{total} installed")
-        }
-    } else if error_count > 0 {
-        format!("已安装 {total} 个，{error_count} 个出错")
-    } else {
-        format!("已安装 {total} 个")
+    let summary = match (english, error_count > 0) {
+        (true, true) => format!("{total} installed, {error_count} need attention"),
+        (true, false) => format!("{total} installed"),
+        (false, true) => format!("已安装 {total} 个，{error_count} 个出错"),
+        (false, false) => format!("已安装 {total} 个"),
     };
 
-    let entity_perms = cx.entity().downgrade();
-    let entity_add = cx.entity().downgrade();
+    let subpage_btn = |id: &'static str, label, variant, subpage: Subpage| {
+        let entity = cx.entity().downgrade();
+        styled_button(id, label, variant, t)
+            .h(t.control_h_md)
+            .on_press(move |_, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    this.open_subpage(Category::Plugins, Some(subpage.clone()), cx);
+                });
+            })
+    };
     items.push(
         div()
             .w_full()
@@ -93,79 +115,42 @@ pub(super) fn render_plugins_page(
                     .text_color(t.text_dim)
                     .child(summary),
             )
-            .child(
-                kit::Button::secondary(
-                    "settings-plugins-perms-btn",
-                    if english {
-                        "Permissions"
-                    } else {
-                        "权限总览"
-                    },
-                    t,
-                )
-                .h(t.control_h_md)
-                .on_press(move |_, cx| {
-                    let _ = entity_perms.update(cx, |this, cx| {
-                        this.open_subpage(Category::Plugins, Some(Subpage::PluginPerms), cx);
-                    });
-                }),
-            )
-            .child(
-                kit::Button::primary(
-                    "settings-plugins-add-btn",
-                    if english {
-                        "Add plugin"
-                    } else {
-                        "添加插件"
-                    },
-                    t,
-                )
-                .h(t.control_h_md)
-                .on_press(move |_, cx| {
-                    let _ = entity_add.update(cx, |this, cx| {
-                        this.open_subpage(Category::Plugins, Some(Subpage::PluginAdd), cx);
-                    });
-                }),
-            )
+            .child(subpage_btn(
+                "settings-plugins-perms-btn",
+                tr(english, "权限总览", "Permissions"),
+                ButtonVariant::Secondary,
+                Subpage::PluginPerms,
+            ))
+            .child(subpage_btn(
+                "settings-plugins-add-btn",
+                tr(english, "添加插件", "Add plugin"),
+                ButtonVariant::Primary,
+                Subpage::PluginAdd,
+            ))
             .into_any_element(),
     );
 
     if snap.plugins.is_empty() {
-        items.push(
-            div()
-                .w_full()
-                .py(px(16.))
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(if english {
-                    "No plugins installed yet."
-                } else {
-                    "尚未安装任何插件。"
-                })
-                .into_any_element(),
-        );
+        items.push(muted_note(
+            tr(english, "尚未安装任何插件。", "No plugins installed yet."),
+            16.,
+            t,
+        ));
     } else {
         for (idx, plugin) in snap.plugins.iter().enumerate() {
             let pid_detail = plugin.id.clone();
-            let pid_detail_ax = plugin.id.clone();
-            let pid_toggle = plugin.id.clone();
             let name = plugin.name.clone();
             let enabled = plugin.enabled;
             let subtitle = if !enabled {
-                if english {
-                    "Disabled".to_owned()
-                } else {
-                    "已停用".to_owned()
-                }
-            } else if let Some(status) = &plugin.status_label {
-                status.clone()
+                tr(english, "已停用", "Disabled").to_owned()
             } else {
-                plugin.summary.clone()
+                plugin
+                    .status_label
+                    .clone()
+                    .unwrap_or_else(|| plugin.summary.clone())
             };
             let warn = enabled && plugin.is_error;
             let entity_open = cx.entity().downgrade();
-            let entity_open_ax = entity_open.clone();
-            let entity_toggle = entity_open.clone();
             let row_id = SharedString::from(format!("settings-plugin-{idx}"));
 
             items.push(
@@ -178,20 +163,21 @@ pub(super) fn render_plugins_page(
                     .items_center()
                     .gap(px(12.))
                     .child(
-                        div()
-                            .id(row_id.clone())
-                            .accessibility_id(row_id)
-                            .role(Role::Button)
-                            .aria_label(name.clone())
-                            .aria_description(subtitle.clone())
-                            .cursor_pointer()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .hover(move |s| s.text_color(t.accent))
-                            .on_click(move |_, _, cx| {
+                        on_activate(
+                            div()
+                                .id(row_id.clone())
+                                .accessibility_id(row_id)
+                                .role(Role::Button)
+                                .aria_label(name.clone())
+                                .aria_description(subtitle.clone())
+                                .cursor_pointer()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .hover(move |s| s.text_color(t.accent)),
+                            move |_, cx| {
                                 let _ = entity_open.update(cx, |this, cx| {
                                     this.open_subpage(
                                         Category::Plugins,
@@ -199,67 +185,47 @@ pub(super) fn render_plugins_page(
                                         cx,
                                     );
                                 });
-                            })
-                            .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
-                                let _ = entity_open_ax.update(cx, |this, cx| {
-                                    this.open_subpage(
-                                        Category::Plugins,
-                                        Some(Subpage::PluginDetail(pid_detail_ax.clone())),
-                                        cx,
-                                    );
-                                });
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
+                            },
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_size(t.text_md)
+                                        .text_color(t.text)
+                                        .child(name.clone()),
+                                )
+                                .when(!plugin.version.is_empty(), |d| {
+                                    d.child(
                                         div()
-                                            .text_size(t.text_md)
-                                            .text_color(t.text)
-                                            .child(name.clone()),
+                                            .font_family(t.font_mono)
+                                            .text_size(t.text_xs)
+                                            .text_color(t.text_faint)
+                                            .child(plugin.version.clone()),
                                     )
-                                    .when(!plugin.version.is_empty(), |d| {
-                                        d.child(
-                                            div()
-                                                .font_family(t.font_mono)
-                                                .text_size(t.text_xs)
-                                                .text_color(t.text_faint)
-                                                .child(plugin.version.clone()),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(t.text_sm)
-                                    .text_color(if warn { t.danger } else { t.text_dim })
-                                    .child(subtitle),
-                            ),
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(t.text_sm)
+                                .text_color(if warn { t.danger } else { t.text_dim })
+                                .child(subtitle),
+                        ),
                     )
-                    .child(toggle(
+                    .child(plugin_toggle(
                         format!("settings-plugin-toggle-{idx}"),
                         if english {
                             format!("Enable {name}")
                         } else {
                             format!("启用{name}")
                         },
+                        plugin.id.clone(),
                         enabled,
-                        None,
-                        None,
                         t,
-                        move |next, window, cx| {
-                            let _ = entity_toggle.update(cx, |this, cx| {
-                                this.emit(
-                                    SettingsCommand::PluginToggle {
-                                        id: pid_toggle.clone(),
-                                        enabled: *next,
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            });
-                        },
+                        cx,
                     ))
                     .child(icons::render_bytes(chevron_right, px(12.), t.text_dim))
                     .into_any_element(),
@@ -267,61 +233,43 @@ pub(super) fn render_plugins_page(
         }
     }
 
-    // Plugin directory & rescan footer rows.
-    items.push(view.render_section_heading(if english { "Management" } else { "管理" }, false, t));
-
-    let entity_dir = cx.entity().downgrade();
+    items.push(view.render_section_heading(tr(english, "管理", "Management"), false, t));
     items.push(
         view.render_action_row(
             "settings-plugins-dir",
-            if english {
-                "Plugin directory"
-            } else {
-                "插件目录"
-            },
+            tr(english, "插件目录", "Plugin directory"),
             snap.dir_label.as_deref(),
-            kit::Button::secondary(
+            cmd_button(
                 "settings-plugins-dir-btn",
-                if english { "Reveal" } else { "显示位置" },
+                tr(english, "显示位置", "Reveal"),
+                ButtonVariant::Secondary,
+                snap.dir_label.is_none(),
+                SettingsCommand::PluginRevealDir,
                 t,
+                cx,
             )
-            .h(t.control_h_md)
-            .disabled(snap.dir_label.is_none())
-            .on_press(move |window, cx| {
-                let _ = entity_dir.update(cx, |this, cx| {
-                    this.emit(SettingsCommand::PluginRevealDir, window, cx);
-                });
-            })
             .into_any_element(),
             t,
         ),
     );
-
-    let entity_scan = cx.entity().downgrade();
     items.push(
         view.render_action_row(
             "settings-plugins-rescan",
-            if english {
-                "Rescan plugin directory"
-            } else {
-                "重新扫描插件目录"
-            },
-            Some(if english {
-                "Refresh after adding verified packages manually"
-            } else {
-                "手动放入已核验插件包后使用"
-            }),
-            kit::Button::secondary(
+            tr(english, "重新扫描插件目录", "Rescan plugin directory"),
+            Some(tr(
+                english,
+                "手动放入已核验插件包后使用",
+                "Refresh after adding verified packages manually",
+            )),
+            cmd_button(
                 "settings-plugins-rescan-btn",
-                if english { "Rescan" } else { "扫描" },
+                tr(english, "扫描", "Rescan"),
+                ButtonVariant::Secondary,
+                false,
+                SettingsCommand::PluginRescan,
                 t,
+                cx,
             )
-            .h(t.control_h_md)
-            .on_press(move |window, cx| {
-                let _ = entity_scan.update(cx, |this, cx| {
-                    this.emit(SettingsCommand::PluginRescan, window, cx);
-                });
-            })
             .into_any_element(),
             t,
         ),
@@ -337,34 +285,26 @@ pub(super) fn render_plugin_perms(
 ) -> Vec<AnyElement> {
     let audit = &view.state.plugins.audit;
     if audit.is_empty() {
-        return vec![
-            div()
-                .w_full()
-                .py(px(18.))
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(if english {
-                    "No plugin permissions are currently granted."
-                } else {
-                    "当前没有已授权的插件权限。"
-                })
-                .into_any_element(),
-        ];
+        return vec![muted_note(
+            tr(
+                english,
+                "当前没有已授权的插件权限。",
+                "No plugin permissions are currently granted.",
+            ),
+            18.,
+            t,
+        )];
     }
     audit
         .iter()
         .map(|group| {
-            let title = if english {
-                group.label_en.clone()
-            } else {
-                group.label_zh.clone()
-            };
+            let title = tr(english, &group.label_zh, &group.label_en).to_owned();
             let names = group
                 .plugins
                 .iter()
                 .map(|(_, name)| name.as_str())
                 .collect::<Vec<_>>()
-                .join(if english { ", " } else { "、" });
+                .join(tr(english, "、", ", "));
             div()
                 .w_full()
                 .flex_none()
@@ -396,46 +336,34 @@ pub(super) fn render_plugin_add(
     let mut items = Vec::new();
 
     if bundled.is_empty() {
-        items.push(
-            div()
-                .w_full()
-                .py(px(18.))
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(if english {
-                    "Use \"Install from file\" to inspect and install a verified offline plugin package."
-                } else {
-                    "请使用上方「从文件安装」核验并安装离线插件包。"
-                })
-                .into_any_element(),
-        );
+        items.push(muted_note(
+            tr(
+                english,
+                "请使用上方「从文件安装」核验并安装离线插件包。",
+                "Use \"Install from file\" to inspect and install a verified offline plugin package.",
+            ),
+            18.,
+            t,
+        ));
     } else {
         for (idx, pkg) in bundled.iter().enumerate() {
-            let pkg_id = pkg.id.clone();
-            let entity = cx.entity().downgrade();
             let trailing = if pkg.installed {
                 div()
                     .flex_none()
                     .text_size(t.text_sm)
                     .text_color(t.text_dim)
-                    .child(if english { "Installed" } else { "已安装" })
+                    .child(tr(english, "已安装", "Installed"))
                     .into_any_element()
             } else {
-                kit::Button::secondary(
+                cmd_button(
                     SharedString::from(format!("settings-bundled-install-{idx}")),
-                    if english { "Install" } else { "安装" },
+                    tr(english, "安装", "Install"),
+                    ButtonVariant::Secondary,
+                    false,
+                    SettingsCommand::PluginInstallBundled(pkg.id.clone()),
                     t,
+                    cx,
                 )
-                .h(t.control_h_md)
-                .on_press(move |window, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.emit(
-                            SettingsCommand::PluginInstallBundled(pkg_id.clone()),
-                            window,
-                            cx,
-                        );
-                    });
-                })
                 .into_any_element()
             };
             items.push(view.render_action_row(
@@ -448,19 +376,15 @@ pub(super) fn render_plugin_add(
         }
     }
 
-    items.push(
-        div()
-            .w_full()
-            .pt(px(12.))
-            .text_size(t.text_sm)
-            .text_color(t.text_dim)
-            .child(if english {
-                "Permissions required by a package are shown for approval before installation."
-            } else {
-                "安装前会列出插件所需权限供确认。"
-            })
-            .into_any_element(),
-    );
+    items.push(muted_note(
+        tr(
+            english,
+            "安装前会列出插件所需权限供确认。",
+            "Permissions required by a package are shown for approval before installation.",
+        ),
+        12.,
+        t,
+    ));
 
     items
 }
@@ -479,112 +403,67 @@ pub(super) fn render_plugin_detail(
         .iter()
         .find(|p| p.id == plugin_id)
     else {
-        return vec![
-            div()
-                .w_full()
-                .py(px(18.))
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(if english {
-                    "This plugin is no longer installed."
-                } else {
-                    "该插件已不在当前列表中。"
-                })
-                .into_any_element(),
-        ];
+        return vec![muted_note(
+            tr(
+                english,
+                "该插件已不在当前列表中。",
+                "This plugin is no longer installed.",
+            ),
+            18.,
+            t,
+        )];
     };
 
     let mut items = Vec::new();
-    let pid_toggle = plugin.id.clone();
-    let entity_toggle = cx.entity().downgrade();
-    items.push(
-        view.render_action_row(
-            "settings-plugin-detail-enable",
-            if english { "Enabled" } else { "启用" },
-            Some(plugin.summary.as_str()),
-            toggle(
-                "settings-plugin-detail-switch",
-                if english { "Enabled" } else { "启用" },
-                plugin.enabled,
-                None,
-                None,
-                t,
-                move |next, window, cx| {
-                    let _ = entity_toggle.update(cx, |this, cx| {
-                        this.emit(
-                            SettingsCommand::PluginToggle {
-                                id: pid_toggle.clone(),
-                                enabled: *next,
-                            },
-                            window,
-                            cx,
-                        );
-                    });
-                },
-            )
-            .into_any_element(),
+    let en_label = tr(english, "启用", "Enabled");
+    items.push(view.render_action_row(
+        "settings-plugin-detail-enable",
+        en_label,
+        Some(plugin.summary.as_str()),
+        plugin_toggle(
+            "settings-plugin-detail-switch",
+            en_label,
+            plugin.id.clone(),
+            plugin.enabled,
             t,
+            cx,
         ),
-    );
-
-    items.push(view.render_section_heading(
-        if english {
-            "Permissions"
-        } else {
-            "可以使用"
-        },
-        false,
         t,
     ));
+
+    items.push(view.render_section_heading(tr(english, "可以使用", "Permissions"), false, t));
     if plugin.permissions.is_empty() {
-        items.push(
-            div()
-                .w_full()
-                .py(px(10.))
-                .text_size(t.text_sm)
-                .text_color(t.text_dim)
-                .child(if english {
-                    "No special permissions granted."
-                } else {
-                    "未授予特殊权限。"
-                })
-                .into_any_element(),
-        );
+        items.push(muted_note(
+            tr(
+                english,
+                "未授予特殊权限。",
+                "No special permissions granted.",
+            ),
+            10.,
+            t,
+        ));
     } else {
         for (idx, perm) in plugin.permissions.iter().enumerate() {
-            let pid = plugin.id.clone();
-            let cap = perm.capability.clone();
-            let entity_rev = cx.entity().downgrade();
             let trailing = if perm.revocable {
-                kit::Button::secondary(
+                cmd_button(
                     SharedString::from(format!("settings-plugin-revoke-{idx}")),
-                    if english { "Revoke" } else { "撤销" },
+                    tr(english, "撤销", "Revoke"),
+                    ButtonVariant::Secondary,
+                    false,
+                    SettingsCommand::PluginRevokePermission {
+                        id: plugin.id.clone(),
+                        capability: perm.capability.clone(),
+                    },
                     t,
+                    cx,
                 )
-                .h(t.control_h_md)
-                .on_press(move |window, cx| {
-                    let _ = entity_rev.update(cx, |this, cx| {
-                        this.emit(
-                            SettingsCommand::PluginRevokePermission {
-                                id: pid.clone(),
-                                capability: cap.clone(),
-                            },
-                            window,
-                            cx,
-                        );
-                    });
-                })
                 .into_any_element()
             } else {
                 div().into_any_element()
             };
             items.push(view.render_action_row(
                 &format!("settings-plugin-perm-{idx}"),
-                if english {
-                    &perm.label_en
-                } else {
-                    &perm.label_zh
-                },
+                tr(english, &perm.label_zh, &perm.label_en),
                 None,
                 trailing,
                 t,
@@ -592,116 +471,57 @@ pub(super) fn render_plugin_detail(
         }
     }
 
-    items.push(view.render_section_heading(if english { "Management" } else { "管理" }, false, t));
-
-    let pid_diag = plugin.id.clone();
-    let entity_diag = cx.entity().downgrade();
+    items.push(view.render_section_heading(tr(english, "管理", "Management"), false, t));
     items.push(
         view.render_action_row(
             "settings-plugin-diag",
-            if english {
-                "Diagnostics"
-            } else {
-                "诊断信息"
-            },
-            Some(if english {
-                "Copy version, interface, grants, and recent state summary"
-            } else {
-                "复制版本、接口、授权与最近状态摘要"
-            }),
-            kit::Button::secondary(
+            tr(english, "诊断信息", "Diagnostics"),
+            Some(tr(
+                english,
+                "复制版本、接口、授权与最近状态摘要",
+                "Copy version, interface, grants, and recent state summary",
+            )),
+            cmd_button(
                 "settings-plugin-diag-copy",
-                if english { "Copy" } else { "复制" },
+                tr(english, "复制", "Copy"),
+                ButtonVariant::Secondary,
+                false,
+                SettingsCommand::PluginCopyDiagnostics(plugin.id.clone()),
                 t,
+                cx,
             )
-            .h(t.control_h_md)
-            .on_press(move |window, cx| {
-                let _ = entity_diag.update(cx, |this, cx| {
-                    this.emit(
-                        SettingsCommand::PluginCopyDiagnostics(pid_diag.clone()),
-                        window,
-                        cx,
-                    );
-                });
-            })
             .into_any_element(),
             t,
         ),
     );
 
     if plugin.can_uninstall {
-        let key = format!("uninstall:{}", plugin.id);
-        let confirming = view.confirm_key.as_deref() == Some(key.as_str());
-        let pid_un = plugin.id.clone();
-        let trailing = if confirming {
-            let entity_yes = cx.entity().downgrade();
-            let entity_no = entity_yes.clone();
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    kit::Button::secondary(
-                        "settings-plugin-uninstall-cancel",
-                        if english { "Cancel" } else { "取消" },
-                        t,
-                    )
-                    .h(t.control_h_md)
-                    .on_press(move |_, cx| {
-                        let _ = entity_no.update(cx, |this, cx| {
-                            this.confirm_key = None;
-                            cx.notify();
-                        });
-                    }),
-                )
-                .child(
-                    kit::Button::danger(
-                        "settings-plugin-uninstall-confirm",
-                        if english {
-                            "Confirm uninstall"
-                        } else {
-                            "确认卸载"
-                        },
-                        t,
-                    )
-                    .h(t.control_h_md)
-                    .on_press(move |window, cx| {
-                        let _ = entity_yes.update(cx, |this, cx| {
-                            this.confirm_key = None;
-                            this.emit(SettingsCommand::PluginUninstall(pid_un.clone()), window, cx);
-                            cx.notify();
-                        });
-                    }),
-                )
-                .into_any_element()
-        } else {
-            let entity_ask = cx.entity().downgrade();
-            kit::Button::danger(
-                "settings-plugin-uninstall",
-                if english { "Uninstall" } else { "卸载" },
-                t,
-            )
-            .h(t.control_h_md)
-            .on_press(move |_, cx| {
-                let _ = entity_ask.update(cx, |this, cx| {
-                    this.confirm_key = Some(key.clone());
-                    cx.notify();
-                });
-            })
-            .into_any_element()
-        };
+        let trailing = confirm_buttons(
+            view,
+            ConfirmSpec {
+                key: format!("uninstall:{}", plugin.id),
+                ask_id: "settings-plugin-uninstall".into(),
+                cancel_id: "settings-plugin-uninstall-cancel".into(),
+                confirm_id: "settings-plugin-uninstall-confirm".into(),
+                ask_label: tr(english, "卸载", "Uninstall"),
+                confirm_label: tr(english, "确认卸载", "Confirm uninstall"),
+                ask_variant: ButtonVariant::Danger,
+                disabled: false,
+                gap: 8.,
+                command: SettingsCommand::PluginUninstall(plugin.id.clone()),
+            },
+            t,
+            english,
+            cx,
+        );
         items.push(view.render_action_row(
             "settings-plugin-uninstall-row",
-            if english {
-                "Uninstall plugin"
-            } else {
-                "卸载插件"
-            },
-            Some(if english {
-                "Removes the package and revokes its grants"
-            } else {
-                "移除插件包并撤销已授予权限"
-            }),
+            tr(english, "卸载插件", "Uninstall plugin"),
+            Some(tr(
+                english,
+                "移除插件包并撤销已授予权限",
+                "Removes the package and revokes its grants",
+            )),
             trailing,
             t,
         ));

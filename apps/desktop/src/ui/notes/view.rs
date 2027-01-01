@@ -21,7 +21,6 @@ pub(in crate::ui) use window::NotesWindow;
 
 use super::{
     Media, NotesEvent, Place,
-    preview::Page,
     store::{self, Listing, Row},
 };
 use crate::{
@@ -37,6 +36,7 @@ use insert::Insertion;
 use iris_app::resume::MediaKey;
 use iris_data::db::{Database, DbError};
 use iris_editor::{Editor, EditorEvent, Labels, Style};
+use iris_plugin_host::highlights::NoteTarget;
 use keep::Waiting;
 use pictures::Pictures;
 use popup::Popup;
@@ -49,11 +49,9 @@ use text::Piece;
 
 const SEARCH_PAUSE: Duration = Duration::from_millis(200);
 const NOTICE_TIME: Duration = Duration::from_secs(6);
-/// How long to wait while another process holds the profile.
 const BUSY_PAUSE: Duration = Duration::from_millis(500);
 const BUSY_TRIES: usize = 10;
 
-/// Work that needs whichever window shows the view by then.
 type Later = Box<dyn FnOnce(&mut NotesView, &mut Window, &mut Context<NotesView>)>;
 
 pub(in crate::ui) struct NotesView {
@@ -73,19 +71,14 @@ pub(in crate::ui) struct NotesView {
     strip: ScrollHandle,
 
     side: bool,
-    folded: side::Folded,
+    folded: [bool; 3],
     search: Entity<Editor>,
     listing: Listing,
-    listing_task: Option<Task<()>>,
     related: Vec<Place>,
-    related_task: Option<Task<()>>,
     mentions: Vec<Row>,
-    mentions_task: Option<Task<()>>,
 
     split: bool,
-    /// Share of the width the editor takes while split.
     ratio: f32,
-    page: Page,
     pictures: Pictures,
 
     insertions: VecDeque<Insertion>,
@@ -93,10 +86,12 @@ pub(in crate::ui) struct NotesView {
     digest_task: Option<Task<()>>,
     creating: bool,
     waiting: Waiting,
+    pub(super) marks_rev: u64,
 
     popup: Option<Popup>,
     notice: Option<(SharedString, BannerTone)>,
-    notice_task: Option<Task<()>>,
+    /// Background refresh & notice tasks: `[listing, related, mentions, notice]`.
+    tasks: [Option<Task<()>>; 4],
     later: Vec<Later>,
     flushes: Vec<oneshot::Sender<bool>>,
     _subscriptions: [Subscription; 2],
@@ -110,7 +105,6 @@ impl Focusable for NotesView {
     }
 }
 
-/// Run a job on the profile worker.
 async fn ask<T: Send + 'static>(
     profile: &ProfileClient,
     cx: &AsyncApp,
@@ -119,15 +113,13 @@ async fn ask<T: Send + 'static>(
     attempt(profile, job, || cx.background_executor().timer(BUSY_PAUSE)).await
 }
 
-/// Waits for a free place in the queue and, a few times, for another process
-/// to let go of the profile.
 async fn attempt<T: Send + 'static, W: Future>(
     profile: &ProfileClient,
     job: impl Fn(&mut Database<'_>) -> store::Result<T> + Clone + Send + 'static,
     pause: impl Fn() -> W,
 ) -> store::Result<T> {
-    let fail = |error| match error {
-        SubmitError::Storage(error) => error,
+    let fail = |e| match e {
+        SubmitError::Storage(e) => e,
         SubmitError::Busy => DbError::Busy,
         SubmitError::Disabled => DbError::ReadOnly,
         SubmitError::Closed | SubmitError::Worker => DbError::Storage,
@@ -146,28 +138,27 @@ async fn attempt<T: Send + 'static, W: Future>(
 }
 
 impl NotesView {
-    /// Holds nothing tied to one window, since it moves between two.
     pub fn new(profile: ProfileClient, appearance: Appearance, cx: &mut Context<Self>) -> Self {
         let search = cx
             .new(|cx| Editor::single_line(search_style(appearance), search_labels(appearance), cx));
         let subscriptions = [
-            cx.subscribe(&search, |view, search, event, cx| match event {
-                EditorEvent::Changed => view.refresh_list(SEARCH_PAUSE, cx),
+            cx.subscribe(&search, |v, search, event, cx| match event {
+                EditorEvent::Changed => v.refresh_list(SEARCH_PAUSE, cx),
                 EditorEvent::Submit { .. } => {
-                    if let Some(row) = view.listing.rows.first() {
-                        view.open(row.key, cx);
+                    if let Some(row) = v.listing.rows.first() {
+                        v.open(row.key, cx);
                     }
                 }
                 EditorEvent::Cancel => {
                     if !search.read(cx).text().is_empty() {
-                        search.update(cx, |search, cx| search.set_text("", cx));
-                        view.refresh_list(Duration::ZERO, cx);
+                        search.update(cx, |s, cx| s.set_text("", cx));
+                        v.refresh_list(Duration::ZERO, cx);
                     }
-                    view.focus_editor(cx);
+                    v.focus_editor(cx);
                 }
                 EditorEvent::Link(_) | EditorEvent::Full => {}
             }),
-            cx.on_release(|view, cx| view.pictures.clear(cx)),
+            cx.on_release(|v, cx| v.pictures.clear(cx)),
         ];
         Self {
             profile,
@@ -183,39 +174,35 @@ impl NotesView {
             opening: None,
             strip: ScrollHandle::new(),
             side: true,
-            folded: side::Folded::default(),
+            folded: Default::default(),
             search,
-            listing: Listing::default(),
-            listing_task: None,
+            listing: Default::default(),
             related: Vec::new(),
-            related_task: None,
             mentions: Vec::new(),
-            mentions_task: None,
             split: false,
             ratio: 0.5,
-            page: Page::default(),
-            pictures: Pictures::default(),
+            pictures: Default::default(),
             insertions: VecDeque::new(),
             digests: HashMap::new(),
             digest_task: None,
             creating: false,
-            waiting: Waiting::default(),
+            waiting: Default::default(),
+            marks_rev: 0,
             popup: None,
             notice: None,
-            notice_task: None,
+            tasks: Default::default(),
             later: Vec::new(),
             flushes: Vec::new(),
             _subscriptions: subscriptions,
         }
     }
 
-    /// Read the list again and focus the last open note, or offer a new one.
-    pub fn show(&mut self, docked: bool, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show(&mut self, docked: bool, _: &mut Window, cx: &mut Context<Self>) {
         if self.docked != docked {
             self.docked = docked;
             self.popup = None;
             for tab in &self.tabs {
-                tab.editor.update(cx, |editor, cx| editor.hide_find(cx));
+                tab.editor.update(cx, |e, cx| e.hide_find(cx));
             }
         }
         self.refresh_list(Duration::ZERO, cx);
@@ -223,33 +210,32 @@ impl NotesView {
         self.focus_editor(cx);
     }
 
-    pub fn set_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
-        if self.appearance == appearance {
+    pub fn set_appearance(&mut self, a: Appearance, cx: &mut Context<Self>) {
+        if self.appearance == a {
             return;
         }
-        self.appearance = appearance;
-        self.search.update(cx, |search, cx| {
-            search.set_style(search_style(appearance), cx);
-            search.set_labels(search_labels(appearance), cx);
+        self.appearance = a;
+        self.search.update(cx, |s, cx| {
+            s.set_style(search_style(a), cx);
+            s.set_labels(search_labels(a), cx);
         });
         for tab in &self.tabs {
-            tab.editor.update(cx, |editor, cx| {
-                editor.set_style(note_style(appearance), cx);
-                editor.set_labels(labels(appearance), cx);
+            tab.editor.update(cx, |e, cx| {
+                e.set_style(note_style(a), cx);
+                e.set_labels(labels(a), cx);
             });
         }
         cx.notify();
     }
 
-    /// The host calls this whenever the file in charge changes.
     pub fn set_fixed(&mut self, fixed: bool, cx: &mut Context<Self>) {
         self.fixed = fixed;
         cx.notify();
     }
 
     pub fn set_media(&mut self, media: Option<Media>, cx: &mut Context<Self>) {
-        let key = media.as_ref().and_then(|media| media.key);
-        let changed = key != self.media.as_ref().and_then(|media| media.key);
+        let key = media.as_ref().and_then(|m| m.key);
+        let changed = key != self.media.as_ref().and_then(|m| m.key);
         self.media = media;
         if changed {
             self.position = None;
@@ -262,7 +248,6 @@ impl NotesView {
         cx.notify();
     }
 
-    /// Clock of the player in charge, for the status line. Called at most once a second.
     pub fn set_position(&mut self, at: Option<Duration>, cx: &mut Context<Self>) {
         if self.position != at {
             self.position = at;
@@ -270,113 +255,82 @@ impl NotesView {
         }
     }
 
-    pub fn insert_time(
-        &mut self,
-        media: MediaKey,
-        at: Duration,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.insert(media, Piece::Time(at), cx);
+    pub(in crate::ui) fn apply_piece(&mut self, piece: super::Piece, cx: &mut Context<Self>) {
+        match piece {
+            super::Piece::Page(media) => self.begin_note(media, false, cx),
+            super::Piece::Time(media, at) => self.insert(media, Piece::Time(at), cx),
+            super::Piece::Frame(media, at, jpeg) => self.insert(media, Piece::frame(at, jpeg), cx),
+            super::Piece::Caption(media, at, text) => {
+                self.insert(media, Piece::Caption(at, text), cx)
+            }
+            super::Piece::Point(media, x, y) => self.insert(media, Piece::Point(x, y), cx),
+            super::Piece::Excerpt(excerpt) => {
+                self.create_note(NoteTarget::General, text::quote(&excerpt), false, cx)
+            }
+        }
     }
 
-    pub fn insert_frame(
-        &mut self,
-        media: MediaKey,
-        at: Duration,
-        jpeg: Vec<u8>,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.insert(media, Piece::frame(at, jpeg), cx);
-    }
-
-    pub fn insert_caption(
-        &mut self,
-        media: MediaKey,
-        at: Duration,
-        text: String,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.insert(media, Piece::Caption(at, text), cx);
-    }
-
-    /// `x` and `y` are fractions of the photo's size.
-    pub fn insert_point(
-        &mut self,
-        media: MediaKey,
-        x: f32,
-        y: f32,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.insert(media, Piece::Point(x, y), cx);
-    }
-
-    /// A new note quoting a passage selected in the document viewer.
-    pub fn annotate(&mut self, excerpt: String, _window: &mut Window, cx: &mut Context<Self>) {
-        self.create(
-            iris_plugin_host::highlights::NoteTarget::General,
-            text::quote(&excerpt),
-            cx,
-        );
-    }
-
-    /// A new note about the file on show.
-    pub fn begin(&mut self, media: MediaKey, cx: &mut Context<Self>) {
-        let target = iris_plugin_host::highlights::NoteTarget::Media(media);
+    pub(super) fn begin_note(&mut self, media: MediaKey, for_insert: bool, cx: &mut Context<Self>) {
         let title = self
             .media
             .as_ref()
             .filter(|open| open.key == Some(media))
             .map(|open| text::heading(&open.title))
             .unwrap_or_default();
-        self.create(target, title, cx);
+        self.create_note(NoteTarget::Media(media), title, for_insert, cx);
     }
 
-    pub fn inform(&mut self, message: &'static str, cx: &mut Context<Self>) {
-        self.tell(message, cx);
+    pub(super) fn bump_marks(&mut self) {
+        self.marks_rev = self.marks_rev.wrapping_add(1);
     }
 
-    /// Say why the host could not do what was asked.
-    pub fn report(&mut self, message: &'static str, cx: &mut Context<Self>) {
-        self.warn(message, cx);
-    }
-
-    /// Moments of `media` pointed at by the open note, for the timeline.
-    pub fn moments(&self, media: MediaKey) -> Vec<Duration> {
-        self.active().map_or_else(Vec::new, |tab| {
-            let digest = self.digests.get(&media).map(String::as_str);
-            tab.reading.moments(digest, tab.media() == Some(media))
-        })
-    }
-
-    /// Numbered points on `media` in the open note, for the photo.
-    pub fn points(&self, media: MediaKey) -> Vec<(f32, f32)> {
-        self.active()
-            .zip(self.digests.get(&media))
-            .map_or_else(Vec::new, |(tab, digest)| tab.reading.points(digest))
-    }
-
-    fn say(&mut self, message: impl Into<SharedString>, tone: BannerTone, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn say(
+        &mut self,
+        message: impl Into<SharedString>,
+        tone: BannerTone,
+        cx: &mut Context<Self>,
+    ) {
         self.notice = Some((message.into(), tone));
-        self.notice_task = Some(cx.spawn(async move |this, cx| {
+        self.tasks[3] = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NOTICE_TIME).await;
-            let _ = this.update(cx, |view, cx| {
-                view.notice = None;
+            let _ = this.update(cx, |v, cx| {
+                v.notice = None;
                 cx.notify();
             });
         }));
         cx.notify();
     }
 
-    fn warn(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.say(message, BannerTone::Danger, cx);
+    pub fn moments(&self, media: MediaKey) -> Vec<Duration> {
+        self.active().map_or_else(Vec::new, |tab| {
+            tab.reading.moments(
+                self.digests.get(&media).map(String::as_str),
+                matches!(tab.target, NoteTarget::Media(k) if k == media),
+            )
+        })
     }
 
-    fn tell(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.say(message, BannerTone::Info, cx);
+    pub fn points(&self, media: MediaKey) -> Vec<(f32, f32)> {
+        self.active()
+            .zip(self.digests.get(&media))
+            .map_or_else(Vec::new, |(tab, digest)| tab.reading.points(digest))
+    }
+
+    fn warn(&mut self, msg: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.say(msg, BannerTone::Danger, cx);
+    }
+
+    pub(in crate::ui) fn warn_l(
+        &mut self,
+        zh: &'static str,
+        en: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.say(self.appearance.label(zh, en), BannerTone::Danger, cx);
+    }
+
+    fn tell(&mut self, zh: &'static str, en: &'static str, cx: &mut Context<Self>) {
+        self.say(self.appearance.label(zh, en), BannerTone::Info, cx);
     }
 
     fn later(
@@ -388,64 +342,75 @@ impl NotesView {
         cx.notify();
     }
 
-    fn refresh_list(&mut self, pause: Duration, cx: &mut Context<Self>) {
+    pub(super) fn run_db<T: Send + 'static>(
+        &self,
+        cx: &mut Context<Self>,
+        job: impl Fn(&mut Database<'_>) -> store::Result<T> + Clone + Send + 'static,
+        then: impl FnOnce(&mut Self, store::Result<T>, &mut Context<Self>) + 'static,
+    ) -> Task<()> {
         let profile = self.profile.clone();
-        let query = self.search.read(cx).text().trim().to_owned();
-        self.listing_task = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
+            let result = ask(&profile, cx, job).await;
+            _ = this.update(cx, |v, cx| then(v, result, cx));
+        })
+    }
+
+    pub(super) fn searching(&self, cx: &App) -> bool {
+        !self.search.read(cx).text().trim().is_empty()
+    }
+
+    fn refresh_list(&mut self, pause: Duration, cx: &mut Context<Self>) {
+        let (profile, query) = (
+            self.profile.clone(),
+            self.search.read(cx).text().trim().to_owned(),
+        );
+        self.tasks[0] = Some(cx.spawn(async move |this, cx| {
             if !pause.is_zero() {
                 cx.background_executor().timer(pause).await;
             }
             let found = ask(&profile, cx, move |db| store::list(db, &query)).await;
-            let _ = this.update(cx, |view, cx| match found {
+            _ = this.update(cx, |v, cx| match found {
                 Ok(listing) => {
-                    view.listing = listing;
+                    v.listing = listing;
                     cx.notify();
                 }
-                Err(_) => view.warn(
-                    view.appearance
-                        .label("读不出笔记列表。", "Could not read the list of notes."),
-                    cx,
-                ),
+                Err(_) => v.warn_l("读不出笔记列表。", "Could not read the list of notes.", cx),
             });
         }));
     }
 
     fn refresh_mentions(&mut self, cx: &mut Context<Self>) {
-        let Some(key) = self.media.as_ref().and_then(|media| media.key) else {
-            self.mentions_task = None;
-            return;
-        };
-        let profile = self.profile.clone();
-        self.mentions_task = Some(cx.spawn(async move |this, cx| {
-            if let Ok(rows) = ask(&profile, cx, move |db| store::mentions(db, key)).await {
-                let _ = this.update(cx, |view, cx| {
-                    view.mentions = rows;
-                    cx.notify();
-                });
-            }
-        }));
+        self.tasks[2] = self.media.as_ref().and_then(|m| m.key).map(|key| {
+            self.run_db(
+                cx,
+                move |db| store::mentions(db, key),
+                |v, found, cx| {
+                    if let Ok(rows) = found {
+                        v.mentions = rows;
+                        cx.notify();
+                    }
+                },
+            )
+        });
     }
 
     fn refresh_related(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.active() else {
             self.related.clear();
-            self.related_task = None;
+            self.tasks[1] = None;
             return;
         };
-        let (profile, target) = (self.profile.clone(), tab.target.clone());
-        let text = tab.editor.read(cx).text().to_owned();
-        self.related_task = Some(cx.spawn(async move |this, cx| {
-            let found = ask(&profile, cx, move |db| {
-                store::related(db, &text, target.clone())
-            })
-            .await;
-            if let Ok(places) = found {
-                let _ = this.update(cx, |view, cx| {
-                    view.related = places;
+        let (target, text) = (tab.target.clone(), tab.editor.read(cx).text().to_owned());
+        self.tasks[1] = Some(self.run_db(
+            cx,
+            move |db| store::related(db, &text, target.clone()),
+            |v, found, cx| {
+                if let Ok(places) = found {
+                    v.related = places;
                     cx.notify();
-                });
-            }
-        }));
+                }
+            },
+        ));
     }
 }
 
@@ -459,7 +424,7 @@ fn labels(a: Appearance) -> Labels {
 
 fn search_labels(a: Appearance) -> Labels {
     Labels {
-        editor: a.label("搜索笔记", "Search notes").to_owned().into(),
+        editor: a.label("搜索笔记", "Search notes").into(),
         ..labels(a)
     }
 }
@@ -502,23 +467,19 @@ impl Render for NotesView {
         if !self.later.is_empty() {
             let queue = std::mem::take(&mut self.later);
             cx.defer_in(window, |view, window, cx| {
-                for act in queue {
-                    act(view, window, cx);
-                }
+                queue.into_iter().for_each(|act| act(view, window, cx))
             });
         }
-        let a = self.appearance;
-        let t = a.tokens();
-        let main: Div = div()
+        let (a, t) = (self.appearance, self.appearance.tokens());
+        let main: Div = strip::vcol()
             .flex_1()
             .min_w_0()
             .h_full()
-            .flex()
-            .flex_col()
             .child(self.render_strip(window, cx))
-            .child(match self.active() {
-                Some(_) => self.render_body(window, cx),
-                None => self.render_empty(window, cx),
+            .child(if self.active().is_some() {
+                self.render_body(window, cx)
+            } else {
+                self.render_empty(window, cx)
             })
             .children(
                 self.docked
@@ -527,19 +488,10 @@ impl Render for NotesView {
             )
             .children(self.render_damaged(window, cx))
             .children(self.render_notice(t));
-        div()
-            .id("notes-view")
+        strip::root_box("notes-view", a)
             .accessibility_id("notes-view")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::key))
-            .size_full()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .bg(t.bg)
-            .text_color(t.text)
-            .font_family(SharedString::from(a.ui_font_name().to_owned()))
-            .text_size(t.text_md)
             .child(
                 div()
                     .flex_1()

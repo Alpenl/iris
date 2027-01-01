@@ -17,6 +17,17 @@ use std::{
 
 type Result<T> = std::result::Result<T, DbError>;
 
+fn reject_present(paths: impl IntoIterator<Item = PathBuf>, on_present: DbError) -> Result<()> {
+    for path in paths {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => return Err(on_present),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn external(profile: &Profile, selection: &Path) -> Result<PathBuf> {
     if !selection.is_absolute() || selection.components().any(|c| c == Component::ParentDir) {
         return Err(DbError::Invalid);
@@ -31,19 +42,16 @@ pub(crate) fn external(profile: &Profile, selection: &Path) -> Result<PathBuf> {
         return Err(DbError::Invalid);
     }
     // Never write inside another selected profile or a legacy installation.
-    for ancestor in folder.ancestors() {
-        for name in ["profile.id", LEGACY_SETTINGS]
-            .into_iter()
-            .chain(LEGACY_LOCKS)
-            .chain(LEGACY_JOURNALS)
-        {
-            match ancestor.join(name).symlink_metadata() {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-                Ok(_) => return Err(DbError::Invalid),
-            }
-        }
-    }
+    reject_present(
+        folder.ancestors().flat_map(|ancestor| {
+            ["profile.id", LEGACY_SETTINGS]
+                .into_iter()
+                .chain(LEGACY_LOCKS)
+                .chain(LEGACY_JOURNALS)
+                .map(move |name| ancestor.join(name))
+        }),
+        DbError::Invalid,
+    )?;
     Ok(folder)
 }
 
@@ -59,14 +67,11 @@ impl Snapshot {
             return Err(DbError::Invalid);
         }
         // Don't extend a library archive or an interrupted originals copy.
-        let libraries = folder.ancestors().map(|parent| parent.join(db::FILE));
-        for entry in std::iter::once(folder.join("works")).chain(libraries) {
-            match entry.symlink_metadata() {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-                Ok(_) => return Err(DbError::Conflict),
-            }
-        }
+        reject_present(
+            std::iter::once(folder.join("works"))
+                .chain(folder.ancestors().map(|parent| parent.join(db::FILE))),
+            DbError::Conflict,
+        )?;
         let path = folder.join(BACKUP);
         let present = single_file(&path)?.is_some();
         let file = fs_util::read_stamped_file_bounded(&path, LIMIT)?;
@@ -90,11 +95,9 @@ fn backup_scope(config: &Config<'_>) -> Result<(u64, usize)> {
     let source_bytes = raw.len() as u64;
     let document = ImDocument::parse(std::str::from_utf8(raw).map_err(|_| DbError::Corrupt)?)
         .map_err(|_| DbError::Corrupt)?;
-    let known = config
-        .preferences
-        .changes()
+    let known = Preferences::KEYS
         .iter()
-        .filter(|change| document.as_table().contains_key(change.field().0))
+        .filter(|key| document.as_table().contains_key(key))
         .count();
     if known == 0 {
         return Err(DbError::Unsupported);

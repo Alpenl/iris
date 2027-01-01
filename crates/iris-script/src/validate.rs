@@ -6,48 +6,49 @@ use crate::{
         Stmt, TemplatePart, VarDeclarator,
     },
     error::{ScriptError, SourceSpan},
-    regex::CompiledRegex,
     types::EntryExport,
 };
 use std::collections::BTreeSet;
 
 /// Ambient globals statically and dynamically blocked inside the Iris script sandbox.
-pub(crate) const FORBIDDEN_GLOBALS: &[&str] = &[
-    "Deno",
-    "process",
-    "require",
-    "globalThis",
-    "window",
-    "self",
-    "fetch",
-    "WebSocket",
-    "Worker",
-    "eval",
-    "Function",
-    "Proxy",
-    "Reflect",
-    "SharedArrayBuffer",
-    "Atomics",
-    "WebAssembly",
-];
-
-/// Prototype-escape property names statically and dynamically blocked everywhere.
-pub(crate) const FORBIDDEN_PROPERTIES: &[&str] = &[
-    "__proto__",
-    "prototype",
-    "constructor",
-    "__defineGetter__",
-    "__defineSetter__",
-    "__lookupGetter__",
-    "__lookupSetter__",
-];
-
 pub(crate) fn is_forbidden_global(name: &str) -> bool {
-    FORBIDDEN_GLOBALS.contains(&name)
+    matches!(
+        name,
+        "Deno"
+            | "process"
+            | "require"
+            | "globalThis"
+            | "window"
+            | "self"
+            | "fetch"
+            | "WebSocket"
+            | "Worker"
+            | "eval"
+            | "Function"
+            | "Proxy"
+            | "Reflect"
+            | "SharedArrayBuffer"
+            | "Atomics"
+            | "WebAssembly"
+    )
 }
 
+/// Prototype-escape property names statically and dynamically blocked everywhere.
+#[inline]
 pub(crate) fn is_forbidden_property(name: &str) -> bool {
-    FORBIDDEN_PROPERTIES.contains(&name)
+    if !matches!(name.as_bytes().first(), Some(b'_' | b'p' | b'c')) {
+        return false;
+    }
+    matches!(
+        name,
+        "__proto__"
+            | "prototype"
+            | "constructor"
+            | "__defineGetter__"
+            | "__defineSetter__"
+            | "__lookupGetter__"
+            | "__lookupSetter__"
+    )
 }
 
 pub(crate) struct ValidationSummary {
@@ -59,10 +60,10 @@ const MAX_VALIDATE_DEPTH: usize = 96;
 
 fn check_depth(depth: usize, span: SourceSpan) -> Result<(), ScriptError> {
     if depth > MAX_VALIDATE_DEPTH {
-        return Err(ScriptError::Syntax {
-            message: "AST nesting depth exceeds validation limit".into(),
+        return Err(ScriptError::syntax(
+            "AST nesting depth exceeds validation limit",
             span,
-        });
+        ));
     }
     Ok(())
 }
@@ -119,10 +120,10 @@ fn register_export(
     entry_set: &mut BTreeSet<EntryExport>,
 ) -> Result<(), ScriptError> {
     if !export_set.insert(name.to_owned()) {
-        return Err(ScriptError::Syntax {
-            message: format!("duplicate export `{name}`"),
+        return Err(ScriptError::syntax(
+            format!("duplicate export `{name}`"),
             span,
-        });
+        ));
     }
     if let Some(entry) = EntryExport::from_name(name) {
         entry_set.insert(entry);
@@ -132,26 +133,14 @@ fn register_export(
 
 fn check_ident(name: &str, span: SourceSpan) -> Result<(), ScriptError> {
     if is_forbidden_global(name) {
-        return Err(ScriptError::ForbiddenGlobal {
-            name: name.to_owned(),
-            span: Some(span),
-        });
+        return Err(ScriptError::forbidden_global(name, Some(span)));
     }
-    if is_forbidden_property(name) {
-        return Err(ScriptError::ForbiddenProperty {
-            name: name.to_owned(),
-            span: Some(span),
-        });
-    }
-    Ok(())
+    check_property_name(name, span)
 }
 
 fn check_property_name(name: &str, span: SourceSpan) -> Result<(), ScriptError> {
     if is_forbidden_property(name) {
-        return Err(ScriptError::ForbiddenProperty {
-            name: name.to_owned(),
-            span: Some(span),
-        });
+        return Err(ScriptError::forbidden_prop(name, Some(span)));
     }
     Ok(())
 }
@@ -161,12 +150,22 @@ fn validate_prop_key(key: &PropKey, depth: usize) -> Result<(), ScriptError> {
         PropKey::Ident(name, span) | PropKey::Str(name, span) => check_property_name(name, *span),
         PropKey::Num(_, _) => Ok(()),
         PropKey::Computed(expr, span) => {
-            if let Expr::String(s, _) = expr.as_ref() {
-                check_property_name(s, *span)?;
-            }
+            check_static_computed_prop(expr, *span)?;
             validate_expr(expr, depth + 1)
         }
     }
+}
+
+fn check_static_computed_prop(expr: &Expr, fallback_span: SourceSpan) -> Result<(), ScriptError> {
+    if let Expr::String(s, sspan) = expr {
+        check_property_name(s, *sspan)?;
+    } else if let Expr::Template { parts, .. } = expr
+        && parts.len() == 1
+        && let TemplatePart::Literal(s) = &parts[0]
+    {
+        check_property_name(s, fallback_span)?;
+    }
+    Ok(())
 }
 
 fn validate_member_prop(
@@ -177,14 +176,7 @@ fn validate_member_prop(
     match prop {
         MemberProp::Ident(name, nspan) => check_property_name(name, *nspan),
         MemberProp::Computed(expr) => {
-            if let Expr::String(s, sspan) = expr.as_ref() {
-                check_property_name(s, *sspan)?;
-            } else if let Expr::Template { parts, .. } = expr.as_ref()
-                && parts.len() == 1
-                && let TemplatePart::Literal(s) = &parts[0]
-            {
-                check_property_name(s, span)?;
-            }
+            check_static_computed_prop(expr, span)?;
             validate_expr(expr, depth + 1)
         }
     }
@@ -204,28 +196,20 @@ fn validate_pattern(pattern: &Pattern, depth: usize) -> Result<(), ScriptError> 
             check_depth(depth, *span)?;
             for elem in elements.iter().flatten() {
                 validate_pattern(&elem.pattern, depth + 1)?;
-                if let Some(def) = &elem.default {
-                    validate_expr(def, depth + 1)?;
-                }
+                validate_opt_expr(elem.default.as_ref(), depth + 1)?;
             }
-            if let Some(rest_pair) = rest {
-                validate_pattern(&rest_pair.0, depth + 1)?;
-            }
-            Ok(())
+            rest.as_deref()
+                .map_or(Ok(()), |(p, _)| validate_pattern(p, depth + 1))
         }
         Pattern::Object { props, rest, span } => {
             check_depth(depth, *span)?;
             for prop in props {
                 validate_prop_key(&prop.key, depth + 1)?;
                 validate_pattern(&prop.value, depth + 1)?;
-                if let Some(def) = &prop.default {
-                    validate_expr(def, depth + 1)?;
-                }
+                validate_opt_expr(prop.default.as_ref(), depth + 1)?;
             }
-            if let Some(rest_pair) = rest {
-                check_ident(&rest_pair.0, rest_pair.1)?;
-            }
-            Ok(())
+            rest.as_deref()
+                .map_or(Ok(()), |(name, s)| check_ident(name, *s))
         }
     }
 }
@@ -257,12 +241,30 @@ fn collect_pattern_names(
     }
 }
 
-fn validate_declarator(decl: &VarDeclarator, depth: usize) -> Result<(), ScriptError> {
-    validate_pattern(&decl.pattern, depth + 1)?;
-    if let Some(init) = &decl.init {
-        validate_expr(init, depth + 1)?;
+fn validate_opt_expr(expr: Option<&Expr>, depth: usize) -> Result<(), ScriptError> {
+    if let Some(e) = expr {
+        validate_expr(e, depth)?;
     }
     Ok(())
+}
+
+fn validate_stmts(stmts: &[Stmt], depth: usize) -> Result<(), ScriptError> {
+    for stmt in stmts {
+        validate_stmt(stmt, depth)?;
+    }
+    Ok(())
+}
+
+fn validate_decls(decls: &[VarDeclarator], depth: usize) -> Result<(), ScriptError> {
+    for decl in decls {
+        validate_declarator(decl, depth)?;
+    }
+    Ok(())
+}
+
+fn validate_declarator(decl: &VarDeclarator, depth: usize) -> Result<(), ScriptError> {
+    validate_pattern(&decl.pattern, depth + 1)?;
+    validate_opt_expr(decl.init.as_ref(), depth + 1)
 }
 
 fn validate_fn(func: &FnDecl, depth: usize) -> Result<(), ScriptError> {
@@ -272,113 +274,70 @@ fn validate_fn(func: &FnDecl, depth: usize) -> Result<(), ScriptError> {
     }
     for param in &func.params {
         validate_pattern(&param.pattern, depth + 1)?;
-        if let Some(def) = &param.default {
-            validate_expr(def, depth + 1)?;
-        }
+        validate_opt_expr(param.default.as_ref(), depth + 1)?;
     }
     match &func.body {
-        FnBody::Block(stmts) => {
-            for stmt in stmts {
-                validate_stmt(stmt, depth + 1)?;
-            }
-        }
-        FnBody::Expr(expr) => validate_expr(expr, depth + 1)?,
+        FnBody::Block(stmts) => validate_stmts(stmts, depth + 1),
+        FnBody::Expr(expr) => validate_expr(expr, depth + 1),
     }
-    Ok(())
 }
 
 fn validate_stmt(stmt: &Stmt, depth: usize) -> Result<(), ScriptError> {
     check_depth(depth, SourceSpan::new(1, 1))?;
     match stmt {
         Stmt::Empty | Stmt::Break(_) | Stmt::Continue(_) => Ok(()),
-        Stmt::Block(stmts) => {
-            for s in stmts {
-                validate_stmt(s, depth + 1)?;
-            }
-            Ok(())
-        }
-        Stmt::Var(_, decls) => {
-            for d in decls {
-                validate_declarator(d, depth + 1)?;
-            }
-            Ok(())
-        }
+        Stmt::Block(stmts) => validate_stmts(stmts, depth + 1),
+        Stmt::Var(_, decls) => validate_decls(decls, depth + 1),
         Stmt::Fn(func) => validate_fn(func, depth + 1),
         Stmt::Expr(expr) | Stmt::Throw(expr) => validate_expr(expr, depth + 1),
-        Stmt::Return(expr) => {
-            if let Some(e) = expr {
-                validate_expr(e, depth + 1)?;
-            }
-            Ok(())
-        }
+        Stmt::Return(expr) => validate_opt_expr(expr.as_deref(), depth + 1),
         Stmt::If(if_stmt) => {
             validate_expr(&if_stmt.cond, depth + 1)?;
             validate_stmt(&if_stmt.then_branch, depth + 1)?;
-            if let Some(e) = &if_stmt.else_branch {
-                validate_stmt(e, depth + 1)?;
-            }
-            Ok(())
+            if_stmt
+                .else_branch
+                .as_deref()
+                .map_or(Ok(()), |e| validate_stmt(e, depth + 1))
         }
         Stmt::While { cond, body, .. } | Stmt::DoWhile { body, cond, .. } => {
             validate_expr(cond, depth + 1)?;
             validate_stmt(body, depth + 1)
         }
         Stmt::For(for_stmt) => {
-            if let Some(init) = &for_stmt.init {
-                match init {
-                    ForInit::Var(_, decls) => {
-                        for d in decls {
-                            validate_declarator(d, depth + 1)?;
-                        }
-                    }
-                    ForInit::Expr(e) => validate_expr(e, depth + 1)?,
-                }
+            match &for_stmt.init {
+                Some(ForInit::Var(_, decls)) => validate_decls(decls, depth + 1)?,
+                Some(ForInit::Expr(e)) => validate_expr(e, depth + 1)?,
+                None => {}
             }
-            if let Some(c) = &for_stmt.cond {
-                validate_expr(c, depth + 1)?;
-            }
-            if let Some(u) = &for_stmt.update {
-                validate_expr(u, depth + 1)?;
-            }
+            validate_opt_expr(for_stmt.cond.as_ref(), depth + 1)?;
+            validate_opt_expr(for_stmt.update.as_ref(), depth + 1)?;
             validate_stmt(&for_stmt.body, depth + 1)
         }
         Stmt::ForOf(fe) | Stmt::ForIn(fe) => {
-            match &fe.left {
-                ForEachLeft::Var(_, pat) | ForEachLeft::Target(pat) => {
-                    validate_pattern(pat, depth + 1)?;
-                }
-            }
+            let (ForEachLeft::Var(_, pat) | ForEachLeft::Target(pat)) = &fe.left;
+            validate_pattern(pat, depth + 1)?;
             validate_expr(&fe.right, depth + 1)?;
             validate_stmt(&fe.body, depth + 1)
         }
         Stmt::Switch(sw) => {
             validate_expr(&sw.discriminant, depth + 1)?;
             for c in &sw.cases {
-                if let Some(t) = &c.test {
-                    validate_expr(t, depth + 1)?;
-                }
-                for s in &c.body {
-                    validate_stmt(s, depth + 1)?;
-                }
+                validate_opt_expr(c.test.as_ref(), depth + 1)?;
+                validate_stmts(&c.body, depth + 1)?;
             }
             Ok(())
         }
         Stmt::Try(tr) => {
-            for s in &tr.block {
-                validate_stmt(s, depth + 1)?;
-            }
             if let Some(pat) = &tr.catch_param {
                 validate_pattern(pat, depth + 1)?;
             }
-            if let Some(cb) = &tr.catch_block {
-                for s in cb {
-                    validate_stmt(s, depth + 1)?;
-                }
-            }
-            if let Some(fb) = &tr.finally_block {
-                for s in fb {
-                    validate_stmt(s, depth + 1)?;
-                }
+            for s in tr
+                .block
+                .iter()
+                .chain(tr.catch_block.iter().flatten())
+                .chain(tr.finally_block.iter().flatten())
+            {
+                validate_stmt(s, depth + 1)?;
             }
             Ok(())
         }
@@ -403,10 +362,8 @@ fn validate_expr(expr: &Expr, depth: usize) -> Result<(), ScriptError> {
         | Expr::Bool(_, _)
         | Expr::Number(_, _)
         | Expr::String(_, _)
+        | Expr::Regex { .. }
         | Expr::This(_) => Ok(()),
-        Expr::Regex { spec, span } => {
-            CompiledRegex::compile(&spec.0, &spec.1, Some(*span)).map(|_| ())
-        }
         Expr::Template { parts, .. } => {
             for p in parts {
                 if let TemplatePart::Expr(e) = p {
@@ -418,9 +375,8 @@ fn validate_expr(expr: &Expr, depth: usize) -> Result<(), ScriptError> {
         Expr::Ident(name, span) => check_ident(name, *span),
         Expr::Array { elements, .. } => {
             for el in elements {
-                match el {
-                    ArrayElem::Hole => {}
-                    ArrayElem::Expr(e) | ArrayElem::Spread(e) => validate_expr(e, depth + 1)?,
+                if let ArrayElem::Expr(e) | ArrayElem::Spread(e) = el {
+                    validate_expr(e, depth + 1)?;
                 }
             }
             Ok(())
@@ -438,8 +394,9 @@ fn validate_expr(expr: &Expr, depth: usize) -> Result<(), ScriptError> {
             Ok(())
         }
         Expr::Fn(func) => validate_fn(func, depth + 1),
-        Expr::Unary { expr, .. } | Expr::Await { expr, .. } => validate_expr(expr, depth + 1),
-        Expr::Update { target, .. } => validate_expr(target, depth + 1),
+        Expr::Unary { expr, .. } | Expr::Await { expr, .. } | Expr::Update { target: expr, .. } => {
+            validate_expr(expr, depth + 1)
+        }
         Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
             validate_expr(left, depth + 1)?;
             validate_expr(right, depth + 1)

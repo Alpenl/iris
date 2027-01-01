@@ -148,13 +148,17 @@ impl Deno {
             .current_dir(dir)
             .env_clear()
             .env("DENO_DIR", dir.join("cache"))
-            .env("DENO_NO_UPDATE_CHECK", "1")
-            .env("DENO_NO_PROMPT", "1")
-            .env("DENO_NO_PACKAGE_JSON", "1")
-            .env("NO_COLOR", "1")
             .stdin(stdin)
             .stdout(File::create(&stdout)?)
             .stderr(File::create(&stderr)?);
+        for key in [
+            "DENO_NO_UPDATE_CHECK",
+            "DENO_NO_PROMPT",
+            "DENO_NO_PACKAGE_JSON",
+            "NO_COLOR",
+        ] {
+            cmd.env(key, "1");
+        }
         for key in [
             "HOME",
             "USERPROFILE",
@@ -250,6 +254,8 @@ impl Deno {
     }
 
     pub fn transpile(&self) -> Result<Output, Failure> {
+        let out_path = self.workspace.join("output.js");
+        let _ = fs::remove_file(&out_path);
         let mut report = self.invoke(
             &[
                 "transpile",
@@ -264,8 +270,8 @@ impl Deno {
             false,
         )?;
         if report.success {
-            report.stdout = input::read(&self.workspace.join("output.js"), 1024 * 1024)
-                .map_err(|_| Failure::Unavailable)?;
+            report.stdout =
+                input::read(&out_path, 1024 * 1024).map_err(|_| Failure::Unavailable)?;
         }
         Ok(report)
     }

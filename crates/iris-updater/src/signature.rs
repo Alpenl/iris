@@ -15,7 +15,7 @@ pub const MANIFEST_SIGNATURE_CONTEXT: &[u8] = b"iris-update-manifest-v1\0";
 const EMBEDDED_PUBLIC_KEYS: &str = include_str!("../update-signing.pub");
 const ED25519_PUBLIC_KEY_LEN: usize = 32;
 const ED25519_SIGNATURE_LEN: usize = 64;
-const MAX_SIGNATURE_FILE_BYTES: usize = 1024;
+pub(super) const MAX_SIGNATURE_FILE_BYTES: usize = 1024;
 
 /// Manifest signing public keys compiled into this build (empty until configured).
 pub fn embedded_manifest_keys() -> Vec<[u8; ED25519_PUBLIC_KEY_LEN]> {

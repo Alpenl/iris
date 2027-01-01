@@ -1,18 +1,15 @@
 //! Which revision of a note's text has reached the profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Job {
-    /// A checkpoint that survives a crash.
     Keep,
     Save,
 }
 
 #[derive(Debug)]
 pub(super) struct Progress {
-    /// Revision of the text in the editor.
     now: u64,
     kept: Option<u64>,
     saved: Option<u64>,
-    /// New and never typed in. It leaves no record.
     untouched: bool,
     wanted: Option<Job>,
     running: Option<(Job, u64)>,
@@ -20,7 +17,6 @@ pub(super) struct Progress {
 }
 
 impl Progress {
-    /// `kept`: the text came out of the profile, saved or as a draft.
     pub fn opened(revision: u64, kept: bool, saved: bool) -> Self {
         Self {
             now: revision,
@@ -33,7 +29,6 @@ impl Progress {
         }
     }
 
-    /// The note starts out with text, which has to be stored too.
     pub fn written(&mut self) {
         self.untouched = false;
     }
@@ -45,17 +40,14 @@ impl Progress {
         }
     }
 
-    /// There is text the saved note does not have.
     pub fn dirty(&self) -> bool {
         !self.untouched && self.saved != Some(self.now)
     }
 
-    /// There is text a crash would lose.
     pub fn exposed(&self) -> bool {
         self.dirty() && self.kept != Some(self.now)
     }
 
-    /// Nothing of this note was ever written to the profile.
     pub fn unrecorded(&self) -> bool {
         self.kept.is_none() && self.saved.is_none() && self.running.is_none()
     }
@@ -64,7 +56,6 @@ impl Progress {
         self.running.is_none()
     }
 
-    /// Nothing is under way and nothing is waiting its turn.
     pub fn settled(&self) -> bool {
         self.running.is_none() && self.wanted.is_none()
     }
@@ -75,7 +66,6 @@ impl Progress {
         }
     }
 
-    /// One job at a time, so an older checkpoint never lands on a newer save.
     pub fn next(&mut self) -> Option<Job> {
         if self.running.is_some() {
             return None;
@@ -91,13 +81,10 @@ impl Progress {
         })
     }
 
-    /// Storing a picture also stores the text around it.
     pub fn start(&mut self, job: Job) {
         self.running = Some((job, self.now));
     }
 
-    /// The reply counts for the revision that was sent, not for what was
-    /// typed since.
     pub fn done(&mut self, ok: bool) {
         let Some((job, revision)) = self.running.take() else {
             return;

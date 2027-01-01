@@ -182,12 +182,26 @@ impl CancelToken {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, CancelState> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn register_entry<R>(&self, insert: impl FnOnce(&mut CancelState, u64) -> R) -> Result<R> {
+        let mut state = self.lock();
+        if self.is_cancelled() {
+            bail!(WaitError::Cancelled);
+        }
+        state.next_id += 1;
+        let id = state.next_id;
+        Ok(insert(&mut state, id))
+    }
+
     /// Link `child` so cancelling `self` also cancels `child` without transferring ownership.
     pub fn link(&self, child: &Self) -> Result<()> {
         if self.same_token(child) {
             return Ok(());
         }
-        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.lock();
         if self.is_cancelled() {
             drop(state);
             child.cancel();
@@ -208,7 +222,7 @@ impl CancelToken {
             return false;
         }
         let (sockets, connects, callbacks, children) = {
-            let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.lock();
             if self.0.cancelled.swap(true, Ordering::AcqRel) {
                 return false;
             }
@@ -226,19 +240,21 @@ impl CancelToken {
             let _ = wake.wake();
         }
         let mut first_panic = None;
-        for wake in callbacks.into_values() {
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| wake()))
+        let mut run = |f: &mut dyn FnMut()| {
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(f))
                 && first_panic.is_none()
             {
                 first_panic = Some(payload);
             }
+        };
+        for wake in callbacks.into_values() {
+            run(&mut || wake());
         }
         for child in children {
-            if let Some(arc) = child.upgrade()
-                && let Err(payload) = catch_unwind(AssertUnwindSafe(|| Self(arc).cancel()))
-                && first_panic.is_none()
-            {
-                first_panic = Some(payload);
+            if let Some(arc) = child.upgrade() {
+                run(&mut || {
+                    Self(Arc::clone(&arc)).cancel();
+                });
             }
         }
         if let Some(payload) = first_panic {
@@ -248,17 +264,11 @@ impl CancelToken {
     }
 
     pub fn child(&self) -> Result<Self> {
-        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.is_cancelled() {
-            bail!(WaitError::Cancelled);
-        }
-        state.children.retain(|w| w.strong_count() > 0);
         let child = Self::new();
-        state.children.push(Arc::downgrade(&child.0));
+        self.link(&child)?;
         Ok(child)
     }
 
-    /// Checks cancellation and an optional [`Deadline`] in one step.
     pub fn check(
         &self,
         deadline: Option<Deadline>,
@@ -276,18 +286,10 @@ impl CancelToken {
         deadline: Option<Deadline>,
         limit: Duration,
     ) -> std::result::Result<Duration, WaitError> {
-        if self.is_cancelled() {
-            return Err(WaitError::Cancelled);
-        }
-        match deadline {
-            Some(d) => d.remaining_capped(limit),
-            None => {
-                if limit.is_zero() {
-                    Err(WaitError::TimedOut)
-                } else {
-                    Ok(limit)
-                }
-            }
+        match self.check(deadline)? {
+            Some(rem) => Ok(rem.min(limit)),
+            None if limit.is_zero() => Err(WaitError::TimedOut),
+            None => Ok(limit),
         }
     }
 
@@ -296,14 +298,10 @@ impl CancelToken {
             bail!(WaitError::Cancelled);
         }
         let cloned = socket.try_clone()?;
-        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.is_cancelled() {
-            bail!(WaitError::Cancelled);
-        }
-        state.next_id += 1;
-        let id = state.next_id;
-        state.sockets.insert(id, cloned);
-        Ok(SocketRegistration(self.clone(), id))
+        self.register_entry(|state, id| {
+            state.sockets.insert(id, cloned);
+            SocketRegistration(self.clone(), id)
+        })
     }
 
     pub fn register_connect(&self, wake: Waker) -> Result<ConnectRegistration> {
@@ -311,14 +309,10 @@ impl CancelToken {
     }
 
     pub fn register_shared_wake(&self, wake: Arc<Waker>) -> Result<ConnectRegistration> {
-        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.is_cancelled() {
-            bail!(WaitError::Cancelled);
-        }
-        state.next_id += 1;
-        let id = state.next_id;
-        state.connects.insert(id, wake);
-        Ok(ConnectRegistration(self.clone(), id))
+        self.register_entry(|state, id| {
+            state.connects.insert(id, wake);
+            ConnectRegistration(self.clone(), id)
+        })
     }
 
     /// Registers a wakeup callback invoked after `CancelState`'s lock is released
@@ -327,14 +321,10 @@ impl CancelToken {
         &self,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<CancelCallbackRegistration> {
-        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.is_cancelled() {
-            bail!(WaitError::Cancelled);
-        }
-        state.next_id += 1;
-        let id = state.next_id;
-        state.callbacks.insert(id, wake);
-        Ok(CancelCallbackRegistration(self.clone(), id))
+        self.register_entry(|state, id| {
+            state.callbacks.insert(id, wake);
+            CancelCallbackRegistration(self.clone(), id)
+        })
     }
 
     /// Sleeps until `target` unless cancelled first, waking immediately on [`Self::cancel`].
@@ -440,53 +430,26 @@ pub fn retry_with_deadline<T, E>(
     }
 }
 
-pub struct SocketRegistration(CancelToken, u64);
-
-impl Drop for SocketRegistration {
-    fn drop(&mut self) {
-        if !self.0.is_cancelled() {
-            self.0
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .sockets
-                .remove(&self.1);
-        }
-    }
+macro_rules! cancel_registration {
+    ($($name:ident => $field:ident),+ $(,)?) => {
+        $(
+            pub struct $name(CancelToken, u64);
+            impl Drop for $name {
+                fn drop(&mut self) {
+                    if !self.0.is_cancelled() {
+                        self.0.lock().$field.remove(&self.1);
+                    }
+                }
+            }
+        )+
+    };
 }
 
-pub struct ConnectRegistration(CancelToken, u64);
-
-impl Drop for ConnectRegistration {
-    fn drop(&mut self) {
-        if !self.0.is_cancelled() {
-            self.0
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .connects
-                .remove(&self.1);
-        }
-    }
-}
-
-pub struct CancelCallbackRegistration(CancelToken, u64);
-
-impl Drop for CancelCallbackRegistration {
-    fn drop(&mut self) {
-        if !self.0.is_cancelled() {
-            self.0
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .callbacks
-                .remove(&self.1);
-        }
-    }
-}
+cancel_registration!(
+    SocketRegistration => sockets,
+    ConnectRegistration => connects,
+    CancelCallbackRegistration => callbacks,
+);
 
 // Keep every role, its OS name and its admission policy in one place.
 // Derive the slot count from the same list used for the enum discriminants.
@@ -581,7 +544,7 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    spawn_with_full_name(role, role.base_name().to_owned(), f)
+    spawn_thread_named(role, "", f)
 }
 
 /// Spawns a registered OS thread with a dynamic suffix appended to [`ThreadRole::base_name`].
@@ -590,18 +553,8 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    let mut name = String::with_capacity(role.base_name().len() + suffix.len());
-    name.push_str(role.base_name());
-    name.push_str(suffix);
-    spawn_with_full_name(role, name, f)
-}
-
-fn spawn_with_full_name<F, T>(role: ThreadRole, name: String, f: F) -> io::Result<JoinHandle<T>>
-where
-    F: FnOnce() -> T + Send + 'static,
-    T: Send + 'static,
-{
     let lease = ThreadLease::acquire(role)?;
+    let name = format!("{}{suffix}", role.base_name());
     thread::Builder::new().name(name).spawn(move || {
         let _lease = lease;
         f()

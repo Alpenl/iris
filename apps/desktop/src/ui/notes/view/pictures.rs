@@ -3,30 +3,43 @@ use super::super::{
     preview::{Page, Picture},
     store,
 };
-use super::{NotesView, ask};
+use super::{NotesView, ask, tabs::Tab};
 use gpui::{App, Context, RenderImage, Task};
 use image::RgbaImage;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
-/// Enough for the preview column. An open note keeps all of its pictures.
 const WIDTH: u32 = 960;
 
 #[derive(Default)]
 pub(super) struct Pictures {
+    pub page: Page,
+    page_rev: Option<(u64, u64)>,
     tab: Option<u64>,
     pub ready: HashMap<String, Picture>,
-    loading: Option<Task<()>>,
+    loading: Option<(String, Task<()>)>,
+    dirty: bool,
+    shown_tab: Option<u64>,
 }
 
 impl Pictures {
     pub fn clear(&mut self, cx: &mut App) {
+        self.loading = None;
         for picture in std::mem::take(&mut self.ready).into_values() {
             release(picture, cx);
         }
+        self.dirty = true;
     }
 
     pub fn forget(&mut self, digest: &str, cx: &mut App) {
+        if self.loading.as_ref().is_some_and(|(d, _)| d == digest) {
+            self.loading = None;
+        }
         if let Some(picture) = self.ready.remove(digest) {
+            self.dirty |= matches!(picture, Picture::Ready(_));
             release(picture, cx);
         }
     }
@@ -47,57 +60,96 @@ fn shrink(image: RgbaImage) -> RgbaImage {
     image::imageops::thumbnail(&image, WIDTH, height)
 }
 
+fn wanted_pictures<'a>(split: bool, page: &Page, tab: Option<&'a Tab>) -> Cow<'a, [String]> {
+    if split {
+        Cow::Owned(page.pictures())
+    } else {
+        Cow::Borrowed(tab.map_or(&[][..], |t| &t.reading.frames))
+    }
+}
+
 impl NotesView {
-    /// Read the open note again for its pictures and the preview.
     pub(super) fn sync_page(&mut self, cx: &mut Context<Self>) {
-        self.page = match self.active() {
-            Some(tab) => tab.page(cx),
-            None => Page::default(),
-        };
+        let next = self.active().filter(|_| self.split).map(|tab| {
+            let e = tab.editor.read(cx);
+            ((tab.id, e.revision()), e.text())
+        });
+        match next {
+            Some((key, text)) if self.pictures.page_rev != Some(key) => {
+                self.pictures.page = Page::parse(text);
+                self.pictures.page_rev = Some(key);
+            }
+            Some(_) => {}
+            None => (self.pictures.page, self.pictures.page_rev) = (Page::default(), None),
+        }
         self.sync_pictures(cx);
     }
 
     pub(super) fn sync_pictures(&mut self, cx: &mut Context<Self>) {
-        let tab = self.active;
-        if self.pictures.tab != tab {
+        if self.pictures.tab != self.active {
             self.pictures.clear(cx);
-            self.pictures.tab = tab;
+            self.pictures.tab = self.active;
         }
-        let wanted = self.page.pictures();
-        let gone = self
-            .pictures
-            .ready
-            .keys()
-            .filter(|digest| !wanted.contains(digest))
-            .cloned()
-            .collect::<Vec<_>>();
-        for digest in gone {
-            self.pictures.forget(&digest, cx);
+        let active = self
+            .active
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id));
+        let wanted = wanted_pictures(self.split, &self.pictures.page, active);
+        if wanted.is_empty() {
+            if !self.pictures.ready.is_empty() {
+                self.pictures.clear(cx);
+            }
+            return self.show_pictures(cx);
         }
-        for digest in wanted {
-            self.pictures
+        if !self.pictures.ready.is_empty() {
+            let keep: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+            let gone: Vec<_> = self
+                .pictures
                 .ready
-                .entry(digest)
-                .or_insert(Picture::Loading);
+                .keys()
+                .filter(|d| !keep.contains(d.as_str()))
+                .cloned()
+                .collect();
+            gone.iter().for_each(|d| self.pictures.forget(d, cx));
+        }
+        for d in wanted.iter() {
+            if !self.pictures.ready.contains_key(d) {
+                self.pictures.ready.insert(d.clone(), Picture::Loading);
+            }
         }
         self.show_pictures(cx);
         self.load_picture(cx);
     }
 
-    /// Only the open note holds on to its pictures.
     fn show_pictures(&mut self, cx: &mut Context<Self>) {
-        for tab in &self.tabs {
-            let mut ready = HashMap::new();
-            if Some(tab.id) == self.active {
-                for (digest, picture) in &self.pictures.ready {
-                    if let Picture::Ready(image) = picture {
-                        ready.insert(format!("attachment:{digest}"), image.clone());
-                    }
-                }
-            }
-            tab.editor
-                .update(cx, |editor, cx| editor.set_pictures(ready, cx));
+        if !self.pictures.dirty
+            && (self.pictures.shown_tab.is_none() || self.pictures.shown_tab == self.active)
+        {
+            return;
         }
+        self.pictures.dirty = false;
+        let ready: HashMap<_, _> = self
+            .pictures
+            .ready
+            .iter()
+            .filter_map(|(d, p)| match p {
+                Picture::Ready(img) => Some((format!("attachment:{d}"), img.clone())),
+                _ => None,
+            })
+            .collect();
+        let next = (!ready.is_empty()).then_some(self.active).flatten();
+        if let Some(tab) = self
+            .pictures
+            .shown_tab
+            .filter(|&id| Some(id) != next)
+            .and_then(|id| self.tab(id))
+        {
+            tab.editor
+                .update(cx, |e, cx| e.set_pictures(HashMap::new(), cx));
+        }
+        if let Some(tab) = next.and_then(|id| self.tab(id)) {
+            tab.editor.update(cx, |e, cx| e.set_pictures(ready, cx));
+        }
+        self.pictures.shown_tab = next;
     }
 
     fn load_picture(&mut self, cx: &mut Context<Self>) {
@@ -106,43 +158,53 @@ impl NotesView {
         }
         let Some(tab) = self.active() else { return };
         let (id, work, profile) = (tab.id, tab.work.clone(), self.profile.clone());
-        let Some(digest) = self
-            .page
-            .pictures()
-            .into_iter()
-            .find(|digest| matches!(self.pictures.ready.get(digest), Some(Picture::Loading)))
+        let Some(digest) = wanted_pictures(self.split, &self.pictures.page, Some(tab))
+            .iter()
+            .find(|d| matches!(self.pictures.ready.get(d.as_str()), Some(Picture::Loading)))
+            .cloned()
         else {
             return;
         };
-        self.pictures.loading = Some(cx.spawn(async move |this, cx| {
-            let wanted = digest.clone();
-            let found = ask(&profile, cx, move |db| store::picture(db, &work, &wanted)).await;
-            let picture = match found {
-                Ok(Some(image)) => {
-                    let image = cx
-                        .background_executor()
-                        .spawn(async move { shrink(image) })
-                        .await;
-                    Picture::Ready(Arc::new(RenderImage::new([image::Frame::new(image)])))
-                }
-                Ok(None) | Err(_) => Picture::Missing,
-            };
-            let _ = this.update(cx, |view, cx| {
-                view.pictures.loading = None;
-                if view.pictures.tab == Some(id)
-                    && let Some(slot) = view.pictures.ready.get_mut(&digest)
-                {
-                    *slot = picture;
-                }
-                view.show_pictures(cx);
-                view.load_picture(cx);
-                cx.notify();
-            });
-        }));
+        let key = digest.clone();
+        self.pictures.loading = Some((
+            key,
+            cx.spawn(async move |this, cx| {
+                let wanted = digest.clone();
+                let picture =
+                    match ask(&profile, cx, move |db| store::picture(db, &work, &wanted)).await {
+                        Ok(Some(img)) => {
+                            let img = cx
+                                .background_executor()
+                                .spawn(async move { shrink(img) })
+                                .await;
+                            Picture::Ready(Arc::new(RenderImage::new([image::Frame::new(img)])))
+                        }
+                        _ => Picture::Missing,
+                    };
+                _ = this.update(cx, |v, cx| {
+                    v.pictures.loading = None;
+                    if v.pictures.tab == Some(id)
+                        && let Some(slot) = v.pictures.ready.get_mut(&digest)
+                    {
+                        v.pictures.dirty |= matches!(picture, Picture::Ready(_))
+                            || matches!(slot, Picture::Ready(_));
+                        release(std::mem::replace(slot, picture), cx);
+                    } else {
+                        release(picture, cx);
+                    }
+                    v.show_pictures(cx);
+                    v.load_picture(cx);
+                    cx.notify();
+                });
+            }),
+        ));
     }
 
     pub(super) fn set_split(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.split = on;
-        cx.notify();
+        if self.split != on {
+            self.split = on;
+            self.sync_page(cx);
+            cx.notify();
+        }
     }
 }

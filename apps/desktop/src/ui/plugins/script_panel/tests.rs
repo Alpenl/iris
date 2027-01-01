@@ -116,16 +116,75 @@ impl SignedScriptEnv {
         self.store.install(review, &self.trust).unwrap();
         scan(&mut self.center, &self.root);
 
-        let snap = self
-            .center
-            .snapshot(ProfileMode::Normal, Filters::default(), None);
-        snap.items
-            .iter()
-            .find(|item| item.owner.id() == id)
-            .and_then(|item| item.owner.registration())
-            .expect("installed plugin registered")
-            .clone()
+        find_owner(&self.center, id)
     }
+}
+
+fn ctrl(
+    id: &str,
+    label: &str,
+    role: &str,
+    action: ControlAction,
+    description: Option<&str>,
+) -> ScriptControlDescriptor {
+    ScriptControlDescriptor {
+        id: id.into(),
+        label: label.into(),
+        role: role.into(),
+        action,
+        value: None,
+        description: description.map(str::to_owned),
+        disabled: false,
+    }
+}
+
+fn find_callback(
+    actions: &[(String, ControlAction)],
+    target: &str,
+) -> iris_plugin_host::script::CallbackId {
+    match &actions.iter().find(|(id, _)| id == target).unwrap().1 {
+        ControlAction::Callback(id) => *id,
+        other => panic!("expected callback for `{target}`, got {other:?}"),
+    }
+}
+
+fn find_owner(center: &PluginCenter, id: &str) -> Registration {
+    let snap = center.snapshot(ProfileMode::Normal, Filters::default(), None);
+    snap.items
+        .iter()
+        .find(|item| item.owner.id() == id)
+        .and_then(|item| item.owner.registration())
+        .expect("installed plugin registered")
+        .clone()
+}
+
+fn issue_notification_cmd(
+    center: &PluginCenter,
+    owner: &Registration,
+    win: u64,
+    instance: u64,
+) -> (Lease, iris_plugin_host::session::Session) {
+    let scope = Scope::normal(KEY.0, win, instance, 1);
+    let decisions = [iris_plugin_host::grants::Access::local(
+        Capability::Notifications,
+        iris_plugin_host::grants::Requester::User,
+        instance,
+        1,
+    )];
+    center
+        .inspect(|index, _| {
+            crate::ui::plugins::catalog::Lease::issue(index, owner, scope, later(), decisions)
+        })
+        .unwrap()
+        .unwrap()
+}
+
+fn write_tampered(root: &Path, name: &str, bytes: &[u8], xor: u8) -> PathBuf {
+    let mut tampered = bytes.to_vec();
+    *tampered.last_mut().unwrap() ^= xor;
+    let path = root.join(name);
+    fs::write(&path, &tampered).unwrap();
+    path
 }
 
 fn render_panel_blocking(
@@ -162,28 +221,24 @@ fn unified_semantic_control_gate_config_js_and_compiled_tsx_share_role_validatio
         Some(Capability::Annotations),
     );
     let js_script = SemanticControlDescriptor::from_script_control(
-        &ScriptControlDescriptor {
-            id: "js-mark".into(),
-            label: "标记片段".into(),
-            role: "button".into(),
-            action: ControlAction::Command("bookmark.add".into()),
-            value: None,
-            description: Some("JS button".into()),
-            disabled: false,
-        },
+        &ctrl(
+            "js-mark",
+            "标记片段",
+            "button",
+            ControlAction::Command("bookmark.add".into()),
+            Some("JS button"),
+        ),
         Some(Capability::Annotations),
     )
     .unwrap();
     let compiled_tsx = SemanticControlDescriptor::from_script_control(
-        &ScriptControlDescriptor {
-            id: "tsx-mark".into(),
-            label: "标记片段".into(),
-            role: "button".into(),
-            action: ControlAction::Command("bookmark.add".into()),
-            value: None,
-            description: Some("Compiled TSX button".into()),
-            disabled: false,
-        },
+        &ctrl(
+            "tsx-mark",
+            "标记片段",
+            "button",
+            ControlAction::Command("bookmark.add".into()),
+            Some("Compiled TSX button"),
+        ),
         Some(Capability::Annotations),
     )
     .unwrap();
@@ -219,26 +274,16 @@ fn unified_semantic_control_gate_config_js_and_compiled_tsx_share_role_validatio
 
     // Blank / missing accessible names and spoofed roles rejected BEFORE mount
     for bad_label in ["", "   ", "\t", "bad\nline", "bad\u{202E}bidi"] {
-        let bad = ScriptControlDescriptor {
-            id: "mark".into(),
-            label: bad_label.into(),
-            role: "button".into(),
-            action: ControlAction::Command("bookmark.add".into()),
-            value: None,
-            description: None,
-            disabled: false,
-        };
+        let bad = ctrl(
+            "mark",
+            bad_label,
+            "button",
+            ControlAction::Command("bookmark.add".into()),
+            None,
+        );
         assert!(SemanticControlDescriptor::from_script_control(&bad, None).is_err());
     }
-    let bad_role = ScriptControlDescriptor {
-        id: "mark".into(),
-        label: "OK".into(),
-        role: "link".into(),
-        action: ControlAction::None,
-        value: None,
-        description: None,
-        disabled: false,
-    };
+    let bad_role = ctrl("mark", "OK", "link", ControlAction::None, None);
     assert_eq!(
         SemanticControlDescriptor::from_script_control(&bad_role, None).err(),
         Some(ControlError::InvalidRole)
@@ -246,15 +291,13 @@ fn unified_semantic_control_gate_config_js_and_compiled_tsx_share_role_validatio
     let bad_cmd_panel = PanelOutput {
         title: Some("Bad".into()),
         layout: vec![],
-        controls: vec![ScriptControlDescriptor {
-            id: "evil".into(),
-            label: "Run Shell".into(),
-            role: "button".into(),
-            action: ControlAction::Command("system.exec".into()),
-            value: None,
-            description: None,
-            disabled: false,
-        }],
+        controls: vec![ctrl(
+            "evil",
+            "Run Shell",
+            "button",
+            ControlAction::Command("system.exec".into()),
+            None,
+        )],
     };
     assert_eq!(
         build_script_control_set(1, 1, Capability::UiSidebar, &bad_cmd_panel).err(),
@@ -355,11 +398,7 @@ fn dual_window_signed_js_counter_isolation_survives_seek_resets_on_reopen_and_re
     );
 
     // Tampered archive bytes rejected even after valid release is approved
-    let mut tampered = COUNTER_PKG.to_vec();
-    let last = tampered.len() - 1;
-    tampered[last] ^= 0x55;
-    let tampered_path = env.root.join("tampered-counter.irisplugin");
-    fs::write(&tampered_path, &tampered).unwrap();
+    let tampered_path = write_tampered(&env.root, "tampered-counter.irisplugin", COUNTER_PKG, 0x55);
     assert!(env.store.review(&tampered_path, &env.trust).is_err());
 
     // PluginCenter projects both ScriptCommand and ScriptPanel offers cleanly
@@ -422,20 +461,8 @@ fn dual_window_signed_js_counter_isolation_survives_seek_resets_on_reopen_and_re
             .is_ok()
     );
 
-    let find_cb = |actions: &[(String, ControlAction)]| -> iris_plugin_host::script::CallbackId {
-        match &actions
-            .iter()
-            .find(|(id, _)| id == "counter.increment")
-            .unwrap()
-            .1
-        {
-            ControlAction::Callback(id) => *id,
-            other => panic!("expected callback, got {other:?}"),
-        }
-    };
-
     // Click Increment in Window A twice -> 1, then 2
-    let cb_a1 = find_cb(&actions_a);
+    let cb_a1 = find_callback(&actions_a, "counter.increment");
     let eff_a1 =
         invoke_callback_blocking(&mut env.center, &lease_a, &render_a1.session_token, cb_a1);
     assert_eq!(eff_a1.toasts, vec!["本次播放已计数 1 次"]);
@@ -444,13 +471,13 @@ fn dual_window_signed_js_counter_isolation_survives_seek_resets_on_reopen_and_re
     assert_eq!(render_a2.output.controls[0].label, "Count: 1");
     let (_, actions_a2) =
         build_script_control_set(win_a, 2, Capability::UiSidebar, &render_a2.output).unwrap();
-    let cb_a2 = find_cb(&actions_a2);
+    let cb_a2 = find_callback(&actions_a2, "counter.increment");
     let eff_a2 =
         invoke_callback_blocking(&mut env.center, &lease_a, &render_a2.session_token, cb_a2);
     assert_eq!(eff_a2.toasts, vec!["本次播放已计数 2 次"]);
 
     // Window B independently starts at 1 (untouched by Window A's clicks)
-    let cb_b1 = find_cb(&actions_b);
+    let cb_b1 = find_callback(&actions_b, "counter.increment");
     let eff_b1 =
         invoke_callback_blocking(&mut env.center, &lease_b, &render_b1.session_token, cb_b1);
     assert_eq!(eff_b1.toasts, vec!["本次播放已计数 1 次"]);
@@ -460,7 +487,7 @@ fn dual_window_signed_js_counter_isolation_survives_seek_resets_on_reopen_and_re
     assert_eq!(render_a3.output.controls[0].label, "Count: 2");
     let (_, actions_a3) =
         build_script_control_set(win_a, 3, Capability::UiSidebar, &render_a3.output).unwrap();
-    let cb_a3 = find_cb(&actions_a3);
+    let cb_a3 = find_callback(&actions_a3, "counter.increment");
     let eff_a3 =
         invoke_callback_blocking(&mut env.center, &lease_a, &render_a3.session_token, cb_a3);
     assert_eq!(eff_a3.toasts, vec!["本次播放已计数 3 次"]);
@@ -499,7 +526,7 @@ fn dual_window_signed_js_counter_isolation_survives_seek_resets_on_reopen_and_re
     assert_eq!(render_a_reopen.output.controls[0].label, "Count: 0");
     let (_, actions_a_reopen) =
         build_script_control_set(win_a, 4, Capability::UiSidebar, &render_a_reopen.output).unwrap();
-    let cb_a_reopen = find_cb(&actions_a_reopen);
+    let cb_a_reopen = find_callback(&actions_a_reopen, "counter.increment");
     let eff_a_reopen = invoke_callback_blocking(
         &mut env.center,
         &lease_a2,
@@ -538,7 +565,7 @@ fn dual_window_signed_js_counter_isolation_survives_seek_resets_on_reopen_and_re
     assert_eq!(render_b2.output.controls[0].label, "Count: 1");
     let (_, actions_b2) =
         build_script_control_set(win_b, 2, Capability::UiSidebar, &render_b2.output).unwrap();
-    let cb_b2 = find_cb(&actions_b2);
+    let cb_b2 = find_callback(&actions_b2, "counter.increment");
     let eff_b2 =
         invoke_callback_blocking(&mut env.center, &lease_b, &render_b2.session_token, cb_b2);
     assert_eq!(eff_b2.toasts, vec!["本次播放已计数 2 次"]);
@@ -675,28 +702,9 @@ fn hostile_signed_scripts_trap_safely_without_crashing_host_or_wedging_lanes() {
     let win = env.center.allocate_window_id();
     for (idx, (id, pkg, sha, sig)) in hostile_cases.into_iter().enumerate() {
         let owner = env.install_vector(id, "0.0.1", pkg, sha, sig);
-        let scope = Scope::normal(KEY.0, win, (idx + 1) as u64, 1);
         let installation = env.center.installation(KEY, &owner).unwrap();
-        let (lease, mut session) = {
-            let decisions = [iris_plugin_host::grants::Access::local(
-                Capability::Notifications,
-                iris_plugin_host::grants::Requester::User,
-                (idx + 1) as u64,
-                1,
-            )];
-            env.center
-                .inspect(|index, _| {
-                    crate::ui::plugins::catalog::Lease::issue(
-                        index,
-                        &owner,
-                        scope,
-                        later(),
-                        decisions,
-                    )
-                })
-                .unwrap()
-                .unwrap()
-        };
+        let (lease, mut session) =
+            issue_notification_cmd(&env.center, &owner, win, (idx + 1) as u64);
         let pending = env
             .center
             .submit_script_command(
@@ -720,28 +728,8 @@ fn hostile_signed_scripts_trap_safely_without_crashing_host_or_wedging_lanes() {
     // Subsequent benign signed script executes cleanly (lanes are NOT wedged)
     let benign_owner =
         env.install_vector("demo.benign", "0.0.1", BENIGN_PKG, BENIGN_SHA, &BENIGN_SIG);
-    let scope = Scope::normal(KEY.0, win, 99, 1);
     let installation = env.center.installation(KEY, &benign_owner).unwrap();
-    let (lease, mut session) = {
-        let decisions = [iris_plugin_host::grants::Access::local(
-            Capability::Notifications,
-            iris_plugin_host::grants::Requester::User,
-            99,
-            1,
-        )];
-        env.center
-            .inspect(|index, _| {
-                crate::ui::plugins::catalog::Lease::issue(
-                    index,
-                    &benign_owner,
-                    scope,
-                    later(),
-                    decisions,
-                )
-            })
-            .unwrap()
-            .unwrap()
-    };
+    let (lease, mut session) = issue_notification_cmd(&env.center, &benign_owner, win, 99);
     let pending = env
         .center
         .submit_script_command(
@@ -1014,11 +1002,12 @@ fn probe_batch3_external_signed_scripts() {
     let tsx_path = approve_external(&trust, &probe_dir, &spec.tsx_panel);
     let hostile_path = approve_external(&trust, &probe_dir, &spec.hostile);
 
-    let mut tampered = fs::read(&counter_path).unwrap();
-    let last = tampered.len() - 1;
-    tampered[last] ^= 0xff;
-    let tampered_path = profile_root.join("tampered.irisplugin");
-    fs::write(&tampered_path, &tampered).unwrap();
+    let tampered_path = write_tampered(
+        &profile_root,
+        "tampered.irisplugin",
+        &fs::read(&counter_path).unwrap(),
+        0xff,
+    );
     assert!(store.review(&tampered_path, &trust).is_err());
 
     // 3. Install verified archives via standard InstallStore
@@ -1029,18 +1018,9 @@ fn probe_batch3_external_signed_scripts() {
 
     let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust);
     scan(&mut center, &profile_root);
-    let snap = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-    let find_owner = |id: &str| {
-        snap.items
-            .iter()
-            .find(|item| item.owner.id() == id)
-            .and_then(|item| item.owner.registration())
-            .expect("installed owner")
-            .clone()
-    };
-    let counter_owner = find_owner(&spec.counter.plugin_id);
-    let tsx_owner = find_owner(&spec.tsx_panel.plugin_id);
-    let hostile_owner = find_owner(&spec.hostile.plugin_id);
+    let counter_owner = find_owner(&center, &spec.counter.plugin_id);
+    let tsx_owner = find_owner(&center, &spec.tsx_panel.plugin_id);
+    let hostile_owner = find_owner(&center, &spec.hostile.plugin_id);
 
     // 4. Unified SemanticControlSet parity: config vs JS counter vs compiled TSX panel
     let win_a = center.allocate_window_id();
@@ -1115,17 +1095,8 @@ fn probe_batch3_external_signed_scripts() {
         Some(ControlError::PermissionDenied)
     );
 
-    let find_cb = |actions: &[(String, ControlAction)]| match &actions
-        .iter()
-        .find(|(id, _)| id == "counter.increment")
-        .unwrap()
-        .1
-    {
-        ControlAction::Callback(id) => *id,
-        _ => panic!("missing callback"),
-    };
-    let cb_a = find_cb(&actions_a);
-    let cb_b = find_cb(&actions_b);
+    let cb_a = find_callback(&actions_a, "counter.increment");
+    let cb_b = find_callback(&actions_b, "counter.increment");
     let eff_a1 = invoke_callback_blocking(&mut center, &lease_a, &r_a.session_token, cb_a);
     let eff_b1 = invoke_callback_blocking(&mut center, &lease_b, &r_b.session_token, cb_b);
     assert_eq!(eff_a1.toasts, vec!["本次播放已计数 1 次"]);
@@ -1135,7 +1106,7 @@ fn probe_batch3_external_signed_scripts() {
     let r_a2 = render_panel_blocking(&mut center, &lease_a, &spec.counter.plugin_id);
     let (_, actions_a2) =
         build_script_control_set(win_a, 3, Capability::UiSidebar, &r_a2.output).unwrap();
-    let cb_a2 = find_cb(&actions_a2);
+    let cb_a2 = find_callback(&actions_a2, "counter.increment");
     let eff_a2 = invoke_callback_blocking(&mut center, &lease_a, &r_a2.session_token, cb_a2);
     assert_eq!(eff_a2.toasts, vec!["本次播放已计数 2 次"]);
 
@@ -1156,7 +1127,7 @@ fn probe_batch3_external_signed_scripts() {
     assert_eq!(r_a3.output.controls[0].label, "Count: 0");
     let (_, actions_a3) =
         build_script_control_set(win_a, 4, Capability::UiSidebar, &r_a3.output).unwrap();
-    let cb_a3 = find_cb(&actions_a3);
+    let cb_a3 = find_callback(&actions_a3, "counter.increment");
     let eff_a3 = invoke_callback_blocking(&mut center, &lease_a_reopen, &r_a3.session_token, cb_a3);
     assert_eq!(eff_a3.toasts, vec!["本次播放已计数 1 次"]);
 
@@ -1180,24 +1151,7 @@ fn probe_batch3_external_signed_scripts() {
 
     // 5. Hostile signed script traps safely
     let hostile_inst = center.installation(KEY, &hostile_owner).unwrap();
-    let h_scope = Scope::normal(KEY.0, win_b, 9, 1);
-    let (h_lease, mut h_session) = center
-        .inspect(|index, _| {
-            crate::ui::plugins::catalog::Lease::issue(
-                index,
-                &hostile_owner,
-                h_scope,
-                later(),
-                [iris_plugin_host::grants::Access::local(
-                    Capability::Notifications,
-                    iris_plugin_host::grants::Requester::User,
-                    9,
-                    1,
-                )],
-            )
-        })
-        .unwrap()
-        .unwrap();
+    let (h_lease, mut h_session) = issue_notification_cmd(&center, &hostile_owner, win_b, 9);
     let h_err = center
         .submit_script_command(
             &h_lease,
@@ -1223,12 +1177,13 @@ fn probe_batch3_external_signed_scripts() {
 #[test]
 #[ignore = "invoked by scripts/probe_batch3_plugins.py with external signed PDF viewer .irisplugin archives"]
 fn probe_batch3_external_signed_pdf_viewer() {
-    use crate::platform::pdf::{ApprovedPdfHost, PdfEngine, fixture as pdf_fixture, host};
+    use crate::platform::pdf::{
+        ApprovedPdfHost, PdfEngine, fixture as pdf_fixture, stage_test_worker,
+    };
     use iris_app::{
         document::{DocumentView, PageTarget, PageText},
         resources::{ReadPurpose, ReadSource, ResourceId},
     };
-    use iris_base::fs_util::new_file::content_sha256;
     use iris_plugin_host::catalog::viewers::Directory;
 
     #[derive(serde::Deserialize)]
@@ -1245,22 +1200,6 @@ fn probe_batch3_external_signed_pdf_viewer() {
     let spec: PdfProbeSpec =
         serde_json::from_slice(&fs::read(probe_dir.join("pdf_probe.json")).unwrap()).unwrap();
 
-    let worker_bin = std::env::var_os("IRIS_PDF_WORKER_BIN")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let exe = std::env::current_exe().ok()?;
-            let mut cur = exe.parent()?;
-            for _ in 0..5 {
-                let candidate = cur.join(host::WORKER_NAME);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-                cur = cur.parent()?;
-            }
-            None
-        })
-        .expect("iris-pdf-worker binary must be built for real PDF viewer probe");
-
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     fs::create_dir(root.join("plugins")).unwrap();
@@ -1274,17 +1213,8 @@ fn probe_batch3_external_signed_pdf_viewer() {
     // Stage verified sibling iris-pdf-worker
     let stage = root.join("pdf-stage");
     fs::create_dir(&stage).unwrap();
-    let fake_exe = stage.join(if cfg!(windows) { "iris.exe" } else { "iris" });
-    let staged_worker = stage.join(host::WORKER_NAME);
-    fs::write(&fake_exe, b"host").unwrap();
-    fs::copy(&worker_bin, &staged_worker).unwrap();
-    let digest_hex = hex_encode(&content_sha256(&fs::read(&staged_worker).unwrap()));
-    fs::write(
-        stage.join(host::DIGEST_NAME),
-        format!("{digest_hex}  {}\n", host::WORKER_NAME),
-    )
-    .unwrap();
-    let installed_host = host::verify_sibling(&fake_exe).expect("verified sibling pdf worker");
+    let installed_host = stage_test_worker(&stage)
+        .expect("iris-pdf-worker binary must be built for real PDF viewer probe");
     let engine =
         PdfEngine::from(std::sync::Arc::new(installed_host) as std::sync::Arc<dyn ApprovedPdfHost>);
 
@@ -1300,11 +1230,12 @@ fn probe_batch3_external_signed_pdf_viewer() {
     // 2. Approve & install external signed v0.0.1
     let trust = LocalTrust::default();
     let v1_path = approve_external(&trust, &probe_dir, &spec.v1);
-    let mut tampered = fs::read(&v1_path).unwrap();
-    let last = tampered.len() - 1;
-    tampered[last] ^= 0x01;
-    let tampered_path = root.join("tampered-pdf.irisplugin");
-    fs::write(&tampered_path, &tampered).unwrap();
+    let tampered_path = write_tampered(
+        &root,
+        "tampered-pdf.irisplugin",
+        &fs::read(&v1_path).unwrap(),
+        0x01,
+    );
     assert!(store.review(&tampered_path, &trust).is_err());
 
     let review = store.review(&v1_path, &trust).unwrap();

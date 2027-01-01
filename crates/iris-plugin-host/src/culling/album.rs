@@ -68,6 +68,7 @@ impl Album {
             return None;
         }
         let mut identities = HashSet::new();
+        let mut paths = HashSet::new();
         let mut photos = Vec::new();
         for (media, path) in rows {
             if path.parent() != Some(directory)
@@ -75,16 +76,13 @@ impl Album {
                 || media.profile != left.profile
                 || media.content.0 == 0
                 || !identities.insert(media.content)
+                || !paths.insert(path.clone())
             {
                 return None;
             }
             photos.push(Photo { media, path });
         }
         let pinned = photos.iter().position(|photo| photo.media == left)?;
-        let mut paths = HashSet::new();
-        if photos.iter().any(|photo| !paths.insert(photo.path())) {
-            return None;
-        }
         (photos.len() > 1).then(|| Self {
             photos: photos.into(),
             pinned,

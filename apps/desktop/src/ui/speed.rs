@@ -645,52 +645,64 @@ impl Desktop {
         lines.push((held, common.into_any_element()));
         lines.push(rule());
 
-        let weak = cx.weak_entity();
+        let switch_row = |item: Item, zh: &'static str, en: &'static str, on: bool| {
+            control(item, named(zh, en, switch(on))).map(|(focused, button)| {
+                let line = kit::menu_switch(button, a.label(zh, en), None, on, t);
+                (focused, line.into_any_element())
+            })
+        };
+        let segment_row =
+            |item: Item,
+             a11y_label: String,
+             title: &'static str,
+             labels: &[String],
+             selected_index: usize,
+             on_pick: fn(&mut Self, usize, &mut Context<Self>)| {
+                control(item, a11y_label).map(|(focused, button)| {
+                    let weak = cx.weak_entity();
+                    let options: Vec<_> = labels
+                        .iter()
+                        .enumerate()
+                        .map(|(index, label)| (label.as_str(), index == selected_index))
+                        .collect();
+                    let line = kit::menu_line(button, t)
+                        .py(px(3.))
+                        .child(kit::ellipsis_text(title).flex_1())
+                        .child(
+                            kit::segmented_pick(&options, t, move |index, _, cx| {
+                                let _ = weak.update(cx, |view, cx| {
+                                    on_pick(view, index, cx);
+                                    cx.notify();
+                                });
+                            })
+                            .flex_none()
+                            .w_auto()
+                            .font_family(t.font_mono),
+                        );
+                    (focused, line.into_any_element())
+                })
+            };
+
         let step = format!("{:.2}×", f64::from(self.speed.step_points()) / 100.);
         let steps = STEPS.map(|points| (f64::from(points) / 100.).to_string());
-        lines.extend(
-            control(Item::Step, named("倍速步长", "Speed step", &step)).map(|(focused, button)| {
-                let weak = weak.clone();
-                let options: Vec<_> = steps
-                    .iter()
-                    .enumerate()
-                    .map(|(index, label)| (label.as_str(), index == self.speed.step))
-                    .collect();
-                let line = kit::menu_line(button, t)
-                    .py(px(3.))
-                    .child(kit::ellipsis_text(a.label("步长", "Step")).flex_1())
-                    .child(
-                        kit::segmented_pick(&options, t, move |index, _, cx| {
-                            let _ = weak.update(cx, |view, cx| {
-                                view.speed.step = index;
-                                let value = STEPS[index] as u16;
-                                view.save_preference(
-                                    iris_data::config::Change::SpeedStep(value),
-                                    cx,
-                                );
-                                cx.notify();
-                            });
-                        })
-                        .flex_none()
-                        .w_auto()
-                        .font_family(t.font_mono),
-                    );
-                (focused, line.into_any_element())
-            }),
-        );
-
-        let right = self.speed.right;
-        lines.extend(
-            control(
-                Item::HoldRight,
-                named("长按 → 加速", "Hold → to speed up", switch(right)),
-            )
-            .map(|(focused, button)| {
-                let title = a.label("长按 → 加速", "Hold → to speed up");
-                let line = kit::menu_switch(button, title, None, right, t);
-                (focused, line.into_any_element())
-            }),
-        );
+        lines.extend(segment_row(
+            Item::Step,
+            named("倍速步长", "Speed step", &step),
+            a.label("步长", "Step"),
+            &steps,
+            self.speed.step,
+            |view, index, cx| {
+                view.speed.step = index;
+                let value = STEPS[index] as u16;
+                view.save_preference(iris_data::config::Change::SpeedStep(value), cx);
+            },
+        ));
+        lines.extend(switch_row(
+            Item::HoldRight,
+            "长按 → 加速",
+            "Hold → to speed up",
+            self.speed.right,
+        ));
         let direct = self.speed.direct;
         let bound = self.boost_key(a);
         let label = match &bound {
@@ -704,62 +716,37 @@ impl Desktop {
                     .child(kit::ellipsis_text(a.label("临时倍速键", "Speed-up key")).flex_1())
                     .child(kit::menu_value(key, t))
                     .child(kit::menu_arrow(false, t)),
-                None => {
-                    let title = a.label("按住 D 立即加速", "Hold D to speed up");
-                    kit::menu_switch(button, title, None, direct, t)
-                }
+                None => kit::menu_switch(
+                    button,
+                    a.label("按住 D 立即加速", "Hold D to speed up"),
+                    None,
+                    direct,
+                    t,
+                ),
             };
             (focused, line.into_any_element())
         }));
         let rates = RATES.map(|percent| format!("{}×", f64::from(percent) / 100.));
-        lines.extend(
-            control(
-                Item::Boost,
-                named("临时倍速", "Speed while held", &rates[self.speed.rate]),
-            )
-            .map(|(focused, button)| {
-                let options: Vec<_> = rates
-                    .iter()
-                    .enumerate()
-                    .map(|(index, label)| (label.as_str(), index == self.speed.rate))
-                    .collect();
-                let line = kit::menu_line(button, t)
-                    .py(px(3.))
-                    .child(kit::ellipsis_text(a.label("临时倍速", "Speed while held")).flex_1())
-                    .child(
-                        kit::segmented_pick(&options, t, move |index, _, cx| {
-                            let _ = weak.update(cx, |view, cx| {
-                                view.speed.rate = index;
-                                view.speed.right = true;
-                                let value = RATES[index];
-                                view.save_preference(
-                                    iris_data::config::Change::HoldSpeed(value),
-                                    cx,
-                                );
-                                cx.notify();
-                            });
-                        })
-                        .flex_none()
-                        .w_auto()
-                        .font_family(t.font_mono),
-                    );
-                (focused, line.into_any_element())
-            }),
-        );
+        lines.extend(segment_row(
+            Item::Boost,
+            named("临时倍速", "Speed while held", &rates[self.speed.rate]),
+            a.label("临时倍速", "Speed while held"),
+            &rates,
+            self.speed.rate,
+            |view, index, cx| {
+                view.speed.rate = index;
+                view.speed.right = true;
+                let value = RATES[index];
+                view.save_preference(iris_data::config::Change::HoldSpeed(value), cx);
+            },
+        ));
         lines.push(rule());
-
-        let pitch = self.player.state().pitch_correction;
-        lines.extend(
-            control(
-                Item::Pitch,
-                named("变速时保持音调", "Keep pitch", switch(pitch)),
-            )
-            .map(|(focused, button)| {
-                let title = a.label("变速时保持音调", "Keep pitch");
-                let line = kit::menu_switch(button, title, None, pitch, t);
-                (focused, line.into_any_element())
-            }),
-        );
+        lines.extend(switch_row(
+            Item::Pitch,
+            "变速时保持音调",
+            "Keep pitch",
+            self.player.state().pitch_correction,
+        ));
 
         Some(self.dock_menu(
             ["speed-panel", a.label("播放速度设置", "Playback speed")],

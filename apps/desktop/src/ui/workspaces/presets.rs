@@ -168,19 +168,27 @@ impl Desktop {
         active_scope(self.mode, self.player.phase(), profile, examples)
     }
 
-    pub(in crate::ui) fn presets_snapshot(
-        &self,
-        a: Appearance,
-    ) -> crate::ui::settings::PresetsSnapshot {
-        use crate::ui::settings::{PresetEntry, PresetsSnapshot};
-        let active_slot = self
-            .workspace
+    fn active_preset_slot(&self) -> Option<Slot> {
+        self.workspace
             .active
             .as_ref()
             .and_then(|active| match &active.origin {
                 Origin::Host(host) if host.current(self) => Some(host.slot),
                 _ => None,
-            });
+            })
+    }
+
+    /// Zero-allocation lookup for the titlebar pill on every render frame.
+    pub(in crate::ui) fn active_preset_label(&self, a: Appearance) -> (&'static str, bool) {
+        preset_slot_label(self.active_preset_slot(), a)
+    }
+
+    pub(in crate::ui) fn presets_snapshot(
+        &self,
+        a: Appearance,
+    ) -> crate::ui::settings::PresetsSnapshot {
+        use crate::ui::settings::{PresetEntry, PresetsSnapshot};
+        let active_slot = self.active_preset_slot();
         let has_personal = self
             .workspace
             .personal
@@ -580,5 +588,14 @@ impl Desktop {
             _ => return,
         };
         self.rebind_preset(focus, window, cx);
+    }
+}
+
+fn preset_slot_label(slot: Option<Slot>, a: Appearance) -> (&'static str, bool) {
+    match slot {
+        None => (a.label("默认", "Default"), false),
+        Some(Slot::Browse) => (a.label("浏览", "Browse"), true),
+        Some(Slot::Compare) => (a.label("逐帧对照", "Compare frames"), true),
+        Some(Slot::Personal) => (a.label("我的预设", "My preset"), true),
     }
 }

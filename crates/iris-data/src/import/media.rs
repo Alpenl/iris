@@ -197,9 +197,8 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
         offline: 0,
     };
     drop(wanted);
-    let mut tracks = Vec::new();
-    let mut all_favorites = true;
-    let mut binding = digest::Context::new(&SHA256);
+    let (mut tracks, mut all_favorites, mut binding) =
+        (Vec::new(), true, digest::Context::new(&SHA256));
     for SourceRow { row, uri, title } in rows {
         let entry = match indexed.get(&uri) {
             Some(Some(entry)) => entry,
@@ -227,9 +226,8 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
     if !plan.summary.unmatched.is_empty() {
         return Ok(plan);
     }
-    let previous = db.get(collection, marker)?;
     let binding = binding.finish();
-    if let Some(record) = previous {
+    if let Some(record) = db.get(collection, marker)? {
         // Never resurrect a deleted list or reapply a favorite the user
         // explicitly cleared. The original commit revision is the list ID.
         let unchanged = record.value == binding.as_ref()
@@ -242,7 +240,7 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
                             .list()
                             .rows()
                             .iter()
-                            .map(|row| &row.track)
+                            .map(|r| &r.track)
                             .eq(tracks.iter())
                 })
             };
@@ -256,7 +254,7 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
         return Ok(plan);
     }
     if selection == Selection::Favorites {
-        for (key, row) in library.favorite_changes(db, tracks.iter().map(|track| track.media))? {
+        for (key, row) in library.favorite_changes(db, tracks.iter().map(|t| t.media))? {
             plan.writes.push(Write {
                 collection,
                 key,
@@ -267,7 +265,7 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
     } else {
         if PlaylistStore::catalog(db)?
             .iter()
-            .any(|list| list.name.eq_ignore_ascii_case(LIST_NAME))
+            .any(|l| l.name.eq_ignore_ascii_case(LIST_NAME))
         {
             return Ok(plan);
         }
@@ -413,24 +411,20 @@ impl Preview {
             Status::Expired => return Err(Expired),
             Status::Ready => {}
         }
-        let changes = plan
+        let changes: Vec<_> = plan
             .writes
             .iter()
-            .map(|write| Change {
-                collection: write.collection,
-                key: &write.key,
-                value: &write.value,
-                expected: write.expected,
+            .map(|w| Change {
+                collection: w.collection,
+                key: &w.key,
+                value: &w.value,
+                expected: w.expected,
             })
-            .collect::<Vec<_>>();
+            .collect();
         let mut blocked = None;
         db.commit_checked(self.session, &changes, || {
             blocked = snapshot.verify().err();
-            if blocked.is_some() {
-                Err(DbError::Stale)
-            } else {
-                Ok(())
-            }
+            blocked.is_none().then_some(()).ok_or(DbError::Stale)
         })
         .map_err(|err| blocked.unwrap_or_else(|| err.into()))?;
         Ok(Outcome::Imported)

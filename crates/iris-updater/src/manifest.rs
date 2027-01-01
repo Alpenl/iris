@@ -16,7 +16,7 @@ use iris_base::rt::{CancelToken, RetryError, RetryPolicy, WaitError, retry_with_
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
-use super::signature::verify_manifest_signature;
+use super::signature::{MAX_SIGNATURE_FILE_BYTES, verify_manifest_signature};
 use super::{
     DeltaTargetKind, InstallTargetKind, ReleaseAssetSpec, ReleaseDeltaSpec, ReleaseUpdateInfo,
     TargetAssetKind, UpdaterConfig, parse_semver, probe_dir_writable,
@@ -204,7 +204,7 @@ fn fetch_from_latest_json(
     let url = parse_trusted_update_url(&config.latest_json_url, config.allow_loopback_http)?;
     let sig_url = signature_url(&url);
     let headers = update_request_headers(config);
-    let bytes = fetch_bounded_bytes(&url, &headers, cancel)?;
+    let bytes = fetch_bounded_bytes(&url, &headers, MANIFEST_MAX_BYTES, cancel)?;
     let signed = match verify_latest_json_at_url(config, &bytes, &sig_url, cancel) {
         Ok(()) => true,
         Err(err) => {
@@ -218,8 +218,7 @@ fn fetch_from_latest_json(
 
 fn signature_url(manifest_url: &Url) -> Url {
     let mut signature = manifest_url.clone();
-    let path = signature.path();
-    signature.set_path(&format!("{path}.sig"));
+    signature.set_path(&format!("{}.sig", signature.path()));
     signature.set_fragment(None);
     signature
 }
@@ -234,63 +233,57 @@ fn parse_manifest_release_info(
     if doc.schema != 1 {
         bail!("unsupported latest.json schema version: {}", doc.schema);
     }
-    let semver = parse_semver(&doc.version)
+    let version = parse_semver(&doc.version)
         .or_else(|| parse_semver(&doc.tag))
-        .context("invalid version in latest.json")?;
-    let version = semver.to_string();
+        .context("invalid version in latest.json")?
+        .to_string();
     let html_url = parse_trusted_update_url(&doc.html_url, config.allow_loopback_http)?.to_string();
 
-    let mut verified_assets = Vec::with_capacity(doc.assets.len());
-    for item in doc.assets {
-        if let (Ok(asset_url), Some(sha256)) = (
-            parse_trusted_update_url(&item.url, config.allow_loopback_http),
-            normalize_sha256_hex(&item.sha256),
-        ) {
-            verified_assets.push(LatestManifestAsset {
-                name: item.name,
-                url: asset_url.to_string(),
+    let verified_assets: Vec<_> = doc
+        .assets
+        .into_iter()
+        .filter_map(|item| {
+            let url = parse_trusted_update_url(&item.url, config.allow_loopback_http)
+                .ok()?
+                .to_string();
+            let sha256 = normalize_sha256_hex(&item.sha256)?;
+            Some(LatestManifestAsset {
+                url,
                 sha256,
-                size: item.size,
-            });
-        }
-    }
-
-    let mut verified_deltas = Vec::with_capacity(doc.deltas.len());
-    for item in doc.deltas {
-        if let (Ok(delta_url), Some(sha256), Some(tree_sha256)) = (
-            parse_trusted_update_url(&item.url, config.allow_loopback_http),
-            normalize_sha256_hex(&item.sha256),
-            normalize_sha256_hex(&item.target_tree_sha256),
-        ) && item.size > 0
-        {
-            verified_deltas.push(LatestManifestDelta {
-                from_version: item.from_version,
-                platform: item.platform,
-                target_kind: item.target_kind,
-                inno_compatible: item.inno_compatible,
-                name: item.name,
-                url: delta_url.to_string(),
+                ..item
+            })
+        })
+        .collect();
+    let verified_deltas: Vec<_> = doc
+        .deltas
+        .into_iter()
+        .filter_map(|item| {
+            let url = parse_trusted_update_url(&item.url, config.allow_loopback_http)
+                .ok()?
+                .to_string();
+            let sha256 = normalize_sha256_hex(&item.sha256)?;
+            let target_tree_sha256 = normalize_sha256_hex(&item.target_tree_sha256)?;
+            (item.size > 0).then_some(LatestManifestDelta {
+                url,
                 sha256,
-                size: item.size,
-                full_size: item.full_size,
-                target_tree_sha256: tree_sha256,
-            });
-        }
-    }
+                target_tree_sha256,
+                ..item
+            })
+        })
+        .collect();
 
-    let selected = config.platform_target.filter(|_| signed).and_then(|pt| {
+    let pt = config.platform_target.filter(|_| signed);
+    let selected = pt.and_then(|pt| {
         select_asset_for_target(&version, pt, &config.install_target, &verified_assets)
     });
-    let selected_delta = config.platform_target.filter(|_| signed).and_then(|pt| {
-        selected.as_ref().and_then(|full| {
-            select_delta_for_target(
-                &config.current_version,
-                pt,
-                &config.install_target,
-                full,
-                &verified_deltas,
-            )
-        })
+    let selected_delta = pt.zip(selected.as_ref()).and_then(|(pt, full)| {
+        select_delta_for_target(
+            &config.current_version,
+            pt,
+            &config.install_target,
+            full,
+            &verified_deltas,
+        )
     });
 
     Ok(ReleaseUpdateInfo {
@@ -312,7 +305,12 @@ fn fetch_signed_api_manifest(
 ) -> Result<ReleaseUpdateInfo> {
     let manifest_url = parse_trusted_update_url(manifest_url_raw, config.allow_loopback_http)?;
     let sig_url = parse_trusted_update_url(sig_url_raw, config.allow_loopback_http)?;
-    let bytes = fetch_bounded_bytes(&manifest_url, &update_request_headers(config), cancel)?;
+    let bytes = fetch_bounded_bytes(
+        &manifest_url,
+        &update_request_headers(config),
+        MANIFEST_MAX_BYTES,
+        cancel,
+    )?;
     verify_latest_json_at_url(config, &bytes, &sig_url, cancel)?;
     parse_manifest_release_info(config, &bytes, true)
 }
@@ -326,8 +324,13 @@ fn verify_latest_json_at_url(
     if config.manifest_keys.is_empty() {
         bail!("no update signing public key configured");
     }
-    let sig = fetch_bounded_bytes(sig_url, &update_request_headers(config), cancel)
-        .map_err(|err| anyhow::anyhow!("latest.json.sig: {err}"))?;
+    let sig = fetch_bounded_bytes(
+        sig_url,
+        &update_request_headers(config),
+        MAX_SIGNATURE_FILE_BYTES,
+        cancel,
+    )
+    .map_err(|err| anyhow::anyhow!("latest.json.sig: {err}"))?;
     verify_manifest_signature(&config.manifest_keys, manifest, &sig)
 }
 
@@ -338,7 +341,7 @@ fn fetch_from_github_api(
     let url = parse_trusted_update_url(&config.github_api_latest_url, config.allow_loopback_http)?;
     let mut headers = update_request_headers(config);
     headers.insert("Accept".into(), "application/vnd.github+json".into());
-    let bytes = fetch_bounded_bytes(&url, &headers, cancel)?;
+    let bytes = fetch_bounded_bytes(&url, &headers, MANIFEST_MAX_BYTES, cancel)?;
     let rel: GithubReleaseResponse = iris_base::bounded_json::decode(&bytes, MANIFEST_MAX_BYTES)
         .map_err(|_| anyhow::anyhow!("failed to parse GitHub Releases response"))?;
     if rel.draft || rel.prerelease {
@@ -450,34 +453,24 @@ pub fn select_delta_for_target(
         (
             PlatformTarget::WindowsX86_64,
             InstallTargetKind::WindowsInnoInstaller { app_dir, .. },
-        ) => {
-            if !probe_dir_writable(app_dir) {
-                return None;
-            }
-            DeltaTargetKind::WindowsDir
-        }
+        ) if probe_dir_writable(app_dir) => DeltaTargetKind::WindowsDir,
         _ => return None,
     };
-    let require_inno_compat = matches!(
+    let require_inno = matches!(
         install_target,
         InstallTargetKind::WindowsInnoInstaller { .. }
     );
 
     deltas.iter().find_map(|d| {
-        if parse_semver(&d.from_version)? != cur_sem {
+        if parse_semver(&d.from_version)? != cur_sem
+            || d.platform != slug
+            || d.target_kind != expected_kind
+            || (require_inno && !d.inno_compatible)
+            || d.size == 0
+            || full_asset.size.is_some_and(|full| d.size >= full)
+        {
             return None;
         }
-        if d.platform != slug || d.target_kind != expected_kind {
-            return None;
-        }
-        if require_inno_compat && !d.inno_compatible {
-            return None;
-        }
-        if d.size == 0 || full_asset.size.is_some_and(|full| d.size >= full) {
-            return None;
-        }
-        let sha256 = normalize_sha256_hex(&d.sha256)?;
-        let target_tree_sha256 = normalize_sha256_hex(&d.target_tree_sha256)?;
         Some(ReleaseDeltaSpec {
             from_version: cur_sem.to_string(),
             platform: d.platform.clone(),
@@ -485,10 +478,10 @@ pub fn select_delta_for_target(
             inno_compatible: d.inno_compatible,
             name: d.name.clone(),
             url: d.url.clone(),
-            sha256,
+            sha256: normalize_sha256_hex(&d.sha256)?,
             size: d.size,
             full_size: d.full_size.or(full_asset.size),
-            target_tree_sha256,
+            target_tree_sha256: normalize_sha256_hex(&d.target_tree_sha256)?,
         })
     })
 }
@@ -572,10 +565,11 @@ impl std::fmt::Display for HttpRequestError {
 fn fetch_bounded_bytes(
     url: &Url,
     headers: &BTreeMap<String, String>,
+    max_bytes: usize,
     cancel: &HttpCancel,
 ) -> Result<Vec<u8>> {
     retry_manifest_request(cancel, |deadline| {
-        fetch_bounded_bytes_once(url, headers, cancel, deadline)
+        fetch_bounded_bytes_once(url, headers, max_bytes, cancel, deadline)
     })
 }
 
@@ -611,6 +605,7 @@ fn update_request_headers(config: &UpdaterConfig) -> BTreeMap<String, String> {
 fn fetch_bounded_bytes_once(
     url: &Url,
     headers: &BTreeMap<String, String>,
+    max_bytes: usize,
     cancel: &HttpCancel,
     deadline: Instant,
 ) -> Result<Vec<u8>, HttpRequestError> {
@@ -631,7 +626,7 @@ fn fetch_bounded_bytes_once(
     if stream.status != 200 {
         return Err(HttpRequestError::Status(stream.status));
     }
-    read_bounded(&mut stream, MANIFEST_MAX_BYTES, false, cancel, deadline)
+    read_bounded(&mut stream, max_bytes, false, cancel, deadline)
         .map_err(|err| HttpRequestError::from_http(err, HttpPhase::ResponseBody))
 }
 
@@ -801,8 +796,13 @@ mod tests {
         });
 
         let url = Url::parse(&format!("http://{address}/latest.json")).unwrap();
-        let bytes = fetch_bounded_bytes(&url, &Default::default(), &HttpCancel::default())
-            .expect("a transient truncated manifest must be retried");
+        let bytes = fetch_bounded_bytes(
+            &url,
+            &Default::default(),
+            super::MANIFEST_MAX_BYTES,
+            &HttpCancel::default(),
+        )
+        .expect("a transient truncated manifest must be retried");
         server.join().unwrap();
         assert_eq!(bytes, body);
         assert_eq!(attempts.load(Ordering::SeqCst), 2);

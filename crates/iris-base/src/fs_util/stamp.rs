@@ -17,21 +17,18 @@ pub struct FileStamp {
 fn windows_version(file: &std::fs::File) -> io::Result<(u32, u32, u32, i64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx,
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
     };
-    let mut id = BY_HANDLE_FILE_INFORMATION::default();
+    let id = super::windows_file_info(file)?;
     let mut info = FILE_BASIC_INFO::default();
-    // SAFETY: the handle lives through both calls. FileBasicInfo is the
-    // matching class for the initialized, correctly sized FILE_BASIC_INFO.
+    // SAFETY: handle outlives call; FileBasicInfo matches FILE_BASIC_INFO.
     let ok = unsafe {
-        GetFileInformationByHandle(file.as_raw_handle(), &mut id) != 0
-            && GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FileBasicInfo,
-                (&raw mut info).cast(),
-                size_of::<FILE_BASIC_INFO>() as u32,
-            ) != 0
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        ) != 0
     };
     ok.then_some((
         id.dwVolumeSerialNumber,
@@ -184,6 +181,5 @@ impl FileStamp {
 /// while a transfer populates it.
 #[cfg(windows)]
 pub fn same_file(a: &File, b: &File) -> io::Result<bool> {
-    let id = |file: &File| windows_version(file).map(|(volume, hi, lo, _)| (volume, hi, lo));
-    Ok(id(a)? == id(b)?)
+    super::same_directory(a, b)
 }

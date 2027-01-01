@@ -76,6 +76,13 @@ pub(super) fn share(path: &Path) -> Result<(ProfileLock, FileStamp), ImportError
     Ok((ProfileLock(file), stamp))
 }
 
+fn verify_lock(path: &Path, stamp: &FileStamp) -> Result<(), ImportError> {
+    single_file(path)
+        .map_err(|_| SourceChanged)?
+        .ok_or(SourceChanged)?;
+    FileStamp::verify(path, Some(stamp)).map_err(|_| SourceChanged)
+}
+
 impl Identity {
     pub fn acquire(
         selected: &Path,
@@ -101,11 +108,7 @@ impl Identity {
         }
         check_journals(&self.root)?;
         for (name, stamp) in LEGACY_LOCKS.iter().zip(&self.locks) {
-            let path = self.root.join(name);
-            single_file(&path)
-                .map_err(|_| SourceChanged)?
-                .ok_or(SourceChanged)?;
-            FileStamp::verify(&path, Some(stamp)).map_err(|_| SourceChanged)?;
+            verify_lock(&self.root.join(name), stamp)?;
         }
         Ok(())
     }
@@ -157,11 +160,7 @@ impl Snapshot {
         let version = &self.version;
         version.identity.verify()?;
         if let Some((lock, stamp)) = &version.store_lock {
-            let path = version.identity.root.join(lock);
-            single_file(&path)
-                .map_err(|_| SourceChanged)?
-                .ok_or(SourceChanged)?;
-            FileStamp::verify(&path, Some(stamp)).map_err(|_| SourceChanged)?;
+            verify_lock(&version.identity.root.join(lock), stamp)?;
         }
         // Include unrecognized values when checking for edits, but never
         // expose them to the preview or persist them in Next.

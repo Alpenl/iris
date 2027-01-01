@@ -151,18 +151,21 @@ fn reopen(
     )
 }
 
+fn publish_other(path: &Path) {
+    let mut other = NewFile::selected(path).unwrap().stage(5, None).unwrap();
+    other.append(b"other").unwrap();
+    other.publish(|| true).unwrap();
+}
+
 #[test]
 fn a_destination_taken_after_the_probe_blocks_retiring_the_receipt() {
-    let server = listener();
-    let dir = tempdir().unwrap();
+    let (server, dir) = (listener(), tempdir().unwrap());
     let path = dir.path().join("selected");
     let source = selected(&server, ID, 6);
     let receipt = retained(&source, &path);
     let probe = reopen(&source, &path, &receipt).unwrap();
     assert_eq!(probe.check(), Ok(()));
-    let mut other = NewFile::selected(&path).unwrap().stage(5, None).unwrap();
-    other.append(b"other").unwrap();
-    other.publish(|| true).unwrap();
+    publish_other(&path);
     assert_eq!(
         probe.check(),
         Err(DownloadError::Output(ErrorKind::AlreadyExists))
@@ -178,15 +181,18 @@ fn a_destination_taken_after_the_probe_blocks_retiring_the_receipt() {
 
 #[test]
 fn a_failed_shared_validator_reports_the_server_error_to_both_readers() {
-    let server = listener();
-    let dir = tempdir().unwrap();
+    let (server, dir) = (listener(), tempdir().unwrap());
     let source = selected(&server, ID, 6);
-    let mut left = start(&source, &dir.path().join("left"));
-    let mut right = start(&source, &dir.path().join("right"));
+    let (mut left, mut right) = (
+        start(&source, &dir.path().join("left")),
+        start(&source, &dir.path().join("right")),
+    );
     let reply = b"HTTP/1.1 412 Changed\r\nContent-Length: 0\r\n\r\n";
-    let result = exchange(&server, "0-5", reply, || left.advance_together(&mut right));
     let changed = Err(DownloadError::Read(ReadError::Changed));
-    assert_eq!(result, (changed, changed));
+    assert_eq!(
+        exchange(&server, "0-5", reply, || left.advance_together(&mut right)),
+        (changed, changed)
+    );
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 }
 
@@ -208,8 +214,7 @@ fn outage_reapproval_and_another_pause_use_only_the_unconfirmed_ranges_and_origi
     ];
     const TOTAL: u64 = 2_097_155;
     for tail in [b"end", b"bad"] {
-        let server = listener();
-        let dir = tempdir().unwrap();
+        let (server, dir) = (listener(), tempdir().unwrap());
         let path = dir.path().join("chosen");
         let source = selected(&server, ID, TOTAL);
         let mut download = Download::start(
@@ -240,8 +245,6 @@ fn outage_reapproval_and_another_pause_use_only_the_unconfirmed_ranges_and_origi
         source.revoke_all();
         assert!(!path.exists());
 
-        // Session-local identifiers rotate on reapproval. The profile,
-        // anonymous HTTP representation, strong validator and size must match.
         let next = selected(
             &server,
             ResourceId {
@@ -289,8 +292,10 @@ fn outage_reapproval_and_another_pause_use_only_the_unconfirmed_ranges_and_origi
                 .unwrap()
                 .unwrap();
             assert_eq!(bytes.len(), TOTAL as usize);
-            assert!(bytes[..1_048_576].iter().all(|&x| x == b'a'));
-            assert!(bytes[1_048_576..2_097_152].iter().all(|&x| x == b'b'));
+            assert!(
+                bytes[..1_048_576].iter().all(|&x| x == b'a')
+                    && bytes[1_048_576..2_097_152].iter().all(|&x| x == b'b')
+            );
             assert_eq!(&bytes[2_097_152..], b"end");
         } else {
             assert_eq!(saved, Err(DownloadError::Output(ErrorKind::InvalidData)));
@@ -337,8 +342,7 @@ fn a_claimed_checkpoint_never_stitches_a_whole_file_or_wrong_representation() {
             DownloadError::NotResumable,
         ),
     ] {
-        let server = listener();
-        let dir = tempdir().unwrap();
+        let (server, dir) = (listener(), tempdir().unwrap());
         let path = dir.path().join("selected");
         let source = selected(&server, ID, 6);
         let receipt = retained(&source, &path);
@@ -354,9 +358,7 @@ fn a_claimed_checkpoint_never_stitches_a_whole_file_or_wrong_representation() {
 
 #[test]
 fn reapproval_cannot_cross_owner_destination_representation_size_or_expiry() {
-    let server = listener();
-    let other = listener();
-    let dir = tempdir().unwrap();
+    let (server, other, dir) = (listener(), listener(), tempdir().unwrap());
     let path = dir.path().join("chosen");
     let source = selected(&server, ID, 6);
     let receipt = retained(&source, &path);
@@ -395,14 +397,15 @@ fn reapproval_cannot_cross_owner_destination_representation_size_or_expiry() {
     while let Some(delay) = expires.checked_duration_since(Instant::now()) {
         std::thread::park_timeout(delay);
     }
-    let result = Download::reopen(ProfileMode::Normal, stale, target(), &receipt);
-    assert_eq!(result.err(), Some(DownloadError::Read(ReadError::Expired)));
+    assert_eq!(
+        Download::reopen(ProfileMode::Normal, stale, target(), &receipt).err(),
+        Some(DownloadError::Read(ReadError::Expired))
+    );
     let probe = reopen(&source, &path, &receipt).unwrap();
     source.revoke_all();
     assert_eq!(probe.check(), Err(DownloadError::Read(ReadError::Revoked)));
     drop(probe);
 
-    // Failed probes leave the retained stage available to its owner.
     let fresh = selected(&server, ID, 6);
     let probe = reopen(&fresh, &path, &receipt).unwrap();
     probe.check().unwrap();
@@ -419,13 +422,14 @@ fn reapproval_cannot_cross_owner_destination_representation_size_or_expiry() {
 
 #[test]
 fn space_and_save_rights_are_checked_before_creating_output_or_sending_requests() {
-    let server = listener();
-    let dir = tempdir().unwrap();
+    let (server, dir) = (listener(), tempdir().unwrap());
     let path = dir.path().join("selected");
     let target = || NewFile::selected(&path).unwrap();
     let oversized = selected(&server, ID, u64::MAX);
-    let start = Download::start(ProfileMode::Normal, grant(&oversized), target(), None);
-    assert_eq!(start.err(), Some(DownloadError::WaitingForSpace));
+    assert_eq!(
+        Download::start(ProfileMode::Normal, grant(&oversized), target(), None).err(),
+        Some(DownloadError::WaitingForSpace)
+    );
     assert_eq!(
         DownloadError::from(io::Error::from(ErrorKind::QuotaExceeded)),
         DownloadError::WaitingForSpace
@@ -444,12 +448,11 @@ fn space_and_save_rights_are_checked_before_creating_output_or_sending_requests(
             Some(DownloadError::Read(ReadError::Denied))
         );
     }
-    // A single-file chooser has no write right for any neighbour.
-    let wrong = target()
-        .sibling("second".as_ref())
-        .map_err(DownloadError::from);
     assert_eq!(
-        wrong.err(),
+        target()
+            .sibling("second".as_ref())
+            .map_err(DownloadError::from)
+            .err(),
         Some(DownloadError::Output(ErrorKind::PermissionDenied))
     );
     assert_eq!(dir.path().read_dir().unwrap().count(), 0);
@@ -458,16 +461,13 @@ fn space_and_save_rights_are_checked_before_creating_output_or_sending_requests(
 
 #[test]
 fn a_conflict_during_claim_prevents_the_next_get_and_preserves_an_unrelated_file() {
-    let server = listener();
-    let dir = tempdir().unwrap();
+    let (server, dir) = (listener(), tempdir().unwrap());
     let path = dir.path().join("chosen");
     let source = selected(&server, ID, 6);
     let receipt = retained(&source, &path);
     let probe = reopen(&source, &path, &receipt).unwrap();
     probe.check().unwrap();
-    let mut other = NewFile::selected(&path).unwrap().stage(5, None).unwrap();
-    other.append(b"other").unwrap();
-    other.publish(|| true).unwrap();
+    publish_other(&path);
     assert_eq!(
         probe.claim().err(),
         Some(DownloadError::Output(ErrorKind::AlreadyExists))
@@ -501,22 +501,23 @@ fn changed_reuse_policy_and_protocol_denial_are_distinct_for_shared_resume() {
             DownloadError::Read(ReadError::InvalidResponse),
         ),
     ] {
-        let server = listener();
-        let dir = tempdir().unwrap();
+        let (server, dir) = (listener(), tempdir().unwrap());
         let source = selected(&server, ID, 6);
         let resumed = |leaf: &str| {
             let path = dir.path().join(leaf);
             let receipt = retained(&source, &path);
             reopen(&source, &path, &receipt).unwrap().claim().unwrap()
         };
-        let mut left = resumed("left");
-        let mut right = resumed("right");
-        let result = exchange(&server, "3-5", reply.as_bytes(), || {
-            left.advance_together(&mut right)
-        });
-        assert_eq!(result, (Err(expected), Err(expected)));
+        let (mut left, mut right) = (resumed("left"), resumed("right"));
+        assert_eq!(
+            exchange(&server, "3-5", reply.as_bytes(), || left
+                .advance_together(&mut right)),
+            (Err(expected), Err(expected))
+        );
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
-        assert_eq!(left.advance(), Err(DownloadError::Closed));
-        assert_eq!(right.advance(), Err(DownloadError::Closed));
+        assert_eq!(
+            (left.advance(), right.advance()),
+            (Err(DownloadError::Closed), Err(DownloadError::Closed))
+        );
     }
 }

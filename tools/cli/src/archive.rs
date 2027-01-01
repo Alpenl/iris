@@ -66,19 +66,23 @@ fn limit(name: &str) -> usize {
 
 fn check_asset(name: &str, data: &[u8]) -> Result<(), Diagnostic> {
     let lower = name.to_ascii_lowercase();
-    if [".exe", ".dll", ".so", ".dylib"]
+    if [".exe", ".dll", ".so", ".dylib", ".wasm"]
         .iter()
         .any(|ext| lower.ends_with(ext))
         || data.starts_with(b"MZ")
-        || data.starts_with(b"\x7fELF")
         || matches!(
             data.get(..4),
             Some(
-                b"\xcf\xfa\xed\xfe"
+                b"\x7fELF"
+                    | b"\0asm"
+                    | b"\xcf\xfa\xed\xfe"
                     | b"\xfe\xed\xfa\xcf"
                     | b"\xce\xfa\xed\xfe"
                     | b"\xfe\xed\xfa\xce"
                     | b"\xca\xfe\xba\xbe"
+                    | b"\xbe\xba\xfe\xca"
+                    | b"\xca\xfe\xba\xbf"
+                    | b"\xbf\xba\xfe\xca"
             )
         )
     {
@@ -158,8 +162,8 @@ impl Inventory {
 
     fn remaining(&self, name: &str) -> usize {
         limit(name)
-            .min(EXPANDED_LIMIT - self.bytes)
-            .min(PACKAGE_LIMIT - self.bytes)
+            .min(EXPANDED_LIMIT.saturating_sub(self.bytes))
+            .min(PACKAGE_LIMIT.saturating_sub(self.bytes))
     }
 
     fn insert(&mut self, name: String, data: Vec<u8>) -> Result<(), Diagnostic> {
@@ -219,13 +223,13 @@ impl Inventory {
             } else {
                 format!("{folder}/{leaf}")
             };
-            let file = input::reference(root, &name).map_err(|_| error())?;
-            let is_dir = input::metadata(&file).map_err(|_| error())?.is_dir();
+            let (file, meta) = input::reference_meta(root, &name).map_err(|_| error())?;
+            let is_dir = meta.is_dir();
             self.path(&name, is_dir)?;
             if is_dir {
                 self.collect(root, &name)?;
             } else {
-                let data = input::read(&file, self.remaining(&name))
+                let data = input::read_with_meta(&file, &meta, self.remaining(&name))
                     .map_err(|e| Diagnostic::input("archive", "source", e))?;
                 self.insert(name, data)?;
             }
@@ -234,8 +238,10 @@ impl Inventory {
     }
 }
 
-fn encode(files: &Files) -> Result<Vec<u8>, Diagnostic> {
-    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+pub(super) fn encode(files: &Files) -> Result<Vec<u8>, Diagnostic> {
+    let payload: usize = files.values().map(Vec::len).sum();
+    let cap = payload.saturating_add(files.len().saturating_mul(128).saturating_add(64));
+    let mut zip = ZipWriter::new(Cursor::new(Vec::with_capacity(cap.min(PACKAGE_LIMIT))));
     let epoch = DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0).map_err(|_| invalid())?;
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Stored)
@@ -275,10 +281,15 @@ fn decode(data: &[u8]) -> Result<Files, Diagnostic> {
         {
             return Err(invalid());
         }
-        if file.size() > inventory.remaining(&name) as u64 || (directory && file.size() != 0) {
+        let size = file.size();
+        if size > inventory.remaining(&name) as u64 || (directory && size != 0) {
             return Err(Diagnostic::input("archive", "size", InputError::TooLarge));
         }
-        let mut bytes = vec![0; file.size() as usize];
+        // Reject forged Stored sizes before allocating to prevent OOM amplification.
+        if size > data.len() as u64 {
+            return Err(invalid());
+        }
+        let mut bytes = vec![0; size as usize];
         file.read_exact(&mut bytes).map_err(|_| invalid())?;
         // Trigger ZIP's CRC check, including on empty files.
         if file.read(&mut [0]).map_err(|_| invalid())? != 0 {
@@ -292,12 +303,13 @@ fn decode(data: &[u8]) -> Result<Files, Diagnostic> {
 }
 
 pub(crate) fn sha256(data: &[u8]) -> String {
-    let mut hex = String::with_capacity(64);
-    for byte in digest(&SHA256, data).as_ref() {
-        use std::fmt::Write;
-        let _ = write!(hex, "{byte:02x}");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, &byte) in digest(&SHA256, data).as_ref().iter().enumerate() {
+        out[i * 2] = HEX[(byte >> 4) as usize];
+        out[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
     }
-    hex
+    String::from_utf8(out.to_vec()).expect("ascii hex")
 }
 
 pub(super) struct Checked {
@@ -306,7 +318,19 @@ pub(super) struct Checked {
     pub script_source: Option<String>,
 }
 
-fn verify(
+fn base_report(scope: &'static str, wire: &Value, entries: usize) -> Value {
+    let mut report = json!({
+        "ok": true, "scope": scope, "api_version": PLUGIN_API_VERSION,
+        "id": wire["id"], "version": wire["version"], "minimum_api": wire["api_version"],
+        "permissions": wire.get("permissions").cloned().unwrap_or_else(|| json!([])),
+        "entries": entries, "verification": "UNVERIFIED", "publishable": false,
+        "signed": false, "runtime_executed": false, "grants": [], "diagnostics": []
+    });
+    package::mark_viewer(&mut report, wire);
+    report
+}
+
+pub(super) fn verify(
     data: &[u8],
     expected: Option<&str>,
     display: Option<&mut Display>,
@@ -330,22 +354,17 @@ fn verify(
         .map(|bytes| std::str::from_utf8(bytes).map(str::to_owned))
         .transpose()
         .map_err(|_| reject("entry", "plugin.js must be valid UTF-8"))?;
-    let mut report = json!({
-        "ok":true, "scope":"local_v2_archive", "api_version":PLUGIN_API_VERSION,
-        "id":wire["id"], "version":wire["version"], "minimum_api":wire["api_version"],
-        "wasm_check":wasm_check,
-        "contributions":review::contributions(&wire).into_keys().collect::<Vec<_>>(),
-        "preview_blocker":crate::screen::preview_permissions(&wire).err(),
-        "permissions":wire.get("permissions").cloned().unwrap_or_else(||json!([])),
-        "sha256":hash, "digest_matched":expected.is_some(), "size":data.len(), "entries":files.len(),
-        "verification":"UNVERIFIED", "publishable":false, "signed":false,
-        "runtime_executed":false, "grants":[], "diagnostics":[]
-    });
+    let mut report = base_report("local_v2_archive", &wire, files.len());
+    report["wasm_check"] = json!(wasm_check);
+    report["contributions"] = json!(review::contributions(&wire).into_keys().collect::<Vec<_>>());
+    report["preview_blocker"] = json!(crate::screen::preview_permissions(&wire).err());
+    report["sha256"] = json!(hash);
+    report["digest_matched"] = json!(expected.is_some());
+    report["size"] = json!(data.len());
     if script_source.is_some() {
         report["script_check"] = json!("compiled_ast_sandbox");
         report["entry"] = json!(SCRIPT_ENTRY);
     }
-    package::mark_viewer(&mut report, &wire);
     Ok(Checked {
         wire,
         report,
@@ -462,7 +481,13 @@ fn resolve_fresh_output(root: &Path, out: &Path) -> Result<std::path::PathBuf, D
     Ok(dir)
 }
 
-fn write_candidate(root: &Path, out: &Path, filename: &str, data: &[u8]) -> Result<(), Diagnostic> {
+fn write_candidate(
+    root: &Path,
+    out: &Path,
+    filename: &str,
+    data: &[u8],
+    hash: &str,
+) -> Result<(), Diagnostic> {
     let denied = || {
         reject(
             "output",
@@ -470,16 +495,14 @@ fn write_candidate(root: &Path, out: &Path, filename: &str, data: &[u8]) -> Resu
         )
     };
     let dir = resolve_fresh_output(root, out)?;
-    let archive = dir.join(filename);
-    let sums = dir.join("SHA256SUMS");
-    let line = format!("{}  {filename}\n", sha256(data));
+    let (archive, sums) = (dir.join(filename), dir.join("SHA256SUMS"));
     fs::create_dir(&dir).map_err(|_| denied())?;
     let result = (|| {
         starter::write_new(&archive, data).map_err(|_| denied())?;
         if input::read(&archive, data.len()).as_deref() != Ok(data) {
             return Err(reject("sha256", "written archive failed readback"));
         }
-        starter::write_new(&sums, line.as_bytes()).map_err(|_| denied())
+        starter::write_new(&sums, format!("{hash}  {filename}\n").as_bytes()).map_err(|_| denied())
     })();
     if result.is_err() {
         if input::read(&archive, data.len()).as_deref() == Ok(data) {
@@ -528,29 +551,15 @@ pub(super) fn build(path: &Path, out: &Path, deno: Option<&Path>) -> Result<Valu
         let _ = fs::remove_dir_all(&dir);
         return Err(err);
     }
-    let mut report = json!({
-        "ok": true,
-        "scope": "local_v2_build",
-        "api_version": PLUGIN_API_VERSION,
-        "id": id,
-        "version": version.to_string(),
-        "minimum_api": manifest["api_version"],
-        "entry": manifest["entry"],
-        "permissions": manifest.get("permissions").cloned().unwrap_or_else(|| json!([])),
-        "files": files.keys().collect::<Vec<_>>(),
-        "entries": files.len(),
-        "verification": "UNVERIFIED",
-        "publishable": false,
-        "signed": false,
-        "runtime_executed": false,
-        "grants": [],
-        "diagnostics": [],
-    });
+    let mut report = base_report("local_v2_build", &manifest, files.len());
+    report["id"] = json!(id);
+    report["version"] = json!(version.to_string());
+    report["entry"] = manifest["entry"].clone();
+    report["files"] = json!(files.keys().collect::<Vec<_>>());
     if let Some(js) = files.get(SCRIPT_ENTRY) {
         report["script_check"] = json!("compiled_ast_sandbox");
         report["script_sha256"] = json!(sha256(js));
     }
-    package::mark_viewer(&mut report, &manifest);
     Ok(report)
 }
 
@@ -567,7 +576,8 @@ pub(super) fn pack(
     drop(files);
     // Validate the exact ZIP being offered, without consulting the project.
     let mut result = verify(&data, None, None)?.report;
-    write_candidate(&source.root, out, &filename, &data)?;
+    let hash = result["sha256"].as_str().ok_or_else(invalid)?;
+    write_candidate(&source.root, out, &filename, &data, hash)?;
     result["scope"] = json!("local_v2_pack");
     result["archive"] = json!(filename);
     if let Some(module) = wasm {
@@ -633,5 +643,29 @@ mod tests {
             .err()
             .expect("mixed entries must fail");
         assert_eq!(err.field, "entry");
+    }
+
+    #[test]
+    fn rejects_fat_macho_smuggled_wasm_assets_and_forged_zip_size() {
+        for (name, payload) in [
+            ("assets/fat32le.bin", &b"\xbe\xba\xfe\xca\0\0\0\0"[..]),
+            ("assets/fat64be.bin", &b"\xca\xfe\xba\xbf\0\0\0\0"[..]),
+            ("assets/fat64le.bin", &b"\xbf\xba\xfe\xca\0\0\0\0"[..]),
+            ("assets/smuggled.wasm", &b"plain"[..]),
+            ("assets/disguised.dat", &b"\0asm\x01\0\0\0"[..]),
+        ] {
+            let err = check_asset(name, payload).unwrap_err();
+            assert_eq!(err.field, "assets", "{name}");
+        }
+        // Forged Stored ZIP claiming 10 MiB inside a tiny <200 B buffer must reject before alloc.
+        let mut forged = encode(&Files::from([("plugin.json".into(), b"{}".to_vec())])).unwrap();
+        let fake_len = (10u32 << 20).to_le_bytes();
+        // Patch both local header (offsets 18..26) and central directory header sizes.
+        forged[18..22].copy_from_slice(&fake_len);
+        forged[22..26].copy_from_slice(&fake_len);
+        let cd = forged.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        forged[cd + 20..cd + 24].copy_from_slice(&fake_len);
+        forged[cd + 24..cd + 28].copy_from_slice(&fake_len);
+        assert_eq!(decode(&forged).unwrap_err().field, "zip");
     }
 }

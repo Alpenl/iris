@@ -23,158 +23,104 @@ fn field_style(style: &Style) -> Style {
 impl FindBar {
     pub fn set_style(&self, style: &Style, cx: &mut App) {
         for field in [&self.query, &self.with] {
-            field.update(cx, |field, cx| field.set_style(field_style(style), cx));
+            field.update(cx, |f, cx| f.set_style(field_style(style), cx));
         }
     }
 
     pub fn render(&self, editor: &Editor, cx: &Context<Editor>) -> AnyElement {
-        let style = &editor.style;
-        let labels = &editor.labels;
+        let (style, labels) = (&editor.style, &editor.labels);
         let found = editor.model.find.matches().len();
         let count: SharedString = match editor.model.current_match() {
             _ if editor.model.find.query().is_empty() => "".into(),
             _ if found == 0 => labels.no_match.clone(),
-            Some(index) => format!("{} / {found}", index + 1).into(),
+            Some(i) => format!("{} / {found}", i + 1).into(),
             None => found.to_string().into(),
         };
-        let field = |entity: &Entity<Editor>, hint: &SharedString, cx: &Context<Editor>| {
+        let field = |entity: &Entity<Editor>, hint: &SharedString| {
             let empty = entity.read(cx).text().is_empty();
-            div()
-                .relative()
-                .flex_1()
-                .min_w_0()
-                .h(px(28.))
-                .px(px(8.))
-                .py(px(3.))
-                .rounded(px(5.))
-                .border_1()
-                .border_color(style.border)
-                .bg(style.raised)
-                .when(empty, |v| {
-                    v.child(
-                        div()
-                            .absolute()
-                            .left(px(9.))
-                            .top(px(3.))
-                            .line_height(px(20.))
-                            .text_color(style.dim)
-                            .child(hint.clone()),
-                    )
-                })
+            let ph = div().absolute().left(px(9.)).top(px(3.));
+            let ph = ph.line_height(px(20.)).text_color(style.dim);
+            let b = div().relative().flex_1().min_w_0();
+            let b = b.h(px(28.)).px(px(8.)).py(px(3.));
+            let b = b.rounded(px(5.)).border_1().border_color(style.border);
+            b.bg(style.raised)
+                .when(empty, |v| v.child(ph.child(hint.clone())))
                 .child(entity.clone())
         };
-        let button = |id: &'static str, label: &SharedString| {
-            div()
-                .id(id)
-                .role(Role::Button)
-                .aria_label(label.clone())
-                .h(px(28.))
-                .px(px(8.))
-                .flex()
-                .flex_none()
-                .items_center()
-                .rounded(px(5.))
-                .cursor_pointer()
-                .hover(|v| v.bg(style.current_line))
-                .child(label.clone())
+        let btn = |id: &'static str, label: &SharedString, op: u8| {
+            let b = div().id(id).role(Role::Button).aria_label(label.clone());
+            let b = b.h(px(28.)).px(px(8.)).flex();
+            let b = b.flex_none().items_center().rounded(px(5.));
+            let b = b.cursor_pointer().hover(|v| v.bg(style.current_line));
+            b.child(label.clone())
+                .on_click(cx.listener(move |e, _, w, cx| match op {
+                    0 => e.step_find(true, w, cx),
+                    1 => e.step_find(false, w, cx),
+                    2 => e.replace_found(false, w, cx),
+                    3 => e.replace_found(true, w, cx),
+                    _ => e.close_find(w, cx),
+                }))
         };
         let row = || div().flex().items_center().gap(px(4.));
-        // Both fields end at the same edge whatever stands beside them.
         let side = || row().w(px(190.)).flex_none().justify_end();
-        // Above the text, never over it, so a match is always visible.
-        div()
-            .flex_none()
-            .on_key_down(cx.listener(Editor::find_key))
-            .px(px(16.))
-            .py(px(8.))
-            .border_b_1()
-            .border_color(style.border)
-            .child(
-                div()
-                    .id("find")
-                    .max_w(px(620.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .font(style.ui_font.clone())
-                    .text_size(px(13.))
-                    .text_color(style.text)
-                    .child(
-                        row().child(field(&self.query, &labels.find, cx)).child(
-                            side()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_color(style.dim)
-                                        .text_center()
-                                        .child(count),
-                                )
-                                .child(button("previous", &labels.previous).on_click(
-                                    cx.listener(|e, _, window, cx| e.step_find(true, window, cx)),
-                                ))
-                                .child(button("next", &labels.next).on_click(
-                                    cx.listener(|e, _, window, cx| e.step_find(false, window, cx)),
-                                )),
-                        ),
-                    )
-                    .child(
-                        row().child(field(&self.with, &labels.replace, cx)).child(
-                            side()
-                                .child(button("replace", &labels.replace).on_click(cx.listener(
-                                    |e, _, window, cx| e.replace_found(false, window, cx),
-                                )))
-                                .child(button("replace-all", &labels.replace_all).on_click(
-                                    cx.listener(|e, _, window, cx| {
-                                        e.replace_found(true, window, cx)
-                                    }),
-                                ))
-                                .child(button("close", &labels.close).on_click(
-                                    cx.listener(|e, _, window, cx| e.close_find(window, cx)),
-                                )),
-                        ),
-                    ),
-            )
+        let num = div().flex_1().min_w_0().text_color(style.dim);
+        let top = row().child(field(&self.query, &labels.find)).child(
+            side()
+                .child(num.text_center().child(count))
+                .child(btn("previous", &labels.previous, 0))
+                .child(btn("next", &labels.next, 1)),
+        );
+        let bot = row().child(field(&self.with, &labels.replace)).child(
+            side()
+                .child(btn("replace", &labels.replace, 2))
+                .child(btn("replace-all", &labels.replace_all, 3))
+                .child(btn("close", &labels.close, 4)),
+        );
+        let inner = div().id("find").max_w(px(620.)).flex();
+        let inner = inner.flex_col().gap(px(6.)).font(style.ui_font.clone());
+        let inner = inner.text_size(px(13.)).text_color(style.text);
+        let bar = div().flex_none().on_key_down(cx.listener(Editor::find_key));
+        let bar = bar.px(px(16.)).py(px(8.)).border_b_1();
+        bar.border_color(style.border)
+            .child(inner.child(top).child(bot))
             .into_any_element()
     }
 }
 
 impl Editor {
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let chosen = self.model.copied();
-        let start = if chosen.contains('\n') || chosen.is_empty() {
+        let primary = &self.model.text[self.model.primary().range()];
+        let start = if !primary.is_empty() && !primary.contains('\n') {
+            primary.to_owned()
+        } else if !self.model.find.query().is_empty() {
             self.model.find.query().to_owned()
         } else {
-            chosen
+            self.last_query.clone()
         };
         if self.find_bar.is_none() {
             let make = |label: &SharedString, cx: &mut Context<Self>| {
-                let style = field_style(&self.style);
                 let mut labels = self.labels.clone();
                 labels.editor = label.clone();
-                cx.new(|cx| Editor::single_line(style, labels, cx))
+                cx.new(|cx| Editor::single_line(field_style(&self.style), labels, cx))
             };
-            let query = make(&self.labels.find, cx);
-            let with = make(&self.labels.replace, cx);
+            let (query, with) = (make(&self.labels.find, cx), make(&self.labels.replace, cx));
             let events = [
-                cx.subscribe_in(
-                    &query,
-                    window,
-                    |editor, field, event, window, cx| match event {
-                        EditorEvent::Changed => {
-                            let query = field.read(cx).text().to_owned();
-                            editor.model.set_query(&query);
-                            editor.model.find_step(false, true);
-                            editor.moved(window, cx);
-                        }
-                        EditorEvent::Submit { back } => editor.step_find(*back, window, cx),
-                        EditorEvent::Cancel => editor.close_find(window, cx),
-                        _ => {}
-                    },
-                ),
-                cx.subscribe_in(&with, window, |editor, _, event, window, cx| match event {
-                    EditorEvent::Submit { .. } => editor.replace_found(false, window, cx),
-                    EditorEvent::Cancel => editor.close_find(window, cx),
+                cx.subscribe_in(&query, window, |e, field, event, w, cx| match event {
+                    EditorEvent::Changed => {
+                        let q = field.read(cx).text().to_owned();
+                        e.last_query = q.clone();
+                        e.step(w, cx, |m| {
+                            m.set_query(&q);
+                            m.find_step(false, true);
+                        });
+                    }
+                    EditorEvent::Submit { back } => e.step_find(*back, w, cx),
+                    EditorEvent::Cancel => e.close_find(w, cx),
+                    _ => {}
+                }),
+                cx.subscribe_in(&with, window, |e, _, event, w, cx| match event {
+                    EditorEvent::Submit { .. } => e.replace_found(false, w, cx),
+                    EditorEvent::Cancel => e.close_find(w, cx),
                     _ => {}
                 }),
             ];
@@ -184,18 +130,18 @@ impl Editor {
                 _events: events,
             });
         }
+        self.last_query = start.clone();
         self.model.set_query(&start);
         if let Some(bar) = &self.find_bar {
-            bar.query.update(cx, |field, cx| {
-                field.set_text(&start, cx);
-                field.model.select_all();
+            bar.query.update(cx, |f, cx| {
+                f.set_text(&start, cx);
+                f.model.select_all();
             });
             window.focus(&bar.query.read(cx).focus.clone(), cx);
         }
         cx.notify();
     }
 
-    /// Keys the fields leave alone; the text itself is not focused then.
     fn find_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(bar) = &self.find_bar else { return };
         let mods = event.keystroke.modifiers;
@@ -203,14 +149,11 @@ impl Editor {
             "g" if mods.secondary(cx) => self.step_find(mods.shift, window, cx),
             "f" if mods.secondary(cx) => self.open_find(window, cx),
             "tab" => {
-                let query = bar.query.read(cx).focus.clone();
-                let with = bar.with.read(cx).focus.clone();
-                let next = if query.is_focused(window) {
-                    with
-                } else {
-                    query
-                };
-                window.focus(&next, cx);
+                let (q, w) = (
+                    bar.query.read(cx).focus.clone(),
+                    bar.with.read(cx).focus.clone(),
+                );
+                window.focus(if q.is_focused(window) { &w } else { &q }, cx);
             }
             _ => return,
         }
@@ -219,25 +162,25 @@ impl Editor {
     }
 
     pub(super) fn step_find(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.model.find_step(back, false);
-        self.moved(window, cx);
+        self.step(window, cx, |m| {
+            m.find_step(back, false);
+        });
     }
 
     fn replace_found(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(bar) = &self.find_bar else { return };
         let with = bar.with.read(cx).text().to_owned();
-        self.edit(window, cx, |model| {
+        self.edit(window, cx, |m| {
             if all {
-                model.replace_all(&with)
+                m.replace_all(&with)
             } else {
-                model.replace_one(&with)
+                m.replace_one(&with)
             }
         });
     }
 
     pub(super) fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.find_bar = None;
+        self.hide_find(cx);
         window.focus(&self.focus, cx);
-        cx.notify();
     }
 }

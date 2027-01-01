@@ -1,6 +1,9 @@
 //! The separate window: a title bar around the shared view.
 use super::super::NotesEvent;
-use super::{NotesView, strip::focus};
+use super::{
+    NotesView,
+    strip::{focus, hrow, root_box},
+};
 use crate::{
     platform,
     ui::{
@@ -29,20 +32,19 @@ impl Render for NotesWindow {
         let a = self.view.read(cx).appearance;
         let t = a.tokens();
         let buttons = self.view.update(cx, |view, cx| {
-            let split = view.split;
             let label = a.label("分屏", "Split");
             let toggle = Button::compact_icon("notes-split", Glyph::Preview, label, t)
                 .accessibility_id("notes-split")
-                .toggled(split)
+                .toggled(view.split)
                 .focus_handle(&focus(window, "notes-split", cx))
                 .tooltip(kit::tooltip_view(t, label, None))
                 .disabled(view.active.is_none())
-                .on_activate(cx, |view, _, cx| view.set_split(!view.split, cx))
+                .on_activate(cx, |v, _, cx| v.set_split(!v.split, cx))
                 .into_any_element();
             let dock = view.icon(
                 "notes-dock",
                 Glyph::PanelRight,
-                a.label("贴回播放窗口", "Dock in the player window"),
+                ("贴回播放窗口", "Dock in the player window"),
                 window,
                 cx,
                 |_, _, cx| cx.emit(NotesEvent::Dock),
@@ -59,7 +61,14 @@ impl Render for NotesWindow {
                     .on_activate(cx, |_, _, cx| cx.emit(NotesEvent::Fix))
                     .into_any_element()
             });
-            [Some(toggle), fix, Some(dock)]
+            hrow()
+                .flex_none()
+                .gap(px(2.))
+                .pr(px(8.))
+                .child(toggle)
+                .children(fix)
+                .child(dock)
+                .into_any_element()
         });
         let follows = self.view.read(cx).media.as_ref().map(|media| {
             SharedString::from(if a.english() {
@@ -68,18 +77,9 @@ impl Render for NotesWindow {
                 format!("跟随 {}", media.title)
             })
         });
-        let buttons = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .pr(px(8.))
-            .children(buttons.into_iter().flatten())
-            .into_any_element();
         let view = self.view.downgrade();
-        // The host stores unsaved text before it closes the window.
         let close = move |_: &mut Window, cx: &mut gpui::App| {
-            let _ = view.update(cx, |_, cx| cx.emit(NotesEvent::Close));
+            _ = view.update(cx, |_, cx| cx.emit(NotesEvent::Close))
         };
         // Linux draws the bar above. The buttons get a row of their own there.
         let bar = if platform::IS_MACOS || platform::DRAWS_CAPTION {
@@ -87,13 +87,11 @@ impl Render for NotesWindow {
             plain_titlebar(name, follows, Some(buttons), a, window, close)
         } else {
             Some(
-                div()
+                hrow()
                     .id("notes-buttons")
                     .flex_none()
                     .h(t.titlebar_h)
                     .pl(t.sp_3)
-                    .flex()
-                    .items_center()
                     .bg(t.titlebar_bg)
                     .border_b_1()
                     .border_color(t.line)
@@ -103,16 +101,7 @@ impl Render for NotesWindow {
                     .child(buttons),
             )
         };
-        div()
-            .id("notes-window")
-            .size_full()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .bg(t.bg)
-            .text_color(t.text)
-            .font_family(SharedString::from(a.ui_font_name().to_owned()))
-            .text_size(t.text_md)
+        root_box("notes-window", a)
             .children(bar)
             .child(div().flex_1().min_h_0().child(self.view.clone()))
     }

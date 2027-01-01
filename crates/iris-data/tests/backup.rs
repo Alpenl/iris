@@ -339,18 +339,44 @@ fn replacing_an_empty_repair_directory_invalidates_the_review() {
     assert!(documents(&works).is_empty());
 }
 
+fn setup() -> (tempfile::TempDir, PathBuf, Profile) {
+    let tmp = tempfile::tempdir().unwrap();
+    let archive = folder(tmp.path(), "snapshot");
+    let profile = Profile::open(tmp.path(), ProfileMode::Normal).unwrap();
+    (tmp, archive, profile)
+}
+
+#[cfg(unix)]
+#[test]
+fn create_and_preview_fail_closed_when_works_is_a_symlink() {
+    use std::os::unix::fs::symlink;
+    let (tmp, archive, profile) = setup();
+    let mut db = Database::open(&profile).unwrap();
+    save(&mut db, "protected");
+    let decoy = folder(tmp.path(), "decoy");
+    symlink(&decoy, archive.join("works")).unwrap();
+    assert!(create(&db, &archive).is_err());
+    assert!(decoy.read_dir().unwrap().next().is_none());
+
+    let real = folder(tmp.path(), "real");
+    create(&db, &real).unwrap();
+    drop(db);
+    displace(&profile, tmp.path());
+    fs::rename(real.join("works"), tmp.path().join("moved-works")).unwrap();
+    symlink(tmp.path().join("moved-works"), real.join("works")).unwrap();
+    assert!(preview_restore(&profile, &real).is_err());
+}
+
 #[test]
 fn selective_backup_exports_previews_and_restores_chosen_sections_fail_closed() {
     use iris_data::{
         backup::{BackupSections, export_selective, preview_selective_sections, restore_selective},
         config::{Change, Config, DeviceFile, SavedKeymap, SavedPresets},
     };
-
     let tmp = tempfile::tempdir().unwrap();
     let dest_dir = folder(tmp.path(), "exports");
     let archive = dest_dir.join("iris-profile-backup.json");
-    let src_root = folder(tmp.path(), "src");
-    let src = Profile::open(&src_root, ProfileMode::Normal).unwrap();
+    let src = Profile::open(&folder(tmp.path(), "src"), ProfileMode::Normal).unwrap();
     let mut src_db = Database::open(&src).unwrap();
     let mut cfg = Config::open(&src).unwrap();
     cfg.commit(cfg.revision(), &[Change::SecondarySubPos(95)])
@@ -368,43 +394,34 @@ fn selective_backup_exports_previews_and_restores_chosen_sections_fail_closed() 
     let mut pf = DeviceFile::presets(&src).unwrap();
     let _ = pf.read::<SavedPresets>().unwrap();
     pf.commit(&presets).unwrap();
-    src_db
-        .set_favorite(src.session_id(), "file:///film/a.mkv", true)
-        .unwrap();
-    src_db
-        .set_favorite(src.session_id(), "file:///film/b.mkv", true)
-        .unwrap();
-
-    let empty_sel = BackupSections {
+    for u in ["file:///film/a.mkv", "file:///film/b.mkv"] {
+        src_db.set_favorite(src.session_id(), u, true).unwrap();
+    }
+    let none = BackupSections {
         settings: false,
         shortcuts: false,
         presets: false,
         bookmarks: false,
     };
     assert_eq!(
-        export_selective(&src_db, &archive, empty_sel),
+        export_selective(&src_db, &archive, none),
         Err(DbError::Invalid)
     );
     let exported = export_selective(&src_db, &archive, BackupSections::default()).unwrap();
-    assert!(exported.settings && exported.shortcuts);
+    assert!(exported.settings && exported.shortcuts && exported.bytes > 0);
     assert_eq!((exported.presets, exported.bookmarks), (1, 2));
-    assert!(exported.bytes > 0);
-    // Existing target is never overwritten.
     assert!(export_selective(&src_db, &archive, BackupSections::default()).is_err());
     assert_eq!(
         preview_selective_sections(&archive).unwrap(),
         BackupSections::default()
     );
 
-    // Restore only bookmarks + shortcuts into a fresh profile.
-    let dst_root = folder(tmp.path(), "dst");
-    let dst = Profile::open(&dst_root, ProfileMode::Normal).unwrap();
+    let dst = Profile::open(&folder(tmp.path(), "dst"), ProfileMode::Normal).unwrap();
     let mut dst_db = Database::open(&dst).unwrap();
     let subset = BackupSections {
-        settings: false,
         shortcuts: true,
-        presets: false,
         bookmarks: true,
+        ..none
     };
     let restored = restore_selective(&mut dst_db, &archive, subset).unwrap();
     assert!(!restored.settings && restored.shortcuts);
@@ -422,10 +439,7 @@ fn selective_backup_exports_previews_and_restores_chosen_sections_fail_closed() 
     );
     assert_eq!(
         dst_db.list_favorites().unwrap(),
-        vec![
-            "file:///film/a.mkv".to_owned(),
-            "file:///film/b.mkv".to_owned()
-        ]
+        vec!["file:///film/a.mkv", "file:///film/b.mkv"]
     );
     assert_eq!(
         DeviceFile::presets(&dst)
@@ -435,7 +449,6 @@ fn selective_backup_exports_previews_and_restores_chosen_sections_fail_closed() 
         None
     );
 
-    // Read-only DB cannot restore even settings/shortcuts/presets.
     drop(dst_db);
     let mut ro = Database::open_read_only(&dst).unwrap();
     assert_eq!(
@@ -444,7 +457,6 @@ fn selective_backup_exports_previews_and_restores_chosen_sections_fail_closed() 
     );
     drop(ro);
 
-    // Tampered archive is rejected before any write.
     let tampered = dest_dir.join("tampered.json");
     let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&archive).unwrap()).unwrap();
     json["payload"]["settings"]["secondary_sub_pos"] = 42.into();
@@ -458,4 +470,61 @@ fn selective_backup_exports_previews_and_restores_chosen_sections_fail_closed() 
         Config::open(&dst).unwrap().preferences().secondary_sub_pos,
         0
     );
+}
+
+#[test]
+fn selective_restore_batches_bookmarks_atomically_and_skips_existing() {
+    use iris_data::backup::{BackupSections, export_selective, restore_selective};
+    let tmp = tempfile::tempdir().unwrap();
+    let (src_dir, dst_dir, out_dir) = (
+        folder(tmp.path(), "s"),
+        folder(tmp.path(), "d"),
+        folder(tmp.path(), "o"),
+    );
+    let src = Profile::open(&src_dir, ProfileMode::Normal).unwrap();
+    let mut src_db = Database::open(&src).unwrap();
+    let s = src_db.session_id();
+    for i in 0..25 {
+        src_db
+            .set_favorite(s, &format!("file:///library/item_{i:02}.mkv"), true)
+            .unwrap();
+    }
+    let archive = out_dir.canonicalize().unwrap().join("favs.json");
+    let only_bookmarks = BackupSections {
+        settings: false,
+        shortcuts: false,
+        presets: false,
+        bookmarks: true,
+    };
+    export_selective(&src_db, &archive, only_bookmarks).unwrap();
+
+    let dst = Profile::open(&dst_dir, ProfileMode::Normal).unwrap();
+    let mut dst_db = Database::open(&dst).unwrap();
+    let ds = dst_db.session_id();
+    for i in 0..5 {
+        dst_db
+            .set_favorite(ds, &format!("file:///library/item_{i:02}.mkv"), true)
+            .unwrap();
+    }
+    let rev_before = dst_db.revision().unwrap();
+    assert_eq!(
+        restore_selective(&mut dst_db, &archive, only_bookmarks)
+            .unwrap()
+            .bookmarks,
+        20
+    );
+    assert_eq!(
+        (
+            dst_db.revision().unwrap(),
+            dst_db.list_favorites().unwrap().len()
+        ),
+        (rev_before + 1, 25)
+    );
+    assert_eq!(
+        restore_selective(&mut dst_db, &archive, only_bookmarks)
+            .unwrap()
+            .bookmarks,
+        0
+    );
+    assert_eq!(dst_db.revision().unwrap(), rev_before + 1);
 }

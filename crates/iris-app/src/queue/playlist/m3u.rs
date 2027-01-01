@@ -3,7 +3,7 @@
 use super::{MAX_PLAYLIST_ROWS, MediaKey, Playlist, PlaylistError, Track};
 use crate::file_intent;
 use iris_base::net::http_client::validate_stream_url;
-use iris_base::text::{has_disallowed_multiline_char, is_control_or_bidi};
+use iris_base::text::{has_disallowed_multiline_char, is_unsafe_line_char};
 use iris_core::playlist::valid_label;
 use std::path::{Component, Path, PathBuf};
 
@@ -48,15 +48,13 @@ fn starts(line: &str, prefix: &str) -> bool {
         .is_some_and(|text| text.eq_ignore_ascii_case(prefix))
 }
 
-fn forbidden(c: char) -> bool {
-    is_control_or_bidi(c) || matches!(c, '\u{2028}' | '\u{2029}')
-}
-
 fn public_http(line: &str) -> bool {
     (starts(line, "https://") || starts(line, "http://"))
         && line.len() <= MAX_LINE
         && !line.contains(['?', '#', '@', '\\'])
-        && !line.chars().any(|c| c.is_whitespace() || forbidden(c))
+        && !line
+            .chars()
+            .any(|c| c.is_whitespace() || is_unsafe_line_char(c))
         && validate_stream_url(line).is_ok()
 }
 
@@ -67,7 +65,7 @@ fn local(path: &str, base: &Path) -> Option<PathBuf> {
         || path.starts_with(['#', '\\'])
         || path.starts_with("//")
         || path.contains("://")
-        || path.chars().any(forbidden)
+        || path.chars().any(is_unsafe_line_char)
     {
         return None;
     }
@@ -225,7 +223,7 @@ pub fn export_m3u8(
             continue;
         };
         if let Some(title) = &row.track.title {
-            if title.chars().any(forbidden) {
+            if title.chars().any(is_unsafe_line_char) {
                 return Err(PlaylistError::Invalid);
             }
             output.push_str("#EXTINF:-1,");

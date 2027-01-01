@@ -33,10 +33,10 @@ impl Render for Caption {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct PhotoGridEntry {
     pub index: usize,
     pub id: u64,
-    pub title: String,
     pub current: bool,
 }
 
@@ -65,7 +65,8 @@ impl Desktop {
             return Vec::new();
         }
         let target = gallery.rows.target();
-        let mut out = Vec::new();
+        let items = self.inputs.gallery_batch().items();
+        let mut out = Vec::with_capacity(gallery.rows.photo_count);
         for index in 0..gallery.rows.len() {
             let Some(row) = gallery.rows.at(index) else {
                 continue;
@@ -73,28 +74,32 @@ impl Desktop {
             if !row.photo {
                 continue;
             }
-            let title = if let Some(album) = &gallery.album {
-                let Some(name) = album.title(row.slot) else {
-                    continue;
-                };
-                name.to_owned()
+            let has_title = if let Some(album) = &gallery.album {
+                album.title(row.slot).is_some()
             } else {
-                let Some(input) = self.inputs.gallery_batch().items().get(row.slot) else {
-                    continue;
-                };
-                let Some(path) = input.path() else {
-                    continue;
-                };
-                crate::startup::file_title(path)
+                items.get(row.slot).and_then(|item| item.path()).is_some()
             };
+            if !has_title {
+                continue;
+            }
             out.push(PhotoGridEntry {
                 index,
                 id: row.id,
-                title,
                 current: target == Some(row.slot),
             });
         }
         out
+    }
+
+    pub(in crate::ui) fn gallery_photo_title(&self, index: usize) -> Option<String> {
+        let gallery = &self.gallery;
+        let row = gallery.rows.at(index)?;
+        if let Some(album) = &gallery.album {
+            album.title(row.slot).map(str::to_owned)
+        } else {
+            let path = self.inputs.gallery_batch().items().get(row.slot)?.path()?;
+            Some(crate::startup::file_title(path))
+        }
     }
 
     pub(in crate::ui) fn gallery_photo_art(

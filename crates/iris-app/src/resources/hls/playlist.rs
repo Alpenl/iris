@@ -1,5 +1,5 @@
 use super::{MAX_MANIFEST_BYTES, MAX_SEGMENTS, Result};
-use iris_base::text::has_control_or_bidi;
+use iris_base::text::has_unsafe_line_char;
 use iris_core::{
     history::valid_digest,
     resource::ReadError::{Denied, InvalidResponse as Invalid, LimitExceeded as Limit},
@@ -56,20 +56,14 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Playlist> {
     if lines.next() != Some("#EXTM3U") {
         return Err(Invalid);
     }
-    let mut names = Vec::new();
-    let mut duration = Duration::ZERO;
-    let mut target = None;
-    let mut version = None;
-    let mut sequence = None;
-    let mut vod = false;
-    let mut independent = false;
-    let mut pending = None;
-    let mut ended = false;
-    for line in lines.filter(|line| !line.is_empty()) {
+    let (mut names, mut duration) = (Vec::new(), Duration::ZERO);
+    let (mut target, mut version, mut sequence, mut pending) = (None, None, None, None);
+    let (mut vod, mut independent, mut ended) = (false, false, false);
+    for line in lines.filter(|l| !l.is_empty()) {
         if line.len() > 1024 {
             return Err(Limit);
         }
-        if ended || has_control_or_bidi(line) || line.contains(['\u{2028}', '\u{2029}']) {
+        if ended || has_unsafe_line_char(line) {
             return Err(Invalid);
         }
         if let Some(length) = pending.take() {
@@ -95,18 +89,18 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Playlist> {
             ended = true;
         } else if !names.is_empty() {
             return Err(Denied);
-        } else if let Some(value) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
-            let seconds = integer(value)?;
-            if !(1..=120).contains(&seconds) || target.replace(seconds).is_some() {
+        } else if let Some(v) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
+            let secs = integer(v)?;
+            if !(1..=120).contains(&secs) || target.replace(secs).is_some() {
                 return Err(Invalid);
             }
-        } else if let Some(value) = line.strip_prefix("#EXT-X-VERSION:") {
-            let n = integer(value)?;
+        } else if let Some(v) = line.strip_prefix("#EXT-X-VERSION:") {
+            let n = integer(v)?;
             if !matches!(n, 3 | 6) || version.replace(n).is_some() {
                 return Err(Denied);
             }
-        } else if let Some(value) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
-            if sequence.replace(integer(value)?).is_some() {
+        } else if let Some(v) = line.strip_prefix("#EXT-X-MEDIA-SEQUENCE:") {
+            if sequence.replace(integer(v)?).is_some() {
                 return Err(Invalid);
             }
         } else if line == "#EXT-X-PLAYLIST-TYPE:VOD" && !vod {

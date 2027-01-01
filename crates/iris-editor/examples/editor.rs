@@ -25,9 +25,9 @@ fn times(line: &str) -> Vec<Link> {
             continue;
         };
         let inner = &line[open + 1..open + len];
-        let parts: Vec<&str> = inner.split(':').collect();
-        let digits = |p: &&str| p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit());
-        if (2..=3).contains(&parts.len()) && parts.iter().all(digits) {
+        let parts: Vec<_> = inner.split(':').collect();
+        let ok = |p: &&str| p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit());
+        if (2..=3).contains(&parts.len()) && parts.iter().all(ok) {
             found.push(Link {
                 range: open..open + len + 1,
                 target: format!("time:{inner}"),
@@ -41,11 +41,11 @@ impl Demo {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let style = Style::default();
         let editor = cx.new(|cx| {
-            let mut editor = Editor::new(style.clone(), Labels::chinese(), cx);
-            editor.set_limit(256 * 1024);
-            editor.set_find_links(Rc::new(times), cx);
-            editor.set_text(SAMPLE, cx);
-            editor
+            let mut e = Editor::new(style.clone(), Labels::chinese(), cx);
+            e.set_limit(256 * 1024);
+            e.set_find_links(Rc::new(times), cx);
+            e.set_text(SAMPLE, cx);
+            e
         });
         window.focus(&editor.read(cx).focus_handle(cx), cx);
         let events = cx.subscribe(&editor, |demo, _, event, cx| {
@@ -68,39 +68,19 @@ impl Demo {
 
 impl Render for Demo {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let editor = self.editor.read(cx);
-        let carets = editor.selections().len();
-        let count = editor.text().chars().filter(|c| !c.is_whitespace()).count();
-        let style = &self.style;
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(style.background)
-            .text_color(style.dim)
-            .text_size(px(12.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .pt(px(36.))
-                    .child(self.editor.clone()),
-            )
-            .child(
-                div()
-                    .id("status")
-                    .role(Role::Status)
-                    .h(px(28.))
-                    .flex_none()
-                    .px(px(16.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_t_1()
-                    .border_color(style.border)
-                    .child(self.note.clone())
-                    .child(format!("{carets} 个光标 · {count} 字")),
-            )
+        let e = self.editor.read(cx);
+        let carets = e.selections().len();
+        let count = e.text().chars().filter(|c| !c.is_whitespace()).count();
+        let s = &self.style;
+        let st = div().id("status").role(Role::Status).h(px(28.));
+        let st = st.flex_none().px(px(16.)).flex();
+        let st = st.items_center().justify_between().border_t_1();
+        let st = st.border_color(s.border).child(self.note.clone());
+        let st = st.child(format!("{carets} 个光标 · {count} 字"));
+        let root = div().size_full().flex().flex_col();
+        let root = root.bg(s.background).text_color(s.dim).text_size(px(12.));
+        let body = div().flex_1().min_h_0().pt(px(36.));
+        root.child(body.child(self.editor.clone())).child(st)
     }
 }
 
@@ -122,7 +102,7 @@ fn main() -> Result<(), &'static str> {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(|cx| {
             let bounds = Bounds::centered(None, size(px(900.), px(680.)), cx);
-            let options = WindowOptions {
+            let opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Iris Editor".into()),
@@ -131,7 +111,7 @@ fn main() -> Result<(), &'static str> {
                 }),
                 ..Default::default()
             };
-            let opened = cx.open_window(options, |window, cx| cx.new(|cx| Demo::new(window, cx)));
+            let opened = cx.open_window(opts, |w, cx| cx.new(|cx| Demo::new(w, cx)));
             cx.spawn(async move |cx| {
                 if opened.await.is_err() {
                     eprintln!("could not open the window");

@@ -26,6 +26,51 @@ struct ActionButtonSpec {
     mono: bool,
 }
 
+struct StatusStrip {
+    id: &'static str,
+    a11y_id: Option<String>,
+    text: gpui::SharedString,
+    colors: [gpui::Rgba; 4],
+    top_border: bool,
+    mono: bool,
+    pad: [gpui::Pixels; 2],
+    text_size: gpui::Pixels,
+}
+
+fn status_strip(spec: StatusStrip, t: ThemeTokens) -> Stateful<Div> {
+    let [bg, border, dot, fg] = spec.colors;
+    let [px_pad, py_pad] = spec.pad;
+    let el = div()
+        .id(spec.id)
+        .role(Role::Status)
+        .when_some(spec.a11y_id, |d, aid| d.accessibility_id(aid))
+        .aria_label(spec.text.clone())
+        .w_full()
+        .flex_none()
+        .px(px_pad)
+        .py(py_pad)
+        .bg(bg)
+        .border_color(border)
+        .flex()
+        .items_center()
+        .gap(t.sp_2)
+        .child(div().flex_none().size(px(6.)).bg(dot))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(spec.text_size)
+                .when(spec.mono, |d| d.font_family(t.font_mono))
+                .text_color(fg)
+                .child(spec.text),
+        );
+    if spec.top_border {
+        el.border_t_1()
+    } else {
+        el.border_b_1()
+    }
+}
+
 fn action_button(
     spec: ActionButtonSpec,
     t: ThemeTokens,
@@ -438,45 +483,29 @@ impl Pane {
             .children(pane_bar)
             .child(stage)
             .when_some(status, |v, (tone, text)| {
-                let (bg, border, dot, fg) = match tone {
-                    StatusTone::Error => (t.danger_tint, t.danger, t.danger, t.danger),
-                    StatusTone::Digits => (t.accent_tint, t.accent, t.accent, t.text),
-                    StatusTone::Loading => (t.surface, t.line, t.accent, t.text_muted),
-                    StatusTone::Info => (t.bg, t.line, t.text_faint, t.text_dim),
+                let colors = match tone {
+                    StatusTone::Error => [t.danger_tint, t.danger, t.danger, t.danger],
+                    StatusTone::Digits => [t.accent_tint, t.accent, t.accent, t.text],
+                    StatusTone::Loading => [t.surface, t.line, t.accent, t.text_muted],
+                    StatusTone::Info => [t.bg, t.line, t.text_faint, t.text_dim],
                 };
-                v.child(
-                    div()
-                        .id(if index == 0 {
+                v.child(status_strip(
+                    StatusStrip {
+                        id: if index == 0 {
                             "pdf-left-status"
                         } else {
                             "pdf-right-status"
-                        })
-                        .role(Role::Status)
-                        .accessibility_id(format!("pdf-{side}-status"))
-                        .aria_label(text.clone())
-                        .w_full()
-                        .flex_none()
-                        .px(t.sp_3)
-                        .py(px(6.))
-                        .bg(bg)
-                        .border_t_1()
-                        .border_color(border)
-                        .flex()
-                        .items_center()
-                        .gap(t.sp_2)
-                        .child(div().flex_none().size(px(6.)).bg(dot))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(t.text_xs)
-                                .when(matches!(tone, StatusTone::Digits), |d| {
-                                    d.font_family(t.font_mono)
-                                })
-                                .text_color(fg)
-                                .child(text),
-                        ),
-                )
+                        },
+                        a11y_id: Some(format!("pdf-{side}-status")),
+                        text: text.into(),
+                        colors,
+                        top_border: true,
+                        mono: matches!(tone, StatusTone::Digits),
+                        pad: [t.sp_3, px(6.)],
+                        text_size: t.text_xs,
+                    },
+                    t,
+                ))
             })
             .child(toolbar)
     }
@@ -615,36 +644,24 @@ impl Desktop {
                 .child(header)
                 .when(!empty_stage, |v| {
                     v.when_some(notice.clone(), |v, text| {
-                        let (bg, border, dot, fg) = if opening {
-                            (t.surface, t.line, t.accent, t.text_muted)
+                        let colors = if opening {
+                            [t.surface, t.line, t.accent, t.text_muted]
                         } else {
-                            (t.danger_tint, t.danger, t.danger, t.danger)
+                            [t.danger_tint, t.danger, t.danger, t.danger]
                         };
-                        v.child(
-                            div()
-                                .id("document-message")
-                                .role(Role::Status)
-                                .aria_label(text.clone())
-                                .w_full()
-                                .flex_none()
-                                .px(px(14.))
-                                .py(t.sp_2)
-                                .bg(bg)
-                                .border_b_1()
-                                .border_color(border)
-                                .flex()
-                                .items_center()
-                                .gap(t.sp_2)
-                                .child(div().flex_none().size(px(6.)).bg(dot))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(t.text_sm)
-                                        .text_color(fg)
-                                        .child(text),
-                                ),
-                        )
+                        v.child(status_strip(
+                            StatusStrip {
+                                id: "document-message",
+                                a11y_id: None,
+                                text,
+                                colors,
+                                top_border: false,
+                                mono: false,
+                                pad: [px(14.), t.sp_2],
+                                text_size: t.text_sm,
+                            },
+                            t,
+                        ))
                     })
                     .child(
                         div().flex().flex_1().min_h_0().children(

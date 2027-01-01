@@ -150,6 +150,9 @@ impl Controls {
 
     fn focus(&self, reverse: bool, window: &mut Window, cx: &mut Context<Desktop>) {
         let count = self.0.len();
+        if count == 0 {
+            return;
+        }
         let at = self.0.iter().position(|(_, h)| h.is_focused(window));
         let next = at.map_or(0, |i| (i + if reverse { count - 1 } else { 1 }) % count);
         self.1.scroll_to_item(next);
@@ -158,19 +161,26 @@ impl Controls {
 }
 
 fn color(a: Appearance, label: ColorLabel) -> String {
+    let short = color_short(a, label);
     if a.english() {
-        return format!("{} label", label.as_str());
+        format!("{short} label")
+    } else {
+        format!("{short}色标")
     }
-    let name = match label {
-        ColorLabel::Red => "红",
-        ColorLabel::Orange => "橙",
-        ColorLabel::Yellow => "黄",
-        ColorLabel::Green => "绿",
-        ColorLabel::Blue => "蓝",
-        ColorLabel::Purple => "紫",
-        ColorLabel::Gray => "灰",
-    };
-    format!("{name}色标")
+}
+
+fn pill(gap: f32, px_pad: f32, bg: Rgba, border: Rgba, fg: Rgba, t: ThemeTokens) -> Div {
+    hstack(gap)
+        .flex_none()
+        .px(px(px_pad))
+        .py(px(1.))
+        .rounded(t.r_sm)
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(t.text_xs)
+        .text_color(fg)
+        .whitespace_nowrap()
 }
 
 fn next_color(filter: PhotoColorFilter) -> PhotoColorFilter {
@@ -225,7 +235,9 @@ impl Panel {
                 } else {
                     a.label("撤销评分", "Undo rating")
                 };
-                let record = self.last_rating.as_ref().expect("mounted rating");
+                let Some(record) = self.last_rating.as_ref() else {
+                    return verb.into();
+                };
                 return format!(
                     "{verb} {} → {} · {}",
                     record.snapshot.value().rating(),
@@ -353,56 +365,70 @@ impl Panel {
         let left_zoom_label = format!("{:.0}%", pinned.zoom * 100.);
         let right_zoom_label = format!("{:.0}%", candidate.zoom * 100.);
 
-        let left_header = div()
-            .w_full()
-            .min_h(t.row_h)
-            .flex_none()
-            .px(t.sp_2)
-            .py(px(3.))
-            .bg(t.surface)
-            .border_b_1()
-            .border_color(t.line)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(t.sp_2)
-            .child(
-                hstack(6.)
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        hstack(4.)
-                            .flex_none()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(t.r_sm)
-                            .bg(if left_active {
-                                t.accent_tint
-                            } else {
-                                t.badge_bg
-                            })
-                            .border_1()
-                            .border_color(if left_active { t.accent } else { t.line_strong })
-                            .text_size(t.text_xs)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if left_active { t.accent } else { t.text_muted })
-                            .whitespace_nowrap()
-                            .child(icons::render(
-                                Glyph::PinFill,
-                                IconSize::Sm,
-                                if left_active { t.accent } else { t.text_dim },
-                                t,
-                            ))
-                            .child(format!("A · {}", a.label("锁定", "Pinned"))),
-                    )
-                    .child(
-                        ellipsis_text(left_title)
+        let pane_header = |tag: Div, title: String, trailing: gpui::AnyElement| {
+            div()
+                .w_full()
+                .min_h(t.row_h)
+                .flex_none()
+                .px(t.sp_2)
+                .py(px(3.))
+                .bg(t.surface)
+                .border_b_1()
+                .border_color(t.line)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(t.sp_2)
+                .child(
+                    hstack(6.).flex_1().min_w_0().child(tag).child(
+                        ellipsis_text(title)
                             .flex_1()
                             .text_size(t.text_sm)
                             .text_color(t.text),
                     ),
-            )
-            .child(badge(
+                )
+                .child(trailing)
+        };
+        let pane_card = |active_pane: bool, header: Div, body: gpui::Stateful<Div>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .rounded(t.r_md)
+                .overflow_hidden()
+                .bg(t.surface)
+                .border_1()
+                .border_color(if active_pane { t.accent } else { t.line_strong })
+                .child(header)
+                .child(body)
+        };
+
+        let left_tag = pill(
+            4.,
+            6.,
+            if left_active {
+                t.accent_tint
+            } else {
+                t.badge_bg
+            },
+            if left_active { t.accent } else { t.line_strong },
+            if left_active { t.accent } else { t.text_muted },
+            t,
+        )
+        .font_weight(FontWeight::MEDIUM)
+        .child(icons::render(
+            Glyph::PinFill,
+            IconSize::Sm,
+            if left_active { t.accent } else { t.text_dim },
+            t,
+        ))
+        .child(format!("A · {}", a.label("锁定", "Pinned")));
+        let left_header = pane_header(
+            left_tag,
+            left_title,
+            badge(
                 left_zoom_label,
                 if left_active || pinned.zoom > 1. {
                     BadgeTone::Accent
@@ -410,71 +436,50 @@ impl Panel {
                     BadgeTone::Neutral
                 },
                 t,
-            ));
+            )
+            .into_any_element(),
+        );
 
         let mut right_badges = hstack(4.).flex_none();
         if let Some(marks) = marks_value {
             let rating = marks.rating();
             right_badges = right_badges.child(
-                hstack(3.)
-                    .flex_none()
-                    .px(px(5.))
-                    .py(px(1.))
-                    .rounded(t.r_sm)
-                    .bg(t.bg)
-                    .border_1()
-                    .border_color(if rating > 0 { t.line_strong } else { t.line })
-                    .font_family(t.font_mono)
-                    .text_size(t.text_xs)
-                    .text_color(if rating > 0 { t.text } else { t.text_faint })
-                    .whitespace_nowrap()
-                    .child(icons::render(
-                        if rating > 0 {
-                            Glyph::StarFill
-                        } else {
-                            Glyph::Star
-                        },
-                        IconSize::Sm,
-                        if rating > 0 {
-                            star_color(t)
-                        } else {
-                            t.text_faint
-                        },
-                        t,
-                    ))
-                    .child(format!("{rating}/5")),
+                pill(
+                    3.,
+                    5.,
+                    t.bg,
+                    if rating > 0 { t.line_strong } else { t.line },
+                    if rating > 0 { t.text } else { t.text_faint },
+                    t,
+                )
+                .font_family(t.font_mono)
+                .child(icons::render(
+                    if rating > 0 {
+                        Glyph::StarFill
+                    } else {
+                        Glyph::Star
+                    },
+                    IconSize::Sm,
+                    if rating > 0 {
+                        star_color(t)
+                    } else {
+                        t.text_faint
+                    },
+                    t,
+                ))
+                .child(format!("{rating}/5")),
             );
             if let Some(label) = marks.color() {
                 right_badges = right_badges.child(
-                    hstack(4.)
-                        .flex_none()
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(t.r_sm)
-                        .bg(t.bg)
-                        .border_1()
-                        .border_color(t.line_strong)
-                        .text_size(t.text_xs)
-                        .text_color(t.text_muted)
-                        .whitespace_nowrap()
+                    pill(4., 5., t.bg, t.line_strong, t.text_muted, t)
                         .child(color_dot(color_swatch_hex(label), 7., t))
                         .child(color_short(a, label)),
                 );
             }
             if marks.rejected() {
                 right_badges = right_badges.child(
-                    hstack(3.)
-                        .flex_none()
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(t.r_sm)
-                        .bg(t.danger_tint)
-                        .border_1()
-                        .border_color(t.danger)
-                        .text_size(t.text_xs)
+                    pill(3., 5., t.danger_tint, t.danger, t.danger, t)
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.danger)
-                        .whitespace_nowrap()
                         .child(icons::render(Glyph::Close, IconSize::Sm, t.danger, t))
                         .child(a.label("弃片", "Rejected")),
                 );
@@ -490,88 +495,31 @@ impl Panel {
             t,
         ));
 
-        let right_header = div()
-            .w_full()
-            .min_h(t.row_h)
-            .flex_none()
-            .px(t.sp_2)
-            .py(px(3.))
-            .bg(t.surface)
-            .border_b_1()
-            .border_color(t.line)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(t.sp_2)
-            .child(
-                hstack(6.)
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        hstack(4.)
-                            .flex_none()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(t.r_sm)
-                            .bg(t.accent_tint)
-                            .border_1()
-                            .border_color(t.accent)
-                            .text_size(t.text_xs)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.accent)
-                            .whitespace_nowrap()
-                            .child(format!("B · {}", a.label("右图", "Right"))),
-                    )
-                    .child(
-                        ellipsis_text(right_title)
-                            .flex_1()
-                            .text_size(t.text_sm)
-                            .text_color(t.text),
-                    ),
-            )
-            .child(right_badges);
+        let right_tag = pill(4., 6., t.accent_tint, t.accent, t.accent, t)
+            .font_weight(FontWeight::MEDIUM)
+            .child(format!("B · {}", a.label("右图", "Right")));
+        let right_header = pane_header(right_tag, right_title, right_badges.into_any_element());
 
-        let left_pane = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .rounded(t.r_md)
-            .overflow_hidden()
-            .bg(t.surface)
-            .border_1()
-            .border_color(if left_active { t.accent } else { t.line_strong })
-            .child(left_header)
-            .child(pane_body(
+        let left_pane = pane_card(
+            left_active,
+            left_header,
+            pane_body(
                 "photo-compare-left",
                 left_aria,
                 pinned,
                 Some(self.left.clone()),
-            ));
-
-        let right_pane = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .rounded(t.r_md)
-            .overflow_hidden()
-            .bg(t.surface)
-            .border_1()
-            .border_color(if right_active {
-                t.accent
-            } else {
-                t.line_strong
-            })
-            .child(right_header)
-            .child(pane_body(
+            ),
+        );
+        let right_pane = pane_card(
+            right_active,
+            right_header,
+            pane_body(
                 "photo-compare-right",
                 right_aria,
                 candidate,
                 self.image.clone(),
-            ));
+            ),
+        );
 
         div()
             .flex()
@@ -686,7 +634,15 @@ fn files(
                 .justify_between()
                 .gap(t.sp_2);
 
-            if is_result && let Some((status_text, file_part)) = name.split_once(" · ") {
+            let ordinal_el = div()
+                .flex_none()
+                .min_w(px(26.))
+                .font_family(t.font_mono)
+                .text_size(t.text_xs)
+                .text_color(t.text_faint)
+                .child(format!("{ordinal:02}"));
+            let inner = if is_result && let Some((status_text, file_part)) = name.split_once(" · ")
+            {
                 let (tone, icon_glyph) = match status_text {
                     "在此停止" | "Stopped here" => (BadgeTone::Danger, Some(Glyph::Close)),
                     "未开始" | "Not started" => (BadgeTone::Muted, None),
@@ -697,55 +653,26 @@ fn files(
                     BadgeTone::Muted => (t.bg, t.line, t.text_faint),
                     _ => (t.badge_bg, t.line_strong, t.text_muted),
                 };
-                row.child(
-                    hstack(8.)
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex_none()
-                                .min_w(px(26.))
-                                .font_family(t.font_mono)
-                                .text_size(t.text_xs)
-                                .text_color(t.text_faint)
-                                .child(format!("{ordinal:02}")),
-                        )
-                        .child(
-                            hstack(4.)
-                                .flex_none()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded(t.r_sm)
-                                .bg(pill_bg)
-                                .border_1()
-                                .border_color(pill_border)
-                                .text_size(t.text_xs)
-                                .text_color(pill_fg)
-                                .whitespace_nowrap()
-                                .when_some(icon_glyph, |el, g| {
-                                    el.child(icons::render(g, IconSize::Sm, pill_fg, t))
-                                })
-                                .child(status_text.to_owned()),
-                        )
-                        .child(render_file_mapping(file_part, a, t)),
-                )
+                hstack(8.)
+                    .flex_1()
+                    .min_w_0()
+                    .child(ordinal_el)
+                    .child(
+                        pill(4., 6., pill_bg, pill_border, pill_fg, t)
+                            .when_some(icon_glyph, |el, g| {
+                                el.child(icons::render(g, IconSize::Sm, pill_fg, t))
+                            })
+                            .child(status_text.to_owned()),
+                    )
+                    .child(render_file_mapping(file_part, a, t))
             } else {
-                row.child(
-                    hstack(8.)
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex_none()
-                                .min_w(px(26.))
-                                .font_family(t.font_mono)
-                                .text_size(t.text_xs)
-                                .text_color(t.text_faint)
-                                .child(format!("{ordinal:02}")),
-                        )
-                        .child(render_file_mapping(&name, a, t)),
-                )
-            }
+                hstack(8.)
+                    .flex_1()
+                    .min_w_0()
+                    .child(ordinal_el)
+                    .child(render_file_mapping(&name, a, t))
+            };
+            row.child(inner)
         }));
 
     let card = div()
@@ -949,7 +876,9 @@ impl Desktop {
         if !window.is_window_active() || !window.is_visible() {
             return;
         }
-        let panel = self.culling.panel.as_mut().expect("visible controls");
+        let Some(panel) = self.culling.panel.as_mut() else {
+            return;
+        };
         match action {
             Close => return,
             Step(next) => {
@@ -1231,32 +1160,29 @@ impl Desktop {
                         ),
                 )
                 .child(
-                    hstack(4.)
-                        .flex_none()
-                        .px(px(6.))
-                        .py(px(1.))
-                        .rounded(t.r_sm)
-                        .bg(if link_active {
+                    pill(
+                        4.,
+                        6.,
+                        if link_active {
                             t.badge_bg
                         } else {
                             t.accent_tint
-                        })
-                        .border_1()
-                        .border_color(if link_active { t.line_strong } else { t.accent })
-                        .text_size(t.text_xs)
-                        .text_color(if link_active { t.text_muted } else { t.accent })
-                        .whitespace_nowrap()
-                        .child(icons::render(
-                            Glyph::Link,
-                            IconSize::Sm,
-                            if link_active { t.text_dim } else { t.accent },
-                            t,
-                        ))
-                        .child(match panel.views.active() {
-                            None => a.label("同步缩放", "Linked zoom"),
-                            Some(Side::Left) => a.label("独立 · 左图", "Independent · Left"),
-                            Some(Side::Right) => a.label("独立 · 右图", "Independent · Right"),
-                        }),
+                        },
+                        if link_active { t.line_strong } else { t.accent },
+                        if link_active { t.text_muted } else { t.accent },
+                        t,
+                    )
+                    .child(icons::render(
+                        Glyph::Link,
+                        IconSize::Sm,
+                        if link_active { t.text_dim } else { t.accent },
+                        t,
+                    ))
+                    .child(match panel.views.active() {
+                        None => a.label("同步缩放", "Linked zoom"),
+                        Some(Side::Left) => a.label("独立 · 左图", "Independent · Left"),
+                        Some(Side::Right) => a.label("独立 · 右图", "Independent · Right"),
+                    }),
                 );
 
             if let Some(side) = panel.views.active() {
@@ -1475,83 +1401,15 @@ impl Desktop {
             );
 
             let button = match action {
-                Action::Close | Action::Cancel => styled
-                    .child(icons::render(Glyph::Close, IconSize::Sm, t.text_dim, t))
-                    .child(ellipsis_text(caption)),
-                Action::Back | Action::Step(false) | Action::Page(false) => styled
-                    .child(icons::render(Glyph::Prev, IconSize::Sm, t.text_dim, t))
-                    .child(ellipsis_text(caption)),
                 Action::Step(true) | Action::Page(true) => styled
                     .child(ellipsis_text(caption))
                     .child(icons::render(Glyph::Next, IconSize::Sm, t.text_dim, t)),
-                Action::Zoom(false) => styled
-                    .child(icons::render(Glyph::Minus, IconSize::Sm, t.text_dim, t))
-                    .child(ellipsis_text(caption)),
-                Action::Zoom(true) => styled
-                    .child(icons::render(Glyph::Plus, IconSize::Sm, t.text_dim, t))
-                    .child(ellipsis_text(caption)),
-                Action::Link => styled
-                    .child(icons::render(
-                        Glyph::Link,
-                        IconSize::Sm,
-                        if selected { t.text } else { t.text_dim },
-                        t,
-                    ))
-                    .child(ellipsis_text(caption)),
-                Action::SwitchPane => styled
-                    .child(icons::render(
-                        match active {
-                            Some(Side::Left) => Glyph::PanelRight,
-                            _ => Glyph::PanelLeft,
-                        },
-                        IconSize::Sm,
-                        t.text_dim,
-                        t,
-                    ))
-                    .child(ellipsis_text(caption)),
-                Action::Fit => styled
-                    .child(icons::render(Glyph::Fit, IconSize::Sm, t.text_dim, t))
-                    .child(ellipsis_text(caption)),
                 Action::Pan(dir) => styled.font_family(t.font_mono).px(px(8.)).child(match dir {
                     Direction::Left => "←",
                     Direction::Right => "→",
                     Direction::Up => "↑",
                     Direction::Down => "↓",
                 }),
-                Action::Reload => styled
-                    .child(icons::render(Glyph::Refresh, IconSize::Sm, t.text_dim, t))
-                    .child(ellipsis_text(caption)),
-                Action::Rate(0) => styled
-                    .child(icons::render(
-                        Glyph::Close,
-                        IconSize::Sm,
-                        if selected { t.text } else { t.text_dim },
-                        t,
-                    ))
-                    .child(ellipsis_text(caption)),
-                Action::Rate(n) => {
-                    let filled = current_rating.is_some_and(|r| r >= n);
-                    let glyph = if filled { Glyph::StarFill } else { Glyph::Star };
-                    let color = if filled { star_color(t) } else { t.text_dim };
-                    styled
-                        .child(icons::render(glyph, IconSize::Sm, color, t))
-                        .child(ellipsis_text(caption))
-                }
-                Action::Replay(_) => styled
-                    .child(icons::render(Glyph::Restore, IconSize::Sm, t.text_dim, t))
-                    .child(ellipsis_text(caption)),
-                Action::Filter => styled
-                    .child(icons::render(
-                        if selected {
-                            Glyph::StarFill
-                        } else {
-                            Glyph::Star
-                        },
-                        IconSize::Sm,
-                        if selected { star_color(t) } else { t.text_dim },
-                        t,
-                    ))
-                    .child(ellipsis_text(caption)),
                 Action::Color => styled
                     .when_some(
                         match panel.filter.color {
@@ -1561,29 +1419,59 @@ impl Desktop {
                         |el, label| el.child(color_dot(color_swatch_hex(label), 8., t)),
                     )
                     .child(ellipsis_text(caption)),
-                Action::Rejects => styled
-                    .child(icons::render(
-                        Glyph::Close,
-                        IconSize::Sm,
-                        if selected { t.danger } else { t.text_dim },
-                        t,
-                    ))
-                    .child(ellipsis_text(caption)),
-                Action::Pick => styled
-                    .child(icons::render(Glyph::CopyImage, IconSize::Sm, t.text_dim, t))
-                    .child(ellipsis_text(caption)),
-                Action::Retry => styled
-                    .child(icons::render(Glyph::Refresh, IconSize::Sm, t.text_dim, t))
-                    .child(ellipsis_text(caption)),
-                Action::Commit => styled
-                    .child(icons::render(Glyph::Check, IconSize::Sm, t.on_accent, t))
-                    .child(ellipsis_text(caption)),
-                Action::Results => styled
-                    .child(icons::render(Glyph::Info, IconSize::Sm, t.text_dim, t))
-                    .child(ellipsis_text(caption)),
-                Action::Restore | Action::Unbind => styled
-                    .child(icons::render(Glyph::Command, IconSize::Sm, t.text_dim, t))
-                    .child(ellipsis_text(caption)),
+                _ => {
+                    let (glyph, color) = match action {
+                        Action::Close | Action::Cancel => (Glyph::Close, t.text_dim),
+                        Action::Back | Action::Step(false) | Action::Page(false) => {
+                            (Glyph::Prev, t.text_dim)
+                        }
+                        Action::Zoom(false) => (Glyph::Minus, t.text_dim),
+                        Action::Zoom(true) => (Glyph::Plus, t.text_dim),
+                        Action::Link => (Glyph::Link, if selected { t.text } else { t.text_dim }),
+                        Action::SwitchPane => (
+                            match active {
+                                Some(Side::Left) => Glyph::PanelRight,
+                                _ => Glyph::PanelLeft,
+                            },
+                            t.text_dim,
+                        ),
+                        Action::Fit => (Glyph::Fit, t.text_dim),
+                        Action::Reload | Action::Retry => (Glyph::Refresh, t.text_dim),
+                        Action::Rate(0) => {
+                            (Glyph::Close, if selected { t.text } else { t.text_dim })
+                        }
+                        Action::Rate(n) => {
+                            let filled = current_rating.is_some_and(|r| r >= n);
+                            (
+                                if filled { Glyph::StarFill } else { Glyph::Star },
+                                if filled { star_color(t) } else { t.text_dim },
+                            )
+                        }
+                        Action::Replay(_) => (Glyph::Restore, t.text_dim),
+                        Action::Filter => (
+                            if selected {
+                                Glyph::StarFill
+                            } else {
+                                Glyph::Star
+                            },
+                            if selected { star_color(t) } else { t.text_dim },
+                        ),
+                        Action::Rejects => {
+                            (Glyph::Close, if selected { t.danger } else { t.text_dim })
+                        }
+                        Action::Pick => (Glyph::CopyImage, t.text_dim),
+                        Action::Commit => (Glyph::Check, t.on_accent),
+                        Action::Results => (Glyph::Info, t.text_dim),
+                        Action::Restore | Action::Unbind => (Glyph::Command, t.text_dim),
+                        Action::Step(true)
+                        | Action::Page(true)
+                        | Action::Pan(_)
+                        | Action::Color => unreachable!(),
+                    };
+                    styled
+                        .child(icons::render(glyph, IconSize::Sm, color, t))
+                        .child(ellipsis_text(caption))
+                }
             };
             buttons = buttons.child(button);
         }

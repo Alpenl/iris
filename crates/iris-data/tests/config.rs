@@ -2,12 +2,18 @@ use iris_data::{
     Profile, ProfileMode,
     config::{Change, Config, DeviceFile},
 };
-use std::fs;
+use std::{fs, path::PathBuf};
+
+fn setup() -> (tempfile::TempDir, Profile, PathBuf) {
+    let scratch = tempfile::tempdir().unwrap();
+    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let settings = profile.root().unwrap().join("settings.toml");
+    (scratch, profile, settings)
+}
 
 #[test]
 fn independent_edits_merge_but_stale_aba_and_profile_switches_do_not() {
-    let scratch = tempfile::tempdir().unwrap();
-    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let (scratch, profile, _) = setup();
     let mut config = Config::open(&profile).unwrap();
     let before = config.revision();
     let changed = config.commit(before, &[Change::SeekStep(10.)]).unwrap();
@@ -34,34 +40,24 @@ fn independent_edits_merge_but_stale_aba_and_profile_switches_do_not() {
 
 #[test]
 fn editing_keeps_unknown_keys_comments_and_line_endings_byte_for_byte() {
-    let scratch = tempfile::tempdir().unwrap();
-    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
-    let path = profile.root().unwrap().join("settings.toml");
+    let (_scratch, profile, path) = setup();
     let raw = "# note\r\nseek_step = 2.5  # seconds\r\n[future]\r\n'quoted.key' = [0xFF, 0o7]\r\n";
     fs::write(&path, raw).unwrap();
     let mut config = Config::open(&profile).unwrap();
     config
         .commit(config.revision(), &[Change::SeekStep(1.25)])
         .unwrap();
-    assert_eq!(
-        fs::read_to_string(&path).unwrap(),
-        raw.replace("2.5", "1.25")
-    );
+    let expected = raw.replace("2.5", "1.25");
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
     config
         .commit(config.revision(), &[Change::RememberWindowSize(false)])
         .unwrap();
-    assert!(
-        fs::read_to_string(path)
-            .unwrap()
-            .ends_with(&raw.replace("2.5", "1.25"))
-    );
+    assert!(fs::read_to_string(path).unwrap().ends_with(&expected));
 }
 
 #[test]
 fn malformed_truncated_and_unrepresentable_input_is_preserved() {
-    let scratch = tempfile::tempdir().unwrap();
-    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
-    let path = profile.root().unwrap().join("settings.toml");
+    let (_scratch, profile, path) = setup();
     for bad in [
         b"".as_slice(),
         b"\xff",
@@ -86,9 +82,7 @@ fn malformed_truncated_and_unrepresentable_input_is_preserved() {
 
 #[test]
 fn a_changed_file_blocks_commit_even_after_an_identical_replacement() {
-    let scratch = tempfile::tempdir().unwrap();
-    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
-    let path = profile.root().unwrap().join("settings.toml");
+    let (_scratch, profile, path) = setup();
     let mut config = Config::open(&profile).unwrap();
     fs::write(&path, "seek_step = 5\n").unwrap();
     assert!(
@@ -115,11 +109,11 @@ fn a_changed_file_blocks_commit_even_after_an_identical_replacement() {
 
 #[test]
 fn patches_are_atomic_and_distinct_handles_cannot_overwrite_each_other() {
-    let scratch = tempfile::tempdir().unwrap();
-    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
-    let path = profile.root().unwrap().join("settings.toml");
-    let mut first = Config::open(&profile).unwrap();
-    let mut second = Config::open(&profile).unwrap();
+    let (_scratch, profile, path) = setup();
+    let (mut first, mut second) = (
+        Config::open(&profile).unwrap(),
+        Config::open(&profile).unwrap(),
+    );
     let revision = first.revision();
     for edits in [
         [
@@ -133,8 +127,7 @@ fn patches_are_atomic_and_distinct_handles_cannot_overwrite_each_other() {
         ],
     ] {
         assert!(first.commit(revision, &edits).is_err());
-        assert!(!path.exists());
-        assert_eq!(first.revision(), revision);
+        assert!(!path.exists() && first.revision() == revision);
     }
     first
         .commit(
@@ -154,10 +147,8 @@ fn patches_are_atomic_and_distinct_handles_cannot_overwrite_each_other() {
 
 #[test]
 fn restore_rechecks_both_files_and_only_replays_known_portable_preferences() {
-    let scratch = tempfile::tempdir().unwrap();
-    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let (_scratch, profile, settings) = setup();
     let root = profile.root().unwrap();
-    let settings = root.join("settings.toml");
     let backup = root.join("preferences.backup.json");
     let future = "[foreign]\nopaque = 'device specific'\n";
     fs::write(&settings, format!("seek_step = 12\n{future}")).unwrap();
@@ -165,8 +156,7 @@ fn restore_rechecks_both_files_and_only_replays_known_portable_preferences() {
     let mut config = Config::open(&profile).unwrap();
     config.backup().unwrap();
     let backup_text = fs::read_to_string(&backup).unwrap();
-    assert!(!backup_text.contains("device"));
-    assert!(!backup_text.contains("opaque"));
+    assert!(!backup_text.contains("device") && !backup_text.contains("opaque"));
     let stale = config.preview_restore().unwrap();
     config
         .commit(config.revision(), &[Change::SeekStep(6.)])
@@ -200,8 +190,7 @@ fn restore_rechecks_both_files_and_only_replays_known_portable_preferences() {
 
 #[test]
 fn backup_corruption_and_cross_profile_replay_are_rejected() {
-    let scratch = tempfile::tempdir().unwrap();
-    let a = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let (scratch, a, _) = setup();
     let b = Profile::open_portable(scratch.path(), ProfileMode::Normal).unwrap();
     let mut config = Config::open(&a).unwrap();
     config
@@ -217,8 +206,7 @@ fn backup_corruption_and_cross_profile_replay_are_rejected() {
     record["payload"]["preferences"]["seek_step"] = 11.into();
     let bad = serde_json::to_vec(&record).unwrap();
     fs::write(&backup, &bad).unwrap();
-    assert!(config.preview_restore().is_err());
-    assert!(config.backup().is_err());
+    assert!(config.preview_restore().is_err() && config.backup().is_err());
     assert_eq!(fs::read(backup).unwrap(), bad);
 }
 
@@ -228,8 +216,7 @@ fn window_json_must_be_valid_and_losslessly_decoded_before_publication() {
     struct Geometry {
         width: u32,
     }
-    let scratch = tempfile::tempdir().unwrap();
-    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let (_scratch, profile, _) = setup();
     let path = profile.root().unwrap().join("window-layout.json");
     let mut layout = DeviceFile::layout(&profile).unwrap();
     let geometry = Geometry { width: 720 };
@@ -245,8 +232,7 @@ fn window_json_must_be_valid_and_losslessly_decoded_before_publication() {
         fs::write(&path, bytes).unwrap();
         assert!(layout.commit(&geometry).is_err());
         let mut current = DeviceFile::layout(&profile).unwrap();
-        assert!(current.read::<Geometry>().is_err());
-        assert!(current.commit(&geometry).is_err());
+        assert!(current.read::<Geometry>().is_err() && current.commit(&geometry).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
     }
 }
@@ -255,9 +241,7 @@ fn window_json_must_be_valid_and_losslessly_decoded_before_publication() {
 #[test]
 fn readonly_targets_and_links_are_never_followed_or_replaced() {
     use std::os::unix::fs::{PermissionsExt, symlink};
-    let scratch = tempfile::tempdir().unwrap();
-    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
-    let settings = profile.root().unwrap().join("settings.toml");
+    let (scratch, profile, settings) = setup();
     let mut config = Config::open(&profile).unwrap();
     config
         .commit(config.revision(), &[Change::SeekStep(9.)])
@@ -287,8 +271,7 @@ fn readonly_targets_and_links_are_never_followed_or_replaced() {
 
 #[test]
 fn extended_preferences_validate_bounds_fonts_and_paths_and_roundtrip_backup() {
-    let scratch = tempfile::tempdir().unwrap();
-    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let (scratch, profile, _) = setup();
     let mut config = Config::open(&profile).unwrap();
     let rev = config.revision();
     let abs_dir = scratch.path().join("shots").to_string_lossy().into_owned();
@@ -366,11 +349,15 @@ fn extended_preferences_validate_bounds_fonts_and_paths_and_roundtrip_backup() {
     let after = config.commit(rev, &ok).unwrap();
     config.backup().unwrap();
     let expected = config.preferences().clone();
-    assert_eq!(expected.screenshot_dir, abs_dir);
-    assert_eq!(expected.sub_bg_opacity, 60);
-    assert_eq!(expected.audio_gain, -3.5);
-    let preview = config.preview_restore().unwrap();
-    assert_eq!(preview.preferences(), &expected);
+    assert_eq!(
+        (
+            expected.screenshot_dir.as_str(),
+            expected.sub_bg_opacity,
+            expected.audio_gain
+        ),
+        (abs_dir.as_str(), 60, -3.5)
+    );
+    assert_eq!(config.preview_restore().unwrap().preferences(), &expected);
     config.commit(after, &[Change::SubFont("".into())]).unwrap();
     assert_eq!(config.preferences().sub_font, "");
     let restored = config.preview_restore().unwrap();
@@ -381,9 +368,7 @@ fn extended_preferences_validate_bounds_fonts_and_paths_and_roundtrip_backup() {
 #[test]
 fn secondary_sub_pos_and_saved_keymap_presets_validate_fail_closed() {
     use iris_data::config::{KEYMAP_MAX_BYTES, SavedKeymap, SavedPresets};
-
-    let scratch = tempfile::tempdir().unwrap();
-    let profile = Profile::open(scratch.path(), ProfileMode::Normal).unwrap();
+    let (_scratch, profile, _) = setup();
     let mut config = Config::open(&profile).unwrap();
     let rev = config.revision();
     assert_eq!(config.preferences().secondary_sub_pos, 0);
@@ -392,26 +377,24 @@ fn secondary_sub_pos_and_saved_keymap_presets_validate_fail_closed() {
     assert_eq!(config.preferences().secondary_sub_pos, 120);
     config.commit(next, &[Change::SecondarySubPos(0)]).unwrap();
 
-    for bad in [
-        SavedKeymap {
-            scheme: "".into(),
-            payload: "{}".into(),
-        },
-        SavedKeymap {
-            scheme: "bad scheme".into(),
-            payload: "{}".into(),
-        },
-        SavedKeymap {
-            scheme: "iris".into(),
-            payload: "".into(),
-        },
-        SavedKeymap {
-            scheme: "iris".into(),
-            payload: "x".repeat(KEYMAP_MAX_BYTES + 1),
-        },
-    ] {
-        assert!(bad.validate().is_err());
+    for (scheme, payload) in [("", "{}"), ("bad scheme", "{}"), ("iris", "")] {
+        assert!(
+            SavedKeymap {
+                scheme: scheme.into(),
+                payload: payload.into()
+            }
+            .validate()
+            .is_err()
+        );
     }
+    assert!(
+        SavedKeymap {
+            scheme: "iris".into(),
+            payload: "x".repeat(KEYMAP_MAX_BYTES + 1)
+        }
+        .validate()
+        .is_err()
+    );
     let map = SavedKeymap {
         scheme: "mpv".into(),
         payload: r#"{"overrides":{}}"#.into(),
@@ -442,8 +425,11 @@ fn secondary_sub_pos_and_saved_keymap_presets_validate_fail_closed() {
             .unwrap(),
         Some(presets)
     );
-    let bad_path = profile.root().unwrap().join("keymap.json");
-    fs::write(&bad_path, r#"{"scheme":"mpv","payload":"{}","extra":1}"#).unwrap();
+    fs::write(
+        profile.root().unwrap().join("keymap.json"),
+        r#"{"scheme":"mpv","payload":"{}","extra":1}"#,
+    )
+    .unwrap();
     assert!(
         DeviceFile::keymap(&profile)
             .unwrap()

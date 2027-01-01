@@ -413,7 +413,15 @@ impl Desktop {
                                     window.focus(&prior, cx);
                                 }
                                 host.open_plugin_pdf(
-                                    lease, title, source, size, expires, window, cx,
+                                    crate::ui::document::PluginPdfOpen {
+                                        lease,
+                                        title,
+                                        source,
+                                        size,
+                                        expires,
+                                    },
+                                    window,
+                                    cx,
                                 );
                             }
                             Err(error) => {
@@ -508,19 +516,17 @@ impl Desktop {
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::{
-        Candidates, EMPTY, Origin, PluginCenter, Profile, check_package, presentation,
+        Candidates, EMPTY, Origin, PluginCenter, Profile, Selection, check_package, presentation,
     };
     use crate::ui::{
         plugins::{Filters, catalog::Change},
         sources::{
-            TestWebDavReview,
+            TestMemoryVault as EphemeralVault, assert_auth_required,
             auth_loopback::{AuthWebDavServer, ServerAuthMode},
+            listed_session,
         },
     };
-    use iris_app::{
-        account::{Id, Slot, VaultError},
-        resources::ReadError,
-    };
+    use iris_app::resources::ReadError;
     use iris_base::{rt::CancelToken, text::hex_encode};
     use iris_plugin_host::{
         Capability, ProfileMode,
@@ -528,13 +534,12 @@ pub(super) mod tests {
         grants::Scope,
         install::{InstallStore, ReleaseVerifier},
         runner::ViewerResult,
-        webdav::{Error as WebDavError, WebDavAuth},
+        webdav::WebDavAuth,
     };
     use std::{
-        collections::BTreeMap,
         fs,
         path::Path,
-        sync::{Arc, Mutex},
+        sync::Arc,
         time::{Duration, Instant, SystemTime},
     };
 
@@ -630,42 +635,6 @@ pub(super) mod tests {
         0x8f, 0xdf, 0x45, 0x0e,
     ];
 
-    #[derive(Default)]
-    pub(in crate::ui::plugins::viewers) struct EphemeralVault(Mutex<BTreeMap<String, Vec<u8>>>);
-
-    impl crate::platform::credentials::CredentialVault for EphemeralVault {
-        fn store(&self, slot: Slot, secret: &[u8]) -> std::result::Result<(), VaultError> {
-            let encoded = crate::platform::credentials::encode_envelope(slot.credential, secret)?;
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(crate::platform::credentials::slot_key(slot), encoded);
-            Ok(())
-        }
-
-        fn load(&self, slot: Slot) -> std::result::Result<Option<(Id, Vec<u8>)>, VaultError> {
-            self.0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&crate::platform::credentials::slot_key(slot))
-                .map(|b| crate::platform::credentials::decode_envelope(b))
-                .transpose()
-        }
-
-        fn remove_if_matches(&self, slot: Slot) -> std::result::Result<bool, VaultError> {
-            let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            let key = crate::platform::credentials::slot_key(slot);
-            let Some(raw) = guard.get(&key) else {
-                return Ok(false);
-            };
-            let (stored, _) = crate::platform::credentials::decode_envelope(raw)?;
-            if stored != slot.credential {
-                return Err(VaultError::ChangedOrUnreadable);
-            }
-            Ok(guard.remove(&key).is_some())
-        }
-    }
-
     pub(in crate::ui::plugins::viewers) fn install_cards_viewer(
         root: &Path,
         trust: &LocalTrust,
@@ -721,6 +690,60 @@ pub(super) mod tests {
         }
     }
 
+    pub(in crate::ui::plugins::viewers) fn bind_viewer_selection(
+        center: &mut PluginCenter,
+        key: Profile,
+        origin: Origin,
+        window: u64,
+        expires: Instant,
+    ) -> std::result::Result<Selection, &'static str> {
+        let view = center.reserve_viewer(key).ok_or(super::super::CHANGED)?;
+        origin.prepare(key.0, view)?.bind(
+            Scope::normal(key.0, window, view, 0),
+            expires,
+            &CancelToken::new(),
+        )
+    }
+
+    pub(in crate::ui::plugins::viewers) fn run_viewer_display(
+        center: &mut PluginCenter,
+        key: Profile,
+        origin: Origin,
+        window: u64,
+        expires: Instant,
+        pick: impl FnOnce(&[iris_plugin_host::catalog::viewers::Offer]) -> Option<usize>,
+    ) -> std::result::Result<
+        (Candidates, crate::ui::plugins::catalog::Lease, ViewerResult),
+        &'static str,
+    > {
+        let selection = bind_viewer_selection(center, key, origin, window, expires)?;
+        let mut list = Candidates::collect(center, key, selection)?;
+        list.row = pick(&list.offers).ok_or(EMPTY)?;
+        check_package(
+            list.current(center, key).ok_or(super::super::CHANGED)?,
+            list.selection.local(),
+            list.selection.input.token(),
+        )?;
+        list.checked = true;
+        let (lease, pending) = list.start(center, key, None)?;
+        let ready =
+            futures::executor::block_on(pending.recv()).map_err(|_| super::super::CHANGED)?;
+        let page = match center.finish_viewer(
+            key,
+            &lease,
+            &list.offers[list.row],
+            &list.selection.input,
+            ready,
+        ) {
+            Ok(page) => page,
+            Err(err) => {
+                center.release_activation(&lease.id);
+                return Err(err);
+            }
+        };
+        Ok((list, lease, page))
+    }
+
     #[test]
     fn authenticated_webdav_cards_viewer_reads_via_renewing_reader_with_zero_leak_and_full_revocation()
      {
@@ -749,30 +772,13 @@ pub(super) mod tests {
             );
 
             // Anonymous access rejected with 401 -> AuthRequired.
-            let anon = TestWebDavReview::new(&server.dav_url())
-                .unwrap()
-                .approve_with_vault(KEY.0, Arc::new(EphemeralVault::default()))
-                .unwrap();
-            assert_eq!(
-                anon.request(anon.folder().clone()).unwrap().run().err(),
-                Some(WebDavError::AuthRequired)
-            );
-            drop(anon);
+            assert_auth_required(&server.dav_url(), None, KEY.0);
 
             // Authenticated session lists unknown `.cards` and extensionless files with zero suffix filtering.
             let vault = Arc::new(EphemeralVault::default());
-            let mut session = TestWebDavReview::with_auth(&server.dav_url(), auth)
-                .unwrap()
-                .approve_with_vault(KEY.0, vault.clone())
-                .unwrap();
+            let mut session = listed_session(&server.dav_url(), auth, KEY.0, vault.clone());
             assert!(session.is_authenticated());
             assert_ne!(session.account(), 0);
-            let listing = session
-                .request(session.folder().clone())
-                .unwrap()
-                .run()
-                .unwrap();
-            session.receive(listing).unwrap();
             assert_eq!(session.rows().len(), 2);
 
             // Install verified third-party `.cards` script viewer.
@@ -787,30 +793,18 @@ pub(super) mod tests {
             for (row, expected_text) in [(0usize, "Solar System"), (1usize, "No Extension Card")] {
                 let file = session.open(row).unwrap();
                 assert_eq!(file.source.identity().account, session.account());
-                let view = center.reserve_viewer(KEY).unwrap();
-                let selection = Origin::Authorized(file.source, file.title)
-                    .prepare(KEY.0, view)
-                    .unwrap()
-                    .bind(
-                        Scope::normal(KEY.0, 100 + row as u64, view, 0),
-                        file.expires,
-                        &CancelToken::new(),
-                    )
-                    .unwrap();
-                let mut list = Candidates::collect(&center, KEY, selection).unwrap();
-                assert_eq!(list.offers.len(), 1);
-                check_package(
-                    list.current(&center, KEY).unwrap(),
-                    None,
-                    list.selection.input.token(),
+                let (list, lease, page) = run_viewer_display(
+                    &mut center,
+                    KEY,
+                    Origin::Authorized(file.source, file.title),
+                    100 + row as u64,
+                    file.expires,
+                    |offers| {
+                        assert_eq!(offers.len(), 1);
+                        Some(0)
+                    },
                 )
                 .unwrap();
-                list.checked = true;
-                let (lease, pending) = list.start(&mut center, KEY, None).unwrap();
-                let ready = futures::executor::block_on(pending.recv()).unwrap();
-                let page = center
-                    .finish_viewer(KEY, &lease, &list.offers[0], &list.selection.input, ready)
-                    .unwrap();
                 let text = presentation::page_text("vendor.cards-deck", "0.0.1", &page).unwrap();
                 assert!(text.contains(expected_text), "got: {text}");
                 // Zero credentials or URL ever leaked into viewer output.
@@ -820,21 +814,20 @@ pub(super) mod tests {
                 assert!(!text.contains("Authorization"));
                 assert!(matches!(page, ViewerResult::Display { .. }));
                 assert!(center.release_activation(&lease.id));
+                drop(list);
             }
 
             // 2. Bounded RenewingReader lease renewal across reads over real authenticated WebDAV,
             //    followed by immediate termination on disconnect/revoke (zero extra HTTP requests).
             let file = session.open(0).unwrap();
-            let view = center.reserve_viewer(KEY).unwrap();
-            let selection = Origin::Authorized(file.source, file.title)
-                .prepare(KEY.0, view)
-                .unwrap()
-                .bind(
-                    Scope::normal(KEY.0, 110, view, 0),
-                    Instant::now() + Duration::from_secs(30),
-                    &CancelToken::new(),
-                )
-                .unwrap();
+            let selection = bind_viewer_selection(
+                &mut center,
+                KEY,
+                Origin::Authorized(file.source, file.title),
+                110,
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
             let mut reader = selection
                 .reader_with_renewal(Duration::from_millis(25), Duration::from_millis(50), 2)
                 .unwrap();
@@ -853,16 +846,14 @@ pub(super) mod tests {
 
             // 3. Expiry immediately stops reader without further network requests.
             let exp_file = session.open(0).unwrap();
-            let exp_view = center.reserve_viewer(KEY).unwrap();
-            let exp_sel = Origin::Authorized(exp_file.source, exp_file.title)
-                .prepare(KEY.0, exp_view)
-                .unwrap()
-                .bind(
-                    Scope::normal(KEY.0, 111, exp_view, 0),
-                    Instant::now() + Duration::from_millis(25),
-                    &CancelToken::new(),
-                )
-                .unwrap();
+            let exp_sel = bind_viewer_selection(
+                &mut center,
+                KEY,
+                Origin::Authorized(exp_file.source, exp_file.title),
+                111,
+                Instant::now() + Duration::from_millis(25),
+            )
+            .unwrap();
             let mut exp_reader = exp_sel.reader().unwrap();
             wait_for(Duration::from_millis(40));
             let count_before_expired = server.request_count();
@@ -872,16 +863,14 @@ pub(super) mod tests {
             // 4. Plugin lifecycle: Disable, Permission Revoke, Uninstall, Trust Revoke all
             //    immediately block active authenticated WebDAV viewer invocations.
             let live_file = session.open(0).unwrap();
-            let live_view = center.reserve_viewer(KEY).unwrap();
-            let live_sel = Origin::Authorized(live_file.source, live_file.title)
-                .prepare(KEY.0, live_view)
-                .unwrap()
-                .bind(
-                    Scope::normal(KEY.0, 112, live_view, 0),
-                    live_file.expires,
-                    &CancelToken::new(),
-                )
-                .unwrap();
+            let live_sel = bind_viewer_selection(
+                &mut center,
+                KEY,
+                Origin::Authorized(live_file.source, live_file.title),
+                112,
+                live_file.expires,
+            )
+            .unwrap();
             let mut list = Candidates::collect(&center, KEY, live_sel).unwrap();
             check_package(
                 list.current(&center, KEY).unwrap(),
@@ -890,32 +879,21 @@ pub(super) mod tests {
             )
             .unwrap();
             list.checked = true;
-            let (lease, pending) = list.start(&mut center, KEY, None).unwrap();
-            let ready = futures::executor::block_on(pending.recv()).unwrap();
-            let snap = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-            assert!(center.apply(ProfileMode::Normal, &snap, Change::Disable));
-            assert!(
-                center
-                    .finish_viewer(KEY, &lease, &list.offers[0], &list.selection.input, ready)
-                    .is_err()
-            );
-            center.release_activation(&lease.id);
-
-            // Re-run and revoke ReadSelectedResource permission.
-            let (lease2, pending2) = list.start(&mut center, KEY, None).unwrap();
-            let ready2 = futures::executor::block_on(pending2.recv()).unwrap();
-            let snap2 = center.snapshot(ProfileMode::Normal, Filters::default(), None);
-            assert!(center.apply(
-                ProfileMode::Normal,
-                &snap2,
-                Change::Revoke(Capability::ReadSelectedResource)
-            ));
-            assert!(
-                center
-                    .finish_viewer(KEY, &lease2, &list.offers[0], &list.selection.input, ready2)
-                    .is_err()
-            );
-            center.release_activation(&lease2.id);
+            for change in [
+                Change::Disable,
+                Change::Revoke(Capability::ReadSelectedResource),
+            ] {
+                let (lease, pending) = list.start(&mut center, KEY, None).unwrap();
+                let ready = futures::executor::block_on(pending.recv()).unwrap();
+                let snap = center.snapshot(ProfileMode::Normal, Filters::default(), None);
+                assert!(center.apply(ProfileMode::Normal, &snap, change));
+                assert!(
+                    center
+                        .finish_viewer(KEY, &lease, &list.offers[0], &list.selection.input, ready)
+                        .is_err()
+                );
+                center.release_activation(&lease.id);
+            }
 
             // Disconnect WebDAV session -> reader & selection terminate immediately with zero extra GETs.
             let mut active_reader = list.selection.reader().unwrap();
@@ -941,27 +919,16 @@ pub(super) mod tests {
                 ServerAuthMode::Basic => WebDavAuth::basic(secret_user, secret_pass).unwrap(),
                 _ => WebDavAuth::digest(secret_user, secret_pass).unwrap(),
             };
-            let mut fresh = TestWebDavReview::with_auth(&server.dav_url(), fresh_auth)
-                .unwrap()
-                .approve_with_vault(KEY.0, vault)
-                .unwrap();
-            let fresh_listing = fresh
-                .request(fresh.folder().clone())
-                .unwrap()
-                .run()
-                .unwrap();
-            fresh.receive(fresh_listing).unwrap();
+            let mut fresh = listed_session(&server.dav_url(), fresh_auth, KEY.0, vault);
             let fresh_file = fresh.open(0).unwrap();
-            let fresh_view = center.reserve_viewer(KEY).unwrap();
-            let fresh_sel = Origin::Authorized(fresh_file.source, fresh_file.title)
-                .prepare(KEY.0, fresh_view)
-                .unwrap()
-                .bind(
-                    Scope::normal(KEY.0, 113, fresh_view, 0),
-                    fresh_file.expires,
-                    &CancelToken::new(),
-                )
-                .unwrap();
+            let fresh_sel = bind_viewer_selection(
+                &mut center,
+                KEY,
+                Origin::Authorized(fresh_file.source, fresh_file.title),
+                113,
+                fresh_file.expires,
+            )
+            .unwrap();
             assert_eq!(
                 Candidates::collect(&center, KEY, fresh_sel).err(),
                 Some(EMPTY)
@@ -977,19 +944,12 @@ pub(super) mod tests {
             &[("alice", "pw-1")],
             &[("study.cards", b"CARDS1\nLineA\nLineB\n", "\"e1\"")],
         );
-        let mut session = TestWebDavReview::with_auth(
+        let mut session = listed_session(
             &server.dav_url(),
             WebDavAuth::digest("alice", "pw-1").unwrap(),
-        )
-        .unwrap()
-        .approve_with_vault(KEY.0, Arc::new(EphemeralVault::default()))
-        .unwrap();
-        let listing = session
-            .request(session.folder().clone())
-            .unwrap()
-            .run()
-            .unwrap();
-        session.receive(listing).unwrap();
+            KEY.0,
+            Arc::new(EphemeralVault::default()),
+        );
         let file = session.open(0).unwrap();
         let selection = Origin::Authorized(file.source, file.title)
             .prepare(KEY.0, 1)
@@ -1107,7 +1067,7 @@ pub(super) mod tests {
         store
     }
 
-    fn run_viewer_display(
+    fn run_probe_display(
         center: &mut PluginCenter,
         origin: Origin,
         window: u64,
@@ -1116,43 +1076,14 @@ pub(super) mod tests {
         (Candidates, crate::ui::plugins::catalog::Lease, ViewerResult),
         &'static str,
     > {
-        let view = center.reserve_viewer(KEY).ok_or(super::super::CHANGED)?;
-        let expires = Instant::now() + Duration::from_secs(120);
-        let selection = origin.prepare(KEY.0, view)?.bind(
-            Scope::normal(KEY.0, window, view, 0),
-            expires,
-            &CancelToken::new(),
-        )?;
-        let mut list = Candidates::collect(center, KEY, selection)?;
-        let idx = list
-            .offers
-            .iter()
-            .position(|offer| offer.owner().id() == plugin_id)
-            .ok_or(EMPTY)?;
-        list.row = idx;
-        check_package(
-            list.current(center, KEY).ok_or(super::super::CHANGED)?,
-            list.selection.local(),
-            list.selection.input.token(),
-        )?;
-        list.checked = true;
-        let (lease, pending) = list.start(center, KEY, None)?;
-        let ready =
-            futures::executor::block_on(pending.recv()).map_err(|_| super::super::CHANGED)?;
-        let page = match center.finish_viewer(
+        run_viewer_display(
+            center,
             KEY,
-            &lease,
-            &list.offers[list.row],
-            &list.selection.input,
-            ready,
-        ) {
-            Ok(page) => page,
-            Err(err) => {
-                center.release_activation(&lease.id);
-                return Err(err);
-            }
-        };
-        Ok((list, lease, page))
+            origin,
+            window,
+            Instant::now() + Duration::from_secs(120),
+            |offers| offers.iter().position(|o| o.owner().id() == plugin_id),
+        )
     }
 
     /// Ordinary-build (zero-devtools) external probe hook for Batch 4 V02 & M3-2j/V04.
@@ -1161,12 +1092,11 @@ pub(super) mod tests {
     #[test]
     #[ignore = "invoked by scripts/probe_batch4_webdav_v02.py with live loopback WebDAV servers and signed .irisplugin packages"]
     fn probe_batch4_external_webdav_v02() {
-        use crate::platform::pdf::{ApprovedPdfHost, PdfEngine, host};
+        use crate::platform::pdf::host;
         use iris_app::{
             document::{DocumentError, DocumentView, PageTarget, PageText},
             resources::ReadPurpose,
         };
-        use iris_base::fs_util::new_file::content_sha256;
 
         let spec_path = std::env::var_os("IRIS_BATCH4_WEBDAV_SPEC")
             .expect("IRIS_BATCH4_WEBDAV_SPEC must be set");
@@ -1178,80 +1108,39 @@ pub(super) mod tests {
         let root = temp.path().canonicalize().unwrap();
 
         // 1. Anonymous 401 (Error::AuthRequired) & wrong password rejected on Basic and Digest.
-        for url in [&spec.basic_url, &spec.digest_url] {
-            let anon = TestWebDavReview::new(url)
-                .unwrap()
-                .approve_with_vault(KEY.0, Arc::new(EphemeralVault::default()))
-                .unwrap();
-            assert_eq!(
-                anon.request(anon.folder().clone()).unwrap().run().err(),
-                Some(WebDavError::AuthRequired)
-            );
-            drop(anon);
+        for (url, auth) in [
+            (&spec.basic_url, None),
+            (&spec.digest_url, None),
+            (
+                &spec.basic_url,
+                Some(WebDavAuth::basic(&spec.username, &spec.wrong_password).unwrap()),
+            ),
+            (
+                &spec.digest_url,
+                Some(WebDavAuth::digest(&spec.username, &spec.wrong_password).unwrap()),
+            ),
+        ] {
+            assert_auth_required(url, auth, KEY.0);
         }
-        let bad_basic = TestWebDavReview::with_auth(
-            &spec.basic_url,
-            WebDavAuth::basic(&spec.username, &spec.wrong_password).unwrap(),
-        )
-        .unwrap()
-        .approve_with_vault(KEY.0, Arc::new(EphemeralVault::default()))
-        .unwrap();
-        assert_eq!(
-            bad_basic
-                .request(bad_basic.folder().clone())
-                .unwrap()
-                .run()
-                .err(),
-            Some(WebDavError::AuthRequired)
-        );
-        drop(bad_basic);
-
-        let bad_digest = TestWebDavReview::with_auth(
-            &spec.digest_url,
-            WebDavAuth::digest(&spec.username, &spec.wrong_password).unwrap(),
-        )
-        .unwrap()
-        .approve_with_vault(KEY.0, Arc::new(EphemeralVault::default()))
-        .unwrap();
-        assert_eq!(
-            bad_digest
-                .request(bad_digest.folder().clone())
-                .unwrap()
-                .run()
-                .err(),
-            Some(WebDavError::AuthRequired)
-        );
-        drop(bad_digest);
 
         // 2. Authenticated Basic, Digest, and Auto PROPFIND enumerate pdf, extensionless pdf,
         //    and unknown format with zero suffix filtering and nonzero account().
         let vault = Arc::new(EphemeralVault::default());
         let check_listing = |url: &str, auth: WebDavAuth| {
-            let mut session = TestWebDavReview::with_auth(url, auth)
-                .unwrap()
-                .approve_with_vault(KEY.0, vault.clone())
-                .unwrap();
+            let session = listed_session(url, auth, KEY.0, vault.clone());
             assert!(session.is_authenticated());
             assert_ne!(session.account(), 0);
-            let listing = session
-                .request(session.folder().clone())
-                .unwrap()
-                .run()
-                .unwrap();
-            session.receive(listing).unwrap();
             let names: Vec<&str> = session.rows().iter().map(|r| r.name.as_str()).collect();
-            assert!(
-                names.contains(&spec.pdf_filename.as_str()),
-                "missing pdf_filename in {names:?}"
-            );
-            assert!(
-                names.contains(&spec.extensionless_pdf_filename.as_str()),
-                "missing extensionless_pdf_filename in {names:?}"
-            );
-            assert!(
-                names.contains(&spec.unknown_filename.as_str()),
-                "missing unknown_filename in {names:?}"
-            );
+            for expected in [
+                &spec.pdf_filename,
+                &spec.extensionless_pdf_filename,
+                &spec.unknown_filename,
+            ] {
+                assert!(
+                    names.contains(&expected.as_str()),
+                    "missing {expected} in {names:?}"
+                );
+            }
             session
         };
 
@@ -1259,11 +1148,10 @@ pub(super) mod tests {
             &spec.basic_url,
             WebDavAuth::basic(&spec.username, &spec.password).unwrap(),
         );
-        let auto_session = check_listing(
+        drop(check_listing(
             &spec.digest_url,
             WebDavAuth::auto(&spec.username, &spec.password).unwrap(),
-        );
-        drop(auto_session);
+        ));
         let mut digest_session = check_listing(
             &spec.digest_url,
             WebDavAuth::digest(&spec.username, &spec.password).unwrap(),
@@ -1278,42 +1166,8 @@ pub(super) mod tests {
         let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust.clone());
         scan(&mut center, &root);
 
-        let worker_bin = std::env::var_os("IRIS_PDF_WORKER_BIN")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                let exe = std::env::current_exe().ok()?;
-                let mut cur = exe.parent()?;
-                for _ in 0..5 {
-                    let candidate = cur.join(host::WORKER_NAME);
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
-                    cur = cur.parent()?;
-                }
-                None
-            });
-        let engine = worker_bin.filter(|p| p.is_file()).map(|worker| {
-            let stage = root.join("pdf-worker-stage");
-            fs::create_dir(&stage).unwrap();
-            let fake_exe = stage.join(if cfg!(windows) { "iris.exe" } else { "iris" });
-            let staged_worker = stage.join(host::WORKER_NAME);
-            fs::write(&fake_exe, b"host").unwrap();
-            fs::copy(&worker, &staged_worker).unwrap();
-            let digest = hex_encode(&content_sha256(&fs::read(&staged_worker).unwrap()));
-            fs::write(
-                stage.join(host::DIGEST_NAME),
-                format!("{digest}  {}\n", host::WORKER_NAME),
-            )
-            .unwrap();
-            let installed = host::verify_sibling(&fake_exe).unwrap();
-            PdfEngine::from(Arc::new(installed) as Arc<dyn ApprovedPdfHost>)
-        });
-        if engine.is_none() {
-            assert!(
-                std::env::var_os("IRIS_REQUIRE_PDF_WORKER").is_none(),
-                "IRIS_REQUIRE_PDF_WORKER set but iris-pdf-worker missing"
-            );
-        }
+        let pdf_stage = crate::platform::pdf::test_pdf_engine_if_available();
+        let engine = pdf_stage.as_ref().map(|(_, engine, _)| engine.clone());
 
         let open_pdf = |center: &mut PluginCenter,
                         session: &mut crate::ui::sources::TestWebDavSession,
@@ -1325,7 +1179,7 @@ pub(super) mod tests {
                 .position(|r| r.name == filename)
                 .unwrap();
             let file = session.open(row).unwrap();
-            let (mut list, lease, page) = run_viewer_display(
+            let (mut list, lease, page) = run_probe_display(
                 center,
                 Origin::Authorized(file.source, file.title),
                 win,
@@ -1399,15 +1253,13 @@ pub(super) mod tests {
             }
         }
         digest_session.revoke();
-        assert!(win1.page().is_none() && win2.page().is_none());
-        assert_eq!(
-            win1.request(PageTarget::First).err(),
-            Some(DocumentError::Read(ReadError::Revoked))
-        );
-        assert_eq!(
-            win2.request(PageTarget::First).err(),
-            Some(DocumentError::Read(ReadError::Revoked))
-        );
+        for win in [&mut win1, &mut win2] {
+            assert!(win.page().is_none());
+            assert_eq!(
+                win.request(PageTarget::First).err(),
+                Some(DocumentError::Read(ReadError::Revoked))
+            );
+        }
         assert!(center.release_viewer_lease(&lease1));
         assert!(center.release_viewer_lease(&lease2));
 
@@ -1416,25 +1268,18 @@ pub(super) mod tests {
             &spec.digest_url,
             WebDavAuth::digest(&spec.username, &spec.password).unwrap(),
         );
-        let (lease3, src3, _, _) =
-            open_pdf(&mut center, &mut digest_session2, &spec.pdf_filename, 405).unwrap();
-        let snap = center.snapshot(ProfileMode::Normal, Filters::default(), Some(&lease3.owner));
-        assert!(center.apply(ProfileMode::Normal, &snap, Change::Disable));
-        assert!(!center.viewer_lease_current(&lease3));
-        src3.revoke_all();
-        center.release_viewer_lease(&lease3);
-
-        let (lease4, src4, _, _) =
-            open_pdf(&mut center, &mut digest_session2, &spec.pdf_filename, 406).unwrap();
-        let snap2 = center.snapshot(ProfileMode::Normal, Filters::default(), Some(&lease4.owner));
-        assert!(center.apply(
-            ProfileMode::Normal,
-            &snap2,
-            Change::Revoke(Capability::ReadSelectedResource)
-        ));
-        assert!(!center.viewer_lease_current(&lease4));
-        src4.revoke_all();
-        center.release_viewer_lease(&lease4);
+        for (win, change) in [
+            (405, Change::Disable),
+            (406, Change::Revoke(Capability::ReadSelectedResource)),
+        ] {
+            let (lease, src, _, _) =
+                open_pdf(&mut center, &mut digest_session2, &spec.pdf_filename, win).unwrap();
+            let snap = center.snapshot(ProfileMode::Normal, Filters::default(), Some(&lease.owner));
+            assert!(center.apply(ProfileMode::Normal, &snap, change));
+            assert!(!center.viewer_lease_current(&lease));
+            src.revoke_all();
+            center.release_viewer_lease(&lease);
+        }
 
         let selected_pdf = pdf_store
             .selected(&spec.pdf_viewer.plugin_id)
@@ -1472,7 +1317,7 @@ pub(super) mod tests {
             scan(&mut center, &root);
 
             // Local file open + display assertion + optional paging.
-            let (local_list, local_lease, local_page) = run_viewer_display(
+            let (local_list, local_lease, local_page) = run_probe_display(
                 &mut center,
                 Origin::Local(local_path.clone()),
                 501,
@@ -1517,14 +1362,14 @@ pub(super) mod tests {
                 .expect("remote_filename in authenticated WebDAV listing");
             let remote_a = digest_session2.open(remote_row).unwrap();
             let remote_b = digest_session2.open(remote_row).unwrap();
-            let (list_a, lease_a, page_a) = run_viewer_display(
+            let (list_a, lease_a, page_a) = run_probe_display(
                 &mut center,
                 Origin::Authorized(remote_a.source, remote_a.title),
                 502,
                 &ext.spec.plugin_id,
             )
             .unwrap();
-            let (list_b, lease_b, page_b) = run_viewer_display(
+            let (list_b, lease_b, page_b) = run_probe_display(
                 &mut center,
                 Origin::Authorized(remote_b.source, remote_b.title),
                 503,
@@ -1549,52 +1394,35 @@ pub(super) mod tests {
             assert!(center.release_activation(&lease_b.id));
 
             // Permission denial + disable + uninstall + restore.
-            let (deny_lease, deny_pending) = list_b.start(&mut center, KEY, None).unwrap();
-            let deny_ready = futures::executor::block_on(deny_pending.recv()).unwrap();
             let ext_owner = list_b.offers[list_b.row].owner().clone();
-            let snap_ext =
-                center.snapshot(ProfileMode::Normal, Filters::default(), Some(&ext_owner));
-            assert!(center.apply(
-                ProfileMode::Normal,
-                &snap_ext,
-                Change::Revoke(Capability::ReadSelectedResource)
-            ));
-            assert!(
-                center
-                    .finish_viewer(
-                        KEY,
-                        &deny_lease,
-                        &list_b.offers[list_b.row],
-                        &list_b.selection.input,
-                        deny_ready,
-                    )
-                    .is_err()
-            );
-            center.release_activation(&deny_lease.id);
-
-            let (dis_lease, dis_pending) = list_b.start(&mut center, KEY, None).unwrap();
-            let dis_ready = futures::executor::block_on(dis_pending.recv()).unwrap();
-            let snap_dis =
-                center.snapshot(ProfileMode::Normal, Filters::default(), Some(&ext_owner));
-            assert!(center.apply(ProfileMode::Normal, &snap_dis, Change::Disable));
-            assert!(
-                center
-                    .finish_viewer(
-                        KEY,
-                        &dis_lease,
-                        &list_b.offers[list_b.row],
-                        &list_b.selection.input,
-                        dis_ready,
-                    )
-                    .is_err()
-            );
-            center.release_activation(&dis_lease.id);
+            for change in [
+                Change::Revoke(Capability::ReadSelectedResource),
+                Change::Disable,
+            ] {
+                let (lease, pending) = list_b.start(&mut center, KEY, None).unwrap();
+                let ready = futures::executor::block_on(pending.recv()).unwrap();
+                let snap =
+                    center.snapshot(ProfileMode::Normal, Filters::default(), Some(&ext_owner));
+                assert!(center.apply(ProfileMode::Normal, &snap, change));
+                assert!(
+                    center
+                        .finish_viewer(
+                            KEY,
+                            &lease,
+                            &list_b.offers[list_b.row],
+                            &list_b.selection.input,
+                            ready,
+                        )
+                        .is_err()
+                );
+                center.release_activation(&lease.id);
+            }
 
             let sel_ext = ext_store.selected(&ext.spec.plugin_id).unwrap().unwrap();
             ext_store.uninstall(&sel_ext).unwrap();
             scan(&mut center, &root);
             assert_eq!(
-                run_viewer_display(
+                run_probe_display(
                     &mut center,
                     Origin::Local(local_path.clone()),
                     504,
@@ -1615,7 +1443,7 @@ pub(super) mod tests {
             // Restore external viewer and verify clean open again.
             approve_and_install_probe_pkg(&root, &packages_dir, &trust, &ext.spec);
             scan(&mut center, &root);
-            let (_rest_list, rest_lease, rest_page) = run_viewer_display(
+            let (_rest_list, rest_lease, rest_page) = run_probe_display(
                 &mut center,
                 Origin::Local(local_path),
                 505,

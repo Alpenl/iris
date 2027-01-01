@@ -59,13 +59,11 @@ pub(super) fn parse_macos_scutil_output(text: &str) -> OsProxySnapshot {
             kv.insert(k.trim(), v.trim());
         }
     }
-    let build = |en_key: &str, host_key: &str, port_key: &str, scheme: &str| {
-        if kv.get(en_key).copied() != Some("1") {
-            return None;
-        }
-        let h = *kv.get(host_key)?;
-        let p = *kv.get(port_key)?;
-        parse_proxy_endpoint(&format_host_port_proxy(scheme, h, p))
+    let build = |en: &str, host: &str, port: &str, scheme: &str| {
+        (kv.get(en).copied() == Some("1"))
+            .then(|| Some(format_host_port_proxy(scheme, kv.get(host)?, kv.get(port)?)))
+            .flatten()
+            .and_then(|s| parse_proxy_endpoint(&s))
     };
     OsProxySnapshot {
         https: build("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http"),
@@ -97,12 +95,16 @@ fn is_wininet_scheme_prefix(key: &str) -> bool {
 }
 
 #[cfg(any(target_os = "windows", test))]
+fn strip_ascii_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        .then(|| &s[prefix.len()..])
+}
+
+#[cfg(any(target_os = "windows", test))]
 fn parse_wininet_socks_endpoint(raw: &str) -> Option<super::ProxyEndpoint> {
     let trimmed = raw.trim();
-    let normalized = if let Some(rest) = trimmed
-        .strip_prefix("socks://")
-        .or_else(|| trimmed.strip_prefix("SOCKS://"))
-    {
+    let normalized = if let Some(rest) = strip_ascii_prefix(trimmed, "socks://") {
         format!("socks5://{rest}")
     } else if trimmed.contains("://") {
         trimmed.to_owned()
@@ -118,11 +120,8 @@ pub(super) fn parse_wininet_proxy_settings(
     server: &str,
     bypass: &str,
 ) -> Option<OsProxySnapshot> {
-    if enabled == 0 {
-        return None;
-    }
     let trimmed_server = server.trim();
-    if trimmed_server.is_empty() {
+    if enabled == 0 || trimmed_server.is_empty() {
         return None;
     }
     let mut snap = OsProxySnapshot {
@@ -131,19 +130,12 @@ pub(super) fn parse_wininet_proxy_settings(
     };
     let mut saw_scheme_entry = false;
     for item in trimmed_server.split(|c: char| c == ';' || c.is_ascii_whitespace()) {
-        if item.is_empty() {
-            continue;
-        }
         if let Some((k, v)) = item.split_once('=')
             && is_wininet_scheme_prefix(k)
         {
             saw_scheme_entry = true;
             if k.eq_ignore_ascii_case("https") {
-                let norm = v
-                    .strip_prefix("https://")
-                    .or_else(|| v.strip_prefix("HTTPS://"))
-                    .unwrap_or(v);
-                snap.https = parse_proxy_endpoint(norm);
+                snap.https = parse_proxy_endpoint(strip_ascii_prefix(v, "https://").unwrap_or(v));
             } else if k.eq_ignore_ascii_case("http") {
                 snap.http = parse_proxy_endpoint(v);
             } else if k.eq_ignore_ascii_case("socks") || k.eq_ignore_ascii_case("socks5") {
@@ -152,10 +144,7 @@ pub(super) fn parse_wininet_proxy_settings(
         }
     }
     if !saw_scheme_entry {
-        let ep = if trimmed_server
-            .get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case("socks://"))
-        {
+        let ep = if strip_ascii_prefix(trimmed_server, "socks://").is_some() {
             parse_wininet_socks_endpoint(trimmed_server)
         } else {
             parse_proxy_endpoint(trimmed_server)
@@ -200,68 +189,46 @@ fn probe_windows_registry() -> Option<OsProxySnapshot> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn read_reg_dword(hkey: HKEY, value_name: &str) -> Option<u32> {
-        let name_w = to_wide_null(value_name);
-        let mut value_type: u32 = 0;
-        let mut data = [0u8; 4];
-        let mut byte_len: u32 = data.len() as u32;
-        // SAFETY: `name_w` is NUL-terminated UTF-16 and `data` is a 4-byte output buffer.
+    fn query(hkey: HKEY, name_w: &[u16], out: Option<&mut [u8]>) -> Option<(u32, u32)> {
+        let (mut value_type, mut byte_len, ptr) = match out {
+            Some(buf) => (0u32, buf.len() as u32, buf.as_mut_ptr()),
+            None => (0u32, 0u32, ptr::null_mut()),
+        };
+        // SAFETY: `name_w` is NUL-terminated UTF-16 and `ptr` has at least `byte_len` bytes (or is null).
         let status = unsafe {
             RegQueryValueExW(
                 hkey,
                 name_w.as_ptr(),
                 ptr::null(),
                 &mut value_type,
-                data.as_mut_ptr(),
+                ptr,
                 &mut byte_len,
             )
         };
-        if status != ERROR_SUCCESS || value_type != REG_DWORD || byte_len != 4 {
-            return None;
+        (status == ERROR_SUCCESS).then_some((value_type, byte_len))
+    }
+
+    fn read_reg_dword(hkey: HKEY, value_name: &str) -> Option<u32> {
+        let name_w = to_wide_null(value_name);
+        let mut data = [0u8; 4];
+        match query(hkey, &name_w, Some(&mut data)) {
+            Some((REG_DWORD, 4)) => Some(u32::from_le_bytes(data)),
+            _ => None,
         }
-        Some(u32::from_le_bytes(data))
     }
 
     fn read_reg_sz(hkey: HKEY, value_name: &str) -> Option<String> {
         let name_w = to_wide_null(value_name);
-        let mut value_type: u32 = 0;
-        let mut byte_len: u32 = 0;
-        // SAFETY: First call queries required byte size with a null output buffer.
-        let status = unsafe {
-            RegQueryValueExW(
-                hkey,
-                name_w.as_ptr(),
-                ptr::null(),
-                &mut value_type,
-                ptr::null_mut(),
-                &mut byte_len,
-            )
-        };
-        if status != ERROR_SUCCESS
-            || !matches!(value_type, REG_SZ | REG_EXPAND_SZ)
-            || byte_len > 65_536
-        {
+        let (value_type, byte_len) = query(hkey, &name_w, None)?;
+        if !matches!(value_type, REG_SZ | REG_EXPAND_SZ) || byte_len > 65_536 {
             return None;
         }
         if byte_len < 2 {
             return Some(String::new());
         }
         let mut buf = vec![0u8; byte_len as usize];
-        // SAFETY: `buf` has exact `byte_len` capacity queried from `RegQueryValueExW`.
-        let status = unsafe {
-            RegQueryValueExW(
-                hkey,
-                name_w.as_ptr(),
-                ptr::null(),
-                &mut value_type,
-                buf.as_mut_ptr(),
-                &mut byte_len,
-            )
-        };
-        if status != ERROR_SUCCESS
-            || !matches!(value_type, REG_SZ | REG_EXPAND_SZ)
-            || (byte_len as usize) > buf.len()
-        {
+        let (value_type, byte_len) = query(hkey, &name_w, Some(&mut buf))?;
+        if !matches!(value_type, REG_SZ | REG_EXPAND_SZ) || (byte_len as usize) > buf.len() {
             return None;
         }
         let utf16: Vec<u16> = buf[..byte_len as usize]
@@ -315,43 +282,26 @@ fn probe_linux_kioslaverc() -> Option<OsProxySnapshot> {
         MAX_KIOSLAVERC_BYTES,
     )
     .ok()??;
-    let mut in_section = false;
-    let mut proxy_type = 0u8;
-    let mut https = None;
-    let mut http = None;
-    let mut socks = None;
-    let mut no_proxy = String::new();
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
+    let (mut in_section, mut proxy_type, mut snap) = (false, 0u8, OsProxySnapshot::default());
+    for line in text.lines().map(str::trim) {
         if line.starts_with('[') {
             in_section = line.eq_ignore_ascii_case("[Proxy Settings]");
             continue;
         }
-        if !in_section {
-            continue;
-        }
-        let Some((k, v)) = line.split_once('=') else {
+        let Some((k, v)) = in_section.then(|| line.split_once('=')).flatten() else {
             continue;
         };
         let val = v.trim();
         match k.trim() {
             "ProxyType" => proxy_type = val.parse().unwrap_or(0),
-            "httpsProxy" => https = parse_kde_proxy_entry(val, "http"),
-            "httpProxy" => http = parse_kde_proxy_entry(val, "http"),
-            "socksProxy" => socks = parse_kde_proxy_entry(val, "socks5"),
-            "NoProxyFor" => no_proxy = val.to_owned(),
+            "httpsProxy" => snap.https = parse_kde_proxy_entry(val, "http"),
+            "httpProxy" => snap.http = parse_kde_proxy_entry(val, "http"),
+            "socksProxy" => snap.socks = parse_kde_proxy_entry(val, "socks5"),
+            "NoProxyFor" => snap.no_proxy = val.to_owned(),
             _ => {}
         }
     }
-    if proxy_type != 1 {
-        return None;
-    }
-    Some(OsProxySnapshot {
-        https,
-        http,
-        socks,
-        no_proxy,
-    })
+    (proxy_type == 1).then_some(snap)
 }
 
 #[cfg(target_os = "linux")]

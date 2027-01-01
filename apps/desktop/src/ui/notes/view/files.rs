@@ -6,23 +6,20 @@ use iris_data::{annotations::FrameIssue, db::DbError};
 use std::{path::Path, time::Duration};
 
 pub(super) fn omitted(issues: &[FrameIssue], english: bool) -> Option<String> {
-    let missing = issues
-        .iter()
-        .filter(|issue| matches!(issue, FrameIssue::Missing(_)))
-        .count();
-    let damaged = issues.len() - missing;
     if issues.is_empty() {
         return None;
     }
-    // The start of each name is enough to find the line in the note.
-    let names = issues
+    let missing = issues
         .iter()
-        .map(|issue| match issue {
-            FrameIssue::Missing(digest) | FrameIssue::Damaged(digest) => {
-                digest.get(..8).unwrap_or(digest)
-            }
+        .filter(|i| matches!(i, FrameIssue::Missing(_)))
+        .count();
+    let damaged = issues.len() - missing;
+    let names: Vec<_> = issues
+        .iter()
+        .map(|i| match i {
+            FrameIssue::Missing(d) | FrameIssue::Damaged(d) => d.get(..8).unwrap_or(d),
         })
-        .collect::<Vec<_>>();
+        .collect();
     Some(if english {
         format!(
             "Exported without some pictures: {missing} missing, {damaged} damaged ({}).",
@@ -37,75 +34,75 @@ pub(super) fn omitted(issues: &[FrameIssue], english: bool) -> Option<String> {
 }
 
 impl NotesView {
-    /// The archive is made from the saved note, so save first.
     pub(super) fn export(&mut self, id: u64, cx: &mut Context<Self>) {
         let a = self.appearance;
         self.want(id, Job::Save, cx);
         let Some(tab) = self.tab(id) else { return };
         let name = text::file_name(&tab.reading.title, a.label("笔记", "Note"));
-        let chosen = cx.prompt_for_new_path(Path::new(""), Some(&name));
-        let profile = self.profile.clone();
+        let (chosen, profile) = (
+            cx.prompt_for_new_path(Path::new(""), Some(&name)),
+            self.profile.clone(),
+        );
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(mut path))) = chosen.await else {
                 return;
             };
             if !path
                 .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                && let Some(file_name) = path.file_name()
             {
-                let mut name = path.file_name().unwrap_or_default().to_owned();
+                let mut name = file_name.to_owned();
                 name.push(".zip");
                 path.set_file_name(name);
             }
-            // The dialog may have been open for a while.
             let note = loop {
-                let state = this.update(cx, |view, _| {
-                    view.tab(id).map(|tab| {
-                        let settled = tab.progress.settled() && tab.frames.is_empty();
-                        let saved = tab.saved_text.is_some() && !tab.progress.dirty();
-                        (settled, tab.note, saved)
-                    })
+                let state = this.update(cx, |v, cx| {
+                    let tab = v.tab(id)?;
+                    let (note, settled) =
+                        (tab.note, tab.progress.settled() && tab.frames.is_empty());
+                    if settled && tab.progress.dirty() && !tab.progress.failed {
+                        v.want(id, Job::Save, cx);
+                        return Some((false, note, false));
+                    }
+                    Some((
+                        settled,
+                        note,
+                        tab.saved_text.is_some() && !tab.progress.dirty(),
+                    ))
                 });
                 match state {
                     Ok(Some((true, note, true))) => break note,
-                    // Saving failed, and that was said already.
-                    Ok(Some((true, _, false))) => return,
+                    Ok(Some((true, _, false))) | Ok(None) | Err(_) => return,
                     Ok(Some((false, ..))) => {
                         cx.background_executor()
                             .timer(Duration::from_millis(100))
-                            .await;
+                            .await
                     }
-                    Ok(None) | Err(_) => return,
                 }
             };
             let done = ask(&profile, cx, move |db| {
                 store::export(db, note, path.clone())
             })
             .await;
-            let _ = this.update(cx, |view, cx| match done {
-                Ok(issues) => match omitted(&issues, a.english()) {
-                    Some(message) => view.warn(message, cx),
-                    None => view.tell(a.label("已导出。", "Exported."), cx),
+            let _ = this.update(cx, |v, cx| match done {
+                Ok(issues) => match omitted(&issues, v.appearance.english()) {
+                    Some(msg) => v.warn(msg, cx),
+                    None => v.tell("已导出。", "Exported.", cx),
                 },
-                Err(DbError::Conflict) => view.warn(
-                    a.label(
-                        "已有同名文件，没有覆盖它。请换个名字再导出。",
-                        "A file with this name exists and was not replaced. Choose another name.",
-                    ),
+                Err(DbError::Conflict) => v.warn_l(
+                    "已有同名文件，没有覆盖它。请换个名字再导出。",
+                    "A file with this name exists and was not replaced. Choose another name.",
                     cx,
                 ),
-                Err(DbError::Invalid) => view.warn(
-                    a.label(
-                        "不能导出到这里，请选一个本机的文件夹。",
-                        "Notes cannot be exported here. Choose a folder on this computer.",
-                    ),
+                Err(DbError::Invalid) => v.warn_l(
+                    "不能导出到这里，请选一个本机的文件夹。",
+                    "Notes cannot be exported here. Choose a folder on this computer.",
                     cx,
                 ),
-                Err(_) => view.warn(
-                    a.label(
-                        "导出失败，请稍后再试。",
-                        "Export failed. Please try again later.",
-                    ),
+                Err(_) => v.warn_l(
+                    "导出失败，请稍后再试。",
+                    "Export failed. Please try again later.",
                     cx,
                 ),
             });
@@ -113,48 +110,42 @@ impl NotesView {
         .detach();
     }
 
-    /// One edit, so undo brings the changes back.
     pub(super) fn revert(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.later(cx, move |view, window, cx| {
-            let Some(tab) = view.tab(id) else { return };
+        self.later(cx, move |v, w, cx| {
+            let Some(tab) = v.tab(id) else { return };
             let Some(saved) = tab.saved_text.clone() else {
                 return;
             };
-            tab.editor.clone().update(cx, |editor, cx| {
-                editor.replace(0..editor.text().len(), &saved, window, cx);
-            });
-            // Saved again, or the discarded text would return as a draft.
-            cx.defer_in(window, move |view, _, cx| view.want(id, Job::Save, cx));
+            tab.editor
+                .clone()
+                .update(cx, |e, cx| e.replace(0..e.text().len(), &saved, w, cx));
+            cx.defer_in(w, move |v, _, cx| v.want(id, Job::Save, cx));
         });
     }
 
     pub(super) fn find_originals(&mut self, cx: &mut Context<Self>) {
-        let profile = self.profile.clone();
-        let a = self.appearance;
-        self.opening = Some(cx.spawn(async move |this, cx| {
-            let found = ask(&profile, cx, |db| store::originals(db)).await;
-            let _ = this.update(cx, |view, cx| match found {
-                Ok(found) if found.is_empty() => view.tell(
-                    a.label("没有可以找回的原文。", "There is nothing to recover."),
-                    cx,
-                ),
+        self.opening = Some(self.run_db(
+            cx,
+            |db| store::originals(db),
+            |v, found, cx| match found {
+                Ok(found) if found.is_empty() => {
+                    v.tell("没有可以找回的原文。", "There is nothing to recover.", cx)
+                }
                 Ok(found) => {
                     let rows = found
                         .into_iter()
-                        .map(|original| (preview::title(original.markdown()), original))
+                        .map(|o| (preview::title(o.markdown()), o))
                         .collect();
-                    view.popup = Some(Popup::Originals { rows, selected: 0 });
+                    v.popup = Some(Popup::Originals { rows, selected: 0 });
                     cx.notify();
                 }
-                Err(_) => view.warn(
-                    a.label(
-                        "现在读不出原文，请稍后再试。",
-                        "Originals cannot be read now. Please try again later.",
-                    ),
+                Err(_) => v.warn_l(
+                    "现在读不出原文，请稍后再试。",
+                    "Originals cannot be read now. Please try again later.",
                     cx,
                 ),
-            });
-        }));
+            },
+        ));
     }
 
     pub(super) fn recover(
@@ -162,25 +153,21 @@ impl NotesView {
         original: std::sync::Arc<iris_data::annotations::Original>,
         cx: &mut Context<Self>,
     ) {
-        let profile = self.profile.clone();
-        let a = self.appearance;
-        cx.spawn(async move |this, cx| {
-            let opened = ask(&profile, cx, move |db| store::restore(db, &original)).await;
-            let _ = this.update(cx, |view, cx| match opened {
+        self.run_db(
+            cx,
+            move |db| store::restore(db, &original),
+            |v, opened, cx| match opened {
                 Ok(opened) => {
-                    let id = view.add(opened, true, cx);
-                    view.activate(id, cx);
-                    view.refresh_list(Duration::ZERO, cx);
+                    v.open_tab(opened, true, cx);
+                    v.refresh_list(Duration::ZERO, cx);
                 }
-                Err(_) => view.warn(
-                    a.label(
-                        "没能找回这篇原文，文件没有改动。",
-                        "This text could not be recovered. Its file was not changed.",
-                    ),
+                Err(_) => v.warn_l(
+                    "没能找回这篇原文，文件没有改动。",
+                    "This text could not be recovered. Its file was not changed.",
                     cx,
                 ),
-            });
-        })
+            },
+        )
         .detach();
     }
 }

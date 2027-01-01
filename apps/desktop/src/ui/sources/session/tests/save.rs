@@ -130,24 +130,29 @@ fn eight_gibibytes_fetch_only_the_selected_tail_and_replay_only_within_live_gran
     );
 }
 
+fn download_grant(file: &Selection, size: u64) -> iris_app::resources::ReadHandle {
+    file.source
+        .grant(ReadPurpose::Download, 0..size, file.expires)
+        .unwrap()
+}
+
+fn start_download(file: &Selection, size: u64, path: &std::path::Path) -> Download {
+    Download::start(
+        ProfileMode::Normal,
+        download_grant(file, size),
+        NewFile::selected(path).unwrap(),
+        None,
+    )
+    .unwrap()
+}
+
 #[test]
 fn pause_and_resume_fetches_only_the_tail_and_cleanup_cannot_remove_a_completed_save() {
     let size = MAX_READ_BYTES as u64 + 4;
     let (server, session, file) = selected(size);
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("selected.bin");
-    let grant = || {
-        file.source
-            .grant(ReadPurpose::Download, 0..size, file.expires)
-            .unwrap()
-    };
-    let mut download = Download::start(
-        ProfileMode::Normal,
-        grant(),
-        NewFile::selected(&path).unwrap(),
-        None,
-    )
-    .unwrap();
+    let mut download = start_download(&file, size, &path);
     let bounds = format!("0-{}", MAX_READ_BYTES - 1);
     let first = "a".repeat(MAX_READ_BYTES);
     let body = reply(&bounds, size, &first, "max-age=30");
@@ -163,7 +168,10 @@ fn pause_and_resume_fetches_only_the_tail_and_cleanup_cannot_remove_a_completed_
     assert_eq!(paused.confirmed(), MAX_READ_BYTES as u64);
     assert!(!path.exists());
     file.source.clear_cache();
-    let mut resumed = local(&server, || paused.resume(ProfileMode::Normal, grant())).unwrap();
+    let mut resumed = local(&server, || {
+        paused.resume(ProfileMode::Normal, download_grant(&file, size))
+    })
+    .unwrap();
     let bounds = format!("{MAX_READ_BYTES}-{}", size - 1);
     let tail = reply(&bounds, size, "end!", "max-age=30");
     assert!(
@@ -186,18 +194,7 @@ fn no_store_is_not_a_checkpoint_and_a_changed_tail_cannot_complete_the_file() {
         let (server, _session, file) = selected(size);
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("save.bin");
-        let grant = || {
-            file.source
-                .grant(ReadPurpose::Download, 0..size, file.expires)
-                .unwrap()
-        };
-        let mut download = Download::start(
-            ProfileMode::Normal,
-            grant(),
-            NewFile::selected(&path).unwrap(),
-            None,
-        )
-        .unwrap();
+        let mut download = start_download(&file, size, &path);
         let bounds = format!("0-{}", MAX_READ_BYTES - 1);
         let body = reply(&bounds, size, &payload, cache);
         assert!(matches!(
@@ -209,7 +206,9 @@ fn no_store_is_not_a_checkpoint_and_a_changed_tail_cannot_complete_the_file() {
             assert!(matches!(download.pause(), Err(DownloadError::NotResumable)));
         } else {
             let paused = download.pause().unwrap();
-            let mut resumed = paused.resume(ProfileMode::Normal, grant()).unwrap();
+            let mut resumed = paused
+                .resume(ProfileMode::Normal, download_grant(&file, size))
+                .unwrap();
             let bounds = format!("{MAX_READ_BYTES}-{}", size - 1);
             assert_eq!(
                 exchange(
@@ -286,25 +285,16 @@ fn rejected_tail_responses_never_deliver_an_old_prefix_or_follow_a_redirect() {
         let (server, _session, file) = selected(size);
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("chosen.bin");
-        let grant = || {
-            file.source
-                .grant(ReadPurpose::Download, 0..size, file.expires)
-                .unwrap()
-        };
-        let sibling = grant();
-        let mut task = Download::start(
-            ProfileMode::Normal,
-            grant(),
-            NewFile::selected(&path).unwrap(),
-            None,
-        )
-        .unwrap();
+        let sibling = download_grant(&file, size);
+        let mut task = start_download(&file, size, &path);
         assert!(matches!(
             exchange(&server, &first, &prefix, || task.advance()),
             Ok(DownloadStep::More { .. })
         ));
         let paused = task.pause().unwrap();
-        let mut resumed = paused.resume(ProfileMode::Normal, grant()).unwrap();
+        let mut resumed = paused
+            .resume(ProfileMode::Normal, download_grant(&file, size))
+            .unwrap();
         let result = exchange(&server, &tail, &response, || resumed.advance());
         if response == no_store || response == vary {
             assert_eq!(result, Err(DownloadError::NotResumable));
@@ -329,18 +319,7 @@ fn throttling_waits_for_a_human_retry_and_lost_authority_discards_the_prefix() {
         let (server, session, file) = selected(size);
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("chosen.bin");
-        let grant = || {
-            file.source
-                .grant(ReadPurpose::Download, 0..size, file.expires)
-                .unwrap()
-        };
-        let mut task = Download::start(
-            ProfileMode::Normal,
-            grant(),
-            NewFile::selected(&path).unwrap(),
-            None,
-        )
-        .unwrap();
+        let mut task = start_download(&file, size, &path);
         assert!(matches!(
             exchange(&server, &first, &prefix, || task.advance()),
             Ok(DownloadStep::More { .. })
@@ -352,7 +331,7 @@ fn throttling_waits_for_a_human_retry_and_lost_authority_discards_the_prefix() {
         );
         let paused = task.pause().unwrap();
         assert_eq!(paused.confirmed(), MAX_READ_BYTES as u64);
-        let reader = grant();
+        let reader = download_grant(&file, size);
         if revoke {
             drop(session);
             assert_eq!(
@@ -379,18 +358,10 @@ fn shared_in_flight_read_survives_one_withdrawal_and_stops_on_the_last() {
         let (server, _session, file) = selected(3);
         let output = tempfile::tempdir().unwrap();
         let path = |leaf| output.path().join(leaf);
-        let start = |leaf| {
-            Download::start(
-                ProfileMode::Normal,
-                file.source
-                    .grant(ReadPurpose::Download, 0..3, file.expires)
-                    .unwrap(),
-                NewFile::selected(&path(leaf)).unwrap(),
-                None,
-            )
-            .unwrap()
-        };
-        let (mut a, mut b) = (start("one"), start("two"));
+        let (mut a, mut b) = (
+            start_download(&file, 3, &path("one")),
+            start_download(&file, 3, &path("two")),
+        );
         let (cancel_a, cancel_b) = (a.cancellation(), b.cancellation());
         let body = if both {
             String::new()

@@ -2,11 +2,13 @@
 //! and open/grant checks. Keyboard arrows navigate across columns; Enter opens
 //! the selected photo; Esc returns cleanly to the active image.
 use super::Desktop;
+use crate::ui::gallery::PhotoGridEntry;
 use crate::ui::kit::{self, Glyph, IconSize, command_button, icons};
 use gpui::{
     Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role, ScrollStrategy,
     Stateful, UniformListScrollHandle, Window, canvas, div, prelude::*, px, uniform_list,
 };
+use std::{cell::Cell, ops::Range, rc::Rc};
 
 const CELL_W: f32 = 156.;
 const CELL_GAP: f32 = 10.;
@@ -20,6 +22,8 @@ pub(super) struct Grid {
     cursor: usize,
     columns: usize,
     scroll: UniformListScrollHandle,
+    /// Gallery index range `[start, end)` for the rows last rendered by `uniform_list`.
+    visible: Rc<Cell<(usize, usize)>>,
 }
 
 impl Grid {
@@ -28,8 +32,9 @@ impl Grid {
             focus: cx.focus_handle(),
             close: cx.focus_handle(),
             cursor,
-            columns: 4,
+            columns: 0,
             scroll: UniformListScrollHandle::new(),
+            visible: Rc::new(Cell::new((0, 0))),
         }
     }
 
@@ -43,6 +48,22 @@ pub(super) fn grid_columns(width: f32) -> usize {
     ((usable + CELL_GAP) / (CELL_W + CELL_GAP))
         .floor()
         .clamp(1., 12.) as usize
+}
+
+fn visible_gallery_span(
+    entries: &[PhotoGridEntry],
+    rows: Range<usize>,
+    cols: usize,
+) -> Range<usize> {
+    if entries.is_empty() || rows.is_empty() || cols == 0 {
+        return 0..0;
+    }
+    let start = rows.start.saturating_mul(cols);
+    if start >= entries.len() {
+        return 0..0;
+    }
+    let end = rows.end.saturating_mul(cols).min(entries.len());
+    entries[start].index..entries[end - 1].index + 1
 }
 
 pub(super) fn moved(
@@ -142,19 +163,35 @@ impl Desktop {
             }
             return true;
         }
+        let cols = self.photo_grid_columns(window);
         let Some(grid) = self.photo.grid.as_mut() else {
             return false;
         };
-        let Some(next) = moved(key, grid.cursor, entries.len(), grid.columns, 3) else {
+        let Some(next) = moved(key, grid.cursor, entries.len(), cols, 3) else {
             return false;
         };
         if next != grid.cursor {
             grid.cursor = next;
             grid.scroll
-                .scroll_to_item(next / grid.columns.max(1), ScrollStrategy::Nearest);
+                .scroll_to_item(next / cols.max(1), ScrollStrategy::Nearest);
             cx.notify();
         }
         true
+    }
+
+    fn photo_grid_columns(&self, window: &Window) -> usize {
+        if let Some(cols) = self
+            .photo
+            .grid
+            .as_ref()
+            .map(|g| g.columns)
+            .filter(|&c| c > 0)
+        {
+            return cols;
+        }
+        let [left, right] = self.gallery.insets(window);
+        let stage_w = (f32::from(window.viewport_size().width) - left - right).max(CELL_W);
+        grid_columns(stage_w)
     }
 
     pub(super) fn photo_grid_overlay(
@@ -165,12 +202,12 @@ impl Desktop {
         let grid = self.photo.grid.as_ref()?;
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
-        let entries = self.gallery_photo_entries();
-        let [left, right] = self.gallery.insets(window);
-        let stage_w = (f32::from(window.viewport_size().width) - left - right).max(CELL_W);
-        let cols = grid_columns(stage_w);
+        let entries = Rc::new(self.gallery_photo_entries());
+        let cols = self.photo_grid_columns(window);
         let row_count = entries.len().div_ceil(cols);
-        let cursor = grid.cursor.min(entries.len().saturating_sub(1));
+        // Reset before layout so an empty grid (where `uniform_list` skips its
+        // render callback) never re-requests the previous non-empty span.
+        grid.visible.set((0, 0));
         let count_label = if a.english() {
             format!("{} photos", entries.len())
         } else {
@@ -195,8 +232,9 @@ impl Desktop {
             t,
         );
         let weak = cx.weak_entity();
-        let range_start = entries.first().map_or(0, |e| e.index);
-        let range_end = entries.last().map_or(0, |e| e.index + 1);
+        let list_entries = Rc::clone(&entries);
+        let list_visible = Rc::clone(&grid.visible);
+        let demand_visible = Rc::clone(&grid.visible);
         let header = kit::hbetween(8.)
             .flex_none()
             .h(px(36.))
@@ -226,16 +264,17 @@ impl Desktop {
         let list = uniform_list(
             "photo-grid-rows",
             row_count,
-            cx.processor(move |view, range: std::ops::Range<usize>, _, cx| {
+            cx.processor(move |view, range: Range<usize>, _, cx| {
                 let a = view.workspace_appearance(cx);
                 let t = a.tokens();
-                let entries = view.gallery_photo_entries();
+                let entries = &list_entries;
                 let current_cursor = view
                     .photo
                     .grid
                     .as_ref()
                     .map_or(0, |g| g.cursor.min(entries.len().saturating_sub(1)));
-                let cols = grid_columns(stage_w);
+                let span = visible_gallery_span(entries, range.clone(), cols);
+                list_visible.set((span.start, span.end));
                 range
                     .map(|row_idx| {
                         let start = row_idx * cols;
@@ -248,7 +287,9 @@ impl Desktop {
                             .items_start()
                             .gap(px(CELL_GAP))
                             .children((start..end).map(|pos| {
-                                let entry = &entries[pos];
+                                let entry = entries[pos];
+                                let title =
+                                    view.gallery_photo_title(entry.index).unwrap_or_default();
                                 let selected = pos == current_cursor;
                                 let art = view
                                     .gallery_photo_art(
@@ -284,7 +325,7 @@ impl Desktop {
                                     .id(("photo-grid-cell", entry.id))
                                     .accessibility_id(format!("photo-grid-cell-{}", entry.id))
                                     .role(Role::Button)
-                                    .aria_label(entry.title.clone())
+                                    .aria_label(title.clone())
                                     .flex_none()
                                     .w(px(CELL_W))
                                     .h(px(ROW_H - 8.))
@@ -307,7 +348,7 @@ impl Desktop {
                                     .gap(px(4.))
                                     .child(art.flex_none())
                                     .child(
-                                        kit::ellipsis_text(entry.title.clone())
+                                        kit::ellipsis_text(title)
                                             .flex_none()
                                             .w_full()
                                             .h(px(20.))
@@ -354,19 +395,22 @@ impl Desktop {
                                 move |bounds, window, cx| {
                                     if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
                                         let _ = weak.update(cx, |view, cx| {
-                                            if let Some(grid) = view.photo.grid.as_mut() {
-                                                grid.columns =
-                                                    grid_columns(f32::from(bounds.size.width));
+                                            let measured =
+                                                grid_columns(f32::from(bounds.size.width));
+                                            if let Some(grid) = view.photo.grid.as_mut()
+                                                && grid.columns != measured
+                                            {
+                                                grid.columns = measured;
+                                                if cols != measured {
+                                                    cx.notify();
+                                                }
                                             }
-                                            let demand = if range_end > range_start {
-                                                range_start..range_end
-                                            } else {
-                                                0..0
-                                            };
+                                            let (start, end) = demand_visible.get();
+                                            let demand =
+                                                if end > start { start..end } else { 0..0 };
                                             view.request_gallery_previews(demand, window, cx);
                                         });
                                     }
-                                    let _ = cursor;
                                 },
                                 |_, (), _, _| {},
                             )
@@ -382,6 +426,22 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_gallery_span_tracks_scrolled_rows_past_256_entries() {
+        let entries: Vec<_> = (0..600)
+            .map(|i| PhotoGridEntry {
+                index: i * 2 + 1,
+                id: i as u64 + 1,
+                current: false,
+            })
+            .collect();
+        assert_eq!(visible_gallery_span(&entries, 0..3, 4), 1..24);
+        assert_eq!(visible_gallery_span(&entries, 100..104, 4), 801..832);
+        assert_eq!(visible_gallery_span(&entries, 149..155, 4), 1193..1200);
+        assert_eq!(visible_gallery_span(&entries, 200..205, 4), 0..0);
+        assert_eq!(visible_gallery_span(&[], 0..3, 4), 0..0);
+    }
 
     #[test]
     fn grid_navigation_clamps_to_bounds_and_row_ends() {

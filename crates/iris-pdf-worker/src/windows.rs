@@ -23,7 +23,6 @@ unsafe extern "system" {
     fn GetCurrentProcess() -> *mut c_void;
     fn CloseHandle(handle: *mut c_void) -> i32;
 }
-
 #[link(name = "advapi32")]
 unsafe extern "system" {
     fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
@@ -41,7 +40,7 @@ fn verify_appcontainer_token() -> Result<(), u8> {
     const TOKEN_IS_APP_CONTAINER: u32 = 29;
     const TOKEN_CAPABILITIES: u32 = 30;
 
-    let mut token: *mut c_void = std::ptr::null_mut();
+    let mut token = std::ptr::null_mut();
     // SAFETY: querying current process token with TOKEN_QUERY.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
         || token.is_null()
@@ -52,22 +51,19 @@ fn verify_appcontainer_token() -> Result<(), u8> {
     impl Drop for TokenGuard {
         fn drop(&mut self) {
             // SAFETY: valid token handle returned by OpenProcessToken.
-            unsafe {
-                CloseHandle(self.0);
-            }
+            unsafe { CloseHandle(self.0) };
         }
     }
     let guard = TokenGuard(token);
 
-    let mut is_ac: u32 = 0;
-    let mut returned: u32 = 0;
+    let (mut is_ac, mut returned) = (0u32, 0u32);
     // SAFETY: buffer is exact size of DWORD for TokenIsAppContainer.
     let ok = unsafe {
         GetTokenInformation(
             guard.0,
             TOKEN_IS_APP_CONTAINER,
-            (&mut is_ac as *mut u32).cast(),
-            std::mem::size_of::<u32>() as u32,
+            (&raw mut is_ac).cast(),
+            4,
             &mut returned,
         )
     };
@@ -76,9 +72,10 @@ fn verify_appcontainer_token() -> Result<(), u8> {
     }
 
     // Ensure zero capabilities are granted to this AppContainer.
+    // `usize` preserves pointer alignment required by `TOKEN_GROUPS::SID_AND_ATTRIBUTES`.
     let mut caps = [0usize; 32];
-    let mut caps_len: u32 = 0;
-    // SAFETY: TokenCapabilities writes a TOKEN_GROUPS header whose first DWORD is GroupCount.
+    let mut caps_len = 0u32;
+    // SAFETY: TokenCapabilities writes a TOKEN_GROUPS header whose leading DWORD is GroupCount.
     let ok_caps = unsafe {
         GetTokenInformation(
             guard.0,
@@ -91,8 +88,7 @@ fn verify_appcontainer_token() -> Result<(), u8> {
     if ok_caps == 0 || caps_len < 4 {
         return Err(12);
     }
-    let group_count = caps[0] as u32;
-    if group_count != 0 {
+    if (caps[0] as u32) != 0 {
         return Err(13);
     }
     Ok(())
@@ -117,8 +113,8 @@ impl Backend {
 }
 
 fn render_winrt(pdf: &[u8], number: u32) -> Result<Frame, u8> {
-    let input_stream = InMemoryRandomAccessStream::new().map_err(|_| 20)?;
-    let out_handle = input_stream.GetOutputStreamAt(0).map_err(|_| 20)?;
+    let input = InMemoryRandomAccessStream::new().map_err(|_| 20)?;
+    let out_handle = input.GetOutputStreamAt(0).map_err(|_| 20)?;
     let writer = DataWriter::CreateDataWriter(&out_handle).map_err(|_| 20)?;
     writer.WriteBytes(pdf).map_err(|_| 20)?;
     writer
@@ -132,20 +128,21 @@ fn render_winrt(pdf: &[u8], number: u32) -> Result<Frame, u8> {
         .join()
         .map_err(|_| 20)?;
     let _ = writer.DetachStream();
-    input_stream.Seek(0).map_err(|_| 20)?;
+    input.Seek(0).map_err(|_| 20)?;
 
-    let doc = match PdfDocument::LoadFromStreamAsync(&input_stream)
+    let doc = match PdfDocument::LoadFromStreamAsync(&input)
         .map_err(|_| 21)?
         .join()
     {
         Ok(doc) => doc,
         Err(err) => {
-            // ERROR_WRONG_PASSWORD (0x8007052B) / ERROR_INVALID_PASSWORD (0x80070056) / E_ACCESSDENIED (0x80070005)
+            // ERROR_WRONG_PASSWORD / ERROR_INVALID_PASSWORD / E_ACCESSDENIED
             let code = err.code().0 as u32;
-            if matches!(code, 0x8007_052B | 0x8007_0056 | 0x8007_0005) {
-                return Err(PASSWORD);
-            }
-            return Err(21);
+            return Err(if matches!(code, 0x8007_052B | 0x8007_0056 | 0x8007_0005) {
+                PASSWORD
+            } else {
+                21
+            });
         }
     };
     if doc.IsPasswordProtected().unwrap_or(false) {
@@ -174,22 +171,25 @@ fn render_winrt(pdf: &[u8], number: u32) -> Result<Frame, u8> {
             B: 255,
         })
         .map_err(|_| 23)?;
-    let png_id = BitmapEncoder::PngEncoderId().map_err(|_| 23)?;
-    options.SetBitmapEncoderId(png_id).map_err(|_| 23)?;
+    // Uncompressed BMP skips pointless zlib PNG encode+decode in memory.
+    let bmp_id = BitmapEncoder::BmpEncoderId().map_err(|_| 23)?;
+    options.SetBitmapEncoderId(bmp_id).map_err(|_| 23)?;
 
-    let rendered_stream = InMemoryRandomAccessStream::new().map_err(|_| 23)?;
-    page.RenderWithOptionsToStreamAsync(&rendered_stream, &options)
+    let rendered = InMemoryRandomAccessStream::new().map_err(|_| 23)?;
+    page.RenderWithOptionsToStreamAsync(&rendered, &options)
         .map_err(|_| 23)?
         .join()
         .map_err(|_| 23)?;
-    rendered_stream.Seek(0).map_err(|_| 23)?;
+    rendered.Seek(0).map_err(|_| 23)?;
 
-    let decoder = BitmapDecoder::CreateAsync(&rendered_stream)
+    let decoder = BitmapDecoder::CreateAsync(&rendered)
         .map_err(|_| 24)?
         .join()
         .map_err(|_| 24)?;
-    let pixel_w = decoder.PixelWidth().map_err(|_| 24)?;
-    let pixel_h = decoder.PixelHeight().map_err(|_| 24)?;
+    let (pixel_w, pixel_h) = (
+        decoder.PixelWidth().map_err(|_| 24)?,
+        decoder.PixelHeight().map_err(|_| 24)?,
+    );
     if !(1..=MAX_EDGE).contains(&pixel_w) || !(1..=MAX_EDGE).contains(&pixel_h) {
         return Err(FAILED);
     }
@@ -205,8 +205,11 @@ fn render_winrt(pdf: &[u8], number: u32) -> Result<Frame, u8> {
         .map_err(|_| 24)?
         .join()
         .map_err(|_| 24)?;
-    let raw = provider.DetachPixelData().map_err(|_| 24)?;
-    let bgra = raw.as_slice().to_vec();
+    let bgra = provider
+        .DetachPixelData()
+        .map_err(|_| 24)?
+        .as_slice()
+        .to_vec();
     let expected = (pixel_w as usize)
         .checked_mul(pixel_h as usize)
         .and_then(|px| px.checked_mul(4))

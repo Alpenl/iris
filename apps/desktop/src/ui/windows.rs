@@ -373,8 +373,14 @@ pub fn launch(
             // Settings and notes have windows without a player that could quit.
             cx.observe_keystrokes(|event, window, cx| {
                 let stroke = &event.keystroke;
+                let recording_shortcut = window
+                    .window_handle()
+                    .downcast::<SettingsWindow>()
+                    .and_then(|handle| handle.read(cx).ok())
+                    .is_some_and(SettingsWindow::is_recording_shortcut);
                 if stroke.key == "q"
                     && stroke.modifiers == gpui::Modifiers::secondary_key(cx)
+                    && !recording_shortcut
                     && window.window_handle().downcast::<Desktop>().is_none()
                 {
                     cx.defer(Windows::quit_any);
@@ -718,11 +724,9 @@ impl Windows {
                         let _ = handle.update(cx, Desktop::request_close);
                     }
                     Ok(handle) => {
-                        #[cfg(windows)]
-                        let _ =
-                            handle.update(cx, |_, window, _| platform::request_foreground(window));
-                        #[cfg(not(windows))]
-                        let _ = handle.update(cx, |_, window, _| window.activate_window());
+                        let _ = handle.update(cx, |_, window, _| {
+                            settings_bridge::raise_window(window);
+                        });
                         if origin.is_none() {
                             cx.activate(true);
                         }
@@ -768,22 +772,20 @@ impl Windows {
         notice: Option<SharedString>,
         cx: &mut App,
     ) {
-        let handle = {
+        let Some((handle, resolved_owner)) = ({
             let windows = cx.global::<Self>();
-            let Some(host) = windows.settings.as_ref() else {
-                return;
-            };
-            let matches = host.mode == mode
-                && (mode == startup::Mode::Normal
-                    || owner
-                        .as_ref()
-                        .is_some_and(|w| w.entity_id() == host.owner.entity_id()));
-            matches.then_some(host.handle)
-        };
-        let Some(handle) = handle else {
+            windows.settings.as_ref().and_then(|host| {
+                let matches = host.mode == mode
+                    && (mode == startup::Mode::Normal
+                        || owner
+                            .as_ref()
+                            .is_some_and(|w| w.entity_id() == host.owner.entity_id()));
+                matches.then(|| (host.handle, owner.unwrap_or_else(|| host.owner.clone())))
+            })
+        }) else {
             return;
         };
-        let state = Self::build_settings_state(mode, owner.as_ref(), notice, cx);
+        let state = Self::build_settings_state(mode, Some(&resolved_owner), notice, cx);
         let title = if state.resolved_english {
             "Settings"
         } else {
@@ -792,6 +794,13 @@ impl Windows {
         let _ = handle.update(cx, |view, window, cx| {
             window.set_window_title(title);
             view.sync(state, window, cx);
+        });
+    }
+
+    fn close_settings_handle(handle: WindowHandle<SettingsWindow>, cx: &mut App) {
+        let _ = handle.update(cx, |view, window, cx| {
+            view.forget_appearance(window, cx);
+            window.remove_window();
         });
     }
 
@@ -818,20 +827,10 @@ impl Windows {
             Some(Ok(handle)) => {
                 Self::refresh_settings_metadata(mode, cx);
                 Self::sync_settings_for(mode, Some(owner), None, cx);
-                let _ = handle.update(cx, |_, window, _| {
-                    #[cfg(windows)]
-                    platform::request_foreground(window);
-                    #[cfg(not(windows))]
-                    window.activate_window();
-                });
+                let _ = handle.update(cx, |_, window, _| settings_bridge::raise_window(window));
                 return;
             }
-            Some(Err(stale)) => {
-                let _ = stale.handle.update(cx, |view, window, cx| {
-                    view.forget_appearance(window, cx);
-                    window.remove_window();
-                });
-            }
+            Some(Err(stale)) => Self::close_settings_handle(stale.handle, cx),
             None => {}
         }
 
@@ -875,10 +874,7 @@ impl Windows {
                 windows.settings_opening = false;
                 match result {
                     Ok(handle) if windows.quitting || windows.owners.is_empty() => {
-                        let _ = handle.update(cx, |view, window, cx| {
-                            view.forget_appearance(window, cx);
-                            window.remove_window();
-                        });
+                        Self::close_settings_handle(handle, cx);
                     }
                     Ok(handle) => {
                         windows.settings = Some(SettingsHost {
@@ -887,10 +883,7 @@ impl Windows {
                             owner,
                         });
                         let _ = handle.update(cx, |_, window, _| {
-                            #[cfg(windows)]
-                            platform::request_foreground(window);
-                            #[cfg(not(windows))]
-                            window.activate_window();
+                            settings_bridge::raise_window(window);
                         });
                     }
                     Err(_) => {}
@@ -904,45 +897,11 @@ impl Windows {
         if cx.global::<Self>().quitting {
             return;
         }
-        let target = {
-            let owners = &cx.global::<Self>().owners;
-            let owner_id = owner.entity_id();
-            let matching_owner = cx
-                .windows()
-                .into_iter()
-                .filter_map(|h| h.downcast::<Desktop>())
-                .find(|handle| {
-                    owners
-                        .get(&handle.window_id())
-                        .is_some_and(|e| e.entity_id() == owner_id)
-                        && handle
-                            .read(cx)
-                            .is_ok_and(|v| v.mode == mode && v.player.phase() != Phase::Closed)
-                });
-            matching_owner.or_else(|| {
-                if mode != startup::Mode::Normal {
-                    return None;
-                }
-                cx.windows()
-                    .into_iter()
-                    .filter_map(|h| h.downcast::<Desktop>())
-                    .find(|handle| {
-                        handle.read(cx).is_ok_and(|v| {
-                            v.mode == startup::Mode::Normal
-                                && v.reference.is_none()
-                                && v.player.phase() != Phase::Closed
-                        })
-                    })
-            })
-        };
-        let Some(target) = target else {
+        let Some(target) = settings_bridge::find_target_window(mode, &owner, cx) else {
             return;
         };
         let _ = target.update(cx, |view, window, cx| {
-            #[cfg(windows)]
-            platform::request_foreground(window);
-            #[cfg(not(windows))]
-            window.activate_window();
+            settings_bridge::raise_window(window);
             view.begin_help(window, cx);
         });
     }
@@ -996,10 +955,7 @@ impl Windows {
         // A window may have opened while the notes were being stored.
         if cx.global::<Self>().idle() {
             if let Some(settings) = cx.global_mut::<Self>().settings.take() {
-                let _ = settings.handle.update(cx, |view, window, cx| {
-                    view.forget_appearance(window, cx);
-                    window.remove_window();
-                });
+                Self::close_settings_handle(settings.handle, cx);
             }
             cx.quit();
         }
@@ -1167,6 +1123,19 @@ fn send_pointer(
 }
 
 #[cfg(feature = "devtools")]
+fn env_lower(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+}
+
+#[cfg(feature = "devtools")]
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v.trim() == "1")
+}
+
+#[cfg(feature = "devtools")]
 fn schedule_dev_snapshot(
     root: &Entity<Desktop>,
     window: &mut Window,
@@ -1177,46 +1146,24 @@ fn schedule_dev_snapshot(
         return;
     };
     let path = PathBuf::from(path);
-    let theme_id: Option<&'static str> =
-        std::env::var("IRIS_DEV_SNAPSHOT_THEME")
-            .ok()
-            .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
-                "0" | "graphite" => Some("graphite"),
-                "1" | "oled" => Some("oled"),
-                "2" | "studio" | "warm-film" => Some("studio"),
-                "3" | "glacier" => Some("glacier"),
-                "4" | "daylight" | "light" => Some("daylight"),
-                "5" | "paper" | "warm-paper" => Some("paper"),
-                _ => None,
-            });
-    let english = std::env::var("IRIS_DEV_SNAPSHOT_LANG")
-        .ok()
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("en"));
-    let dock_style = std::env::var("IRIS_DEV_SNAPSHOT_DOCK")
-        .ok()
-        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
-            "docked" => Some("docked"),
-            "floating" => Some("floating"),
-            _ => None,
-        });
-    let timeline_vis = std::env::var("IRIS_DEV_SNAPSHOT_TIMELINE")
-        .ok()
-        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
-            "always" => Some("always"),
-            "hover" => Some("hover"),
-            "hidden" => Some("hidden"),
-            _ => None,
-        });
-    let sidebar_side = std::env::var("IRIS_DEV_SNAPSHOT_SIDEBAR")
-        .ok()
-        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
-            "left" => Some("left"),
-            "right" => Some("right"),
-            _ => None,
-        });
-    let settings_tab = std::env::var("IRIS_DEV_SNAPSHOT_SETTINGS_TAB")
-        .ok()
-        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+    let theme_id = env_lower("IRIS_DEV_SNAPSHOT_THEME").and_then(|v| match v.as_str() {
+        "0" | "graphite" => Some("graphite"),
+        "1" | "oled" => Some("oled"),
+        "2" | "studio" | "warm-film" => Some("studio"),
+        "3" | "glacier" => Some("glacier"),
+        "4" | "daylight" | "light" => Some("daylight"),
+        "5" | "paper" | "warm-paper" => Some("paper"),
+        _ => None,
+    });
+    let english = env_lower("IRIS_DEV_SNAPSHOT_LANG").as_deref() == Some("en");
+    let dock_style =
+        env_lower("IRIS_DEV_SNAPSHOT_DOCK").filter(|v| matches!(v.as_str(), "docked" | "floating"));
+    let timeline_vis = env_lower("IRIS_DEV_SNAPSHOT_TIMELINE")
+        .filter(|v| matches!(v.as_str(), "always" | "hover" | "hidden"));
+    let sidebar_side =
+        env_lower("IRIS_DEV_SNAPSHOT_SIDEBAR").filter(|v| matches!(v.as_str(), "left" | "right"));
+    let settings_tab = env_lower("IRIS_DEV_SNAPSHOT_SETTINGS_TAB")
+        .and_then(|v| match v.as_str() {
             "general" => Some(super::settings::Category::General),
             "appearance" => Some(super::settings::Category::Appearance),
             "playback" => Some(super::settings::Category::Playback),
@@ -1227,9 +1174,8 @@ fn schedule_dev_snapshot(
             _ => None,
         })
         .unwrap_or_default();
-    let settings_subpage = std::env::var("IRIS_DEV_SNAPSHOT_SETTINGS_SUBPAGE")
-        .ok()
-        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
+    let settings_subpage =
+        env_lower("IRIS_DEV_SNAPSHOT_SETTINGS_SUBPAGE").and_then(|v| match v.as_str() {
             "account" => Some(super::settings::Subpage::Account),
             "files" => Some(super::settings::Subpage::Files),
             "backup" => Some(super::settings::Subpage::Backup),
@@ -1239,43 +1185,26 @@ fn schedule_dev_snapshot(
             "add" | "plugin_add" => Some(super::settings::Subpage::PluginAdd),
             _ => None,
         });
-    let fine_tools = std::env::var("IRIS_DEV_SNAPSHOT_FINE_TOOLS").is_ok_and(|v| v.trim() == "1");
-    let osd_pos = std::env::var("IRIS_DEV_SNAPSHOT_OSD").ok().and_then(|raw| {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "top_center" => Some("top_center"),
-            "top_left" => Some("top_left"),
-            "top_right" => Some("top_right"),
-            "bottom_center" => Some("bottom_center"),
-            _ => None,
-        }
+    let fine_tools = env_flag("IRIS_DEV_SNAPSHOT_FINE_TOOLS");
+    let osd_pos = env_lower("IRIS_DEV_SNAPSHOT_OSD").filter(|v| {
+        matches!(
+            v.as_str(),
+            "top_center" | "top_left" | "top_right" | "bottom_center"
+        )
     });
-    let clock_mode = std::env::var("IRIS_DEV_SNAPSHOT_CLOCK")
-        .ok()
-        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
-            "hm" => Some("hm"),
-            "hms" => Some("hms"),
-            _ => None,
-        });
-    let photo_grid = std::env::var("IRIS_DEV_SNAPSHOT_PHOTO_GRID").is_ok_and(|v| v.trim() == "1");
-    let photo_zoom = std::env::var("IRIS_DEV_SNAPSHOT_PHOTO_ZOOM").is_ok_and(|v| v.trim() == "1");
-    let rotate_cw = std::env::var("IRIS_DEV_SNAPSHOT_ROTATE_CW").is_ok_and(|v| v.trim() == "1");
-    let context_menu_kind = std::env::var("IRIS_DEV_SNAPSHOT_CONTEXT_MENU")
-        .ok()
-        .and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
-            "stage" => Some("stage"),
-            "gallery" => Some("gallery"),
-            _ => None,
-        });
-    let settings_advanced =
-        std::env::var("IRIS_DEV_SNAPSHOT_SETTINGS_ADVANCED").is_ok_and(|v| v.trim() == "1");
+    let clock_mode =
+        env_lower("IRIS_DEV_SNAPSHOT_CLOCK").filter(|v| matches!(v.as_str(), "hm" | "hms"));
+    let photo_grid = env_flag("IRIS_DEV_SNAPSHOT_PHOTO_GRID");
+    let photo_zoom = env_flag("IRIS_DEV_SNAPSHOT_PHOTO_ZOOM");
+    let rotate_cw = env_flag("IRIS_DEV_SNAPSHOT_ROTATE_CW");
+    let context_menu_kind = env_lower("IRIS_DEV_SNAPSHOT_CONTEXT_MENU")
+        .filter(|v| matches!(v.as_str(), "stage" | "gallery"));
+    let settings_advanced = env_flag("IRIS_DEV_SNAPSHOT_SETTINGS_ADVANCED");
     let settings_query = std::env::var("IRIS_DEV_SNAPSHOT_SETTINGS_QUERY")
         .ok()
         .filter(|v| !v.is_empty());
-    let settings_jump =
-        std::env::var("IRIS_DEV_SNAPSHOT_SETTINGS_JUMP").is_ok_and(|v| v.trim() == "1");
-    let panel = std::env::var("IRIS_DEV_SNAPSHOT_PANEL")
-        .ok()
-        .map(|v| v.trim().to_ascii_lowercase());
+    let settings_jump = env_flag("IRIS_DEV_SNAPSHOT_SETTINGS_JUMP");
+    let panel = env_lower("IRIS_DEV_SNAPSHOT_PANEL");
     let delay_ms: u64 = std::env::var("IRIS_DEV_SNAPSHOT_DELAY_MS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
@@ -1283,7 +1212,7 @@ fn schedule_dev_snapshot(
     // `x,y` moves there (a negative y counts from the bottom), `down` and `up`
     // press and release, `exit` leaves the window and `rest` waits.
     let pointer = std::env::var("IRIS_DEV_SNAPSHOT_POINTER").unwrap_or_default();
-    let keep_open = std::env::var_os("IRIS_DEV_SNAPSHOT_KEEP_OPEN").is_some_and(|v| v == "1");
+    let keep_open = env_flag("IRIS_DEV_SNAPSHOT_KEEP_OPEN");
     let Some(handle) = window.window_handle().downcast::<Desktop>() else {
         return;
     };
@@ -1304,22 +1233,22 @@ fn schedule_dev_snapshot(
             prefs.language = "en".to_owned();
         }
         if let Some(dock) = dock_style {
-            prefs.dock_style = dock.to_owned();
+            prefs.dock_style = dock;
         }
         if let Some(vis) = timeline_vis {
-            prefs.timeline_visibility = vis.to_owned();
+            prefs.timeline_visibility = vis;
         }
         if let Some(side) = sidebar_side {
-            prefs.sidebar_side = side.to_owned();
+            prefs.sidebar_side = side;
         }
         if fine_tools {
             prefs.fine_tools = true;
         }
         if let Some(pos) = osd_pos {
-            prefs.osd_position = pos.to_owned();
+            prefs.osd_position = pos;
         }
         if let Some(clock) = clock_mode {
-            prefs.fullscreen_clock = clock.to_owned();
+            prefs.fullscreen_clock = clock;
         }
         cx.global_mut::<Windows>().preferences = prefs.clone();
         root.update(cx, |view, cx| {
@@ -1443,7 +1372,7 @@ fn schedule_dev_snapshot(
                 .timer(std::time::Duration::from_millis(220))
                 .await;
         }
-        if let Some(menu_kind) = context_menu_kind {
+        if let Some(menu_kind) = context_menu_kind.as_deref() {
             cx.update(|cx| {
                 let _ = handle.update(cx, |view, window, cx| match menu_kind {
                     "stage" => view.open_stage_menu(gpui::point(px(260.), px(160.)), window, cx),
@@ -1508,10 +1437,7 @@ fn schedule_dev_snapshot(
         if !keep_open {
             let _ = cx.update(|cx| {
                 if let Some(settings) = cx.global_mut::<Windows>().settings.take() {
-                    let _ = settings.handle.update(cx, |view, window, cx| {
-                        view.forget_appearance(window, cx);
-                        window.remove_window();
-                    });
+                    Windows::close_settings_handle(settings.handle, cx);
                 }
                 handle.update(cx, Desktop::request_close)
             });

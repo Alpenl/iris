@@ -246,3 +246,29 @@ fn a_personal_preset_cannot_name_a_plugin_theme_or_inject_colors() {
         assert!(Layout::read(&serde_json::to_vec(&value).unwrap()).is_err());
     }
 }
+
+#[test]
+fn preset_slot_label_matches_zh_and_en_for_all_slots() {
+    let zh = Appearance::default();
+    let en = Appearance::default().with_english(true);
+    assert_eq!(preset_slot_label(None, zh), ("默认", false));
+    assert_eq!(preset_slot_label(None, en), ("Default", false));
+    assert_eq!(preset_slot_label(Some(Slot::Browse), zh), ("浏览", true));
+    assert_eq!(preset_slot_label(Some(Slot::Browse), en), ("Browse", true));
+    assert_eq!(
+        preset_slot_label(Some(Slot::Compare), zh),
+        ("逐帧对照", true)
+    );
+    assert_eq!(
+        preset_slot_label(Some(Slot::Compare), en),
+        ("Compare frames", true)
+    );
+    assert_eq!(
+        preset_slot_label(Some(Slot::Personal), zh),
+        ("我的预设", true)
+    );
+    assert_eq!(
+        preset_slot_label(Some(Slot::Personal), en),
+        ("My preset", true)
+    );
+}

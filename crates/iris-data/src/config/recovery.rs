@@ -12,23 +12,22 @@ pub struct DamagedFile {
 }
 
 impl DeviceFile<'_> {
+    /// Inspect each section; damaged files are never auto-repaired.
     pub fn damaged<T: serde::de::DeserializeOwned + serde::Serialize + 'static>(
         mut self,
         valid: impl FnOnce(T) -> bool,
     ) -> io::Result<Option<DamagedFile>> {
         match self.read::<T>() {
-            Ok(Some(value)) => {
-                if valid(value) {
+            Ok(Some(v)) => {
+                if valid(v) {
                     Ok(None)
                 } else {
                     DamagedFile::review(self.file)
                 }
             }
             Ok(None) => Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                DamagedFile::review(self.file)
-            }
-            Err(error) => Err(error),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => DamagedFile::review(self.file),
+            Err(e) => Err(e),
         }
     }
 }

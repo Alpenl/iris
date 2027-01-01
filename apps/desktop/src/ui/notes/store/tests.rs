@@ -254,37 +254,22 @@ fn links_find_a_present_copy_and_missing_files_stay_known() {
     let kinds: Vec<_> = key.iter().map(|k| place(&db, *k).unwrap().kind).collect();
     assert_eq!(kinds, [Kind::Video, Kind::Video, Kind::Audio, Kind::Photo]);
 
-    let to_video = TimeLink {
-        position_ms: 1,
-        media: Some(video.clone()),
-    };
     let own = NoteTarget::Media(key[1]);
-    let at = |link: &TimeLink, note: &NoteTarget| locate_time(&db, link, note.clone());
-    assert_eq!(at(&to_video, &no_media()).unwrap().key, key[0]);
+    assert_eq!(locate(&db, Some(&video), &no_media()).unwrap().key, key[0]);
     // The note's own copy wins while it is there.
-    assert_eq!(at(&to_video, &own).unwrap().key, key[1]);
+    assert_eq!(locate(&db, Some(&video), &own).unwrap().key, key[1]);
     fs::remove_file(media.join("b.mkv")).unwrap();
-    assert_eq!(at(&to_video, &own).unwrap().key, key[0]);
+    assert_eq!(locate(&db, Some(&video), &own).unwrap().key, key[0]);
 
-    let bare = TimeLink {
-        position_ms: 1,
-        media: None,
-    };
-    let gone = at(&bare, &own).unwrap();
+    let gone = locate(&db, None, &own).unwrap();
     assert_eq!((gone.key, gone.path), (key[1], None));
-    assert_eq!(at(&bare, &no_media()), Err(DbError::Stale));
-    let point = PointLink {
-        x: 1,
-        y: 2,
-        media: photo.clone(),
-    };
-    let found = locate_point(&db, &point, no_media()).unwrap();
+    assert_eq!(locate(&db, None, &no_media()), Err(DbError::Stale));
+    let found = locate(&db, Some(&photo), &no_media()).unwrap();
     assert_eq!(found.path, Some(media.join("d.jpg")));
-    let unknown = PointLink {
-        media: "a".repeat(64),
-        ..point
-    };
-    assert_eq!(locate_point(&db, &unknown, no_media()), Err(DbError::Stale));
+    assert_eq!(
+        locate(&db, Some(&"a".repeat(64)), &no_media()),
+        Err(DbError::Stale)
+    );
     let replaced = MediaKey {
         revision: ContentRevision(99),
         ..key[0]
@@ -460,4 +445,144 @@ fn notes_of_the_same_name_show_what_follows() {
             ("音频", "01:48 前奏 鼓", true),
         ]
     );
+}
+
+#[test]
+fn recovered_orphan_inherits_no_old_media_links_or_pictures() {
+    let f = fixture();
+    let mut db = Database::open(&f.profile).unwrap();
+    let key = index(&mut db, &f.root, &[("clip.mkv", "video_bytes")]);
+    let pic = jpeg([40, 50, 60]);
+    let digest = sha(&pic);
+    let body = format!("[00:05](#t=5000)\n![图](attachment:{digest})\n");
+    let orig = create(&db, NoteTarget::Media(key[0])).unwrap();
+    attach(&mut db, &orig.work, body.clone(), &pic).unwrap();
+    save(&mut db, &orig.work, body.clone()).unwrap();
+    assert!(picture(&db, &orig.work, &digest).unwrap().is_some());
+
+    fs::write(f.profile.works_dir().unwrap().join("orphan.md"), &body).unwrap();
+    let found = originals(&db).unwrap();
+    assert_eq!(found.len(), 1);
+    let recovered = restore(&mut db, &found[0]).unwrap();
+    assert_eq!(recovered.target, NoteTarget::General);
+    assert_eq!(locate(&db, None, &recovered.target), Err(DbError::Stale));
+    assert!(picture(&db, &recovered.work, &digest).unwrap().is_none());
+}
+
+#[test]
+fn unmatched_media_never_substitutes_same_filename() {
+    let f = fixture();
+    let mut db = Database::open(&f.profile).unwrap();
+    let _key = index(&mut db, &f.root, &[("scene.mkv", "real_content")]);
+    for old_key in [
+        "scene.mkv".to_string(),
+        f.root.join("scene.mkv").to_string_lossy().into_owned(),
+    ] {
+        let unmatched = NoteTarget::Unmatched(old_key);
+        assert_eq!(locate(&db, None, &unmatched), Err(DbError::Stale));
+        assert!(related(&db, "[00:01](#t=1)", unmatched).unwrap().is_empty());
+    }
+    let wrong_digest = "9".repeat(64);
+    assert_eq!(
+        locate(&db, Some(&wrong_digest), &no_media()),
+        Err(DbError::Stale)
+    );
+    assert!(
+        related(
+            &db,
+            &format!("[00:01](#t=1&media={wrong_digest})"),
+            no_media()
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn export_distinguishes_missing_and_damaged_attachments_and_keeps_note_intact() {
+    let f = fixture();
+    let mut db = Database::open(&f.profile).unwrap();
+    let (good_jpg, bad_jpg) = (jpeg([1, 2, 3]), jpeg([4, 5, 6]));
+    let (good, bad, missing) = (sha(&good_jpg), sha(&bad_jpg), "c".repeat(64));
+    let body = format!(
+        "原文仍在\n![好](attachment:{good})\n![坏](attachment:{bad})\n![缺](attachment:{missing})\n"
+    );
+    let note = create(&db, no_media()).unwrap();
+    attach(&mut db, &note.work, body.clone(), &good_jpg).unwrap();
+    attach(&mut db, &note.work, body.clone(), &bad_jpg).unwrap();
+    let id = save(&mut db, &note.work, body.clone()).unwrap().id;
+    let mut corrupted = false;
+    for entry in fs::read_dir(f.profile.works_dir().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().contains(&bad))
+        {
+            fs::write(&path, b"corrupted").unwrap();
+            corrupted = true;
+        }
+    }
+    assert!(corrupted);
+    let issues = export(&db, id, f.root.join("mixed.zip")).unwrap();
+    assert!(issues.contains(&FrameIssue::Damaged(bad)));
+    assert!(issues.contains(&FrameIssue::Missing(missing)));
+    assert_eq!(issues.len(), 2);
+    assert_eq!(open(&db, Key::Saved(id)).unwrap().text, body);
+}
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_store_workloads() {
+    use std::time::Instant;
+    let f = fixture();
+    let mut db = Database::open(&f.profile).unwrap();
+    let files: Vec<_> = (0..20)
+        .map(|i| (format!("clip_{i:02}.mkv"), format!("media_content_{i:02}")))
+        .collect();
+    let refs: Vec<_> = files
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_str()))
+        .collect();
+    let keys = index(&mut db, &f.root, &refs);
+    let digests: Vec<_> = files.iter().map(|(_, b)| sha(b.as_bytes())).collect();
+    let tail = "普通正文行，记录镜头与声音的细节。\n".repeat(400);
+    for i in 0..50 {
+        let head = if i % 5 == 0 {
+            "# 同名笔记".into()
+        } else {
+            format!("# 笔记 {i}")
+        };
+        written(
+            &mut db,
+            NoteTarget::Media(keys[i % keys.len()]),
+            &format!("{head}\n第 {i} 篇摘要\n{tail}"),
+        );
+    }
+    let mut rel = (0..500)
+        .map(|i| format!("[00:01](#t={i}) "))
+        .collect::<String>();
+    for i in 0..200 {
+        rel.push_str(&format!(
+            "[00:02](#t={i}&media={}) ",
+            digests[i % digests.len()]
+        ));
+    }
+    fn run<R>(name: &str, mut f: impl FnMut() -> R) {
+        std::hint::black_box(f());
+        let t = Instant::now();
+        for _ in 0..5 {
+            std::hint::black_box(f());
+        }
+        let per = t.elapsed() / 5;
+        println!(
+            "BENCH {name:<32} {:>8.3} ms ({:>8} us)",
+            per.as_secs_f64() * 1000.0,
+            per.as_micros()
+        );
+    }
+    let own = NoteTarget::Media(keys[0]);
+    run("store_list_50x20k", || list(&db, "").unwrap());
+    run("store_related_500bare_200dig", || {
+        related(&db, &rel, own.clone()).unwrap()
+    });
 }

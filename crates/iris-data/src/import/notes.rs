@@ -104,8 +104,7 @@ impl Snapshot {
             return Err(InvalidSource);
         }
         let refs = References::read(&markdown);
-        let mut frames = BTreeMap::new();
-        let mut images = None;
+        let (mut frames, mut images) = (BTreeMap::new(), None);
         if refs.frames().next().is_some() {
             let folder = assets(&notes, stem)?;
             if let Some(dir) = &folder {
@@ -115,19 +114,21 @@ impl Snapshot {
             }
             let mut budget = FRAME_BUDGET;
             for digest in refs.frames() {
-                let image = match &folder {
-                    Some(dir) => read(&dir.join(format!("{digest}.jpg")), IMAGE_LIMIT)?,
-                    None => None,
-                };
-                let frame = if let Some((bytes, stamp)) = image {
-                    budget = budget.checked_sub(bytes.len()).ok_or(InvalidSource)?;
-                    if verify_jpeg(digest, &bytes).is_ok() {
-                        Frame::Verified(stamp)
-                    } else {
-                        Frame::Damaged(stamp)
+                let image = folder
+                    .as_deref()
+                    .map(|dir| read(&dir.join(format!("{digest}.jpg")), IMAGE_LIMIT))
+                    .transpose()?
+                    .flatten();
+                let frame = match image {
+                    Some((bytes, stamp)) => {
+                        budget = budget.checked_sub(bytes.len()).ok_or(InvalidSource)?;
+                        if verify_jpeg(digest, &bytes).is_ok() {
+                            Frame::Verified(stamp)
+                        } else {
+                            Frame::Damaged(stamp)
+                        }
                     }
-                } else {
-                    Frame::Missing
+                    None => Frame::Missing,
                 };
                 frames.insert(digest.to_owned(), frame);
             }
@@ -166,11 +167,7 @@ impl Version {
             return Ok(());
         }
         let Some(dir) = assets(&notes, &self.stem)? else {
-            return if self.images.is_none() {
-                Ok(())
-            } else {
-                Err(SourceChanged)
-            };
+            return self.images.is_none().then_some(()).ok_or(SourceChanged);
         };
         verify(
             &dir.join(".lock"),
@@ -179,7 +176,7 @@ impl Version {
         for (digest, frame) in &self.frames {
             let expected = match frame {
                 Frame::Missing => None,
-                Frame::Damaged(stamp) | Frame::Verified(stamp) => Some(stamp),
+                Frame::Damaged(s) | Frame::Verified(s) => Some(s),
             };
             verify(&dir.join(format!("{digest}.jpg")), expected)?;
         }

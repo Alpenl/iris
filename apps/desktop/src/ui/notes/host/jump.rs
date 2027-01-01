@@ -1,21 +1,25 @@
-//! Following a link into a file. Opening another file takes several steps,
-//! and anything the user opens meanwhile wins over the jump.
+//! Following a link into a file. Whatever the user opens meanwhile wins.
 use crate::ui::notes::{Place, Spot};
 use iris_app::{LoadId, resume::MediaKey};
+use iris_base::rt::CancelToken;
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CancelOnDrop(CancelToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 enum Stage {
-    /// The file on disk is compared with the library entry.
     Checking {
         ticket: u64,
         inputs: u64,
         showing: Option<LoadId>,
+        _cancel: CancelOnDrop,
     },
-    /// Handed to the inputs under this revision, not yet loading.
-    Opening {
-        inputs: u64,
-    },
+    Opening(u64),
     Loading(LoadId),
 }
 
@@ -37,9 +41,7 @@ pub(super) enum Landing {
     Seek(Duration),
     Mark(f32, f32),
     Stay,
-    /// The note names a moment after the end.
     Beyond,
-    /// Another file now stands where the note expected its own.
     Changed,
 }
 
@@ -71,8 +73,9 @@ impl Jump {
         paused: bool,
         inputs: u64,
         showing: Option<LoadId>,
-    ) -> u64 {
+    ) -> (u64, CancelToken) {
         self.tickets += 1;
+        let cancel = CancelToken::new();
         self.pending = Some(Pending {
             place,
             spot,
@@ -81,60 +84,53 @@ impl Jump {
                 ticket: self.tickets,
                 inputs,
                 showing,
+                _cancel: CancelOnDrop(cancel.clone()),
             },
         });
-        self.tickets
+        (self.tickets, cancel)
     }
 
     pub fn cancel(&mut self) {
         self.pending = None;
     }
 
-    /// Whether the check that just finished may go on to open the file.
     pub fn checked(&mut self, ticket: u64, inputs: u64, showing: Option<LoadId>) -> bool {
-        let stage = self.pending.as_ref().map(|jump| jump.stage);
-        if !matches!(stage, Some(Stage::Checking { ticket: own, .. }) if own == ticket) {
-            return false;
+        match self.pending.as_ref().map(|j| &j.stage) {
+            Some(Stage::Checking {
+                ticket: t,
+                inputs: i,
+                showing: s,
+                ..
+            }) if *t == ticket => {
+                let live = *i == inputs && *s == showing;
+                if !live {
+                    self.pending = None;
+                }
+                live
+            }
+            _ => false,
         }
-        let live = stage
-            == Some(Stage::Checking {
-                ticket,
-                inputs,
-                showing,
-            });
-        if !live {
-            self.pending = None;
-        }
-        live
     }
 
     pub fn opening(&mut self, inputs: u64) {
         if let Some(jump) = &mut self.pending {
-            jump.stage = Stage::Opening { inputs };
+            jump.stage = Stage::Opening(inputs);
         }
     }
 
-    /// A load begins. Accepting our own files raises the revision by one;
-    /// the same revision means the queue moved on while ours are still read.
     pub fn loading(&mut self, inputs: u64, load: LoadId) {
         let Some(jump) = &mut self.pending else {
             return;
         };
         match jump.stage {
-            Stage::Opening { inputs: own } if inputs == own => {}
-            Stage::Opening { inputs: own } if inputs == own + 1 => {
-                jump.stage = Stage::Loading(load);
-            }
+            Stage::Opening(own) if inputs == own => {}
+            Stage::Opening(own) if inputs == own + 1 => jump.stage = Stage::Loading(load),
             _ => self.pending = None,
         }
     }
 
     pub fn failed(&mut self, load: LoadId) {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|jump| jump.stage == Stage::Loading(load))
-        {
+        if self.awaits(load) {
             self.pending = None;
         }
     }
@@ -142,12 +138,9 @@ impl Jump {
     pub fn awaits(&self, load: LoadId) -> bool {
         self.pending
             .as_ref()
-            .is_some_and(|jump| jump.stage == Stage::Loading(load))
+            .is_some_and(|j| matches!(j.stage, Stage::Loading(l) if l == load))
     }
 
-    /// The load is ready. A timed file has to know its length first.
-    /// `key` is `None` when this window keeps no record of what it opened;
-    /// the check before opening then stands alone.
     pub fn arrive(
         &mut self,
         load: LoadId,
@@ -159,7 +152,7 @@ impl Jump {
             return None;
         }
         let jump = self.pending.take()?;
-        let landing = if key.is_some_and(|key| key != jump.place.key) {
+        let landing = if key.is_some_and(|k| k != jump.place.key) {
             Landing::Changed
         } else {
             landing(jump.spot, duration, still)
@@ -200,7 +193,7 @@ mod tests {
     const LONG: Option<Duration> = Some(Duration::from_secs(600));
 
     fn opened(jump: &mut Jump, load: LoadId) {
-        let ticket = jump.start(place("a"), Spot::Time(AT), true, 4, None);
+        let (ticket, _) = jump.start(place("a"), Spot::Time(AT), true, 4, None);
         assert!(jump.checked(ticket, 4, None));
         jump.opening(5);
         jump.loading(6, load);
@@ -221,20 +214,20 @@ mod tests {
     #[test]
     fn whatever_the_user_opens_meanwhile_wins() {
         let [ours, other] = loads();
-        // Before the check is done.
         let mut jump = Jump::default();
-        let ticket = jump.start(place("a"), Spot::Start, false, 4, None);
+        let (ticket, token) = jump.start(place("a"), Spot::Start, false, 4, None);
+        assert!(!token.is_cancelled());
         assert!(!jump.checked(ticket, 4, Some(other)));
-        // A second link replaces the first, whose check may still finish.
-        let first = jump.start(place("a"), Spot::Start, false, 4, None);
-        let second = jump.start(place("b"), Spot::Start, false, 4, None);
+        assert!(token.is_cancelled());
+        let (first, first_token) = jump.start(place("a"), Spot::Start, false, 4, None);
+        let (second, second_token) = jump.start(place("b"), Spot::Start, false, 4, None);
+        assert!(first_token.is_cancelled());
+        assert!(!second_token.is_cancelled());
         assert!(!jump.checked(first, 4, None));
         assert!(jump.checked(second, 4, None));
-        // While the paths are read.
         jump.opening(5);
         jump.loading(7, other);
         assert!(!jump.awaits(other));
-        // While it loads.
         opened(&mut jump, ours);
         jump.loading(8, other);
         assert!(jump.arrive(ours, Some(key("a")), LONG, false).is_none());
@@ -245,7 +238,7 @@ mod tests {
     fn the_queue_moving_on_does_not_drop_the_jump() {
         let [ours, next] = loads();
         let mut jump = Jump::default();
-        let ticket = jump.start(place("a"), Spot::Time(AT), false, 4, None);
+        let (ticket, _) = jump.start(place("a"), Spot::Time(AT), false, 4, None);
         assert!(jump.checked(ticket, 4, None));
         jump.opening(5);
         jump.loading(5, next);
@@ -268,8 +261,10 @@ mod tests {
     #[test]
     fn a_moment_after_the_end_is_refused() {
         assert_eq!(landing(Spot::Time(AT), Some(AT), false), Landing::Seek(AT));
-        let short = Some(Duration::from_secs(59));
-        assert_eq!(landing(Spot::Time(AT), short, false), Landing::Beyond);
+        assert_eq!(
+            landing(Spot::Time(AT), Some(Duration::from_secs(59)), false),
+            Landing::Beyond
+        );
         assert_eq!(landing(Spot::Time(AT), None, false), Landing::Beyond);
         assert_eq!(
             landing(Spot::Point(0.2, 0.4), None, true),

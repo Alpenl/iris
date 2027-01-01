@@ -5,13 +5,22 @@ mod archive;
 mod bundled;
 mod store;
 
-use crate::manifest::{Installation, ManifestError, ManifestIndex, Registration};
-use iris_api::v2::Manifest;
+use crate::manifest::{
+    Installation, ManifestError, ManifestIndex, Registration, manifest_fingerprint,
+};
+use iris_api::v2::{ErrorCode, Manifest};
 use iris_base::fs_util::FileStamp;
+use iris_script::CompiledModule;
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
-use std::{fmt, io, path::PathBuf, sync::Arc, time::SystemTime};
+use std::{
+    fmt, io,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::SystemTime,
+};
 
+pub(crate) use archive::read_zip_entry_exact;
 pub(crate) use bundled::inspect_bundled_archive;
 pub use store::InstallStore;
 pub(crate) use store::read_local;
@@ -122,11 +131,26 @@ pub(crate) fn verified_release(
     Ok(release)
 }
 
+fn verify_source_release(
+    trust: &impl ReleaseVerifier,
+    id: &str,
+    version: &str,
+    sha256: [u8; 32],
+    expected_source: &VerifiedSource,
+) -> Result<(), InstallError> {
+    if &verified_release(trust, id, version, sha256)?.source != expected_source {
+        return Err(InstallError::SourceChanged);
+    }
+    Ok(())
+}
+
 struct Package {
     bytes: Vec<u8>,
     manifest: Manifest,
     raw_manifest: Vec<u8>,
     workspace: Option<Box<crate::WorkbenchViewDoc>>,
+    compiled_script: Option<(CompiledModule, usize)>,
+    manifest_fingerprint: OnceLock<Result<[u8; 32], ErrorCode>>,
     sha256: [u8; 32],
     source: VerifiedSource,
 }
@@ -148,6 +172,7 @@ impl Package {
             manifest,
             raw_manifest,
             workspace,
+            compiled_script,
         } = archive::inspect(&bytes)?;
         let source = verified_release(trust, &manifest.id, &manifest.version, sha256)?.source;
         Ok(Self {
@@ -155,22 +180,21 @@ impl Package {
             manifest,
             raw_manifest,
             workspace,
+            compiled_script,
+            manifest_fingerprint: OnceLock::new(),
             sha256,
             source,
         })
     }
 
     fn recheck(&self, trust: &impl ReleaseVerifier) -> Result<(), InstallError> {
-        let release = verified_release(
+        verify_source_release(
             trust,
             &self.manifest.id,
             &self.manifest.version,
             self.sha256,
-        )?;
-        if release.source != self.source {
-            return Err(InstallError::SourceChanged);
-        }
-        Ok(())
+            &self.source,
+        )
     }
 }
 
@@ -248,19 +272,39 @@ impl SelectedRelease {
             && registration.installed(&self.owner, self.record_stamp, self.sha256)
     }
 
+    pub(crate) fn verify(&self, trust: &impl ReleaseVerifier) -> Result<(), InstallError> {
+        verify_source_release(trust, &self.id, &self.version, self.sha256, &self.source)
+    }
+
+    pub(crate) fn matches_parts(
+        &self,
+        owner: &Arc<()>,
+        record_stamp: FileStamp,
+        release: (&str, &str, &VerifiedSource, [u8; 32]),
+        pinned: bool,
+    ) -> bool {
+        let (id, version, source, sha256) = release;
+        Arc::ptr_eq(&self.owner, owner)
+            && self.record_stamp == record_stamp
+            && self.id == id
+            && self.version == version
+            && &self.source == source
+            && self.sha256 == sha256
+            && self.pinned == pinned
+    }
+
     pub fn suspended(&self) -> bool {
         self.suspended
     }
 
     pub fn same_selection(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.owner, &other.owner)
-            && self.record_stamp == other.record_stamp
-            && self.id == other.id
-            && self.version == other.version
-            && self.source == other.source
-            && self.sha256 == other.sha256
-            && self.pinned == other.pinned
-            && self.suspended == other.suspended
+        self.suspended == other.suspended
+            && self.matches_parts(
+                &other.owner,
+                other.record_stamp,
+                (&other.id, &other.version, &other.source, other.sha256),
+                other.pinned,
+            )
     }
     pub fn id(&self) -> &str {
         &self.id
@@ -309,13 +353,17 @@ impl InstalledPackage {
 
     pub fn matches_selection(&self, selection: &SelectedRelease) -> bool {
         !selection.suspended
-            && Arc::ptr_eq(&self.owner, &selection.owner)
-            && self.record_stamp == selection.record_stamp
-            && self.manifest().id == selection.id
-            && self.manifest().version == selection.version
-            && self.source() == &selection.source
-            && self.sha256() == selection.sha256
-            && self.pinned == selection.pinned
+            && selection.matches_parts(
+                &self.owner,
+                self.record_stamp,
+                (
+                    &self.manifest().id,
+                    &self.manifest().version,
+                    self.source(),
+                    self.sha256(),
+                ),
+                self.pinned,
+            )
     }
 
     /// Retain only verified declarations during a directory scan. Actual
@@ -338,6 +386,18 @@ impl InstalledPackage {
     }
     pub fn manifest(&self) -> &Manifest {
         &self.package.manifest
+    }
+    pub(crate) fn manifest_fingerprint(&self) -> Result<[u8; 32], ErrorCode> {
+        *self
+            .package
+            .manifest_fingerprint
+            .get_or_init(|| manifest_fingerprint(&self.package.manifest))
+    }
+    pub(crate) fn compiled_script(&self) -> Option<(&CompiledModule, usize)> {
+        self.package
+            .compiled_script
+            .as_ref()
+            .map(|(module, size)| (module, *size))
     }
     pub fn manifest_bytes(&self) -> &[u8] {
         &self.package.raw_manifest
@@ -377,16 +437,7 @@ impl InstalledDeclaration {
         self.selected.same_selection(selection)
     }
     pub fn verify(&self, trust: &impl ReleaseVerifier) -> Result<(), InstallError> {
-        let release = verified_release(
-            trust,
-            &self.manifest.id,
-            &self.manifest.version,
-            self.selected.sha256,
-        )?;
-        if release.source != self.selected.source {
-            return Err(InstallError::SourceChanged);
-        }
-        Ok(())
+        self.selected.verify(trust)
     }
     pub fn register(
         &self,

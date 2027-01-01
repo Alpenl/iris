@@ -17,6 +17,7 @@ use iris_api::{
 use iris_script::{EntryExport, Limits as ScriptLimits};
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
@@ -44,6 +45,10 @@ pub(super) fn preview_entry() -> Diagnostic {
     )
 }
 
+fn api_err(reason: &'static str, hint: &'static str) -> Diagnostic {
+    Diagnostic::new(MANIFEST, "api_version", "IRIS-PLUGIN-002", reason, hint)
+}
+
 fn validate(manifest: &Manifest) -> Result<(), Diagnostic> {
     if is_reserved_official_id(&manifest.id) || !is_valid_id(&manifest.id) {
         return Err(contract("id", "invalid or reserved author identifier"));
@@ -52,48 +57,44 @@ fn validate(manifest: &Manifest) -> Result<(), Diagnostic> {
         .check_api_compatibility(PLUGIN_API_VERSION)
         .is_compatible()
     {
-        return Err(Diagnostic::new(
-            MANIFEST,
-            "api_version",
-            "IRIS-PLUGIN-002",
+        return Err(api_err(
             "missing, invalid or incompatible minimum API",
             "Check the published compatibility matrix and use a matching validator.",
         ));
     }
-    let is_script = manifest.entry.as_deref() == Some(SCRIPT_ENTRY);
-    if is_script {
-        if !manifest
-            .api_version
-            .as_deref()
-            .and_then(ApiVersion::parse)
-            .is_some_and(|version| version.supports(VIEWER_API))
-        {
-            return Err(Diagnostic::new(
-                MANIFEST,
-                "api_version",
-                "IRIS-PLUGIN-002",
+    let supports_viewer = manifest
+        .api_version
+        .as_deref()
+        .and_then(ApiVersion::parse)
+        .is_some_and(|v| v.supports(VIEWER_API));
+    if manifest.entry.as_deref() == Some(SCRIPT_ENTRY) {
+        if !supports_viewer {
+            return Err(api_err(
                 "script entry plugin.js requires API 0.0.10",
                 "Set api_version to 0.0.10 for V2 script packages.",
             ));
         }
-        let Some(ApiVersion {
-            major: 0, minor: 0, ..
-        }) = ApiVersion::parse(&manifest.version)
-        else {
-            return Err(Diagnostic::new(
-                MANIFEST,
+        if !matches!(
+            ApiVersion::parse(&manifest.version),
+            Some(ApiVersion {
+                major: 0,
+                minor: 0,
+                ..
+            })
+        ) {
+            return Err(contract(
                 "version",
-                "IRIS-PLUGIN-001",
                 "script packages require a strict 0.0.x version",
-                "Use a 0.0.x version such as 0.0.1.",
             ));
-        };
+        }
     }
-    let mut check_manifest = manifest.clone();
-    if is_script {
-        check_manifest.entry = Some(WASM_ENTRY.to_owned());
-    }
-    check_manifest.validate_extended().map_err(|reason| {
+    samples::validate_extended_script(manifest).map_err(|reason| {
+        if manifest.viewer.is_some() && !supports_viewer {
+            return api_err(
+                "the experimental viewer requires API 0.0.10",
+                "Only opt in if you need the selected-resource viewer experiment.",
+            );
+        }
         let field = if manifest.protocol != PROTOCOL_VERSION {
             "protocol"
         } else if manifest.abi != ABI_VERSION {
@@ -102,24 +103,10 @@ fn validate(manifest: &Manifest) -> Result<(), Diagnostic> {
             && !matches!(manifest.entry.as_deref(), Some(WASM_ENTRY | SCRIPT_ENTRY))
         {
             "entry"
-        } else if manifest.viewer.is_some()
-            && manifest
-                .api_version
-                .as_deref()
-                .and_then(ApiVersion::parse)
-                .is_none_or(|version| !version.supports(VIEWER_API))
-        {
-            return Diagnostic::new(
-                MANIFEST,
-                "api_version",
-                "IRIS-PLUGIN-002",
-                "the experimental viewer requires API 0.0.10",
-                "Only opt in if you need the selected-resource viewer experiment.",
-            );
         } else if manifest
             .viewer
             .as_ref()
-            .is_some_and(|spec| spec.validate().is_err())
+            .is_some_and(|s| s.validate().is_err())
         {
             "viewer"
         } else if manifest
@@ -182,14 +169,15 @@ enum Root<'a> {
     Archive(&'a Files),
 }
 
-impl Root<'_> {
-    fn read(self, path: &str, limit: usize) -> Result<Vec<u8>, InputError> {
+impl<'a> Root<'a> {
+    #[inline(always)]
+    fn read(self, path: &str, limit: usize) -> Result<Cow<'a, [u8]>, InputError> {
         match self {
-            Self::Directory(dir) => input::read(&input::reference(dir, path)?, limit),
+            Self::Directory(dir) => input::read_reference(dir, path, limit).map(Cow::Owned),
             Self::Archive(files) => match files.get(path) {
                 None => Err(InputError::Unreadable),
                 Some(data) if data.len() > limit => Err(InputError::TooLarge),
-                Some(data) => Ok(data.clone()),
+                Some(data) => Ok(Cow::Borrowed(data.as_slice())),
             },
         }
     }
@@ -214,8 +202,8 @@ struct Project<'a> {
     regions: BTreeSet<String>,
 }
 
-impl Project<'_> {
-    fn read(&mut self, path: &str, field: &str, limit: usize) -> Result<Vec<u8>, Diagnostic> {
+impl<'a> Project<'a> {
+    fn read(&mut self, path: &str, field: &str, limit: usize) -> Result<Cow<'a, [u8]>, Diagnostic> {
         validate_package_path(path).map_err(|why| contract(field, why))?;
         self.reads += 1;
         if self.reads > ENTRY_LIMIT {
@@ -249,7 +237,7 @@ impl Project<'_> {
                     keys = catalog.key_set();
                     if let Some(display) = self.display.as_deref_mut() {
                         display.messages = catalog.messages;
-                        display.checked.push((path.clone(), data));
+                        display.checked.push((path.clone(), data.into_owned()));
                     }
                 }
             }
@@ -354,7 +342,7 @@ impl Project<'_> {
                 .is_some_and(|workbench| workbench.view == file)
         {
             display.main = Some(wire);
-            display.checked.push((file.into(), data));
+            display.checked.push((file.into(), data.into_owned()));
         }
         Ok(())
     }
@@ -366,17 +354,14 @@ impl Project<'_> {
             ..Default::default()
         };
         let mut components = ComponentContract::default();
-        let fonts = manifest
-            .theme
-            .iter()
-            .flat_map(|theme| theme.fonts.values())
-            .chain(
-                manifest
-                    .workbench
-                    .iter()
-                    .flat_map(|spec| spec.fonts.values()),
-            );
-        for path in fonts.collect::<BTreeSet<_>>() {
+        let mut fonts = BTreeSet::new();
+        if let Some(theme) = &manifest.theme {
+            fonts.extend(theme.fonts.values());
+        }
+        if let Some(spec) = &manifest.workbench {
+            fonts.extend(spec.fonts.values());
+        }
+        for path in fonts {
             let data = self.read(path, "fonts", MAX_FONT_BYTES)?;
             validate_sfnt_font(&data).map_err(|reason| {
                 Diagnostic::new(
@@ -389,8 +374,10 @@ impl Project<'_> {
             })?;
         }
         if let Some(workbench) = &manifest.workbench {
-            for path in workbench.icons.values() {
-                self.svg(path, "workbench.icons")?;
+            if !workbench.icons.is_empty() {
+                for path in workbench.icons.values().collect::<BTreeSet<_>>() {
+                    self.svg(path, "workbench.icons")?;
+                }
             }
             ctx.auxiliary_ids = workbench.auxiliary_id_set();
             self.view(&workbench.view, &mut ctx, manifest, &mut components)?;
@@ -507,25 +494,25 @@ fn inspect_source(
         regions: BTreeSet::new(),
     };
     project.assets(&manifest)?;
-    match manifest.entry.as_deref() {
+    let scope = match manifest.entry.as_deref() {
         Some(WASM_ENTRY) => {
             if has_script {
                 return Err(contract("entry", "undeclared script entry"));
             }
             if mode == Mode::Check {
                 let bytes = project.read(WASM_ENTRY, "entry", WASM_LIMIT)?;
-                if let Err(reason) = crate::wasm::validate(&bytes) {
-                    return Err(Diagnostic::new(
+                crate::wasm::validate(&bytes).map_err(|reason| {
+                    Diagnostic::new(
                         WASM_ENTRY,
                         "entry",
                         "IRIS-PLUGIN-004",
                         reason,
                         "Build a valid Iris V2 WebAssembly module exporting memory and the required ABI functions, importing only iris_v2 host functions.",
-                    ));
-                }
-                Ok(("unpacked_declarations_and_wasm", wire))
+                    )
+                })?;
+                "unpacked_declarations_and_wasm"
             } else {
-                Ok(("declarations_and_view_references", wire))
+                "declarations_and_view_references"
             }
         }
         Some(SCRIPT_ENTRY) => {
@@ -533,15 +520,15 @@ fn inspect_source(
                 return Err(contract("entry", "undeclared Wasm entry"));
             }
             if mode == Mode::Check || has_script {
+                let err =
+                    |code, reason, hint| Diagnostic::new(SCRIPT_ENTRY, "entry", code, reason, hint);
                 let bytes = project.read(
                     SCRIPT_ENTRY,
                     "entry",
                     ScriptLimits::default().max_source_bytes,
                 )?;
                 let text = std::str::from_utf8(&bytes).map_err(|_| {
-                    Diagnostic::new(
-                        SCRIPT_ENTRY,
-                        "entry",
+                    err(
                         "IRIS-PLUGIN-004",
                         "plugin.js must be valid UTF-8",
                         "Save plugin.js as UTF-8 JavaScript source.",
@@ -549,18 +536,14 @@ fn inspect_source(
                 })?;
                 let module = samples::compile_static(SCRIPT_ENTRY, text)?;
                 if module.entry_exports().is_empty() {
-                    return Err(Diagnostic::new(
-                        SCRIPT_ENTRY,
-                        "entry",
+                    return Err(err(
                         "IRIS-PLUGIN-001",
                         "script module exports no recognized Iris entry",
                         "Export at least one of activate, run, panel or open from plugin.js.",
                     ));
                 }
                 if manifest.viewer.is_some() && !module.has_entry(EntryExport::Open) {
-                    return Err(Diagnostic::new(
-                        SCRIPT_ENTRY,
-                        "entry",
+                    return Err(err(
                         "IRIS-PLUGIN-001",
                         "viewer script must export an open(view) function",
                         "Export open(view) in plugin.js for viewer packages.",
@@ -568,25 +551,28 @@ fn inspect_source(
                 }
                 if let Some(display) = project.display.as_deref_mut() {
                     display.script_source = Some(text.to_owned());
-                    display.checked.push((SCRIPT_ENTRY.to_owned(), bytes));
+                    display
+                        .checked
+                        .push((SCRIPT_ENTRY.to_owned(), bytes.into_owned()));
                 }
             }
             if mode == Mode::Check {
-                Ok(("unpacked_declarations_and_script", wire))
+                "unpacked_declarations_and_script"
             } else {
-                Ok(("declarations_and_view_references", wire))
+                "declarations_and_view_references"
             }
         }
-        Some(_) => Err(contract("entry", "entry must be plugin.wasm or plugin.js")),
+        Some(_) => return Err(contract("entry", "entry must be plugin.wasm or plugin.js")),
         None => {
             if mode == Mode::Check && (has_wasm || has_script) {
                 return Err(contract("entry", "undeclared package entry"));
             }
             if mode == Mode::Check {
-                Ok(("unpacked_declarations_and_wasm", wire))
+                "unpacked_declarations_and_wasm"
             } else {
-                Ok(("declarations_and_view_references", wire))
+                "declarations_and_view_references"
             }
         }
-    }
+    };
+    Ok((scope, wire))
 }

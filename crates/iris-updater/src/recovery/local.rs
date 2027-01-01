@@ -12,9 +12,12 @@ use super::engine::{
 };
 use super::journal::checked_root;
 use super::packages::Artifacts;
+use crate::apply::MAX_ARCHIVE_BYTES;
 use crate::delta::{
     DELTA_MANIFEST_SCHEMA, DeltaManifestDoc, DeltaReconstructExpectation,
-    compute_dir_canonical_tree_sha256, hex_encode, reconstruct_from_delta_zip_with_cancel,
+    check_no_file_or_symlink_ancestors, compute_dir_canonical_tree_sha256,
+    ensure_no_symlink_ancestors, fold_rel_path_key, hex_encode, read_chunk_cancellable,
+    reconstruct_from_delta_zip_with_cancel,
 };
 use crate::{
     MAX_EXTRACTED_BYTES, MAX_ZIP_ENTRIES, StageError, create_new_regular_file,
@@ -22,7 +25,7 @@ use crate::{
 };
 use iris_base::{bounded_json, fs_util, rt::CancelToken};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
@@ -119,74 +122,110 @@ fn copy_regular_tree(src_root: &Path, dst_root: &Path) -> Result<()> {
     sync_dir(dst_root)
 }
 
+fn write_regular_files(root: &Path, files: &[(&str, &[u8])], invalid: Failure) -> Result<()> {
+    for (raw_rel, body) in files {
+        let rel = validate_relative_zip_path(raw_rel).map_err(|_| invalid)?;
+        let dest = root.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = create_new_regular_file(&dest)?;
+        file.write_all(body)?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+fn write_format_file(dir: &Path, format: u32) -> Result<()> {
+    let mut fmt_file = create_new_regular_file(&dir.join("format.txt"))?;
+    fmt_file.write_all(format.to_string().as_bytes())?;
+    fmt_file.sync_all()?;
+    Ok(())
+}
+
 fn extract_full_zip_app(input: &mut File, destination_root: &Path) -> Result<PathBuf> {
     input.rewind()?;
     let mut archive = zip::ZipArchive::new(input).map_err(|_| Failure::DamagedPackage)?;
     if archive.is_empty() || archive.len() > MAX_ZIP_ENTRIES {
         return Err(Failure::DamagedPackage);
     }
-    let mut seen_folded = BTreeSet::new();
-    let mut written_total: u64 = 0;
-    let mut has_app_files = false;
-    let app_root = destination_root.join(PACKAGE_ROOT_DIR);
-    fs::create_dir_all(&app_root)?;
-
+    let mut file_keys = HashSet::with_capacity(archive.len());
+    let mut all_paths = Vec::with_capacity(archive.len());
+    let mut file_entries = Vec::with_capacity(archive.len());
+    let mut declared_total = 0u64;
     for idx in 0..archive.len() {
-        let mut entry = archive.by_index(idx).map_err(|_| Failure::DamagedPackage)?;
+        let entry = archive.by_index(idx).map_err(|_| Failure::DamagedPackage)?;
         if entry.is_symlink() {
             return Err(Failure::DamagedPackage);
         }
-        let raw_name = entry
-            .name()
-            .map_err(|_| Failure::DamagedPackage)?
-            .into_owned();
-        if entry.is_dir() {
-            let trimmed = raw_name.trim_end_matches('/');
-            if !trimmed.is_empty() {
-                let rel =
-                    validate_relative_zip_path(trimmed).map_err(|_| Failure::DamagedPackage)?;
-                let mut comps = rel.components();
-                if comps.next().and_then(|c| c.as_os_str().to_str()) != Some(PACKAGE_ROOT_DIR) {
-                    return Err(Failure::DamagedPackage);
-                }
-            }
+        let raw_name = entry.name().map_err(|_| Failure::DamagedPackage)?;
+        let trimmed = if entry.is_dir() {
+            raw_name.trim_end_matches('/')
+        } else {
+            &raw_name
+        };
+        if trimmed.is_empty() {
             continue;
         }
-        let rel = validate_relative_zip_path(&raw_name).map_err(|_| Failure::DamagedPackage)?;
+        let rel = validate_relative_zip_path(trimmed).map_err(|_| Failure::DamagedPackage)?;
         let mut comps = rel.components();
         if comps.next().and_then(|c| c.as_os_str().to_str()) != Some(PACKAGE_ROOT_DIR) {
             return Err(Failure::DamagedPackage);
         }
-        let sub_rel = comps.as_path();
-        if sub_rel.as_os_str().is_empty() {
-            return Err(Failure::DamagedPackage);
+        if !entry.is_dir() {
+            let sub_rel = comps.as_path().to_path_buf();
+            if sub_rel.as_os_str().is_empty() {
+                return Err(Failure::DamagedPackage);
+            }
+            declared_total = declared_total.saturating_add(entry.size());
+            if declared_total > MAX_EXTRACTED_BYTES || !file_keys.insert(fold_rel_path_key(&rel)) {
+                return Err(Failure::DamagedPackage);
+            }
+            file_entries.push((idx, sub_rel));
         }
-        let folded = raw_name.to_ascii_lowercase();
-        if !seen_folded.insert(folded) {
-            return Err(Failure::DamagedPackage);
-        }
-        let dest = app_root.join(sub_rel);
+        all_paths.push(rel);
+    }
+    if file_entries.is_empty() {
+        return Err(Failure::DamagedPackage);
+    }
+    check_no_file_or_symlink_ancestors(&all_paths, &HashMap::new(), &file_keys)
+        .map_err(|_| Failure::DamagedPackage)?;
+
+    let mut written_total: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    let never = CancelToken::new();
+    let app_root = destination_root.join(PACKAGE_ROOT_DIR);
+    fs::create_dir_all(&app_root)?;
+
+    for (idx, sub_rel) in file_entries {
+        let mut entry = archive.by_index(idx).map_err(|_| Failure::DamagedPackage)?;
+        ensure_no_symlink_ancestors(&app_root, &sub_rel).map_err(|_| Failure::DamagedPackage)?;
+        let dest = app_root.join(&sub_rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
         let mut out = create_new_regular_file(&dest)?;
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = entry.read(&mut buf)?;
-            if n == 0 {
-                break;
+        let res: Result<()> = (|| {
+            loop {
+                let n = read_chunk_cancellable(&mut entry, &mut buf, &never)
+                    .map_err(|_| Failure::DamagedPackage)?;
+                if n == 0 {
+                    break;
+                }
+                written_total = written_total.saturating_add(n as u64);
+                if written_total > MAX_EXTRACTED_BYTES {
+                    return Err(Failure::DamagedPackage);
+                }
+                out.write_all(&buf[..n])?;
             }
-            written_total = written_total.saturating_add(n as u64);
-            if written_total > MAX_EXTRACTED_BYTES {
-                return Err(Failure::DamagedPackage);
-            }
-            out.write_all(&buf[..n])?;
+            out.sync_all()?;
+            Ok(())
+        })();
+        drop(out);
+        if let Err(err) = res {
+            let _ = fs::remove_file(&dest);
+            return Err(err);
         }
-        out.sync_all()?;
-        has_app_files = true;
-    }
-    if !has_app_files {
-        return Err(Failure::DamagedPackage);
     }
     Ok(app_root)
 }
@@ -281,16 +320,7 @@ impl LocalLauncher {
         let guard = StagingGuard::create(&self.staging, &format!("seed-prog-{sequence}"))?;
         let staged = guard.path().join(PACKAGE_ROOT_DIR);
         fs::create_dir(&staged)?;
-        for (raw_rel, body) in files {
-            let rel = validate_relative_zip_path(raw_rel).map_err(|_| Failure::DamagedPackage)?;
-            let dest = staged.join(rel);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut file = create_new_regular_file(&dest)?;
-            file.write_all(body)?;
-            file.sync_all()?;
-        }
+        write_regular_files(&staged, files, Failure::DamagedPackage)?;
         let tree = Self::measure_program_tree(&staged)?;
         fs::rename(&staged, &slot)?;
         sync_dir(&self.programs)?;
@@ -308,8 +338,7 @@ impl LocalLauncher {
         if profile == 0 || generation == 0 || format == 0 {
             return Err(Failure::BadProfile);
         }
-        let profile_root = self.profiles.join(format!("p{profile}"));
-        fs::create_dir_all(&profile_root)?;
+        fs::create_dir_all(self.profiles.join(format!("p{profile}")))?;
         let gen_dir = self.profile_generation(profile, generation);
         if gen_dir.exists() {
             return Err(Failure::Replay);
@@ -317,19 +346,8 @@ impl LocalLauncher {
         fs::create_dir(&gen_dir)?;
         let work_dir = gen_dir.join("work");
         fs::create_dir(&work_dir)?;
-        for (raw_rel, body) in work_files {
-            let rel = validate_relative_zip_path(raw_rel).map_err(|_| Failure::BadProfile)?;
-            let dest = work_dir.join(rel);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut file = create_new_regular_file(&dest)?;
-            file.write_all(body)?;
-            file.sync_all()?;
-        }
-        let mut fmt_file = create_new_regular_file(&gen_dir.join("format.txt"))?;
-        fmt_file.write_all(format.to_string().as_bytes())?;
-        fmt_file.sync_all()?;
+        write_regular_files(&work_dir, work_files, Failure::BadProfile)?;
+        write_format_file(&gen_dir, format)?;
         sync_dir(&gen_dir)?;
         Ok(Data {
             profile,
@@ -556,7 +574,10 @@ impl Artifacts for LocalLauncher {
                 input.rewind()?;
                 let staged_delta = guard.path().join("input.delta.zip");
                 let mut copy_file = create_new_regular_file(&staged_delta)?;
-                io::copy(input, &mut copy_file)?;
+                let copied = io::copy(&mut input.take(MAX_ARCHIVE_BYTES + 1), &mut copy_file)?;
+                if copied > MAX_ARCHIVE_BYTES {
+                    return Err(Failure::DamagedPackage);
+                }
                 copy_file.sync_all()?;
                 drop(copy_file);
 
@@ -677,12 +698,8 @@ impl Launcher for LocalLauncher {
             debug_assert!(!staged.join(excluded).exists());
         }
         copy_regular_tree(&src_dir.join("work"), &staged.join("work"))?;
-        let mut fmt_file = create_new_regular_file(&staged.join("format.txt"))?;
-        fmt_file.write_all(target_format.to_string().as_bytes())?;
-        fmt_file.sync_all()?;
-        // Release the file handle before renaming its parent directory (Windows MoveFileExW
-        // returns ERROR_ACCESS_DENIED / PermissionDenied if any child handle remains open).
-        drop(fmt_file);
+        // Closes `format.txt` handle before renaming `staged` (required by Windows MoveFileExW).
+        write_format_file(&staged, target_format)?;
         sync_dir(&staged)?;
 
         let dest = self.profile_generation(source.profile, next_gen);
@@ -767,12 +784,18 @@ mod tests {
     }
 
     fn file_package(url: &str, path: &Path) -> Package {
-        let bytes = fs::read(path).unwrap();
-        Package {
-            url: url.to_owned(),
-            size: bytes.len() as u64,
-            sha256: sha256(&bytes),
+        LocalLauncher::file_package(url, path).unwrap()
+    }
+
+    fn write_stored_zip(dest: &Path, entries: &[(&str, &[u8])]) {
+        let mut zip = zip::ZipWriter::new(create_new_regular_file(dest).unwrap());
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, body) in entries {
+            zip.start_file(*name, stored).unwrap();
+            zip.write_all(body).unwrap();
         }
+        zip.finish().unwrap().sync_all().unwrap();
     }
 
     fn sign_and_check(
@@ -887,98 +910,144 @@ mod tests {
         tree_digest
     }
 
-    #[test]
-    fn delta_apply_succeeds_over_real_files_and_commits_paired_upgrade() {
+    fn setup_env(
+        seq: u64,
+        prog_files: &[(&str, &[u8])],
+        profile: u64,
+        work_files: &[(&str, &[u8])],
+    ) -> (TempDir, PathBuf, LocalLauncher, Coordinator, Pair) {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let mut local = LocalLauncher::new(&root).unwrap();
+        let pair = Pair {
+            program: local.seed_program(seq, prog_files).unwrap(),
+            data: local.seed_profile(profile, 1, 1, work_files).unwrap(),
+        };
+        let coord = Coordinator::initialize(
+            &local.control_dir(),
+            host_target(),
+            Mode::Online,
+            pair,
+            &mut local,
+        )
+        .unwrap();
+        (tmp, root, local, coord, pair)
+    }
 
+    fn single_file_release_zip(
+        local: &mut LocalLauncher,
+        root: &Path,
+        name: &str,
+        body: &[u8],
+    ) -> (PathBuf, String, Digest) {
+        let zip_path = root.join(name);
+        LocalLauncher::build_full_zip(&zip_path, &[("iris", body)]).unwrap();
+        let td = TempDir::new().unwrap();
+        let dir = td.path().canonicalize().unwrap();
+        fs::write(dir.join("iris"), body).unwrap();
+        let tree = LocalLauncher::measure_program_tree(&dir).unwrap();
+        let url = FEED_URL.replace("feed.json", name);
+        local.register_package(&url, zip_path.clone());
+        (zip_path, url, tree)
+    }
+
+    fn make_release(
+        sequence: u64,
+        tree: Digest,
+        data_format: u32,
+        full: Package,
+        delta: Option<Delta>,
+    ) -> Release {
+        Release {
+            target: host_target(),
+            program: Program { sequence, tree },
+            data_format,
+            full,
+            delta,
+        }
+    }
+
+    fn seed_delta_and_full(
+        local: &mut LocalLauncher,
+        root: &Path,
+        delta_name: &str,
+        (v1_bin, v2_bin): (&[u8], &[u8]),
+        (shared, new_asset): (&[u8], &[u8]),
+        corrupt_patch: bool,
+    ) -> (PathBuf, PathBuf, String, String, Digest) {
+        let downloads = root.join("downloads");
+        fs::create_dir(&downloads).unwrap();
+        let (delta_zip, full_zip) = (downloads.join(delta_name), downloads.join("v8-full.zip"));
+        let v2_tree =
+            build_real_delta_zip(&delta_zip, v1_bin, v2_bin, shared, new_asset, corrupt_patch);
+        write_stored_zip(
+            &full_zip,
+            &[
+                ("app/bin/iris", v2_bin),
+                ("app/share/unchanged.dat", shared),
+                ("app/share/added.txt", new_asset),
+            ],
+        );
+        let delta_url = FEED_URL.replace("feed.json", delta_name);
+        let full_url = FEED_URL.replace("feed.json", "v8-full.zip");
+        local.register_package(&delta_url, delta_zip.clone());
+        local.register_package(&full_url, full_zip.clone());
+        (delta_zip, full_zip, delta_url, full_url, v2_tree)
+    }
+
+    #[test]
+    fn delta_apply_succeeds_over_real_files_and_commits_paired_upgrade() {
         let shared = vec![0x42u8; 4096];
         let v1_bin = vec![0x11u8; 2048];
         let mut v2_bin = v1_bin.clone();
         v2_bin[100..112].copy_from_slice(b"IRIS-NEXT-V2");
         let new_asset = b"release-v2-metadata";
 
-        let p1 = local
-            .seed_program(
-                4,
-                &[("bin/iris", &v1_bin), ("share/unchanged.dat", &shared)],
-            )
-            .unwrap();
-        let d1 = local
-            .seed_profile(10, 1, 1, &[("bookmarks.tsv", b"bookmark-1")])
-            .unwrap();
+        let (_tmp, root, mut local, mut coord, pair1) = setup_env(
+            4,
+            &[("bin/iris", &v1_bin), ("share/unchanged.dat", &shared)],
+            10,
+            &[("bookmarks.tsv", b"bookmark-1")],
+        );
         // Add excluded directories alongside `work/` to prove migration drops them.
         for excluded in EXCLUDED_PROFILE_DIRS {
             let dir = local.profile_generation(10, 1).join(excluded);
             fs::create_dir(&dir).unwrap();
             fs::write(dir.join("ignored.bin"), b"never-copied").unwrap();
         }
-        let pair1 = Pair {
-            program: p1,
-            data: d1,
-        };
-
-        let downloads = root.join("downloads");
-        fs::create_dir(&downloads).unwrap();
-        let delta_zip = downloads.join("v4-to-v8.delta.zip");
-        let full_zip = downloads.join("v8-full.zip");
-        let v2_tree = build_real_delta_zip(&delta_zip, &v1_bin, &v2_bin, &shared, new_asset, false);
-        // Make full ZIP larger than delta ZIP so transfer() selects the delta path.
-        let mut padding = vec![0x7Au8; 16 * 1024];
-        padding[..new_asset.len()].copy_from_slice(new_asset);
-        // Keep full ZIP valid for v2 with identical canonical files by storing uncompressed.
-        {
-            let file = create_new_regular_file(&full_zip).unwrap();
-            let mut zip = zip::ZipWriter::new(file);
-            let stored = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            for (name, body) in [
-                ("app/bin/iris", v2_bin.as_slice()),
-                ("app/share/unchanged.dat", shared.as_slice()),
-                ("app/share/added.txt", new_asset.as_slice()),
-            ] {
-                zip.start_file(name, stored).unwrap();
-                zip.write_all(body).unwrap();
-            }
-            zip.finish().unwrap().sync_all().unwrap();
-        }
+        let (delta_zip, full_zip, delta_url, full_url, v2_tree) = seed_delta_and_full(
+            &mut local,
+            &root,
+            "v4-to-v8.delta.zip",
+            (&v1_bin, &v2_bin),
+            (&shared, new_asset),
+            false,
+        );
         assert!(fs::metadata(&delta_zip).unwrap().len() < fs::metadata(&full_zip).unwrap().len());
 
-        let delta_url = FEED_URL.replace("feed.json", "v4-to-v8.delta.zip");
-        let full_url = FEED_URL.replace("feed.json", "v8-full.zip");
-        local.register_package(&delta_url, delta_zip.clone());
-        local.register_package(&full_url, full_zip.clone());
-
-        let mut coord = Coordinator::initialize(
-            &local.control_dir(),
-            host_target(),
-            Mode::Online,
-            pair1,
-            &mut local,
-        )
-        .unwrap();
-        let release = Release {
-            target: host_target(),
-            program: Program {
-                sequence: 8,
-                tree: v2_tree,
-            },
-            data_format: 2,
-            full: file_package(&full_url, &full_zip),
-            delta: Some(Delta {
-                base: p1,
+        let release = make_release(
+            8,
+            v2_tree,
+            2,
+            file_package(&full_url, &full_zip),
+            Some(Delta {
+                base: pair1.program,
                 package: file_package(&delta_url, &delta_zip),
             }),
-        };
+        );
         let offer = sign_and_check(&mut coord, &mut local, release).unwrap();
         let staged = coord.stage(offer, &mut local).unwrap();
         // Delta succeeded directly — full package was NEVER requested.
         assert_eq!(local.requests(), &[delta_url]);
 
         let committed = coord.install(staged, READY, &mut local).unwrap();
-        assert_eq!(committed.program.sequence, 8);
-        assert_eq!(committed.program.tree, v2_tree);
+        assert_eq!(
+            committed.program,
+            Program {
+                sequence: 8,
+                tree: v2_tree
+            }
+        );
         assert_eq!(
             committed.data,
             Data {
@@ -998,191 +1067,120 @@ mod tests {
         for excluded in EXCLUDED_PROFILE_DIRS {
             assert!(!local.profile_generation(10, 2).join(excluded).exists());
         }
-        // Staging directory must have zero leftover residue.
         assert_eq!(fs::read_dir(local.staging_dir()).unwrap().count(), 0);
     }
 
     #[test]
     fn corrupt_delta_and_changed_base_fall_back_to_full_while_trust_and_revocation_never_do() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let mut local = LocalLauncher::new(&root).unwrap();
-
         let shared = vec![0x33u8; 4096];
         let v1_bin = vec![0x22u8; 2048];
         let mut v2_bin = v1_bin.clone();
         v2_bin[0..8].copy_from_slice(b"V2-PATCH");
         let new_asset = b"v2-added";
 
-        let p1 = local
-            .seed_program(
-                4,
-                &[("bin/iris", &v1_bin), ("share/unchanged.dat", &shared)],
-            )
-            .unwrap();
-        let d1 = local
-            .seed_profile(10, 1, 1, &[("notes.md", b"keep-me")])
-            .unwrap();
-        let pair1 = Pair {
-            program: p1,
-            data: d1,
-        };
-
-        let downloads = root.join("downloads");
-        fs::create_dir(&downloads).unwrap();
-        let bad_delta_zip = downloads.join("bad-delta.zip");
-        let full_zip = downloads.join("v8-full.zip");
-        let v2_tree =
-            build_real_delta_zip(&bad_delta_zip, &v1_bin, &v2_bin, &shared, new_asset, true);
-        {
-            let file = create_new_regular_file(&full_zip).unwrap();
-            let mut zip = zip::ZipWriter::new(file);
-            let stored = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
-            for (name, body) in [
-                ("app/bin/iris", v2_bin.as_slice()),
-                ("app/share/unchanged.dat", shared.as_slice()),
-                ("app/share/added.txt", new_asset.as_slice()),
-            ] {
-                zip.start_file(name, stored).unwrap();
-                zip.write_all(body).unwrap();
-            }
-            zip.finish().unwrap().sync_all().unwrap();
-        }
-        let delta_url = FEED_URL.replace("feed.json", "bad-delta.zip");
-        let full_url = FEED_URL.replace("feed.json", "v8-full.zip");
-        local.register_package(&delta_url, bad_delta_zip.clone());
-        local.register_package(&full_url, full_zip.clone());
-
-        let mut coord = Coordinator::initialize(
-            &local.control_dir(),
-            host_target(),
-            Mode::Online,
-            pair1,
+        let (_tmp, root, mut local, mut coord, pair1) = setup_env(
+            4,
+            &[("bin/iris", &v1_bin), ("share/unchanged.dat", &shared)],
+            10,
+            &[("notes.md", b"keep-me")],
+        );
+        let (bad_delta_zip, full_zip, delta_url, full_url, v2_tree) = seed_delta_and_full(
             &mut local,
-        )
-        .unwrap();
-
-        let make_release = || Release {
-            target: host_target(),
-            program: Program {
-                sequence: 8,
-                tree: v2_tree,
-            },
-            data_format: 2,
-            full: file_package(&full_url, &full_zip),
-            delta: Some(Delta {
-                base: p1,
-                package: file_package(&delta_url, &bad_delta_zip),
-            }),
+            &root,
+            "bad-delta.zip",
+            (&v1_bin, &v2_bin),
+            (&shared, new_asset),
+            true,
+        );
+        let build_release = |base: Program| {
+            make_release(
+                8,
+                v2_tree,
+                2,
+                file_package(&full_url, &full_zip),
+                Some(Delta {
+                    base,
+                    package: file_package(&delta_url, &bad_delta_zip),
+                }),
+            )
         };
 
         // 1. Failure::Trust during check_base MUST abort without falling back to full.
         local.set_platform_failure(Some(Failure::Trust));
-        let offer = sign_and_check(&mut coord, &mut local, make_release()).unwrap();
+        let offer = sign_and_check(&mut coord, &mut local, build_release(pair1.program)).unwrap();
         assert_eq!(coord.stage(offer, &mut local).err(), Some(Failure::Trust));
         assert!(local.requests().is_empty());
         local.set_platform_failure(None);
 
         // 2. Failure::ProgramRevoked on active base MUST abort without falling back to full.
-        local.revoke_program(p1.tree);
-        let offer = sign_and_check(&mut coord, &mut local, make_release()).unwrap();
+        local.revoke_program(pair1.program.tree);
+        let offer = sign_and_check(&mut coord, &mut local, build_release(pair1.program)).unwrap();
         assert_eq!(
             coord.stage(offer, &mut local).err(),
             Some(Failure::ProgramRevoked)
         );
         assert!(local.requests().is_empty());
-        local.revoked_programs.remove(&p1.tree);
+        local.revoked_programs.remove(&pair1.program.tree);
 
         // 3. Corrupt delta (DamagedPackage) falls back to full ZIP -> atomic switch succeeds.
-        let offer = sign_and_check(&mut coord, &mut local, make_release()).unwrap();
+        let offer = sign_and_check(&mut coord, &mut local, build_release(pair1.program)).unwrap();
         let staged = coord.stage(offer, &mut local).unwrap();
         assert_eq!(local.requests(), &[delta_url.clone(), full_url.clone()]);
-        let committed = coord.install(staged, READY, &mut local).unwrap();
-        assert_eq!(committed.program.sequence, 8);
+        assert_eq!(
+            coord
+                .install(staged, READY, &mut local)
+                .unwrap()
+                .program
+                .sequence,
+            8
+        );
         assert_eq!(fs::read_dir(local.staging_dir()).unwrap().count(), 0);
 
         // 4. Separate root: on-disk base modification (ChangedBase) also falls back cleanly to full.
-        let tmp2 = TempDir::new().unwrap();
-        let root2 = tmp2.path().canonicalize().unwrap();
-        let mut local2 = LocalLauncher::new(&root2).unwrap();
-        let p1_b = local2
-            .seed_program(
-                4,
-                &[("bin/iris", &v1_bin), ("share/unchanged.dat", &shared)],
-            )
-            .unwrap();
-        let d1_b = local2
-            .seed_profile(10, 1, 1, &[("notes.md", b"keep-me")])
-            .unwrap();
-        let pair1_b = Pair {
-            program: p1_b,
-            data: d1_b,
-        };
+        let (_tmp2, _root2, mut local2, mut coord2, pair1_b) = setup_env(
+            4,
+            &[("bin/iris", &v1_bin), ("share/unchanged.dat", &shared)],
+            10,
+            &[("notes.md", b"keep-me")],
+        );
         local2.register_package(&delta_url, bad_delta_zip.clone());
         local2.register_package(&full_url, full_zip.clone());
-        let mut coord2 = Coordinator::initialize(
-            &local2.control_dir(),
-            host_target(),
-            Mode::Online,
-            pair1_b,
-            &mut local2,
-        )
-        .unwrap();
-        // Modify base slot after initialization -> check_base sees ChangedBase and skips straight to full.
         fs::write(local2.program_slot(4).join("bin/iris"), b"drifted").unwrap();
-        let offer2 = sign_and_check(&mut coord2, &mut local2, make_release()).unwrap();
-        let _staged2 = coord2.stage(offer2, &mut local2).unwrap();
+        let offer2 =
+            sign_and_check(&mut coord2, &mut local2, build_release(pair1_b.program)).unwrap();
+        coord2.stage(offer2, &mut local2).unwrap();
         assert_eq!(local2.requests(), &[full_url]);
         assert_eq!(fs::read_dir(local2.staging_dir()).unwrap().count(), 0);
     }
 
     #[test]
     fn pre_commit_crash_in_prepared_and_trial_rolls_back_cleanly_with_zero_residue() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let mut local = LocalLauncher::new(&root).unwrap();
-
-        let p1 = local.seed_program(4, &[("iris", b"v1-binary")]).unwrap();
-        let d1 = local
-            .seed_profile(10, 1, 1, &[("favorites.tsv", b"orig-fav")])
-            .unwrap();
-        let pair1 = Pair {
-            program: p1,
-            data: d1,
-        };
-
-        let full_zip = root.join("v8-full.zip");
-        LocalLauncher::build_full_zip(&full_zip, &[("iris", b"v2-binary")]).unwrap();
-        let v2_tree = {
-            let tmp_m = TempDir::new().unwrap();
-            let dir = tmp_m.path().canonicalize().unwrap();
-            fs::write(dir.join("iris"), b"v2-binary").unwrap();
-            LocalLauncher::measure_program_tree(&dir).unwrap()
-        };
-        let full_url = FEED_URL.replace("feed.json", "v8-full.zip");
-        local.register_package(&full_url, full_zip.clone());
-
+        let (_tmp, root, mut local, mut coord, pair1) = setup_env(
+            4,
+            &[("iris", b"v1-binary")],
+            10,
+            &[("favorites.tsv", b"orig-fav")],
+        );
+        let (full_zip, full_url, v2_tree) =
+            single_file_release_zip(&mut local, &root, "v8-full.zip", b"v2-binary");
         let target = host_target();
-        let mut coord = Coordinator::initialize(
-            &local.control_dir(),
-            target.clone(),
-            Mode::Online,
-            pair1,
+        let read_sel = |local: &LocalLauncher| {
+            status::selector(
+                &local.control_dir(),
+                &target.channel,
+                &target.install_type,
+                &target.repository,
+                Mode::Offline,
+            )
+            .unwrap()
+        };
+
+        let offer = sign_and_check(
+            &mut coord,
             &mut local,
+            make_release(8, v2_tree, 2, file_package(&full_url, &full_zip), None),
         )
         .unwrap();
-        let release = Release {
-            target: target.clone(),
-            program: Program {
-                sequence: 8,
-                tree: v2_tree,
-            },
-            data_format: 2,
-            full: file_package(&full_url, &full_zip),
-            delta: None,
-        };
-        let offer = sign_and_check(&mut coord, &mut local, release).unwrap();
         let staged = coord.stage(offer, &mut local).unwrap();
 
         // Simulate crash/failure during Trial before commit.
@@ -1193,19 +1191,11 @@ mod tests {
         );
         drop(coord);
 
-        // Read-only selector sees uncommitted Trial(8) while active pair remains 4.
-        let sel = status::selector(
-            &local.control_dir(),
-            &target.channel,
-            &target.install_type,
-            &target.repository,
-            Mode::Offline,
-        )
-        .unwrap();
-        assert_eq!(sel.sequence, 4);
-        assert_eq!(sel.data_format, 1);
-        assert!(!sel.retained);
-        assert_eq!(sel.phase, Phase::Trial(8));
+        let sel = read_sel(&local);
+        assert_eq!(
+            (sel.sequence, sel.data_format, sel.retained, sel.phase),
+            (4, 1, false, Phase::Trial(8))
+        );
 
         // Reopen & resume rolls back cleanly to exact pair1 and clears pending Trial.
         let mut reopened =
@@ -1235,17 +1225,11 @@ mod tests {
         journal.publish(state).unwrap();
         drop(journal);
 
-        let prep = status::selector(
-            &local.control_dir(),
-            &target.channel,
-            &target.install_type,
-            &target.repository,
-            Mode::Offline,
-        )
-        .unwrap();
-        assert_eq!(prep.sequence, 4);
-        assert!(!prep.retained);
-        assert_eq!(prep.phase, Phase::Prepared(8));
+        let prep = read_sel(&local);
+        assert_eq!(
+            (prep.sequence, prep.retained, prep.phase),
+            (4, false, Phase::Prepared(8))
+        );
 
         let mut after_prep =
             Coordinator::open(&local.control_dir(), target.clone(), Mode::Online).unwrap();
@@ -1255,81 +1239,39 @@ mod tests {
         );
         drop(after_prep);
 
-        let settled = status::selector(
-            &local.control_dir(),
-            &target.channel,
-            &target.install_type,
-            &target.repository,
-            Mode::Offline,
-        )
-        .unwrap();
-        assert_eq!(settled.phase, Phase::Selected);
-        assert_eq!(settled.sequence, 4);
-        assert!(!settled.retained);
+        let settled = read_sel(&local);
+        assert_eq!(
+            (settled.phase, settled.sequence, settled.retained),
+            (Phase::Selected, 4, false)
+        );
     }
 
     #[test]
     fn post_commit_retained_refuses_downgrade_preserves_new_work_and_repairs_forward_only() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let mut local = LocalLauncher::new(&root).unwrap();
+        let (_tmp, root, mut local, mut coord, pair1) = setup_env(
+            4,
+            &[("iris", b"v1-binary")],
+            10,
+            &[("notes.md", b"v1-note")],
+        );
+        let (v2_zip, v2_url, v2_tree) =
+            single_file_release_zip(&mut local, &root, "v8-full.zip", b"v2-binary-later-revoked");
 
-        let p1 = local.seed_program(4, &[("iris", b"v1-binary")]).unwrap();
-        let d1 = local
-            .seed_profile(10, 1, 1, &[("notes.md", b"v1-note")])
-            .unwrap();
-        let pair1 = Pair {
-            program: p1,
-            data: d1,
-        };
-
-        let make_tree = |body: &[u8]| {
-            let td = TempDir::new().unwrap();
-            let dir = td.path().canonicalize().unwrap();
-            fs::write(dir.join("iris"), body).unwrap();
-            LocalLauncher::measure_program_tree(&dir).unwrap()
-        };
-
-        let v2_zip = root.join("v8-full.zip");
-        LocalLauncher::build_full_zip(&v2_zip, &[("iris", b"v2-binary-later-revoked")]).unwrap();
-        let v2_tree = make_tree(b"v2-binary-later-revoked");
-        let v2_url = FEED_URL.replace("feed.json", "v8-full.zip");
-        local.register_package(&v2_url, v2_zip.clone());
-
-        let target = host_target();
-        let mut coord = Coordinator::initialize(
-            &local.control_dir(),
-            target.clone(),
-            Mode::Online,
-            pair1,
-            &mut local,
-        )
-        .unwrap();
         let offer_v2 = sign_and_check(
             &mut coord,
             &mut local,
-            Release {
-                target: target.clone(),
-                program: Program {
-                    sequence: 8,
-                    tree: v2_tree,
-                },
-                data_format: 2,
-                full: file_package(&v2_url, &v2_zip),
-                delta: None,
-            },
+            make_release(8, v2_tree, 2, file_package(&v2_url, &v2_zip), None),
         )
         .unwrap();
         let staged_v2 = coord.stage(offer_v2, &mut local).unwrap();
         let pair2 = coord.install(staged_v2, READY, &mut local).unwrap();
 
-        // User creates new post-commit work under g2.
         let post_commit_file = local
             .profile_generation(pair2.data.profile, pair2.data.generation)
             .join("work/post-upgrade-work.md");
         fs::write(&post_commit_file, b"important user work after v2 commit").unwrap();
 
-        // Now v2 is withdrawn/revoked: resume MUST refuse silent downgrade and protect pair2.
+        // Withdraw v2: resume MUST refuse silent downgrade and protect pair2.
         local.revoke_program(pair2.program.tree);
         assert_eq!(
             coord.resume(&mut local).unwrap(),
@@ -1345,29 +1287,28 @@ mod tests {
         );
 
         // Prepare v3 forward repair (with BOTH full and smaller delta to prove repair ignores delta).
-        let v3_zip = root.join("v12-repair.zip");
-        LocalLauncher::build_full_zip(&v3_zip, &[("iris", b"v3-repaired-binary-full-payload")])
-            .unwrap();
-        let v3_tree = make_tree(b"v3-repaired-binary-full-payload");
+        let (v3_zip, v3_full_url, v3_tree) = single_file_release_zip(
+            &mut local,
+            &root,
+            "v12-repair.zip",
+            b"v3-repaired-binary-full-payload",
+        );
         let v3_delta = root.join("v8-to-v12.delta.zip");
         fs::write(&v3_delta, b"tiny").unwrap();
-        let v3_full_url = FEED_URL.replace("feed.json", "v12-repair.zip");
         let v3_delta_url = FEED_URL.replace("feed.json", "v8-to-v12.delta.zip");
-        local.register_package(&v3_full_url, v3_zip.clone());
         local.register_package(&v3_delta_url, v3_delta.clone());
 
-        let make_repair_release = || Release {
-            target: target.clone(),
-            program: Program {
-                sequence: 12,
-                tree: v3_tree,
-            },
-            data_format: 3,
-            full: file_package(&v3_full_url, &v3_zip),
-            delta: Some(Delta {
-                base: pair2.program,
-                package: file_package(&v3_delta_url, &v3_delta),
-            }),
+        let make_repair_release = || {
+            make_release(
+                12,
+                v3_tree,
+                3,
+                file_package(&v3_full_url, &v3_zip),
+                Some(Delta {
+                    base: pair2.program,
+                    package: file_package(&v3_delta_url, &v3_delta),
+                }),
+            )
         };
 
         // Without independent authorize_repair_source(pair2), install MUST fail with Failure::Trust.
@@ -1379,7 +1320,6 @@ mod tests {
             coord.install(staged_unauth, READY, &mut local).err(),
             Some(Failure::Trust)
         );
-        // Post-commit user work remains completely intact.
         assert_eq!(
             fs::read(&post_commit_file).unwrap(),
             b"important user work after v2 commit"
@@ -1390,7 +1330,6 @@ mod tests {
         local.clear_requests();
         let offer_v3 = sign_and_check(&mut coord, &mut local, make_repair_release()).unwrap();
         let staged_v3 = coord.stage_repair(pair2, offer_v3, &mut local).unwrap();
-        // Forward repair MUST use only the full signed package, never the delta.
         assert_eq!(local.requests(), &[v3_full_url]);
         let pair3 = coord.install(staged_v3, READY, &mut local).unwrap();
         assert_eq!(pair3.program.sequence, 12);
@@ -1420,55 +1359,43 @@ mod tests {
 
     #[test]
     fn optional_extension_failure_disables_extension_and_completes_upgrade() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let mut local = LocalLauncher::new(&root).unwrap();
-
-        let p1 = local.seed_program(1, &[("iris", b"v1")]).unwrap();
-        let d1 = local.seed_profile(1, 1, 1, &[("work.txt", b"ok")]).unwrap();
-        let pair1 = Pair {
-            program: p1,
-            data: d1,
-        };
-
-        let full_zip = root.join("v2-full.zip");
-        LocalLauncher::build_full_zip(&full_zip, &[("iris", b"v2")]).unwrap();
-        let v2_tree = {
-            let td = TempDir::new().unwrap();
-            let dir = td.path().canonicalize().unwrap();
-            fs::write(dir.join("iris"), b"v2").unwrap();
-            LocalLauncher::measure_program_tree(&dir).unwrap()
-        };
-        let full_url = FEED_URL.replace("feed.json", "v2-full.zip");
-        local.register_package(&full_url, full_zip.clone());
-
-        let mut coord = Coordinator::initialize(
-            &local.control_dir(),
-            host_target(),
-            Mode::Online,
-            pair1,
-            &mut local,
-        )
-        .unwrap();
+        let (_tmp, root, mut local, mut coord, _pair1) =
+            setup_env(1, &[("iris", b"v1")], 1, &[("work.txt", b"ok")]);
+        let (full_zip, full_url, v2_tree) =
+            single_file_release_zip(&mut local, &root, "v2-full.zip", b"v2");
         let offer = sign_and_check(
             &mut coord,
             &mut local,
-            Release {
-                target: host_target(),
-                program: Program {
-                    sequence: 2,
-                    tree: v2_tree,
-                },
-                data_format: 1,
-                full: file_package(&full_url, &full_zip),
-                delta: None,
-            },
+            make_release(2, v2_tree, 1, file_package(&full_url, &full_zip), None),
         )
         .unwrap();
         let staged = coord.stage(offer, &mut local).unwrap();
         local.fail_optional_extension_once();
-        let committed = coord.install(staged, READY, &mut local).unwrap();
-        assert_eq!(committed.program.sequence, 2);
+        assert_eq!(
+            coord
+                .install(staged, READY, &mut local)
+                .unwrap()
+                .program
+                .sequence,
+            2
+        );
         assert!(local.extension_disabled());
+    }
+
+    #[test]
+    fn extract_full_zip_app_rejects_file_ancestor_collision() {
+        let tmp = TempDir::new().unwrap();
+        let zip_path = tmp.path().join("collide.zip");
+        write_stored_zip(
+            &zip_path,
+            &[("app/foo", b"file"), ("app/Foo/bar", b"child")],
+        );
+        let mut f = File::open(&zip_path).unwrap();
+        let out = tmp.path().join("out");
+        fs::create_dir(&out).unwrap();
+        assert_eq!(
+            extract_full_zip_app(&mut f, &out).err(),
+            Some(Failure::DamagedPackage)
+        );
     }
 }

@@ -100,7 +100,7 @@ pub struct Keymap {
     // A content-specific reset suppresses only that inherited customization.
     edits: BTreeMap<(Content, Command), Row>,
     selected: BTreeMap<(Content, Chord), Command>,
-    index: BTreeMap<(Content, Chord), Route>,
+    index: [BTreeMap<Chord, Route>; 5],
     conflicts: Vec<Conflict>,
 }
 
@@ -124,6 +124,15 @@ struct Claim {
     custom: bool,
 }
 
+fn host_command(key: HostKey) -> Option<Command> {
+    match key {
+        HostKey::Palette => Some(Command::OpenPalette),
+        HostKey::Info => Some(Command::ToggleInfo),
+        HostKey::Quit => Some(Command::Quit),
+        _ => None,
+    }
+}
+
 impl Default for Keymap {
     fn default() -> Self {
         Self::new(Host::CURRENT, Scheme::Iris)
@@ -141,7 +150,7 @@ impl Keymap {
             },
             edits: BTreeMap::new(),
             selected: BTreeMap::new(),
-            index: BTreeMap::new(),
+            index: std::array::from_fn(|_| BTreeMap::new()),
             conflicts: Vec::new(),
         };
         map.rebuild();
@@ -202,17 +211,18 @@ impl Keymap {
 
     /// Show only keys that actually dispatch this command on this host.
     pub fn keys(&self, cmd: Command, content: Content) -> Vec<String> {
+        let protected = match cmd {
+            Command::OpenPalette => Some("secondary-shift-p"),
+            Command::ToggleInfo => Some("secondary-i"),
+            Command::Quit => Some("secondary-q"),
+            _ => None,
+        };
         let mut keys = Vec::new();
         for key in self
             .recorded(cmd, content)
             .iter()
             .map(String::as_str)
-            .chain(match cmd {
-                Command::OpenPalette => Some("secondary-shift-p"),
-                Command::ToggleInfo => Some("secondary-i"),
-                Command::Quit => Some("secondary-q"),
-                _ => None,
-            })
+            .chain(protected)
         {
             if let Ok(chord) = Chord::parse(key)
                 && self.resolve(content, Focus::Content, &chord) == Route::Command(cmd)
@@ -227,18 +237,14 @@ impl Keymap {
     }
 
     pub fn resolve(&self, content: Content, focus: Focus, key: &Chord) -> Route {
-        let key = key.on(self.host);
+        let key = key.resolve_on(self.host);
         if key.local(focus) {
             return Route::Local;
         }
         let result = match key.protected(self.host) {
-            Some(HostKey::Palette) => Route::Command(Command::OpenPalette),
-            Some(HostKey::Info) => Route::Command(Command::ToggleInfo),
-            Some(HostKey::Quit) => Route::Command(Command::Quit),
-            Some(other) => Route::Host(other),
-            None => self
-                .index
-                .get(&(content, key.clone()))
+            Some(host) => host_command(host).map_or(Route::Host(host), Route::Command),
+            None => self.index[content as usize]
+                .get(key.as_ref())
                 .copied()
                 .unwrap_or(Route::Unbound),
         };
@@ -250,25 +256,17 @@ impl Keymap {
     }
 
     fn rebuild(&mut self) {
-        self.index.clear();
+        self.index.iter_mut().for_each(BTreeMap::clear);
         self.conflicts.clear();
         for content in Content::ALL {
             let mut claims: BTreeMap<Chord, Vec<Claim>> = BTreeMap::new();
-            for &cmd in Command::ALL {
-                if !cmd.applies(content) {
-                    continue;
-                }
+            for &cmd in Command::ALL.iter().filter(|c| c.applies(content)) {
                 for entry in self.inherited(cmd, content) {
                     let key = Chord::parse(&entry.raw)
                         .expect("validated shortcut")
                         .on(self.host);
                     if let Some(host) = key.protected(self.host) {
-                        if !matches!(
-                            (host, cmd),
-                            (HostKey::Quit, Command::Quit)
-                                | (HostKey::Palette, Command::OpenPalette)
-                                | (HostKey::Info, Command::ToggleInfo)
-                        ) {
+                        if host_command(host) != Some(cmd) {
                             self.conflicts.push(Conflict {
                                 command: cmd,
                                 content,
@@ -284,9 +282,12 @@ impl Keymap {
                     }
                 }
             }
+            let scope_index = &mut self.index[content as usize];
             for (key, entries) in claims {
-                let selected = self.selected.get(&(content, key.clone())).copied();
-                let winner = choose(&entries, selected);
+                let winner = choose(
+                    &entries,
+                    self.selected.get(&(content, key.clone())).copied(),
+                );
                 for entry in entries {
                     if Some(entry.command) != winner {
                         self.conflicts.push(Conflict {
@@ -298,22 +299,22 @@ impl Keymap {
                     }
                 }
                 let route = winner
-                    .filter(|command| !command.awaits_extension())
+                    .filter(|c| !c.awaits_extension())
                     .map_or(Route::Blocked, Route::Command);
-                self.index.insert((content, key), route);
+                scope_index.insert(key, route);
             }
             // M2 also accepts '+' for default image zoom. Never steal a
             // recorded chord, or revive zoom after an explicit unbind.
             if content == Content::Image
-                && self.index.get(&(content, Chord::parse("=").unwrap()))
+                && scope_index.get(&Chord::parse("=").unwrap())
                     == Some(&Route::Command(Command::ZoomIn))
                 && self
                     .inherited(Command::ZoomIn, content)
                     .iter()
                     .any(|claim| !claim.custom)
             {
-                self.index
-                    .entry((content, Chord::parse("+").unwrap()))
+                self.index[content as usize]
+                    .entry(Chord::parse("+").unwrap())
                     .or_insert(Route::Command(Command::ZoomIn));
             }
         }
@@ -387,16 +388,7 @@ impl Keymap {
             }
         }
         let mut proposal = self.preview(next, true);
-        if !proposal
-            .next
-            .index
-            .iter()
-            .filter(|((scope, _), _)| *scope == content)
-            .eq(imported
-                .index
-                .iter()
-                .filter(|((scope, _), _)| *scope == content))
-        {
+        if proposal.next.index[content as usize] != imported.index[content as usize] {
             return Err(Error::Scoped);
         }
         proposal.affected.retain(|c| c.content == content);
@@ -440,7 +432,7 @@ impl Keymap {
             }
             Edit::Replace(raw) | Edit::Add(raw) | Edit::Remove(raw) => {
                 let chord = Chord::parse(raw)?.on(self.host);
-                let same = |key: &str| Chord::parse(key).is_ok_and(|k| k.on(self.host) == chord);
+                let same = |k: &str| Chord::parse(k).is_ok_and(|c| c.on(self.host) == chord);
                 let primary = same(row.primary(cmd, self.scheme()));
                 let extra = row.extras.iter().any(|k| same(k));
                 if matches!(edit, Edit::Remove(_)) {
@@ -459,10 +451,10 @@ impl Keymap {
                     if let Some(host) = chord.protected(self.host) {
                         return Err(Error::Protected(host));
                     }
-                    if self.index.get(&(content, chord.clone())) == Some(&Route::Blocked)
-                        && Command::ALL.iter().any(|other| {
-                            other.awaits_extension()
-                                && self.recorded(*other, content).iter().any(|k| same(k))
+                    if self.index[content as usize].get(&chord) == Some(&Route::Blocked)
+                        && Command::ALL.iter().any(|o| {
+                            o.awaits_extension()
+                                && self.recorded(*o, content).iter().any(|k| same(k))
                         })
                     {
                         return Err(Error::Unavailable);
@@ -531,14 +523,11 @@ impl Keymap {
         if !self.edits.is_empty() {
             let roundtrip = self.import(out.clone())?;
             let other = roundtrip.candidate();
-            let active =
-                |(content, _): &(Content, Chord)| scope.is_none_or(|wanted| wanted == *content);
-            if !self
-                .index
-                .iter()
-                .filter(|(k, _)| active(k))
-                .eq(other.index.iter().filter(|(k, _)| active(k)))
-            {
+            let same = match scope {
+                Some(wanted) => self.index[wanted as usize] == other.index[wanted as usize],
+                None => self.index == other.index,
+            };
+            if !same {
                 return Err(Error::Scoped);
             }
         }
@@ -631,7 +620,7 @@ impl Bindings {
     fn validate(&self) -> Result<(), Error> {
         self.validate_gestures()?;
         for id in self.overrides.keys().chain(self.extra_bindings.keys()) {
-            if id.is_empty() || id.trim() != id || id.chars().any(chord::unsafe_char) {
+            if id.is_empty() || id.trim() != id || iris_base::text::has_unsafe_line_char(id) {
                 return Err(Error::Invalid);
             }
         }

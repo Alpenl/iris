@@ -22,19 +22,16 @@ use std::{
     time::Duration,
 };
 
+fn next_seq(sequence: &AtomicU64) -> Option<u64> {
+    sequence
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .ok()
+}
+
 /// Process-local identity. Two windows opening the same file must never accept
 /// one another's frames, even if both are on their first request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LoadId(u64);
-
-impl LoadId {
-    fn next(sequence: &AtomicU64) -> Option<Self> {
-        sequence
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .ok()
-            .map(Self)
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -341,7 +338,7 @@ impl Session {
         if self.phase == Phase::Closed {
             return None;
         }
-        let id = LoadId::next(&SEQUENCE)?;
+        let id = LoadId(next_seq(&SEQUENCE)?);
         self.active = Some(id);
         self.state = State {
             volume: self.state.volume,
@@ -386,77 +383,62 @@ impl Session {
 
     pub fn command(&self, action: Action) -> Option<Command> {
         let id = self.active?;
+        let s = &self.state;
         if self.phase == Phase::Opening
-            || (self.state.still_image
-                && !matches!(action, Action::Video(video) if video.applies_to_still())
-                && !(self.state.can_toggle_animation() && action == Action::Toggle))
+            || (s.still_image
+                && !matches!(action, Action::Video(v) if v.applies_to_still())
+                && !(s.can_toggle_animation() && action == Action::Toggle))
         {
             return None;
         }
         let action = match action {
-            Action::Toggle if self.state.ended => Action::Replay,
-            Action::Seek(position) => Action::Seek(position.min(self.state.duration?)),
+            Action::Toggle if s.ended => Action::Replay,
+            Action::Seek(pos) => Action::Seek(pos.min(s.duration?)),
             Action::SeekBy(0) => return None,
-            Action::SeekBy(seconds) => {
+            Action::SeekBy(secs) => {
                 // Keep the delta relative until execution. A second key press
                 // may still share the first one's observed playback position.
-                let length = self.state.duration?;
-                if Duration::from_secs(u64::from(seconds.unsigned_abs())) >= length {
-                    Action::Seek(if seconds < 0 { Duration::ZERO } else { length })
+                let length = s.duration?;
+                if Duration::from_secs(u64::from(secs.unsigned_abs())) >= length {
+                    Action::Seek(if secs < 0 { Duration::ZERO } else { length })
                 } else {
-                    Action::SeekBy(seconds)
+                    Action::SeekBy(secs)
                 }
             }
-            Action::FrameForward if self.state.ended => return None,
-            Action::FrameForward | Action::FrameBack if !self.state.can_step_frames => return None,
+            Action::FrameForward if s.ended => return None,
+            Action::FrameForward | Action::FrameBack if !s.can_step_frames => return None,
             Action::Hwdec(_) | Action::Deinterlace(_) | Action::VideoAdjust(_)
-                if !self.state.can_step_frames || self.state.ended =>
+                if !s.can_step_frames || s.ended =>
             {
                 return None;
             }
-            Action::Hwdec(_) if self.state.hwdec.is_none() => return None,
-            Action::Deinterlace(_) if self.state.deinterlace.is_none() => return None,
-            Action::VideoAdjust(target) if !self.state.video_adjustments?.permits(target) => {
-                return None;
-            }
-            Action::Volume(volume) => Action::Volume(volume.min(self.state.volume_limit())),
+            Action::Hwdec(_) if s.hwdec.is_none() => return None,
+            Action::Deinterlace(_) if s.deinterlace.is_none() => return None,
+            Action::VideoAdjust(target) if !s.video_adjustments?.permits(target) => return None,
+            Action::Volume(volume) => Action::Volume(volume.min(s.volume_limit())),
             Action::AudioDelayMs(ms) => {
                 Action::AudioDelayMs(ms.clamp(-MAX_AUDIO_DELAY_MS, MAX_AUDIO_DELAY_MS))
             }
-            Action::AudioOutput(request) if !self.state.output_menu?.contains(request.device) => {
-                return None;
-            }
-            Action::AudioEffects { device, .. } if !self.state.output_menu?.contains(device) => {
-                return None;
-            }
-            Action::SelectAudio(choice) if !self.state.audio?.includes(choice) => return None,
-            Action::CycleAudio if self.state.audio.is_none_or(|t| t.count < 2) => return None,
-            Action::PrevChapter if self.state.chapter.is_none() => return None,
-            Action::NextChapter if self.state.chapter.is_none_or(|c| c.ordinal >= c.count) => {
-                return None;
-            }
+            Action::AudioOutput(req) if !s.output_menu?.contains(req.device) => return None,
+            Action::AudioEffects { device, .. } if !s.output_menu?.contains(device) => return None,
+            Action::SelectAudio(choice) if !s.audio?.includes(choice) => return None,
+            Action::CycleAudio if s.audio.is_none_or(|t| t.count < 2) => return None,
+            Action::PrevChapter if s.chapter.is_none() => return None,
+            Action::NextChapter if s.chapter.is_none_or(|c| c.ordinal >= c.count) => return None,
             Action::CycleAbLoop
-                if self.state.duration.is_none()
-                    || (!self.state.can_step_frames && self.state.audio.is_none()) =>
+                if s.duration.is_none() || (!s.can_step_frames && s.audio.is_none()) =>
             {
                 return None;
             }
             // A clear can be queued behind a mark not yet seen by the UI.
-            Action::ClearAbLoop
-                if self.state.duration.is_none() && self.state.ab_loop == AbLoop::Off =>
-            {
-                return None;
-            }
+            Action::ClearAbLoop if s.duration.is_none() && s.ab_loop == AbLoop::Off => return None,
             Action::SpeedPercent(percent) => Action::SpeedPercent(percent.clamp(25, 400)),
             other => other,
         };
         static NEXT_COMMAND: AtomicU64 = AtomicU64::new(1);
-        let sequence = NEXT_COMMAND
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .ok()?;
         Some(Command {
             id,
-            sequence,
+            sequence: next_seq(&NEXT_COMMAND)?,
             action,
         })
     }
@@ -840,8 +822,8 @@ mod tests {
     #[test]
     fn generation_never_wraps_or_revives_a_closed_session() {
         let sequence = AtomicU64::new(u64::MAX - 1);
-        assert!(LoadId::next(&sequence).is_some());
-        assert!(LoadId::next(&sequence).is_none());
+        assert!(next_seq(&sequence).is_some());
+        assert!(next_seq(&sequence).is_none());
         let mut session = Session::default();
         let request = session.begin().unwrap();
         assert!(session.fail(request));

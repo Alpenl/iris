@@ -32,10 +32,25 @@ pub fn scaled_dimensions(w: f64, h: f64) -> Option<(u32, u32)> {
     }
     let longest = w.max(h);
     let edge = |v: f64| (v / longest * f64::from(MAX_EDGE)).round().max(1.0) as u32;
-    let width = edge(w);
-    let height = edge(h);
-    if !(1..=MAX_EDGE).contains(&width) || !(1..=MAX_EDGE).contains(&height) {
-        return None;
+    let (width, height) = (edge(w), edge(h));
+    ((1..=MAX_EDGE).contains(&width) && (1..=MAX_EDGE).contains(&height)).then_some((width, height))
+}
+
+/// Self-verifies filesystem and network isolation BEFORE emitting READY or reading untrusted bytes.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn verify_sandbox_denials() -> Result<(), u8> {
+    use std::{fs::File, io, net::TcpListener};
+    fn denied<T>(r: io::Result<T>) -> bool {
+        r.is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
     }
-    Some((width, height))
+    if !denied(File::open("/etc/hosts")) {
+        return Err(10);
+    }
+    if !denied(File::create_new("denied")) {
+        return Err(11);
+    }
+    if !denied(TcpListener::bind(("127.0.0.1", 0))) {
+        return Err(12);
+    }
+    Ok(())
 }

@@ -376,14 +376,16 @@ impl Desktop {
                     return;
                 };
                 view.start_queued_remote(
-                    open,
-                    key,
-                    profile,
-                    input,
-                    entry.source,
-                    entry.expires,
-                    entry.title,
-                    explicit_user,
+                    super::media::QueuedRemote {
+                        request: open,
+                        key,
+                        profile,
+                        input,
+                        source: entry.source,
+                        expires: entry.expires,
+                        title: entry.title,
+                        explicit_user,
+                    },
                     window,
                     cx,
                 );

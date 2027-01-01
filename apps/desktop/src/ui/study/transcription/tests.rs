@@ -266,10 +266,46 @@ fn grant(host: &mut Host<'_>, access: Access) {
         .unwrap();
 }
 
+fn on_worker_thread(run: impl FnOnce(Fixture) + Send + 'static) {
+    spawn_thread(ThreadRole::PluginPoolWorker, move || {
+        let fixture = Fixture::new();
+        run(fixture);
+    })
+    .unwrap()
+    .join()
+    .unwrap();
+}
+
+fn on_worker_fixture(run: impl FnOnce(&Fixture) + Send + 'static) {
+    on_worker_thread(move |fixture| {
+        run(&fixture);
+        fixture.worker.shutdown().unwrap();
+    });
+}
+
+fn start_controller(
+    track: Option<AudioTrack>,
+    id: &str,
+    version: &str,
+    seed: u8,
+    license: &str,
+) -> (Controller, TrackGeneration) {
+    let mut ctl = Controller::new(track);
+    ctl.select_provider(LocalProvider::validated(id, version, [seed; 32], license).unwrap());
+    ctl.apply(Control::Start, track);
+    let generation = ctl.current_generation();
+    (ctl, generation)
+}
+
+fn assert_cancelled(ctl: &Controller) {
+    assert_eq!(ctl.phase(), Phase::Cancelled);
+    assert_eq!(ctl.confirmed_pts_ms(), None);
+    assert_eq!(ctl.segments(), 0);
+}
+
 #[test]
 fn a_revoked_racing_or_superseded_export_never_replaces_a_user_file() {
-    spawn_thread(ThreadRole::PluginPoolWorker, || {
-        let fixture = Fixture::new();
+    on_worker_fixture(|fixture| {
         let plan = fixture.plan;
         fixture.session("example.study", |host| {
             grant(host, plan.access());
@@ -322,17 +358,12 @@ fn a_revoked_racing_or_superseded_export_never_replaces_a_user_file() {
                     .ends_with(".part")
             }));
         });
-        fixture.worker.shutdown().unwrap();
-    })
-    .unwrap()
-    .join()
-    .unwrap();
+    });
 }
 
 #[test]
 fn a_full_profile_queue_is_backpressure_and_never_replays_a_rejected_create() {
-    spawn_thread(ThreadRole::PluginPoolWorker, || {
-        let fixture = Fixture::new();
+    on_worker_fixture(|fixture| {
         fixture.session("example.study", |host| {
             grant(host, fixture.plan.access());
             let client = fixture.worker.client();
@@ -365,17 +396,12 @@ fn a_full_profile_queue_is_backpressure_and_never_replays_a_rejected_create() {
             assert_eq!(created.job.next_pts(), 1500);
             assert_eq!(fixture.rows().len(), 1);
         });
-        fixture.worker.shutdown().unwrap();
-    })
-    .unwrap()
-    .join()
-    .unwrap();
+    });
 }
 
 #[test]
 fn stale_input_rejected_before_a_profile_write() {
-    spawn_thread(ThreadRole::PluginPoolWorker, || {
-        let fixture = Fixture::new();
+    on_worker_fixture(|fixture| {
         fixture.session("example.study", |host| {
             let client = fixture.worker.client();
             grant(host, fixture.plan.access());
@@ -429,17 +455,12 @@ fn stale_input_rejected_before_a_profile_write() {
             );
             assert_eq!(fixture.rows(), receipt);
         });
-        fixture.worker.shutdown().unwrap();
-    })
-    .unwrap()
-    .join()
-    .unwrap();
+    });
 }
 
 #[test]
 fn an_interrupted_local_task_requires_a_new_grant_and_resumes_at_the_original_tick() {
-    spawn_thread(ThreadRole::PluginPoolWorker, || {
-        let first = Fixture::new();
+    on_worker_thread(|first| {
         first.session("example.study", |host| {
             assert!(first.open(host, Start::Create).is_err());
             assert!(first.rows().is_empty());
@@ -501,10 +522,7 @@ fn an_interrupted_local_task_requires_a_new_grant_and_resumes_at_the_original_ti
         });
         assert_eq!(fs::read(&second.path).unwrap(), wav());
         second.worker.shutdown().unwrap();
-    })
-    .unwrap()
-    .join()
-    .unwrap();
+    });
 }
 
 #[test]
@@ -572,9 +590,7 @@ fn ordinary_controller_gates_on_explicit_local_provider_survives_seek_and_cancel
 
     // Switching audio tracks cancels active transcription cleanly and bumps generation
     assert!(!ctl.observe_playback_seek_or_speed(track_b));
-    assert_eq!(ctl.phase(), Phase::Cancelled);
-    assert_eq!(ctl.confirmed_pts_ms(), None);
-    assert_eq!(ctl.segments(), 0);
+    assert_cancelled(&ctl);
     let after_switch = ctl.current_generation();
     assert_eq!(after_switch.track, track_b);
     assert!(after_switch.generation > run_a.generation);
@@ -584,9 +600,7 @@ fn ordinary_controller_gates_on_explicit_local_provider_survives_seek_and_cancel
         ctl.confirm_progress(run_a, track_b, 1800, 2, true),
         Err(ErrorCode::StaleHandle)
     );
-    assert_eq!(ctl.phase(), Phase::Cancelled);
-    assert_eq!(ctl.confirmed_pts_ms(), None);
-    assert_eq!(ctl.segments(), 0);
+    assert_cancelled(&ctl);
     assert_eq!(ctl.current_generation(), after_switch);
 
     // Restarting on track_b and completing exposes ExportSrt
@@ -628,12 +642,13 @@ fn cycle_audio_increments_generation_cancels_work_and_rejects_late_callbacks_wit
     };
     assert!(player.observe(load, state));
 
-    let mut ctl = Controller::new(player.state().audio);
-    ctl.select_provider(
-        LocalProvider::validated("local.whisper-small", "0.0.2", [7; 32], "Apache-2.0").unwrap(),
+    let (mut ctl, gen_1) = start_controller(
+        player.state().audio,
+        "local.whisper-small",
+        "0.0.2",
+        7,
+        "Apache-2.0",
     );
-    ctl.apply(Control::Start, player.state().audio);
-    let gen_1 = ctl.current_generation();
     assert_eq!(gen_1.track, Some(track_1));
     ctl.confirm_progress(gen_1, Some(track_1), 1000, 1, false)
         .unwrap();
@@ -648,9 +663,7 @@ fn cycle_audio_increments_generation_cancels_work_and_rejects_late_callbacks_wit
         &[Receipt::Applied(cycle)]
     ));
     let cancelled_gen = ctl.current_generation();
-    assert_eq!(ctl.phase(), Phase::Cancelled);
-    assert_eq!(ctl.confirmed_pts_ms(), None);
-    assert_eq!(ctl.segments(), 0);
+    assert_cancelled(&ctl);
     assert_eq!(cancelled_gen.track, Some(track_2));
     assert!(cancelled_gen.generation > gen_1.generation);
 
@@ -660,9 +673,7 @@ fn cycle_audio_increments_generation_cancels_work_and_rejects_late_callbacks_wit
             ctl.confirm_progress(gen_1, observed_track, 2000, 2, true),
             Err(ErrorCode::StaleHandle)
         );
-        assert_eq!(ctl.phase(), Phase::Cancelled);
-        assert_eq!(ctl.confirmed_pts_ms(), None);
-        assert_eq!(ctl.segments(), 0);
+        assert_cancelled(&ctl);
         assert_eq!(ctl.current_generation(), cancelled_gen);
     }
 
@@ -741,12 +752,13 @@ fn track_reorder_with_same_ordinal_increments_generation_and_rejects_old_order_c
     assert!(player.observe(load, state));
     assert!(player.command(Action::SelectAudio(order_1)).is_some());
 
-    let mut ctl = Controller::new(player.state().audio);
-    ctl.select_provider(
-        LocalProvider::validated("local.whisper-tiny", "0.0.1", [3; 32], "MIT").unwrap(),
+    let (mut ctl, gen_order_1) = start_controller(
+        player.state().audio,
+        "local.whisper-tiny",
+        "0.0.1",
+        3,
+        "MIT",
     );
-    ctl.apply(Control::Start, player.state().audio);
-    let gen_order_1 = ctl.current_generation();
     ctl.confirm_progress(gen_order_1, Some(order_1), 1200, 2, false)
         .unwrap();
 
@@ -760,9 +772,7 @@ fn track_reorder_with_same_ordinal_increments_generation_and_rejects_old_order_c
         &[]
     ));
     let cancelled_gen = ctl.current_generation();
-    assert_eq!(ctl.phase(), Phase::Cancelled);
-    assert_eq!(ctl.confirmed_pts_ms(), None);
-    assert_eq!(ctl.segments(), 0);
+    assert_cancelled(&ctl);
     assert_eq!(cancelled_gen.track, Some(order_2));
     assert!(cancelled_gen.generation > gen_order_1.generation);
 
@@ -771,9 +781,7 @@ fn track_reorder_with_same_ordinal_increments_generation_and_rejects_old_order_c
         ctl.confirm_progress(gen_order_1, Some(order_2), 2400, 4, true),
         Err(ErrorCode::StaleHandle)
     );
-    assert_eq!(ctl.phase(), Phase::Cancelled);
-    assert_eq!(ctl.confirmed_pts_ms(), None);
-    assert_eq!(ctl.segments(), 0);
+    assert_cancelled(&ctl);
     assert_eq!(ctl.current_generation(), cancelled_gen);
 
     // Restart under the new order; old-order callback still rejected with zero mutation.
@@ -793,8 +801,7 @@ fn track_reorder_with_same_ordinal_increments_generation_and_rejects_old_order_c
 
     // Protocol-level check: journaled LocalTranscription also rejects track revision reorder
     // with the exact same logical track name and leaves SQLite rows unchanged.
-    spawn_thread(ThreadRole::PluginPoolWorker, || {
-        let fixture = Fixture::new();
+    on_worker_fixture(|fixture| {
         fixture.session("example.study", |host| {
             grant(host, fixture.plan.access());
             let mut task = fixture.open(host, Start::Create).unwrap();
@@ -808,11 +815,7 @@ fn track_reorder_with_same_ordinal_increments_generation_and_rejects_old_order_c
             );
             assert_eq!(fixture.rows(), before_rows);
         });
-        fixture.worker.shutdown().unwrap();
-    })
-    .unwrap()
-    .join()
-    .unwrap();
+    });
 }
 
 #[test]
@@ -844,12 +847,13 @@ fn seek_and_speed_changes_preserve_exact_pts_intervals_and_reject_stale_or_regre
     };
     assert!(player.observe(load, state));
 
-    let mut ctl = Controller::new(player.state().audio);
-    ctl.select_provider(
-        LocalProvider::validated("local.pulse-verifier", "0.0.1", [5; 32], "MIT").unwrap(),
+    let (mut ctl, active_gen) = start_controller(
+        player.state().audio,
+        "local.pulse-verifier",
+        "0.0.1",
+        5,
+        "MIT",
     );
-    ctl.apply(Control::Start, player.state().audio);
-    let active_gen = ctl.current_generation();
     ctl.confirm_progress(active_gen, Some(track_a), 1000, 1, false)
         .unwrap();
 
@@ -915,15 +919,12 @@ fn seek_and_speed_changes_preserve_exact_pts_intervals_and_reject_stale_or_regre
 
     // Track switch after Completed clears stale completion and bumps generation.
     assert!(!ctl.reset_on_track_change(Some(track_b)));
-    assert_eq!(ctl.phase(), Phase::Cancelled);
-    assert_eq!(ctl.segments(), 0);
-    assert_eq!(ctl.confirmed_pts_ms(), None);
+    assert_cancelled(&ctl);
     assert_eq!(ctl.controls(true), vec![Control::Start]);
     assert!(ctl.current_generation().generation > active_gen.generation);
 
     // End-to-end SRT export & SubtitleTrack cue interval comparison against independent schedule.
-    spawn_thread(ThreadRole::PluginPoolWorker, move || {
-        let fixture = Fixture::new();
+    on_worker_fixture(move |fixture| {
         fixture.session("example.study", |host| {
             grant(host, fixture.plan.access());
             let mut task = fixture.open(host, Start::Create).unwrap();
@@ -954,11 +955,7 @@ fn seek_and_speed_changes_preserve_exact_pts_intervals_and_reject_stale_or_regre
                 assert_eq!(parsed.visible_subrip_cue(end_ms as i64), None);
             }
         });
-        fixture.worker.shutdown().unwrap();
-    })
-    .unwrap()
-    .join()
-    .unwrap();
+    });
 }
 
 #[test]

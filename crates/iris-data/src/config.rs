@@ -190,41 +190,20 @@ trait Stored: Sized {
     fn write(&self) -> Value;
 }
 
-impl Stored for bool {
-    fn read(item: &toml_edit::Item) -> Option<Self> {
-        item.as_bool()
-    }
-    fn write(&self) -> Value {
-        Value::from(*self)
-    }
+macro_rules! impl_stored {
+    ($($t:ty => |$item:ident| $read:expr, |$val:ident| $write:expr;)+) => {
+        $(impl Stored for $t {
+            fn read($item: &toml_edit::Item) -> Option<Self> { $read }
+            fn write(&self) -> Value { let $val = self; $write }
+        })+
+    };
 }
 
-impl Stored for f64 {
-    fn read(item: &toml_edit::Item) -> Option<Self> {
-        item.as_float()
-            .or_else(|| item.as_integer().map(|n| n as f64))
-    }
-    fn write(&self) -> Value {
-        Value::from(*self)
-    }
-}
-
-impl Stored for u16 {
-    fn read(item: &toml_edit::Item) -> Option<Self> {
-        item.as_integer()?.try_into().ok()
-    }
-    fn write(&self) -> Value {
-        Value::from(i64::from(*self))
-    }
-}
-
-impl Stored for String {
-    fn read(item: &toml_edit::Item) -> Option<Self> {
-        item.as_str().map(Into::into)
-    }
-    fn write(&self) -> Value {
-        Value::from(self.as_str())
-    }
+impl_stored! {
+    bool => |i| i.as_bool(), |v| Value::from(*v);
+    f64 => |i| i.as_float().or_else(|| i.as_integer().map(|n| n as f64)), |v| Value::from(*v);
+    u16 => |i| i.as_integer()?.try_into().ok(), |v| Value::from(i64::from(*v));
+    String => |i| i.as_str().map(Into::into), |v| Value::from(v.as_str());
 }
 
 /// One row per preference: its key, its edit, its type and its default. A
@@ -263,6 +242,8 @@ macro_rules! preferences {
         }
 
         impl Preferences {
+            pub(crate) const KEYS: &'static [&'static str] = &[$(stringify!($field),)*];
+
             fn changes(&self) -> Vec<Change> {
                 vec![$(Change::$change(self.$field.clone()),)*]
             }
@@ -338,16 +319,21 @@ preferences! {
     secondary_sub_pos, SecondarySubPos: u16 = 0u16;
 }
 
+fn has_line_or_control(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
 fn valid_font_name(name: &str, allow_empty: bool) -> bool {
     if name.is_empty() {
         return allow_empty;
     }
     name.chars().count() <= 80
         && name.trim() == name
+        && !has_line_or_control(name)
         && !name
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-        && !name.to_ascii_lowercase().starts_with("irf-")
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("irf-"))
 }
 
 fn valid_screenshot_dir(dir: &str) -> bool {
@@ -356,9 +342,7 @@ fn valid_screenshot_dir(dir: &str) -> bool {
     }
     dir.len() <= 1024
         && dir.trim_end() == dir
-        && !dir
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        && !has_line_or_control(dir)
         && std::path::Path::new(dir).is_absolute()
 }
 
@@ -507,7 +491,7 @@ impl<'a> Config<'a> {
             if self
                 .changed
                 .get(key)
-                .is_some_and(|revision| *revision > base.sequence)
+                .is_some_and(|rev| *rev > base.sequence)
             {
                 return Err(conflict());
             }
@@ -614,7 +598,8 @@ fn edit(raw: &str, fields: &BTreeMap<&str, Value>) -> io::Result<String> {
             }
             replacements.push((span, value.to_string()));
         } else {
-            prefix.push_str(&format!("{key} = {value}{newline}"));
+            use std::fmt::Write as _;
+            let _ = write!(prefix, "{key} = {value}{newline}");
         }
     }
     replacements.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
@@ -694,6 +679,13 @@ pub struct SavedKeymap {
     pub payload: String,
 }
 
+fn valid_payload(payload: &str, max: usize) -> io::Result<()> {
+    if payload.is_empty() || payload.len() > max || payload.contains('\0') {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 impl SavedKeymap {
     pub fn validate(&self) -> io::Result<()> {
         if self.scheme.is_empty()
@@ -702,13 +694,10 @@ impl SavedKeymap {
                 .scheme
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            || self.payload.is_empty()
-            || self.payload.len() > KEYMAP_MAX_BYTES
-            || self.payload.contains('\0')
         {
             return Err(invalid());
         }
-        Ok(())
+        valid_payload(&self.payload, KEYMAP_MAX_BYTES)
     }
 }
 
@@ -721,13 +710,7 @@ pub struct SavedPresets {
 
 impl SavedPresets {
     pub fn validate(&self) -> io::Result<()> {
-        if self.payload.is_empty()
-            || self.payload.len() > PRESETS_MAX_BYTES
-            || self.payload.contains('\0')
-        {
-            return Err(invalid());
-        }
-        Ok(())
+        valid_payload(&self.payload, PRESETS_MAX_BYTES)
     }
 }
 

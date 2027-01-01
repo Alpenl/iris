@@ -273,23 +273,25 @@ pub fn preview(
     {
         return Err(PreviewError::InconsistentRecord);
     }
-    let keys: BTreeSet<_> = left.keys().chain(right.keys()).copied().collect();
-    let mut omitted = 0;
     let mut rows = Vec::new();
-    for key in keys {
+    let mut omitted = 0;
+    for key in left
+        .keys()
+        .chain(right.keys())
+        .copied()
+        .collect::<BTreeSet<_>>()
+    {
         if !selected.contains(&key.category) {
             omitted += 1;
             continue;
         }
-        let profile = local.stamp.local.profile;
-        let local = left.get(&key).copied();
-        let remote = right.get(&key).copied();
+        let (local_row, remote_row) = (left.get(&key).copied(), right.get(&key).copied());
         rows.push(Row {
             key,
-            profile,
-            local,
-            remote,
-            decision: compare(local, remote)?,
+            profile: local.stamp.local.profile,
+            local: local_row,
+            remote: remote_row,
+            decision: compare(local_row, remote_row)?,
         });
     }
     Ok(Preview {
@@ -343,15 +345,15 @@ impl Preview {
         // Recheck at commit time. Another review may have parked an edit
         // since this preview was created. A different value or base requires
         // a new change ID, even for the same paired object.
-        if let Some(pending) = account.outbox.pending.get(&local.space) {
-            for row in &self.summary.rows {
-                if let Some(edit) = row.local
-                    && let Some(id) = edit.change
-                    && pending.get(&id).is_some_and(|old| *old != edit)
-                {
-                    return Err(PreviewError::InconsistentRecord);
-                }
-            }
+        if let Some(pending) = account.outbox.pending.get(&local.space)
+            && self.summary.rows.iter().any(|row| {
+                row.local.is_some_and(|edit| {
+                    edit.change
+                        .is_some_and(|id| pending.get(&id).is_some_and(|old| *old != edit))
+                })
+            })
+        {
+            return Err(PreviewError::InconsistentRecord);
         }
         Ok(())
     }

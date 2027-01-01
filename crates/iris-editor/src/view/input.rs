@@ -7,46 +7,27 @@ use gpui::{
 use std::ops::Range;
 
 impl Editor {
-    fn utf16_at(&self, at: usize) -> usize {
-        self.model.text()[..at].encode_utf16().count()
+    fn units(&self, r: Range<usize>) -> Range<usize> {
+        self.model.utf16_at(r.start)..self.model.utf16_at(r.end)
     }
 
-    fn byte_at(&self, at: usize) -> usize {
-        let mut units = 0;
-        for (i, c) in self.model.text().char_indices() {
-            if units >= at {
-                return i;
-            }
-            units += c.len_utf16();
-        }
-        self.model.text().len()
-    }
-
-    fn units(&self, range: Range<usize>) -> Range<usize> {
-        let start = self.utf16_at(range.start);
-        start..start + self.model.text()[range].encode_utf16().count()
-    }
-
-    fn bytes(&self, range: Range<usize>) -> Range<usize> {
-        let start = self.byte_at(range.start);
-        start..self.byte_at(range.end).max(start)
+    fn bytes(&self, r: Range<usize>) -> Range<usize> {
+        let start = self.model.byte_at_utf16(r.start);
+        start..self.model.byte_at_utf16(r.end).max(start)
     }
 
     fn aim(&mut self, range: Option<Range<usize>>) {
-        if let Some(range) = range {
-            let range = self.bytes(range);
-            self.model.retarget(range);
+        if let Some(r) = range {
+            let bytes = self.bytes(r);
+            self.model.retarget(bytes);
         }
     }
 }
 
 impl EntityInputHandler for Editor {
-    /// macOS offers printable keys to a Chinese, Japanese or Korean input
-    /// method before the app sees them, so a shortcut on Option would only type
-    /// "†". While Option is held the app looks first; keys nobody takes are
-    /// typed as before.
-    fn accepts_text_input(&self, window: &mut Window, _: &mut Context<Self>) -> bool {
-        !(cfg!(target_os = "macos") && window.modifiers().alt)
+    /// On macOS, let the app check Option shortcuts before CJK IMEs consume them.
+    fn accepts_text_input(&self, w: &mut Window, _: &mut Context<Self>) -> bool {
+        !(cfg!(target_os = "macos") && w.modifiers().alt)
     }
 
     fn text_for_range(
@@ -56,9 +37,9 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let range = self.bytes(range);
-        *adjusted = Some(self.units(range.clone()));
-        Some(self.model.text()[range].to_owned())
+        let r = self.bytes(range);
+        *adjusted = Some(self.units(r.clone()));
+        Some(self.model.text[r].to_owned())
     }
 
     fn selected_text_range(
@@ -67,36 +48,34 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let selection = self.model.primary();
+        let s = self.model.primary();
         Some(UTF16Selection {
-            range: self.units(selection.range()),
-            reversed: selection.head < selection.anchor,
+            range: self.units(s.range()),
+            reversed: s.head < s.anchor,
         })
     }
 
     fn set_selected_text_range(
         &mut self,
         range: Range<usize>,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = self.bytes(range);
-        self.model
-            .select_one(crate::Selection::new(range.start, range.end));
-        self.moved(window, cx);
+        let sel = crate::Selection::from_range(self.bytes(range));
+        self.step(w, cx, |m| m.select_one(sel));
     }
 
     fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        Some(self.utf16_at(self.model.text().len()))
+        Some(self.model.total_utf16())
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        self.model.primary_mark().map(|mark| self.units(mark))
+        self.model.primary_mark().map(|m| self.units(m))
     }
 
-    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.model.commit() {
-            self.moved(window, cx);
+            self.moved(w, cx);
         }
     }
 
@@ -104,11 +83,11 @@ impl EntityInputHandler for Editor {
         &mut self,
         range: Option<Range<usize>>,
         text: &str,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.aim(range);
-        self.edit(window, cx, |model| model.insert(text, Kind::Type));
+        self.edit(w, cx, |m| m.insert(text, Kind::Type));
     }
 
     fn replace_and_mark_text_in_range(
@@ -116,25 +95,11 @@ impl EntityInputHandler for Editor {
         range: Option<Range<usize>>,
         text: &str,
         selected: Option<Range<usize>>,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.aim(range);
-        // The inner selection counts UTF-16 units of the new text.
-        let selected = selected.map(|range| {
-            let byte = |units: usize| {
-                let mut seen = 0;
-                text.char_indices()
-                    .find(|(_, c)| {
-                        let here = seen >= units;
-                        seen += c.len_utf16();
-                        here
-                    })
-                    .map_or(text.len(), |(i, _)| i)
-            };
-            byte(range.start)..byte(range.end)
-        });
-        self.edit(window, cx, |model| model.compose(text, selected));
+        self.edit(w, cx, |m| m.compose(text, selected));
     }
 
     fn bounds_for_range(
@@ -144,34 +109,30 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let range = self.bytes(range);
-        let frame = self.frame.as_ref()?;
-        let (line, y) = frame
+        let r = self.bytes(range);
+        let f = self.frame.as_ref()?;
+        let (l, y) = f
             .lines
             .iter()
-            .find(|(line, _)| line.start <= range.start && range.start <= line.start + line.len)?;
-        let column = range.start - line.start;
-        let row = line.row_of(column);
-        let x = line.x(row, column);
-        let end = (range.end - line.start).min(line.len);
-        let width = if line.row_of(end) == row {
-            line.x(row, end) - x
+            .find(|(l, _)| l.start <= r.start && r.start <= l.start + l.len())?;
+        let (col, end) = (r.start - l.start, (r.end - l.start).min(l.len()));
+        let (row, lh) = (l.row_of(col), l.row_height(self.style.line_height));
+        let x = l.x(row, col);
+        let w = if l.row_of(end) == row {
+            l.x(row, end) - x
         } else {
             gpui::px(0.)
         };
-        let line_height = line.row_height(self.style.line_height);
-        Some(Bounds::new(
-            point(frame.text.left() - self.left + x, *y + line_height * row),
-            size(width, line_height),
-        ))
+        let origin = point(f.text.left() - self.left + x, *y + lh * row);
+        Some(Bounds::new(origin, size(w, lh)))
     }
 
     fn character_index_for_point(
         &mut self,
-        point: Point<Pixels>,
+        pt: Point<Pixels>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        self.offset_at(point).map(|at| self.utf16_at(at))
+        self.offset_at(pt, false).map(|at| self.model.utf16_at(at))
     }
 }

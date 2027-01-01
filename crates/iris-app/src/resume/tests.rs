@@ -42,13 +42,48 @@ fn saved(at: u64) -> Progress {
     }
 }
 
+fn skip(intro_seconds: u16, outro_seconds: u16) -> FolderSkip {
+    FolderSkip {
+        intro_seconds,
+        outro_seconds,
+    }
+}
+
+fn open_with(player: &Player, target: Target, rev: u64, at_secs: u64) -> Resume {
+    Resume::open(player, target, |_| {
+        Ok::<_, ()>(Some((rev, encode(&[saved(at_secs)]))))
+    })
+    .unwrap()
+}
+
+fn sec(s: u64) -> Duration {
+    Duration::from_secs(s)
+}
+
+fn play(
+    resume: &mut Resume,
+    player: &Player,
+    t: Target,
+    owner: Owner,
+    at: Instant,
+) -> Option<Action> {
+    resume.observe(player, t, owner, Activity::Playback, at)
+}
+
+fn assert_no_flush(resume: &mut Resume, player: &Player, t: Target, owner: Owner) {
+    assert!(
+        !resume
+            .flush(player, t, owner, |_, _, _, _| -> Result<u64, ()> {
+                panic!()
+            })
+            .unwrap()
+    );
+}
+
 #[test]
 fn a_local_folder_without_history_handles_automatic_episodes_but_never_claims_progress() {
     let (mut player, target, request) = window();
-    let rule = FolderSkip {
-        intro_seconds: 25,
-        outro_seconds: 10,
-    };
+    let rule = skip(25, 10);
     for mode in [ProfileMode::Private, ProfileMode::Safe] {
         assert!(FolderClock::open(&player, mode, &request, rule).is_none());
     }
@@ -57,32 +92,32 @@ fn a_local_folder_without_history_handles_automatic_episodes_but_never_claims_pr
     player.observe(target.load, at(0));
     assert_eq!(
         clock.observe(&player, Activity::Playback, now),
-        Some(Action::Seek(Duration::from_secs(25)))
+        Some(Action::Seek(sec(25)))
     );
     clock.interrupt();
     player.observe(target.load, at(2));
     assert_eq!(clock.observe(&player, Activity::Playback, now), None);
     // A manual jump into the credits cannot be mistaken for a natural crossing.
     player.observe(target.load, at(1013));
-    clock.observe(&player, Activity::Playback, now + Duration::from_secs(1));
+    clock.observe(&player, Activity::Playback, now + sec(1));
     clock.interrupt();
     player.observe(target.load, at(1014));
     assert_eq!(
-        clock.observe(&player, Activity::Playback, now + Duration::from_secs(2)),
+        clock.observe(&player, Activity::Playback, now + sec(2)),
         None
     );
     player.observe(target.load, at(1013));
-    clock.observe(&player, Activity::Playback, now + Duration::from_secs(3));
+    clock.observe(&player, Activity::Playback, now + sec(3));
     player.observe(target.load, at(1014));
     assert_eq!(
-        clock.observe(&player, Activity::Playback, now + Duration::from_secs(4)),
-        Some(Action::Seek(Duration::from_secs(1024)))
+        clock.observe(&player, Activity::Playback, now + sec(4)),
+        Some(Action::Seek(sec(1024)))
     );
     assert_eq!(player.phase(), Phase::Playing);
     let next = player.open(request.path().to_owned()).unwrap();
     player.observe(next.id(), at(0));
     assert_eq!(
-        clock.observe(&player, Activity::Playback, now + Duration::from_secs(5)),
+        clock.observe(&player, Activity::Playback, now + sec(5)),
         None
     );
 }
@@ -90,64 +125,31 @@ fn a_local_folder_without_history_handles_automatic_episodes_but_never_claims_pr
 #[test]
 fn disabling_a_folder_while_playing_cancels_the_old_cut_without_reopening() {
     let (mut player, t, request) = window();
-    let rule = FolderSkip {
-        intro_seconds: 10,
-        outro_seconds: 10,
-    };
     let mut resume = fresh(&player, t);
     let intent = resume
-        .opening(&player, t, &request, |_| Some(rule))
+        .opening(&player, t, &request, |_| Some(skip(10, 10)))
         .unwrap();
     player.observe(t.load, at(1013));
     let owner = resume.confirm(&player, t, intent).unwrap();
     let now = Instant::now();
-    assert_eq!(
-        resume.observe(&player, t, owner, Activity::Playback, now),
-        None
-    );
+    assert_eq!(play(&mut resume, &player, t, owner, now), None);
     resume.update_folder(&player, t, owner, FolderSkip::default());
     player.observe(t.load, at(1014));
-    assert_eq!(
-        resume.observe(
-            &player,
-            t,
-            owner,
-            Activity::Playback,
-            now + Duration::from_secs(1)
-        ),
-        None
-    );
-    assert_eq!(
-        resume.preferred().unwrap().position,
-        Duration::from_secs(1014)
-    );
+    assert_eq!(play(&mut resume, &player, t, owner, now + sec(1)), None);
+    assert_eq!(resume.preferred().unwrap().position, sec(1014));
 }
 
 #[test]
 fn automatic_next_honours_a_later_progress_point_only_when_skipping_an_intro() {
-    for (intro_seconds, position, expected) in
-        [(25, 70, Some(70)), (25, 8, Some(25)), (0, 70, None)]
-    {
+    for (intro, position, expected) in [(25, 70, Some(70)), (25, 8, Some(25)), (0, 70, None)] {
         let (mut player, t, request) = window();
-        let resume = Resume::open(&player, t, |_| {
-            Ok::<_, ()>(Some((1, encode(&[saved(position)]))))
-        })
-        .unwrap();
-        let mut clock = FolderClock::open(
-            &player,
-            t.mode,
-            &request,
-            FolderSkip {
-                intro_seconds,
-                outro_seconds: 10,
-            },
-        )
-        .unwrap();
+        let resume = open_with(&player, t, 1, position);
+        let mut clock = FolderClock::open(&player, t.mode, &request, skip(intro, 10)).unwrap();
         clock.protect_opening(&player, t, &resume);
         player.observe(t.load, at(0));
         assert_eq!(
             clock.observe(&player, Activity::Playback, Instant::now()),
-            expected.map(|s| Action::Seek(Duration::from_secs(s)))
+            expected.map(|s| Action::Seek(sec(s)))
         );
         assert!(resume.owner.is_none());
         assert_eq!(resume.preferred(), Some(saved(position)));
@@ -157,14 +159,9 @@ fn automatic_next_honours_a_later_progress_point_only_when_skipping_an_intro() {
 #[test]
 fn video_rule_waits_for_decoded_frame_and_explicit_seek_supersedes_pending_open() {
     let (mut player, t, request) = window();
-    let mut resume =
-        Resume::open(&player, t, |_| Ok::<_, ()>(Some((1, encode(&[saved(9)]))))).unwrap();
-    let rule = FolderSkip {
-        intro_seconds: 20,
-        outro_seconds: 10,
-    };
+    let mut resume = open_with(&player, t, 1, 9);
     let opening = resume
-        .opening(&player, t, &request, |_| Some(rule))
+        .opening(&player, t, &request, |_| Some(skip(20, 10)))
         .unwrap();
     player.observe(
         t.load,
@@ -175,45 +172,21 @@ fn video_rule_waits_for_decoded_frame_and_explicit_seek_supersedes_pending_open(
     );
     let owner = resume.confirm(&player, t, opening).unwrap();
     let now = Instant::now();
-    assert_eq!(
-        resume.observe(&player, t, owner, Activity::Playback, now),
-        None
-    );
+    assert_eq!(play(&mut resume, &player, t, owner, now), None);
     player.observe(t.load, at(1));
     assert_eq!(
-        resume.observe(
-            &player,
-            t,
-            owner,
-            Activity::Playback,
-            now + Duration::from_secs(1)
-        ),
-        Some(Action::Seek(Duration::from_secs(20)))
+        play(&mut resume, &player, t, owner, now + sec(1)),
+        Some(Action::Seek(sec(20)))
     );
     assert_eq!(resume.preferred(), Some(saved(9)));
     let actual = resume.control(&player, t, Control::Seek).unwrap();
     player.observe(t.load, at(3));
     let new_owner = resume.confirm(&player, t, actual).unwrap();
     assert_eq!(
-        resume.observe(
-            &player,
-            t,
-            owner,
-            Activity::Settled,
-            now + Duration::from_secs(2)
-        ),
+        resume.observe(&player, t, owner, Activity::Settled, now + sec(2)),
         None
     );
-    assert_eq!(
-        resume.observe(
-            &player,
-            t,
-            new_owner,
-            Activity::Playback,
-            now + Duration::from_secs(3)
-        ),
-        None
-    );
+    assert_eq!(play(&mut resume, &player, t, new_owner, now + sec(3)), None);
     assert_eq!(resume.preferred(), Some(saved(3)));
 }
 
@@ -223,21 +196,25 @@ fn coverage_requires_plausible_forward_motion_at_one_observed_speed() {
         speed_percent: 200,
         ..at(n)
     };
-    let second = Duration::from_secs(1);
+    let second = sec(1);
     assert!(continuous(fast(2), fast(4), second));
-    assert!(!continuous(at(2), fast(4), second));
-    assert!(!continuous(at(2), at(4), second));
-    assert!(!continuous(fast(2), fast(4), Duration::from_millis(100)));
-    assert!(!continuous(at(2), at(3), Duration::ZERO));
-    assert!(!continuous(at(2), at(1), second));
-    assert!(!continuous(
-        at(2),
-        State {
-            duration: Some(second * 100),
-            ..at(3)
-        },
-        second
-    ));
+    for (a, b, dt) in [
+        (at(2), fast(4), second),
+        (at(2), at(4), second),
+        (fast(2), fast(4), Duration::from_millis(100)),
+        (at(2), at(3), Duration::ZERO),
+        (at(2), at(1), second),
+        (
+            at(2),
+            State {
+                duration: Some(second * 100),
+                ..at(3)
+            },
+            second,
+        ),
+    ] {
+        assert!(!continuous(a, b, dt));
+    }
 }
 
 #[test]
@@ -267,8 +244,7 @@ fn pending_reads_never_initialize_from_a_failed_or_replaced_database() {
     player.observe(t.load, at(5));
     assert!(resume.confirm(&player, t, open).is_none());
     assert!(resume.restore(Some((1, encode(&[saved(31)])))));
-    assert!(!resume.restore(None));
-    assert!(resume.pending_key().is_none());
+    assert!(!resume.restore(None) && resume.pending_key().is_none());
     assert_eq!(resume.preferred(), Some(saved(31)));
 }
 
@@ -336,8 +312,10 @@ fn marker_records_are_bound_to_the_real_load_and_digest() {
     }
     assert_eq!(list.items()[0].position_ms, 7000);
     let encoded = t.encode_markers(&player, &digest, &list).unwrap();
-    let restored = t.markers(&player, &digest, Some(&encoded)).unwrap();
-    assert_eq!(restored.items(), list.items());
+    assert_eq!(
+        t.markers(&player, &digest, Some(&encoded)).unwrap().items(),
+        list.items()
+    );
     assert!(
         t.markers(&player, &"ab".repeat(32), Some(&encoded))
             .is_none()
@@ -386,11 +364,7 @@ fn failed_write_keeps_unordered_candidates_until_a_matching_selection_succeeds()
         Err("conflict")
     );
     let mut remote = saved(300);
-    remote.watched.mark(
-        Duration::from_secs(1),
-        Duration::from_secs(3),
-        remote.duration,
-    );
+    remote.watched.mark(sec(1), sec(3), remote.duration);
     assert!(resume.merge_unordered(&player, t, owner, 2, &encode(&[remote])));
     assert!(!resume.merge_unordered(&player, t, owner, 2, &encode(&[saved(11)])));
     assert_eq!(resume.candidates(), &[saved(17), remote]);
@@ -473,13 +447,7 @@ fn pending_intents_die_with_their_coordinator_even_if_the_load_is_the_same() {
     player.observe(t.load, at(20));
     assert!(current.confirm(&player, t, later).is_some());
     assert!(current.confirm(&player, t, delayed).is_none());
-    assert!(
-        !current
-            .flush(&player, t, old_owner, |_, _, _, _| -> Result<u64, ()> {
-                panic!()
-            })
-            .unwrap()
-    );
+    assert_no_flush(&mut current, &player, t, old_owner);
 }
 
 #[test]
@@ -518,86 +486,49 @@ fn watch_intervals_exclude_buffer_drag_pause_seek_clock_gap_and_wrap() {
     ] {
         assert!(player.observe(t.load, state));
         assert_eq!(
-            resume.observe(
-                &player,
-                t,
-                owner,
-                activity,
-                start + Duration::from_secs(time)
-            ),
+            resume.observe(&player, t, owner, activity, start + sec(time)),
             None
         );
     }
     let progress = resume.preferred().unwrap();
     assert_eq!(progress.watched.ranges(), [0..2, 8..9, 800..801]);
-    assert_eq!(progress.position, Duration::from_secs(801));
+    assert_eq!(progress.position, sec(801));
 }
 
 #[test]
 fn automatic_open_is_one_shot_and_cannot_undo_rewatch_or_lost_seek() {
     let (mut player, t, request) = window();
-    let mut resume =
-        Resume::open(&player, t, |_| Ok::<_, ()>(Some((6, encode(&[saved(80)]))))).unwrap();
+    let mut resume = open_with(&player, t, 6, 80);
     let intent = resume
         .opening(&player, t, &request, |folder| {
             assert_eq!(folder, request.path().parent().unwrap());
-            Some(FolderSkip {
-                intro_seconds: 20,
-                outro_seconds: 10,
-            })
+            Some(skip(20, 10))
         })
         .unwrap();
     player.observe(t.load, at(0));
     let owner = resume.confirm(&player, t, intent).unwrap();
     let start = Instant::now();
     assert_eq!(
-        resume.observe(&player, t, owner, Activity::Playback, start),
-        Some(Action::Seek(Duration::from_secs(80)))
+        play(&mut resume, &player, t, owner, start),
+        Some(Action::Seek(sec(80)))
     );
     resume.rejected(&player, t, owner);
     for n in [1, 2] {
         player.observe(t.load, at(n));
-        assert_eq!(
-            resume.observe(
-                &player,
-                t,
-                owner,
-                Activity::Playback,
-                start + Duration::from_secs(n)
-            ),
-            None
-        );
+        assert_eq!(play(&mut resume, &player, t, owner, start + sec(n)), None);
     }
-    assert_eq!(
-        resume.preferred().unwrap().position,
-        Duration::from_secs(80)
-    );
+    assert_eq!(resume.preferred().unwrap().position, sec(80));
     let seek = resume.control(&player, t, Control::Seek).unwrap();
     player.observe(t.load, at(0));
     let new = resume.confirm(&player, t, seek).unwrap();
     assert_eq!(resume.preferred().unwrap().position, Duration::ZERO);
-    assert_eq!(
-        resume.observe(
-            &player,
-            t,
-            new,
-            Activity::Playback,
-            start + Duration::from_secs(3)
-        ),
-        None
-    );
-    player.observe(t.load, at(1));
-    assert_eq!(
-        resume.observe(
-            &player,
-            t,
-            new,
-            Activity::Playback,
-            start + Duration::from_secs(4)
-        ),
-        None
-    );
-    assert_eq!(resume.preferred().unwrap().position, Duration::from_secs(1));
+    for (pos, dt) in [(0, 3), (1, 4)] {
+        if pos > 0 {
+            player.observe(t.load, at(pos));
+        }
+        assert_eq!(play(&mut resume, &player, t, new, start + sec(dt)), None);
+    }
+    assert_eq!(resume.preferred().unwrap().position, sec(1));
 }
 
 #[test]
@@ -606,12 +537,7 @@ fn outro_needs_a_real_crossing_and_a_real_eof() {
         let (mut player, t, request) = window();
         let mut resume = fresh(&player, t);
         let intent = resume
-            .opening(&player, t, &request, |_| {
-                Some(FolderSkip {
-                    intro_seconds: 20,
-                    outro_seconds: 10,
-                })
-            })
+            .opening(&player, t, &request, |_| Some(skip(20, 10)))
             .unwrap();
         player.observe(t.load, at(1013));
         let owner = resume.confirm(&player, t, intent).unwrap();
@@ -619,25 +545,13 @@ fn outro_needs_a_real_crossing_and_a_real_eof() {
             player.toggle_loop();
         }
         let start = Instant::now();
-        assert_eq!(
-            resume.observe(&player, t, owner, Activity::Playback, start),
-            None
-        );
+        assert_eq!(play(&mut resume, &player, t, owner, start), None);
         player.observe(t.load, at(1014));
         assert_eq!(
-            resume.observe(
-                &player,
-                t,
-                owner,
-                Activity::Playback,
-                start + Duration::from_secs(1)
-            ),
-            (!looping).then_some(Action::Seek(Duration::from_secs(1024)))
+            play(&mut resume, &player, t, owner, start + sec(1)),
+            (!looping).then_some(Action::Seek(sec(1024)))
         );
-        assert_eq!(
-            resume.preferred().unwrap().position,
-            Duration::from_secs(1014)
-        );
+        assert_eq!(resume.preferred().unwrap().position, sec(1014));
         assert_eq!(player.phase(), Phase::Playing);
         player.observe(
             t.load,
@@ -646,24 +560,13 @@ fn outro_needs_a_real_crossing_and_a_real_eof() {
                 ..at(1022)
             },
         );
-        assert_eq!(
-            resume.observe(
-                &player,
-                t,
-                owner,
-                Activity::Playback,
-                start + Duration::from_secs(2)
-            ),
-            None
-        );
+        assert_eq!(play(&mut resume, &player, t, owner, start + sec(2)), None);
         let progress = resume.preferred().unwrap();
+        assert_eq!(progress.position, sec(if looping { 1014 } else { 1024 }));
         assert_eq!(
-            progress.position,
-            Duration::from_secs(if looping { 1014 } else { 1024 })
+            progress.watched.ranges(),
+            std::slice::from_ref(&(1013..1014))
         );
-        let coverage = progress.watched.ranges();
-        assert_eq!(coverage.len(), 1);
-        assert_eq!(coverage[0], 1013..1014);
     }
 }
 
@@ -672,8 +575,7 @@ fn later_successful_rewatch_wins_even_if_the_old_window_closes_last() {
     let (mut a, ta, _) = window();
     let (mut b, tb, _) = window();
     let mut resume = fresh(&a, ta);
-    assert!(a.observe(ta.load, at(700)));
-    assert!(b.observe(tb.load, at(400)));
+    assert!(a.observe(ta.load, at(700)) && b.observe(tb.load, at(400)));
     let command = resume.control(&a, ta, Control::Play).unwrap();
     let old = resume.confirm(&a, ta, command).unwrap();
     let late = resume.control(&a, ta, Control::Seek).unwrap();
@@ -693,23 +595,12 @@ fn later_successful_rewatch_wins_even_if_the_old_window_closes_last() {
             .unwrap()
     );
     b.close();
-    assert!(
-        !resume
-            .flush(&a, ta, old, |_, _, _, _| -> Result<u64, ()> { panic!() })
-            .unwrap()
-    );
-    assert!(
-        !resume
-            .flush(&b, tb, owner, |_, _, _, _| -> Result<u64, ()> { panic!() })
-            .unwrap()
-    );
+    assert_no_flush(&mut resume, &a, ta, old);
+    assert_no_flush(&mut resume, &b, tb, owner);
     a.close();
     let (player, current, _) = window();
     let restored = Resume::open(&player, current, |_| Ok::<_, ()>(Some((1, record)))).unwrap();
-    assert_eq!(
-        restored.preferred().unwrap().position,
-        Duration::from_secs(12)
-    );
+    assert_eq!(restored.preferred().unwrap().position, sec(12));
 }
 
 #[test]
@@ -744,22 +635,10 @@ fn restricted_profiles_never_read_and_invalidated_targets_never_write() {
             ..target
         },
     ] {
-        assert!(
-            !resume
-                .flush(&player, wrong, owner, |_, _, _, _| -> Result<u64, ()> {
-                    panic!()
-                })
-                .unwrap()
-        );
+        assert_no_flush(&mut resume, &player, wrong, owner);
     }
     player.open("new".into()).unwrap();
-    assert!(
-        !resume
-            .flush(&player, target, owner, |_, _, _, _| -> Result<u64, ()> {
-                panic!()
-            })
-            .unwrap()
-    );
+    assert_no_flush(&mut resume, &player, target, owner);
 }
 
 #[test]
@@ -769,7 +648,7 @@ fn shorter_playback_keeps_all_saved_points_without_seeking_outside_the_file() {
     player.observe(
         t.load,
         State {
-            duration: Some(Duration::from_secs(10)),
+            duration: Some(sec(10)),
             ..at(7)
         },
     );
@@ -783,8 +662,7 @@ fn shorter_playback_keeps_all_saved_points_without_seeking_outside_the_file() {
         TimeMarker::encode(&digest, &[point("valid", 1000), point("outside", 11000)]).unwrap();
     let mut list = t.markers(&player, &digest, Some(&saved)).unwrap();
     assert_eq!(list.items().len(), 2);
-    assert!(list.seek(t.media, "valid").is_some());
-    assert!(list.seek(t.media, "outside").is_none());
+    assert!(list.seek(t.media, "valid").is_some() && list.seek(t.media, "outside").is_none());
     assert!(!list.insert(point("new", 12000)));
     assert!(t.add_marker(
         &player,
@@ -801,11 +679,7 @@ fn shorter_playback_keeps_all_saved_points_without_seeking_outside_the_file() {
     assert!(restored.markdown("title", &[]).contains("outside"));
     assert_eq!(restored.playable().len(), 2);
     let export = restored.for_export(Some("outside"));
-    assert!(
-        export
-            .markdown("title", &[])
-            .contains("(outside playback duration) outside")
-    );
-    assert!(!export.markdown("title", &[]).contains("#t="));
+    let md = export.markdown("title", &[]);
+    assert!(md.contains("(outside playback duration) outside") && !md.contains("#t="));
     assert!(export.ffmetadata(&[]).unwrap().contains("START=11000"));
 }

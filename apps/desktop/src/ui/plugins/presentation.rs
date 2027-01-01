@@ -17,135 +17,61 @@ use gpui::{
 use iris_plugin_host::Capability;
 use std::rc::Rc;
 
-pub(in crate::ui) fn capability_id(capability: Capability) -> &'static str {
-    use Capability::*;
-    match capability {
-        ReadState => "read_state",
-        ControlPlayback => "control_playback",
-        MediaSource => "media_source",
-        UrlResolver => "url_resolver",
-        MediaEnhance => "media_enhance",
-        Annotations => "annotations",
-        Secrets => "secrets",
-        Notifications => "notifications",
-        UiSidebar => "ui_sidebar",
-        UiDockPanel => "ui_dock_panel",
-        UiTextChanges => "ui_text_changes",
-        InsertVideoFrame => "insert_video_frame",
-        ReadSubtitleCue => "read_subtitle_cue",
-        TranscribeAudio => "transcribe_audio",
-        ReadMediaAudio => "read_media_audio",
-        ReadSelectedResource => "read_selected_resource",
-        ReadLocalFiles => "read_local_files",
-        UiStatus => "ui_status",
-        UiOverlay => "ui_overlay",
-        UiToolbar => "ui_toolbar",
-        UiModal => "ui_modal",
-        UiTheme => "ui_theme",
-        NetHttp => "net_http",
-        UploadSelection => "upload_selection",
-        NetWs => "net_ws",
-        NetTcp => "net_tcp",
-        ReadChapters => "read_chapters",
-        SubtitleTranslate => "subtitle_translate",
-    }
+macro_rules! capabilities {
+    ($(($var:ident, $id:literal, $zh:literal, $en:literal)),* $(,)?) => {
+        fn capability_meta(capability: Capability) -> (&'static str, &'static str, &'static str) {
+            match capability {
+                $(Capability::$var => ($id, $zh, $en),)*
+            }
+        }
+
+        pub(in crate::ui) fn parse_capability_id(id: &str) -> Option<Capability> {
+            match id {
+                $($id => Some(Capability::$var),)*
+                _ => None,
+            }
+        }
+    };
 }
 
-pub(in crate::ui) fn parse_capability_id(id: &str) -> Option<Capability> {
-    use Capability::*;
-    Some(match id {
-        "read_state" => ReadState,
-        "control_playback" => ControlPlayback,
-        "media_source" => MediaSource,
-        "url_resolver" => UrlResolver,
-        "media_enhance" => MediaEnhance,
-        "annotations" => Annotations,
-        "secrets" => Secrets,
-        "notifications" => Notifications,
-        "ui_sidebar" => UiSidebar,
-        "ui_dock_panel" => UiDockPanel,
-        "ui_text_changes" => UiTextChanges,
-        "insert_video_frame" => InsertVideoFrame,
-        "read_subtitle_cue" => ReadSubtitleCue,
-        "transcribe_audio" => TranscribeAudio,
-        "read_media_audio" => ReadMediaAudio,
-        "read_selected_resource" => ReadSelectedResource,
-        "read_local_files" => ReadLocalFiles,
-        "ui_status" => UiStatus,
-        "ui_overlay" => UiOverlay,
-        "ui_toolbar" => UiToolbar,
-        "ui_modal" => UiModal,
-        "ui_theme" => UiTheme,
-        "net_http" => NetHttp,
-        "upload_selection" => UploadSelection,
-        "net_ws" => NetWs,
-        "net_tcp" => NetTcp,
-        "read_chapters" => ReadChapters,
-        "subtitle_translate" => SubtitleTranslate,
-        _ => return None,
-    })
+capabilities! {
+    (ReadState, "read_state", "读取播放状态", "Read playback state"),
+    (ControlPlayback, "control_playback", "控制播放和窗口", "Control playback and window"),
+    (MediaSource, "media_source", "提供媒体来源", "Provide media sources"),
+    (UrlResolver, "url_resolver", "解析媒体链接", "Resolve media URLs"),
+    (MediaEnhance, "media_enhance", "补充媒体信息", "Enhance media metadata"),
+    (Annotations, "annotations", "管理标注", "Manage annotations"),
+    (Secrets, "secrets", "使用凭据存储", "Use credential storage"),
+    (Notifications, "notifications", "发送通知", "Send notifications"),
+    (UiSidebar, "ui_sidebar", "显示侧栏", "Show sidebar panel"),
+    (UiDockPanel, "ui_dock_panel", "显示停靠面板", "Show dock panel"),
+    (UiTextChanges, "ui_text_changes", "接收文本变更", "Receive text changes"),
+    (InsertVideoFrame, "insert_video_frame", "插入视频帧", "Insert video frames"),
+    (ReadSubtitleCue, "read_subtitle_cue", "读取字幕片段", "Read subtitle cues"),
+    (TranscribeAudio, "transcribe_audio", "转写音频", "Transcribe audio"),
+    (ReadMediaAudio, "read_media_audio", "读取媒体音频片段", "Read media audio clips"),
+    (ReadSelectedResource, "read_selected_resource", "按需读取本次选中的资源片段", "Read selected resource slices"),
+    (ReadLocalFiles, "read_local_files", "读取指定本地文件", "Read selected local files"),
+    (UiStatus, "ui_status", "显示状态项", "Show status items"),
+    (UiOverlay, "ui_overlay", "叠加画面", "Draw video overlay"),
+    (UiToolbar, "ui_toolbar", "显示工具栏按钮", "Show toolbar buttons"),
+    (UiModal, "ui_modal", "显示对话框", "Show modal dialogs"),
+    (UiTheme, "ui_theme", "更改主题", "Change theme"),
+    (NetHttp, "net_http", "发送 HTTP 请求", "Send HTTP requests"),
+    (UploadSelection, "upload_selection", "上传所选内容", "Upload selected content"),
+    (NetWs, "net_ws", "连接 WebSocket", "Open WebSocket connections"),
+    (NetTcp, "net_tcp", "建立 TCP 连接", "Open TCP connections"),
+    (ReadChapters, "read_chapters", "读取章节", "Read chapters"),
+    (SubtitleTranslate, "subtitle_translate", "发送字幕进行翻译", "Send subtitles for translation"),
+}
+
+pub(in crate::ui) fn capability_id(capability: Capability) -> &'static str {
+    capability_meta(capability).0
 }
 
 pub(in crate::ui) fn permission_label(capability: Capability, english: bool) -> &'static str {
-    use Capability::*;
-    match (capability, english) {
-        (ReadState, false) => "读取播放状态",
-        (ReadState, true) => "Read playback state",
-        (ControlPlayback, false) => "控制播放和窗口",
-        (ControlPlayback, true) => "Control playback and window",
-        (MediaSource, false) => "提供媒体来源",
-        (MediaSource, true) => "Provide media sources",
-        (UrlResolver, false) => "解析媒体链接",
-        (UrlResolver, true) => "Resolve media URLs",
-        (MediaEnhance, false) => "补充媒体信息",
-        (MediaEnhance, true) => "Enhance media metadata",
-        (Annotations, false) => "管理标注",
-        (Annotations, true) => "Manage annotations",
-        (Secrets, false) => "使用凭据存储",
-        (Secrets, true) => "Use credential storage",
-        (Notifications, false) => "发送通知",
-        (Notifications, true) => "Send notifications",
-        (UiSidebar, false) => "显示侧栏",
-        (UiSidebar, true) => "Show sidebar panel",
-        (UiDockPanel, false) => "显示停靠面板",
-        (UiDockPanel, true) => "Show dock panel",
-        (UiTextChanges, false) => "接收文本变更",
-        (UiTextChanges, true) => "Receive text changes",
-        (InsertVideoFrame, false) => "插入视频帧",
-        (InsertVideoFrame, true) => "Insert video frames",
-        (ReadSubtitleCue, false) => "读取字幕片段",
-        (ReadSubtitleCue, true) => "Read subtitle cues",
-        (TranscribeAudio, false) => "转写音频",
-        (TranscribeAudio, true) => "Transcribe audio",
-        (ReadMediaAudio, false) => "读取媒体音频片段",
-        (ReadMediaAudio, true) => "Read media audio clips",
-        (ReadSelectedResource, false) => "按需读取本次选中的资源片段",
-        (ReadSelectedResource, true) => "Read selected resource slices",
-        (ReadLocalFiles, false) => "读取指定本地文件",
-        (ReadLocalFiles, true) => "Read selected local files",
-        (UiStatus, false) => "显示状态项",
-        (UiStatus, true) => "Show status items",
-        (UiOverlay, false) => "叠加画面",
-        (UiOverlay, true) => "Draw video overlay",
-        (UiToolbar, false) => "显示工具栏按钮",
-        (UiToolbar, true) => "Show toolbar buttons",
-        (UiModal, false) => "显示对话框",
-        (UiModal, true) => "Show modal dialogs",
-        (UiTheme, false) => "更改主题",
-        (UiTheme, true) => "Change theme",
-        (NetHttp, false) => "发送 HTTP 请求",
-        (NetHttp, true) => "Send HTTP requests",
-        (UploadSelection, false) => "上传所选内容",
-        (UploadSelection, true) => "Upload selected content",
-        (NetWs, false) => "连接 WebSocket",
-        (NetWs, true) => "Open WebSocket connections",
-        (NetTcp, false) => "建立 TCP 连接",
-        (NetTcp, true) => "Open TCP connections",
-        (ReadChapters, false) => "读取章节",
-        (ReadChapters, true) => "Read chapters",
-        (SubtitleTranslate, false) => "发送字幕进行翻译",
-        (SubtitleTranslate, true) => "Send subtitles for translation",
-    }
+    let (_, zh, en) = capability_meta(capability);
+    if english { en } else { zh }
 }
 
 pub(super) fn permission_name(capability: Capability) -> &'static str {
@@ -335,6 +261,18 @@ fn command(
     )
 }
 
+fn cmd_btn(
+    page: &Rc<Page>,
+    action: Action,
+    id: impl Into<SharedString>,
+    (name, label): (impl Into<SharedString>, impl Into<SharedString>),
+    style: ButtonStyle,
+    t: ThemeTokens,
+    cx: &Context<Desktop>,
+) -> Stateful<Div> {
+    style_button(command(page, action, id, name, cx), style, t).child(label.into())
+}
+
 fn listing(page: &Rc<Page>, t: ThemeTokens, cx: &Context<Desktop>) -> Div {
     let data = &page.snapshot;
     // Direct children of `#plugins-list` MUST stay 1-to-1 with `data.page()`
@@ -406,14 +344,8 @@ fn listing(page: &Rc<Page>, t: ThemeTokens, cx: &Context<Desktop>) -> Div {
         list = list.child(row);
     }
     let range = data.page();
-    let turn = |action, id, name, label| {
-        style_button(
-            command(page, action, id, name, cx),
-            ButtonStyle::new(ButtonVariant::Ghost, ButtonSize::Xs),
-            t,
-        )
-        .child(label)
-    };
+    let xs = ButtonStyle::new(ButtonVariant::Ghost, ButtonSize::Xs);
+    let turn = |action, id, name, label| cmd_btn(page, action, id, (name, label), xs, t, cx);
     div()
         .w(relative(0.38))
         .flex_none()
@@ -484,12 +416,15 @@ fn details(page: &Rc<Page>, t: ThemeTokens, cx: &Context<Desktop>) -> Div {
         .collect::<Vec<_>>()
         .join(" · ");
     let button = |action, id: SharedString, name: String, variant, label| {
-        style_button(
-            command(page, action, id, name, cx),
+        cmd_btn(
+            page,
+            action,
+            id,
+            (name, label),
             ButtonStyle::new(variant, ButtonSize::Sm),
             t,
+            cx,
         )
-        .child(label)
     };
 
     let mut column = div()
@@ -712,20 +647,18 @@ fn permissions(page: &Rc<Page>, t: ThemeTokens, cx: &Context<Desktop>) -> Statef
                     .child(state),
             );
         rows = rows.child(if grant.granted() {
-            row.child(
-                style_button(
-                    command(
-                        page,
-                        Action::Change(Change::Revoke(cap)),
-                        format!("plugins-revoke-{i}"),
-                        format!("{}，{label}，撤销此资料的全部相关授权", item.owner.id()),
-                        cx,
-                    ),
-                    ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Xs),
-                    t,
-                )
-                .child("撤销"),
-            )
+            row.child(cmd_btn(
+                page,
+                Action::Change(Change::Revoke(cap)),
+                format!("plugins-revoke-{i}"),
+                (
+                    format!("{}，{label}，撤销此资料的全部相关授权", item.owner.id()),
+                    "撤销",
+                ),
+                ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Xs),
+                t,
+                cx,
+            ))
         } else {
             row.role(Role::Group).aria_label(label)
         });
@@ -842,20 +775,15 @@ fn review_panel(
             v.child(kit::divider_h(t))
                 .child(fact("SHA-256", digest(hash, t), t))
         });
-    let actions = kit::modal_footer(t).child(
-        style_button(
-            command(
-                page,
-                Action::Confirm(plan.needs_theme),
-                "plugins-approve",
-                format!("{confirm} {}", plan.owner.id()),
-                cx,
-            ),
-            ButtonStyle::new(ButtonVariant::Primary, ButtonSize::Md),
-            t,
-        )
-        .child(confirm),
-    );
+    let actions = kit::modal_footer(t).child(cmd_btn(
+        page,
+        Action::Confirm(plan.needs_theme),
+        "plugins-approve",
+        (format!("{confirm} {}", plan.owner.id()), confirm),
+        ButtonStyle::new(ButtonVariant::Primary, ButtonSize::Md),
+        t,
+        cx,
+    ));
     (text, actions)
 }
 
@@ -1043,20 +971,15 @@ fn run_review(
     }
 
     let mut choices = hstack(6.).flex_wrap().mr_auto().when(count > 1, |row| {
-        row.child(
-            style_button(
-                command(
-                    page,
-                    Action::NextRun,
-                    "plugins-run-next",
-                    "查看下一项功能",
-                    cx,
-                ),
-                ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Md),
-                t,
-            )
-            .child("下一项"),
-        )
+        row.child(cmd_btn(
+            page,
+            Action::NextRun,
+            "plugins-run-next",
+            ("查看下一项功能", "下一项"),
+            ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Md),
+            t,
+            cx,
+        ))
     });
     if review.blocked.is_none() {
         for (i, &cap) in offer
@@ -1073,19 +996,16 @@ fn run_review(
                 permission_name(cap)
             );
             choices = choices.child(
-                style_button(
-                    command(
-                        page,
-                        Action::Optional(cap),
-                        format!("plugins-run-option-{i}"),
-                        label.clone(),
-                        cx,
-                    ),
+                cmd_btn(
+                    page,
+                    Action::Optional(cap),
+                    format!("plugins-run-option-{i}"),
+                    (label.clone(), label),
                     ButtonStyle::new(ButtonVariant::Chip, ButtonSize::Md).selected(checked),
                     t,
+                    cx,
                 )
-                .aria_selected(checked)
-                .child(label),
+                .aria_selected(checked),
             );
         }
     }
@@ -1096,12 +1016,15 @@ fn run_review(
             Purpose::ScriptPanel => "同意并挂载面板",
             _ => "同意并打开",
         };
-        style_button(
-            command(page, Action::ApproveRun, "plugins-run-approve", confirm, cx),
+        cmd_btn(
+            page,
+            Action::ApproveRun,
+            "plugins-run-approve",
+            (confirm, confirm),
             ButtonStyle::new(ButtonVariant::Primary, ButtonSize::Md),
             t,
+            cx,
         )
-        .child(confirm)
     });
     (text, kit::modal_footer(t).child(choices).children(approve))
 }
@@ -1174,13 +1097,9 @@ fn install_summary(summary: &str, t: ThemeTokens) -> Vec<Div> {
 /// Ways to add a plugin, then what the list below shows.
 fn toolbar(page: &Rc<Page>, t: ThemeTokens, cx: &Context<Desktop>) -> Option<Div> {
     let data = &page.snapshot;
+    let sec = ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm);
     let button = |action, id: &'static str, name: String, label: &'static str| {
-        style_button(
-            command(page, action, id, name, cx),
-            ButtonStyle::new(ButtonVariant::Secondary, ButtonSize::Sm),
-            t,
-        )
-        .child(label)
+        cmd_btn(page, action, id, (name, label), sec, t, cx)
     };
     let mut add: Vec<Stateful<Div>> = Vec::new();
     #[cfg(feature = "devtools")]
@@ -1234,12 +1153,15 @@ fn toolbar(page: &Rc<Page>, t: ThemeTokens, cx: &Context<Desktop>) -> Option<Div
             .when(both, |bar| bar.child(kit::dock_sep(t)))
             .when(data.can_filter(), |bar| {
                 let chip = |action, id: &'static str, label: String, verb, set| {
-                    style_button(
-                        command(page, action, id, format!("{label}，{verb}"), cx),
+                    cmd_btn(
+                        page,
+                        action,
+                        id,
+                        (format!("{label}，{verb}"), label),
                         ButtonStyle::new(ButtonVariant::Chip, ButtonSize::Sm).selected(set),
                         t,
+                        cx,
                     )
-                    .child(label)
                 };
                 bar.child(chip(
                     Action::Tag,
@@ -1365,24 +1287,22 @@ impl Desktop {
         let text = ButtonStyle::new(ButtonVariant::Ghost, ButtonSize::Md);
         if live && idle && data.allows_local() && !page.reviewing() {
             if !data.examples {
-                actions = actions.child(
-                    style_button(
-                        command(
-                            page,
-                            Action::Browse,
-                            "plugins-browse",
-                            "选择本地插件目录 JSON 文件",
-                            cx,
-                        ),
-                        text,
-                        t,
-                    )
-                    .child(if data.directory.is_some() {
-                        "重新选择"
-                    } else {
-                        "本地目录"
-                    }),
-                );
+                actions = actions.child(cmd_btn(
+                    page,
+                    Action::Browse,
+                    "plugins-browse",
+                    (
+                        "选择本地插件目录 JSON 文件",
+                        if data.directory.is_some() {
+                            "重新选择"
+                        } else {
+                            "本地目录"
+                        },
+                    ),
+                    text,
+                    t,
+                    cx,
+                ));
             }
             #[cfg(feature = "devtools")]
             {
@@ -1391,14 +1311,15 @@ impl Desktop {
                 } else {
                     "隔离示例"
                 };
-                actions = actions.child(
-                    style_button(
-                        command(page, Action::Examples, "plugins-examples", label, cx),
-                        text,
-                        t,
-                    )
-                    .child(label),
-                );
+                actions = actions.child(cmd_btn(
+                    page,
+                    Action::Examples,
+                    "plugins-examples",
+                    (label, label),
+                    text,
+                    t,
+                    cx,
+                ));
             }
         }
         if idle && parent.is_none() {
@@ -1493,22 +1414,18 @@ impl Desktop {
                         )
                         .children(install_summary(&confirmation.summary, t)),
                     )
-                    .child(
-                        kit::modal_footer(t).child(
-                            style_button(
-                                command(
-                                    page,
-                                    Action::ApproveInstall,
-                                    "plugins-install-confirm",
-                                    format!("{}，{}", confirmation.title, confirmation.confirm),
-                                    cx,
-                                ),
-                                ButtonStyle::new(variant, ButtonSize::Md),
-                                t,
-                            )
-                            .child(confirmation.confirm),
+                    .child(kit::modal_footer(t).child(cmd_btn(
+                        page,
+                        Action::ApproveInstall,
+                        "plugins-install-confirm",
+                        (
+                            format!("{}，{}", confirmation.title, confirmation.confirm),
+                            confirmation.confirm,
                         ),
-                    )
+                        ButtonStyle::new(variant, ButtonSize::Md),
+                        t,
+                        cx,
+                    )))
             })
         } else {
             let dialog = dialog.children(toolbar(page, t, cx));

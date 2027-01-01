@@ -2,14 +2,19 @@
 pub use iris_api::v2::Manifest;
 use iris_api::{
     ApiVersion, PLUGIN_API_VERSION, VIEWER_API,
-    v2::{Capability, MESSAGE_LIMIT},
+    v2::{Capability, ErrorCode, MESSAGE_LIMIT},
 };
 use iris_base::{
     bounded_json::{self, BoundedJsonError},
     fs_util::FileStamp,
     semver::parse_semver,
 };
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use ring::digest::{SHA256, digest};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 /// Wasm module entry path for V2 packages.
 pub const WASM_ENTRY: &str = "plugin.wasm";
@@ -106,14 +111,23 @@ impl fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
-fn validate_script_manifest(manifest: &Manifest) -> Result<(), ManifestError> {
-    // Reuse the canonical frozen iris-api V2 validator without altering crates/iris-api.
-    // The returned manifest preserves `"entry": "plugin.js"`.
-    let mut canonical = manifest.clone();
-    canonical.entry = Some(WASM_ENTRY.to_owned());
-    canonical
-        .validate_extended()
-        .map_err(ManifestError::Invalid)?;
+/// Canonical SHA-256 fingerprint of a validated manifest for declaration-stability checks.
+pub(crate) fn manifest_fingerprint(manifest: &Manifest) -> Result<[u8; 32], ErrorCode> {
+    let bytes =
+        bounded_json::encode(manifest, MESSAGE_LIMIT).map_err(|_| ErrorCode::QuotaExceeded)?;
+    let hash = digest(&SHA256, &bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(hash.as_ref());
+    Ok(out)
+}
+
+fn validate_script_manifest(manifest: &mut Manifest) -> Result<(), ManifestError> {
+    // Reuse the canonical frozen iris-api V2 validator without altering crates/iris-api
+    // or cloning the full manifest. Always restore `"entry": "plugin.js"`.
+    let prev = manifest.entry.replace(WASM_ENTRY.to_owned());
+    let valid = manifest.validate_extended();
+    manifest.entry = prev;
+    valid.map_err(ManifestError::Invalid)?;
     let Some(api) = manifest.api_version.as_deref().and_then(ApiVersion::parse) else {
         return Err(ManifestError::IncompatibleApi);
     };
@@ -133,7 +147,7 @@ fn validate_script_manifest(manifest: &Manifest) -> Result<(), ManifestError> {
 /// Strictly decode a published plugin.json. The installer verifies archive
 /// contents and provenance separately. A declaration never grants access.
 pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, ManifestError> {
-    let manifest: Manifest =
+    let mut manifest: Manifest =
         bounded_json::decode_exact(bytes, MESSAGE_LIMIT).map_err(ManifestError::Json)?;
     match PackageEntry::from_manifest(&manifest)? {
         PackageEntry::Declarative | PackageEntry::Wasm => {
@@ -142,7 +156,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, ManifestError> {
                 .map_err(ManifestError::Invalid)?;
         }
         PackageEntry::Script => {
-            validate_script_manifest(&manifest)?;
+            validate_script_manifest(&mut manifest)?;
         }
     }
     if !manifest
@@ -157,7 +171,11 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, ManifestError> {
 /// A handle to exactly one registration. Reinstalling the same ID and version,
 /// or looking them up in a different index, cannot resurrect earlier grants.
 #[derive(Clone)]
-pub struct Registration(Arc<str>, Option<Arc<Installation>>);
+pub struct Registration {
+    id: Arc<str>,
+    lower_id: Arc<str>,
+    installation: Option<Arc<Installation>>,
+}
 
 /// The inert declaration path has no installation identity. An executable
 /// command must originate from this store and this reviewed revision.
@@ -169,13 +187,13 @@ pub(crate) struct Installation {
 
 impl fmt::Debug for Registration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Registration").field(&self.0).finish()
+        f.debug_tuple("Registration").field(&self.id).finish()
     }
 }
 
 impl Registration {
     pub(crate) fn installed(&self, owner: &Arc<()>, record: FileStamp, digest: [u8; 32]) -> bool {
-        self.1.as_ref().is_some_and(|identity| {
+        self.installation.as_ref().is_some_and(|identity| {
             Arc::ptr_eq(&identity.store, owner)
                 && identity.record == record
                 && identity.digest == digest
@@ -183,13 +201,18 @@ impl Registration {
     }
 
     pub fn id(&self) -> &str {
-        &self.0
+        &self.id
+    }
+
+    #[inline]
+    fn lower_id(&self) -> &str {
+        &self.lower_id
     }
 }
 
 impl PartialEq for Registration {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.id, &other.id)
     }
 }
 
@@ -224,11 +247,20 @@ impl ViewerSurface {
 struct Entry {
     registration: Registration,
     manifest: Manifest,
+    fingerprint: OnceLock<Result<[u8; 32], ErrorCode>>,
+}
+
+impl Entry {
+    fn fingerprint(&self) -> Result<[u8; 32], ErrorCode> {
+        *self
+            .fingerprint
+            .get_or_init(|| manifest_fingerprint(&self.manifest))
+    }
 }
 
 #[derive(Default)]
 pub struct ManifestIndex {
-    entries: BTreeMap<String, Entry>,
+    entries: BTreeMap<Arc<str>, Entry>,
 }
 
 impl ManifestIndex {
@@ -249,31 +281,60 @@ impl ManifestIndex {
     ) -> Result<Registration, ManifestError> {
         // Package names can collide on a case-insensitive installation volume.
         // Preserve the exact declared ID in every outward-facing handle.
-        let key = manifest.id.to_ascii_lowercase();
-        let std::collections::btree_map::Entry::Vacant(slot) = self.entries.entry(key) else {
+        let id: Arc<str> = Arc::from(manifest.id.as_str());
+        let lower_id: Arc<str> = if id.bytes().any(|b| b.is_ascii_uppercase()) {
+            Arc::from(id.to_ascii_lowercase())
+        } else {
+            Arc::clone(&id)
+        };
+        let std::collections::btree_map::Entry::Vacant(slot) = self.entries.entry(lower_id.clone())
+        else {
             return Err(ManifestError::DuplicateId);
         };
-        let registration =
-            Registration(Arc::from(manifest.id.as_str()), installation.map(Arc::new));
+        let registration = Registration {
+            id,
+            lower_id,
+            installation: installation.map(Arc::new),
+        };
         slot.insert(Entry {
             registration: registration.clone(),
             manifest,
+            fingerprint: OnceLock::new(),
         });
         Ok(registration)
     }
 
     pub fn get(&self, registration: &Registration) -> Option<&Manifest> {
-        let entry = self.entries.get(&registration.id().to_ascii_lowercase())?;
+        let entry = self.entries.get(registration.lower_id())?;
         (&entry.registration == registration).then_some(&entry.manifest)
+    }
+
+    pub(crate) fn get_with_fingerprint(
+        &self,
+        registration: &Registration,
+    ) -> Option<(&Manifest, Result<[u8; 32], ErrorCode>)> {
+        let entry = self.entries.get(registration.lower_id())?;
+        (&entry.registration == registration).then(|| (&entry.manifest, entry.fingerprint()))
+    }
+
+    pub(crate) fn fingerprint(&self, registration: &Registration) -> Result<[u8; 32], ErrorCode> {
+        let entry = self
+            .entries
+            .get(registration.lower_id())
+            .filter(|e| &e.registration == registration)
+            .ok_or(ErrorCode::StaleHandle)?;
+        entry.fingerprint()
     }
 
     /// Removal is conditional on identity so a stale uninstall cannot remove a replacement.
     pub fn remove(&mut self, registration: &Registration) -> bool {
-        let key = registration.id().to_ascii_lowercase();
-        if let std::collections::btree_map::Entry::Occupied(slot) = self.entries.entry(key)
-            && &slot.get().registration == registration
+        let key = registration.lower_id();
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|entry| &entry.registration == registration)
         {
-            slot.remove();
+            self.entries.remove(key);
             return true;
         }
         false

@@ -44,6 +44,20 @@ impl Call {
     pub fn worker(&self) -> &CancelToken {
         &self.worker
     }
+
+    pub(crate) fn check_live(&self) -> Result<(), ErrorCode> {
+        if self.cancel.is_cancelled() || self.worker.is_cancelled() {
+            Err(ErrorCode::Cancelled)
+        } else if self.deadline.is_expired() {
+            Err(ErrorCode::Timeout)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.check_live().is_ok()
+    }
 }
 
 /// A static view is bound to one session generation and, when selected,

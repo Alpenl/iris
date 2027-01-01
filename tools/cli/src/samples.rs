@@ -37,15 +37,15 @@ struct Button {
 }
 
 pub(super) fn workspace(data: &[u8], wire: &Value) -> Result<&'static str, Diagnostic> {
+    let manifest =
+        |field, reason, hint| Diagnostic::new(MANIFEST, field, "IRIS-UI-003", reason, hint);
     let Workspace { layout, button } = json::typed(MANIFEST, "workspace", data, wire)?;
     if button.role != "button"
         || !is_valid_id(&button.id)
         || matches!(button.id.as_str(), "close" | "restore")
     {
-        return Err(Diagnostic::new(
-            MANIFEST,
+        return Err(manifest(
             "button",
-            "IRIS-UI-003",
             "invalid button role or identifier",
             "Give the button a distinct control ID and the button role.",
         ));
@@ -60,20 +60,16 @@ pub(super) fn workspace(data: &[u8], wire: &Value) -> Result<&'static str, Diagn
         ));
     }
     if !ALLOWED_HOST_COMMANDS.contains(&button.command.as_str()) {
-        return Err(Diagnostic::new(
-            MANIFEST,
+        return Err(manifest(
             "button.command",
-            "IRIS-UI-003",
             "unknown sample action",
             "Use a supported host command such as bookmark.add.",
         ));
     }
     let slots: BTreeSet<_> = layout.iter().map(String::as_str).collect();
     if layout.len() != 3 || slots != BTreeSet::from(["restore", "close", button.id.as_str()]) {
-        return Err(Diagnostic::new(
-            MANIFEST,
+        return Err(manifest(
             "layout",
-            "IRIS-UI-003",
             "missing or duplicate slot",
             "Place restore, close and the declared button exactly once each.",
         ));
@@ -235,9 +231,9 @@ pub(crate) fn compile_static(file: &str, text: &str) -> Result<CompiledModule, D
 }
 
 fn parse_and_validate_header(file: &str, raw: &str) -> Result<ScriptHeader, Diagnostic> {
+    let err = |field, reason, hint| script_error(file, field, reason, hint);
     if raw.len() + input::PREFIX.len() > 1024 {
-        return Err(script_error(
-            file,
+        return Err(err(
             "@iris",
             "oversized sample header",
             "Keep the first line within 1024 bytes.",
@@ -253,41 +249,45 @@ fn parse_and_validate_header(file: &str, raw: &str) -> Result<ScriptHeader, Diag
             issue
         })?;
     if !is_valid_id(&header.id) || is_reserved_official_id(&header.id) {
-        return Err(script_error(
-            file,
+        return Err(err(
             "id",
             "invalid or reserved script identifier",
             "Use a non-official plugin ID.",
         ));
     }
-    if let Some(name) = &header.name
-        && (name.trim().is_empty() || validate_single_line(name, 256).is_err())
+    if header
+        .name
+        .as_deref()
+        .is_some_and(|n| n.trim().is_empty() || validate_single_line(n, 256).is_err())
     {
-        return Err(script_error(
-            file,
+        return Err(err(
             "name",
             "invalid script display name",
             "Use a non-empty single-line display name within 256 bytes.",
         ));
     }
-    if let Some(version) = &header.version {
-        let Some(ApiVersion {
-            major: 0, minor: 0, ..
-        }) = ApiVersion::parse(version)
-        else {
-            return Err(script_error(
-                file,
-                "version",
-                "script packages require a strict 0.0.x version",
-                "Use a 0.0.x version such as 0.0.1.",
-            ));
-        };
+    if header.version.as_deref().is_some_and(|v| {
+        !matches!(
+            ApiVersion::parse(v),
+            Some(ApiVersion {
+                major: 0,
+                minor: 0,
+                ..
+            })
+        )
+    }) {
+        return Err(err(
+            "version",
+            "script packages require a strict 0.0.x version",
+            "Use a 0.0.x version such as 0.0.1.",
+        ));
     }
-    if let Some(when) = &header.when
-        && (when.trim().is_empty() || validate_single_line(when, 64).is_err())
+    if header
+        .when
+        .as_deref()
+        .is_some_and(|w| w.trim().is_empty() || validate_single_line(w, 64).is_err())
     {
-        return Err(script_error(
-            file,
+        return Err(err(
             "when",
             "invalid activation condition",
             "Use a non-empty single-line activation key such as media.active.",
@@ -295,34 +295,33 @@ fn parse_and_validate_header(file: &str, raw: &str) -> Result<ScriptHeader, Diag
     }
     if let Some(perms) = &header.permissions {
         let mut seen = BTreeSet::new();
-        for &cap in perms {
-            if !seen.insert(cap) || !is_allowed_script_capability(cap) {
-                return Err(script_error(
-                    file,
-                    "permissions",
-                    "duplicate or disallowed script header permission",
-                    "Declare unique local script permissions only.",
-                ));
-            }
+        if perms
+            .iter()
+            .any(|&cap| !seen.insert(cap) || !is_allowed_script_capability(cap))
+        {
+            return Err(err(
+                "permissions",
+                "duplicate or disallowed script header permission",
+                "Declare unique local script permissions only.",
+            ));
         }
     }
     if let Some(contributes) = &header.contributes {
         let mut ids = BTreeSet::new();
         match contributes {
-            Contribution::Commands(list) => {
-                if list.is_empty() || list.iter().any(|id| !is_valid_id(id) || !ids.insert(id)) {
-                    return Err(script_error(
-                        file,
-                        "contributes.commands",
-                        "invalid or duplicate command",
-                        "Declare distinct command IDs.",
-                    ));
-                }
+            Contribution::Commands(list)
+                if list.is_empty() || list.iter().any(|id| !is_valid_id(id) || !ids.insert(id)) =>
+            {
+                return Err(err(
+                    "contributes.commands",
+                    "invalid or duplicate command",
+                    "Declare distinct command IDs.",
+                ));
             }
-            Contribution::Viewers(list) => {
+            Contribution::Viewers(list)
                 if list.is_empty()
                     || list.iter().any(|v| {
-                        let mut extensions = BTreeSet::new();
+                        let mut exts = BTreeSet::new();
                         !is_valid_id(&v.id)
                             || !ids.insert(&v.id)
                             || v.intents.as_slice() != ["view"]
@@ -330,69 +329,89 @@ fn parse_and_validate_header(file: &str, raw: &str) -> Result<ScriptHeader, Diag
                             || v.extensions.iter().any(|ext| {
                                 ext.is_empty()
                                     || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
-                                    || !extensions.insert(ext.to_ascii_lowercase())
+                                    || !exts.insert(ext.to_ascii_lowercase())
                             })
-                    })
-                {
-                    return Err(script_error(
-                        file,
-                        "contributes.viewers",
-                        "invalid or duplicate viewer declaration",
-                        "Use distinct viewer IDs, local extensions and the view intent.",
-                    ));
-                }
+                    }) =>
+            {
+                return Err(err(
+                    "contributes.viewers",
+                    "invalid or duplicate viewer declaration",
+                    "Use distinct viewer IDs, local extensions and the view intent.",
+                ));
             }
+            _ => (),
         }
     }
     Ok(header)
 }
 
 /// Extract an optional `// @iris {...}` header from line 1 (used by JSX/TSX scripts
-/// that may optionally specify custom metadata).
+/// that may optionally specify custom metadata). Rejects duplicate or body-embedded headers.
 pub(crate) fn optional_header(file: &str, text: &str) -> Result<Option<ScriptHeader>, Diagnostic> {
-    let first = text
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches('\r');
-    let Some(raw) = first.strip_prefix(input::PREFIX) else {
-        return Ok(None);
-    };
-    parse_and_validate_header(file, raw).map(Some)
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or_default().trim_end_matches('\r');
+    if lines.any(|s| s.trim_start().starts_with(input::PREFIX)) {
+        return Err(script_error(
+            file,
+            "@iris",
+            "expected a script body with a single declaration",
+            "Place at most one // @iris JSON header on the first line.",
+        ));
+    }
+    first
+        .strip_prefix(input::PREFIX)
+        .map(|raw| parse_and_validate_header(file, raw))
+        .transpose()
 }
 
-/// Validate a TypeScript single-file header before Deno strips types.
-pub(crate) fn typescript_header(bytes: &[u8]) -> Result<ScriptHeader, Diagnostic> {
+fn parse_required_header<'a>(
+    file: &str,
+    bytes: &'a [u8],
+) -> Result<(&'a str, &'a str, ScriptHeader), Diagnostic> {
     let text = std::str::from_utf8(bytes)
-        .map_err(|_| script_error(SCRIPT, "$", "invalid UTF-8", "Save the script as UTF-8."))?;
+        .map_err(|_| script_error(file, "$", "invalid UTF-8", "Save the script as UTF-8."))?;
     let (raw, body) = input::script(text).map_err(|reason| {
         script_error(
-            SCRIPT,
+            file,
             "@iris",
             reason,
             "Use one // @iris JSON header on the first line.",
         )
     })?;
-    let header = parse_and_validate_header(SCRIPT, raw)?;
-    let has_entry = match &header.contributes {
-        Some(Contribution::Commands(_)) => {
-            input::exports(body, "activate") || input::exports(body, "run")
-        }
-        Some(Contribution::Viewers(_)) => input::exports(body, "open"),
-        None => {
-            input::exports(body, "run")
-                || input::exports(body, "activate")
-                || input::exports(body, "panel")
-        }
+    Ok((text, body, parse_and_validate_header(file, raw)?))
+}
+
+fn check_required_entry(
+    file: &str,
+    header: &ScriptHeader,
+    has: impl Fn(EntryExport) -> bool,
+    hint: &'static str,
+) -> Result<(), Diagnostic> {
+    let ok = match &header.contributes {
+        Some(Contribution::Commands(_)) => has(EntryExport::Activate) || has(EntryExport::Run),
+        Some(Contribution::Viewers(_)) => has(EntryExport::Open),
+        None => has(EntryExport::Run) || has(EntryExport::Activate) || has(EntryExport::Panel),
     };
-    if !has_entry {
+    if !ok {
         return Err(script_error(
-            SCRIPT,
+            file,
             "entry",
             "missing leading named export",
-            "Start the script body with an exported activate/run function for commands or open for viewers.",
+            hint,
         ));
     }
+    Ok(())
+}
+
+/// Validate a TypeScript single-file header before Deno strips types.
+pub(crate) fn typescript_header(bytes: &[u8]) -> Result<ScriptHeader, Diagnostic> {
+    let (_, body, header) = parse_required_header(SCRIPT, bytes)?;
+    check_required_entry(
+        SCRIPT,
+        &header,
+        |entry| input::exports(body, entry.as_str()),
+        "Start the script body with an exported activate/run function for commands or open for viewers.",
+    )?;
     Ok(header)
 }
 
@@ -402,37 +421,14 @@ pub(crate) fn javascript_checked(
     file: &str,
     bytes: &[u8],
 ) -> Result<(ScriptHeader, CompiledModule), Diagnostic> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| script_error(file, "$", "invalid UTF-8", "Save the script as UTF-8."))?;
-    let (raw, _body) = input::script(text).map_err(|reason| {
-        script_error(
-            file,
-            "@iris",
-            reason,
-            "Use one // @iris JSON header on the first line.",
-        )
-    })?;
-    let header = parse_and_validate_header(file, raw)?;
+    let (text, _, header) = parse_required_header(file, bytes)?;
     let module = compile_static(file, text)?;
-    let has_entry = match &header.contributes {
-        Some(Contribution::Commands(_)) => {
-            module.has_entry(EntryExport::Activate) || module.has_entry(EntryExport::Run)
-        }
-        Some(Contribution::Viewers(_)) => module.has_entry(EntryExport::Open),
-        None => {
-            module.has_entry(EntryExport::Run)
-                || module.has_entry(EntryExport::Activate)
-                || module.has_entry(EntryExport::Panel)
-        }
-    };
-    if !has_entry {
-        return Err(script_error(
-            file,
-            "entry",
-            "missing leading named export",
-            "Export activate/run for commands, panel for UI panels, or open for viewers.",
-        ));
-    }
+    check_required_entry(
+        file,
+        &header,
+        |entry| module.has_entry(entry),
+        "Export activate/run for commands, panel for UI panels, or open for viewers.",
+    )?;
     Ok((header, module))
 }
 
@@ -452,7 +448,9 @@ pub(crate) fn infer_permissions(
         return explicit.clone();
     }
     let mut caps = BTreeSet::new();
-    if js_source.contains("\"bookmark.add\"") || js_source.contains("'bookmark.add'") {
+    let has_str =
+        |s: &str| js_source.contains(&format!("\"{s}\"")) || js_source.contains(&format!("'{s}'"));
+    if has_str("bookmark.add") {
         caps.insert(Capability::Annotations);
     }
     if [
@@ -461,17 +459,17 @@ pub(crate) fn infer_permissions(
         "playback.pause",
         "playback.seek",
     ]
-    .iter()
-    .any(|cmd| js_source.contains(&format!("\"{cmd}\"")) || js_source.contains(&format!("'{cmd}'")))
+    .into_iter()
+    .any(has_str)
     {
         caps.insert(Capability::ControlPlayback);
     }
     if js_source.contains(".toast(") {
         caps.insert(Capability::Notifications);
     }
-    if js_source.contains(".media.get(")
-        || js_source.contains(".media.set(")
-        || js_source.contains(".media.update(")
+    if [".media.get(", ".media.set(", ".media.update("]
+        .into_iter()
+        .any(|p| js_source.contains(p))
     {
         caps.insert(Capability::ReadState);
     }
@@ -482,6 +480,16 @@ pub(crate) fn infer_permissions(
         caps.insert(Capability::ReadSelectedResource);
     }
     caps.into_iter().collect()
+}
+
+pub(crate) fn validate_extended_script(manifest: &Manifest) -> Result<(), &'static str> {
+    if manifest.entry.as_deref() == Some("plugin.js") {
+        let mut check_manifest = manifest.clone();
+        check_manifest.entry = Some("plugin.wasm".to_owned());
+        check_manifest.validate_extended()
+    } else {
+        manifest.validate_extended()
+    }
 }
 
 /// Synthesize a canonical V2 `plugin.json` value (`entry: "plugin.js"`, `api_version: "0.0.10"`,
@@ -551,7 +559,7 @@ pub(crate) fn synthesize_manifest(
     }
 
     // Verify exact V2 manifest compatibility with iris-plugin-host without touching iris-api.
-    let mut parsed: Manifest = serde_json::from_value(wire.clone()).map_err(|_| {
+    let parsed: Manifest = serde_json::from_value(wire.clone()).map_err(|_| {
         Diagnostic::new(
             file,
             "manifest",
@@ -560,8 +568,7 @@ pub(crate) fn synthesize_manifest(
             "Check the script header id, version, permissions and contributions.",
         )
     })?;
-    parsed.entry = Some("plugin.wasm".to_owned());
-    parsed.validate_extended().map_err(|reason| {
+    validate_extended_script(&parsed).map_err(|reason| {
         Diagnostic::new(
             file,
             "manifest",

@@ -1,10 +1,6 @@
 use super::{MediaKey, Origin, Player, PlaylistError, PlaylistRequest, ProfileId, RowId};
 use crate::{OpenRequest, Phase, file_intent};
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{collections::HashMap, path::PathBuf};
 
 /// Snapshot of the visible source, independent of the player's active queue.
 pub struct SourceBrowser {
@@ -37,7 +33,7 @@ impl SourceBrowser {
         profile: ProfileId,
         rows: impl IntoIterator<Item = MediaKey>,
     ) -> Result<Self, PlaylistError> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
+        static NEXT: iris_base::rt::CheckedIdCounter = iris_base::rt::CheckedIdCounter::new(1);
         if profile.0 == 0 {
             return Err(PlaylistError::Invalid);
         }
@@ -51,9 +47,7 @@ impl SourceBrowser {
                 Ok((RowId(index as u64 + 1), media))
             })
             .collect::<Result<_, _>>()?;
-        let scope = NEXT
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| PlaylistError::Limit)?;
+        let scope = NEXT.next().ok_or(PlaylistError::Limit)?;
         Ok(Self {
             scope,
             revision: 1,

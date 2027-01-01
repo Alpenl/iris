@@ -210,38 +210,36 @@ fn repeated_media_survive_renames_and_delete_edit_never_drops_an_occurrence() {
     let row = &compare.review(&a, now).unwrap().rows[0];
     let base = playlist("A", &[(1, "one"), (2, "two")]);
     let local = playlist("B", &[(1, "local"), (2, "two")]);
-    let remote = playlist("A", &[(1, "remote"), (2, "edited")]);
-    let load = |key: Id| {
-        if key == id(8) {
-            Some(&local)
-        } else {
-            Some(&remote)
-        }
+    let check_merged = |ready: &Playlist, name: &str| {
+        assert_eq!(ready.name(), name);
+        assert_eq!(ready.rows().len(), 2);
+        assert!(ready.rows()[0].track.media == ready.rows()[1].track.media);
+        assert_eq!(ready.rows()[0].track.title.as_deref(), Some("local"));
+        assert_eq!(ready.rows()[1].track.title.as_deref(), Some("edited"));
+        assert_eq!(ready.last_row(), 3);
+        assert_eq!(ready.version().revision, 5);
     };
-    let fields = row.playlist_fields((id(2), &base), load, |_| None).unwrap();
+    fn pair<'a>(l: &'a Playlist, r: &'a Playlist) -> impl Fn(Id) -> Option<&'a Playlist> + Copy {
+        move |k: Id| Some(if k == id(8) { l } else { r })
+    }
+
+    let remote_a = playlist("A", &[(1, "remote"), (2, "edited")]);
+    let fields = row
+        .playlist_fields((id(2), &base), pair(&local, &remote_a), |_| None)
+        .unwrap();
     assert_eq!(fields.unresolved, [Field::Title(RowId(1))]);
     assert!(fields.merged.is_none());
     let ready = row
-        .playlist_fields((id(2), &base), load, |_| Some(Side::Local))
+        .playlist_fields((id(2), &base), pair(&local, &remote_a), |_| {
+            Some(Side::Local)
+        })
         .unwrap()
         .merged
         .unwrap();
-    assert_eq!(ready.name(), "B");
-    assert_eq!(ready.rows().len(), 2);
-    assert!(ready.rows()[0].track.media == ready.rows()[1].track.media);
-    assert_eq!(ready.rows()[0].track.title.as_deref(), Some("local"));
-    assert_eq!(ready.rows()[1].track.title.as_deref(), Some("edited"));
-    assert_eq!(ready.last_row(), 3);
-    assert_eq!(ready.version().revision, 5);
+    check_merged(&ready, "B");
 
     let remote = playlist("C", &[(1, "remote"), (2, "edited")]);
-    let load = |key: Id| {
-        if key == id(8) {
-            Some(&local)
-        } else {
-            Some(&remote)
-        }
-    };
+    let load = pair(&local, &remote);
     let fields = row.playlist_fields((id(2), &base), load, |_| None).unwrap();
     assert_eq!(fields.unresolved, [Field::ListName, Field::Title(RowId(1))]);
     assert!(matches!(
@@ -260,41 +258,18 @@ fn repeated_media_survive_renames_and_delete_edit_never_drops_an_occurrence() {
         .unwrap()
         .merged
         .unwrap();
-    assert_eq!(ready.name(), "C");
-    assert_eq!(ready.rows().len(), 2);
-    assert!(ready.rows()[0].track.media == ready.rows()[1].track.media);
-    assert_eq!(ready.rows()[0].track.title.as_deref(), Some("local"));
-    assert_eq!(ready.rows()[1].track.title.as_deref(), Some("edited"));
-    assert_eq!(ready.last_row(), 3);
-    assert_eq!(ready.version().revision, 5);
+    check_merged(&ready, "C");
 
     let deleted = playlist("A", &[(2, "two")]);
-    let fields = row
-        .playlist_fields(
-            (id(2), &base),
-            |key| {
-                if key == id(8) {
-                    Some(&deleted)
-                } else {
-                    Some(&remote)
-                }
-            },
-            |_| None,
-        )
-        .unwrap();
-    assert_eq!(fields.unresolved, [Field::Order]);
-    assert!(fields.merged.is_none());
     let one = playlist("A", &[(2, "two"), (1, "one")]);
     let two = playlist("A", &[(1, "one"), (3, "more"), (2, "two")]);
-    let fields = row
-        .playlist_fields(
-            (id(2), &base),
-            |key| if key == id(8) { Some(&one) } else { Some(&two) },
-            |_| None,
-        )
-        .unwrap();
-    assert_eq!(fields.unresolved, [Field::Order]);
-    assert!(fields.merged.is_none());
+    for (l, r) in [(&deleted, &remote), (&one, &two)] {
+        let fields = row
+            .playlist_fields((id(2), &base), pair(l, r), |_| None)
+            .unwrap();
+        assert_eq!(fields.unresolved, [Field::Order]);
+        assert!(fields.merged.is_none());
+    }
     let choice = (
         row.key(),
         Resolution::Combined {

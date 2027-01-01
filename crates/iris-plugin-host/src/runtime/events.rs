@@ -49,13 +49,7 @@ impl Subscription {
     }
 
     pub fn check(&self) -> Result<(), ErrorCode> {
-        if self.0.worker().is_cancelled() || self.0.cancel_token().is_cancelled() {
-            return Err(ErrorCode::Cancelled);
-        }
-        if self.0.deadline().is_expired() {
-            return Err(ErrorCode::Timeout);
-        }
-        Ok(())
+        self.0.check_live()
     }
 }
 
@@ -78,9 +72,7 @@ impl Feed {
     }
 
     pub(super) fn live(&self) -> bool {
-        !self.lease.worker().is_cancelled()
-            && !self.lease.cancel_token().is_cancelled()
-            && !self.lease.deadline().is_expired()
+        self.lease.is_live()
     }
 }
 
@@ -201,18 +193,10 @@ impl Runtime {
                 generation,
                 position,
                 duration,
-                paused,
+                ..
             } => {
                 timing(*position, *duration)?;
-                (
-                    *generation,
-                    HostEvent::Tick {
-                        generation: *generation,
-                        position: *position,
-                        duration: *duration,
-                        paused: *paused,
-                    },
-                )
+                (*generation, event.clone())
             }
             HostEvent::StateChanged {
                 generation,
@@ -246,43 +230,20 @@ impl Runtime {
                 position,
             } if opted_in("seeked") => {
                 timing(*position, 0.0)?;
-                (
-                    *generation,
-                    HostEvent::Seeked {
-                        generation: *generation,
-                        position: *position,
-                    },
-                )
+                (*generation, event.clone())
             }
-            HostEvent::MediaEnded { generation } if opted_in("media_ended") => (
-                *generation,
-                HostEvent::MediaEnded {
-                    generation: *generation,
-                },
-            ),
+            HostEvent::MediaEnded { generation } if opted_in("media_ended") => {
+                (*generation, event.clone())
+            }
             HostEvent::QueueChanged {
-                len,
-                current_index,
-                order,
+                len, current_index, ..
             } if opted_in("queue_changed") => {
                 if current_index.is_some_and(|index| index >= *len) {
                     return Err(ErrorCode::InvalidArgument);
                 }
-                (
-                    feed.generation,
-                    HostEvent::QueueChanged {
-                        len: *len,
-                        current_index: *current_index,
-                        order: *order,
-                    },
-                )
+                (feed.generation, event.clone())
             }
-            HostEvent::MediaClosed { generation } => (
-                *generation,
-                HostEvent::MediaClosed {
-                    generation: *generation,
-                },
-            ),
+            HostEvent::MediaClosed { generation } => (*generation, event.clone()),
             _ => return Err(ErrorCode::Denied),
         };
         if generation.media != feed.generation.media

@@ -197,32 +197,32 @@ pub enum FallbackReason {
 
 impl std::fmt::Display for FallbackReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::CannotLocateExecutable => f.write_str("cannot locate current executable path"),
+        f.write_str(match self {
+            Self::CannotLocateExecutable => "cannot locate current executable path",
             Self::NotMacAppBundle => {
-                f.write_str("not launched from a standard .app bundle; download manually to update")
+                "not launched from a standard .app bundle; download manually to update"
             }
-            Self::MacReadOnlyDiskImage => f.write_str(
-                "running from a read-only disk image (.dmg); drag Iris to Applications first",
-            ),
-            Self::MacAppTranslocation => f.write_str(
-                "running under macOS App Translocation; move Iris to Applications first",
-            ),
-            Self::CannotResolveInstallDir => f.write_str("cannot resolve installation directory"),
+            Self::MacReadOnlyDiskImage => {
+                "running from a read-only disk image (.dmg); drag Iris to Applications first"
+            }
+            Self::MacAppTranslocation => {
+                "running under macOS App Translocation; move Iris to Applications first"
+            }
+            Self::CannotResolveInstallDir => "cannot resolve installation directory",
             Self::InstallDirNotWritable => {
-                f.write_str("installation directory is not writable for automatic replacement")
+                "installation directory is not writable for automatic replacement"
             }
             Self::UnsupportedPlatform => {
-                f.write_str("in-place executable replacement is not supported on this platform")
+                "in-place executable replacement is not supported on this platform"
             }
-            Self::UnsignedRelease => f.write_str(
-                "this release has no signed auto-update package; download from the release page",
-            ),
-            Self::NoPlatformAsset => f.write_str(
-                "no auto-update package is available for this platform; download from the release page",
-            ),
-            Self::Custom(text) => f.write_str(text),
-        }
+            Self::UnsignedRelease => {
+                "this release has no signed auto-update package; download from the release page"
+            }
+            Self::NoPlatformAsset => {
+                "no auto-update package is available for this platform; download from the release page"
+            }
+            Self::Custom(text) => text,
+        })
     }
 }
 
@@ -384,9 +384,13 @@ struct ActiveJobGuard {
     active: Arc<Mutex<Option<ActiveJob>>>,
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl ActiveJobGuard {
     fn release_if_current(&self) -> bool {
-        let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock(&self.active);
         let still_active = guard.as_ref().is_some_and(|job| job.id == self.job_id);
         if still_active {
             guard.take();
@@ -433,9 +437,7 @@ impl UpdaterHandle {
 
     /// A cancelled worker can still be finishing I/O, but its slot accepts a successor.
     pub fn is_busy(&self) -> bool {
-        self.active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        lock(&self.active)
             .as_ref()
             .is_some_and(|job| !job.cancel.is_cancelled())
     }
@@ -474,12 +476,12 @@ impl UpdaterHandle {
         F: FnOnce(UpdaterConfig, CancelToken, JobEmitter) -> UpdaterState + Send + 'static,
         S: FnOnce(Box<dyn FnOnce() + Send + 'static>) -> io::Result<Option<JoinHandle<()>>>,
     {
-        let mut worker_slot = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut worker_slot = lock(&self.worker);
         let config = self.config.clone();
         let panic_retry = spawn_err_retry.clone();
         let job_id;
         {
-            let mut slot = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut slot = lock(&self.active);
             if slot.as_ref().is_some_and(|job| !job.cancel.is_cancelled()) {
                 return None;
             }
@@ -519,16 +521,14 @@ impl UpdaterHandle {
         }
         let tx = self.tx.clone();
         let active = self.active.clone();
-        let spawned = spawner(Box::new(move || Self::run_jobs(active, tx)));
-
-        match spawned {
+        match spawner(Box::new(move || Self::run_jobs(active, tx))) {
             Ok(handle) => {
                 *worker_slot = handle;
                 Some(job_id)
             }
             Err(err) => {
                 {
-                    let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut guard = lock(&self.active);
                     if guard.as_ref().is_some_and(|job| job.id == job_id) {
                         guard.take();
                     }
@@ -553,7 +553,7 @@ impl UpdaterHandle {
     fn run_jobs(active: Arc<Mutex<Option<ActiveJob>>>, tx: UnboundedSender<UpdaterEvent>) {
         loop {
             let (job_id, cancel, run) = {
-                let mut slot = active.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut slot = lock(&active);
                 let Some(job) = slot.as_mut() else {
                     return; // application shutdown
                 };
@@ -622,13 +622,7 @@ impl UpdaterHandle {
     /// Revoke a policy job without waiting for the worker. The next accepted
     /// request may reuse the same thread, even before cancellation completes.
     pub fn cancel(&self) {
-        let token = self
-            .active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .map(|job| job.cancel.clone());
-        if let Some(token) = token {
+        if let Some(token) = lock(&self.active).as_ref().map(|job| job.cancel.clone()) {
             token.cancel();
         }
     }
@@ -636,13 +630,8 @@ impl UpdaterHandle {
     /// Cancels any active check/download worker and joins it so the singleton
     /// `ThreadRole::AppUpdater` slot is free before returning.
     pub fn shutdown(&self) {
-        let mut worker_slot = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(job) = active {
+        let mut worker_slot = lock(&self.worker);
+        if let Some(job) = lock(&self.active).take() {
             job.cancel.cancel();
         }
         if let Some(handle) = worker_slot.take() {
@@ -664,7 +653,7 @@ impl JobEmitter {
         if self.cancel.is_cancelled() {
             return;
         }
-        let guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = lock(&self.active);
         if !self.cancel.is_cancelled() && guard.as_ref().is_some_and(|job| job.id == self.job_id) {
             let _ = self.tx.unbounded_send(UpdaterEvent::StateChanged {
                 job_id: self.job_id,
@@ -701,25 +690,16 @@ fn run_check(config: &UpdaterConfig, manual: bool, cancel: &CancelToken) -> Upda
             };
         }
     };
-    let Some(remote_ver) = parse_semver(&discovered.version) else {
+    let Some(remote_ver) = parse_semver(&discovered.version).filter(|v| *v > current_ver) else {
         return UpdaterState::UpToDate {
             current_version: config.current_version.clone(),
             manual,
         };
     };
-    if remote_ver <= current_ver {
-        return UpdaterState::UpToDate {
-            current_version: config.current_version.clone(),
-            manual,
-        };
-    }
-
-    let replacement = config.install_target.replacement_capability();
+    let _ = remote_ver;
+    let mut replacement = config.install_target.replacement_capability();
     if discovered.asset.is_none() {
-        return UpdaterState::Available {
-            info: discovered,
-            replacement: replacement.require_manual(FallbackReason::UnsignedRelease),
-        };
+        replacement = replacement.require_manual(FallbackReason::UnsignedRelease);
     }
     UpdaterState::Available {
         info: discovered,
@@ -922,24 +902,27 @@ pub(crate) fn probe_dir_writable(dir: &Path) -> bool {
     false
 }
 
+pub(crate) fn is_safe_single_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 160
+        && !name.contains("..")
+        && !name.contains(['/', '\\', ':'])
+        && !name.ends_with([' ', '.'])
+        && !iris_base::text::has_control_or_bidi(name)
+}
+
 pub(crate) fn validate_relative_zip_path(raw: &str) -> anyhow::Result<PathBuf> {
-    if raw.is_empty() || raw.contains('\\') || raw.contains('\0') || raw.starts_with('/') {
+    if raw.is_empty() || raw.contains(['\\', '\0']) || raw.starts_with('/') {
         return Err(invalid_archive(format!("unsafe ZIP entry path: {raw}")));
     }
     let mut clean = PathBuf::new();
     for comp in Path::new(raw).components() {
         match comp {
             Component::Normal(seg) => {
-                let Some(seg_str) = seg.to_str() else {
-                    return Err(invalid_archive(format!(
-                        "non-UTF-8 ZIP path segment: {raw}"
-                    )));
-                };
-                if seg_str.is_empty()
-                    || seg_str.ends_with('.')
-                    || seg_str.ends_with(' ')
-                    || seg_str.contains(':')
-                {
+                let seg_str = seg
+                    .to_str()
+                    .ok_or_else(|| invalid_archive(format!("non-UTF-8 ZIP path segment: {raw}")))?;
+                if seg_str.is_empty() || seg_str.ends_with(['.', ' ']) || seg_str.contains(':') {
                     return Err(invalid_archive(format!("unsafe ZIP path segment: {raw}")));
                 }
                 clean.push(seg);
@@ -968,8 +951,7 @@ pub(crate) fn validate_relative_symlink_target(
         ));
     }
     if raw_target.is_empty()
-        || raw_target.contains('\0')
-        || raw_target.contains('\\')
+        || raw_target.contains(['\0', '\\'])
         || raw_target.starts_with('/')
         || Path::new(raw_target).is_absolute()
     {

@@ -81,6 +81,27 @@ fn resolving(action: Option<QueueAction>) -> PlaylistRequest {
     request
 }
 
+fn ended() -> State {
+    State {
+        ended: true,
+        ..State::default()
+    }
+}
+
+fn mat_grant(account: u64, path: PathBuf) -> PlaylistGrant {
+    PlaylistGrant::Materialized {
+        identity: ResourceId {
+            profile: PROFILE.0,
+            source: 22,
+            account,
+            object: 18,
+            revision: 1,
+            representation: 5,
+        },
+        path,
+    }
+}
+
 #[test]
 fn source_browsing_and_stale_callbacks_cannot_steal_playback() {
     let batch = LocalBatch::route([LocalInput::File(path(1)), LocalInput::File(path(2))]);
@@ -88,16 +109,14 @@ fn source_browsing_and_stale_callbacks_cannot_steal_playback() {
     let first = p.open_batch(&batch, 1).unwrap();
     assert!(p.observe(first.id(), State::default()));
     let mut source = SourceBrowser::new(PROFILE, [key(1), key(1), key(3)]).unwrap();
-    let old = source.row(0).unwrap();
-    let other = source.row(1).unwrap();
+    let (old, other) = (source.row(0).unwrap(), source.row(1).unwrap());
     assert_ne!(old.id(), other.id());
     assert!(source.reorder(&[old.id(), old.id(), RowId(3)]).is_err());
     assert_eq!(source.revision(), 1);
     source.reorder(&[other.id(), old.id(), RowId(3)]).unwrap();
     assert!(p.play_source(&source, &old).is_err());
     assert_eq!(p.queue_row(), Some(1));
-    assert!(p.follows_batch(&batch));
-    assert!(p.is_current(first.id()));
+    assert!(p.follows_batch(&batch) && p.is_current(first.id()));
     let current = source.row(1).unwrap();
     assert_eq!(current.id(), old.id());
     let sibling = SourceBrowser::new(PROFILE, [key(1), key(1), key(3)]).unwrap();
@@ -129,13 +148,7 @@ fn temporary_duplicates_retrace_to_the_anchor_then_resume_the_original_successor
     assert!(p.advance_on_eof(insert).is_none());
     let mut at = returned;
     for expected in [4, 5, 3] {
-        assert!(p.observe(
-            at,
-            State {
-                ended: true,
-                ..State::default()
-            }
-        ));
+        assert!(p.observe(at, ended()));
         let request = resolving(p.advance_on_eof(at));
         assert!(p.advance_on_eof(at).is_none());
         at = resolve(&mut p, request, expected);
@@ -159,8 +172,9 @@ fn selected_occurrence_survives_edits_and_old_resolutions_cannot_retarget() {
     p.update_playlist(selected.version, &list).unwrap();
     assert_eq!(p.queue_row(), Some(0));
     assert!(p.is_current(active));
-    assert!(p.play_playlist(&list, selected).is_err());
-    assert!(p.play_playlist(&stale, selected).is_err());
+    assert!(
+        p.play_playlist(&list, selected).is_err() && p.play_playlist(&stale, selected).is_err()
+    );
     let next = resolving(p.step_queue(QueueStep::Next));
     let base = list.version();
     list.rename(base, "其他".into()).unwrap();
@@ -179,8 +193,7 @@ fn selected_occurrence_survives_edits_and_old_resolutions_cannot_retarget() {
     let base = list.version();
     list.remove(list.select(1).unwrap()).unwrap();
     p.update_playlist(base, &list).unwrap();
-    assert!(p.is_current(new));
-    assert!(p.queue_target().is_none());
+    assert!(p.is_current(new) && p.queue_target().is_none());
 }
 
 #[test]
@@ -190,81 +203,50 @@ fn repeated_open_offline_and_wrong_account_do_not_authorize_a_resource() {
     let row = source.row(0).unwrap();
     let old = p.play_source(&source, &row).unwrap();
     let pending = p.play_source(&source, &row).unwrap();
-    let grant = |account| PlaylistGrant::Materialized {
-        identity: ResourceId {
-            profile: PROFILE.0,
-            source: 22,
-            account,
-            object: 18,
-            revision: 1,
-            representation: 5,
-        },
-        path: path(6),
-    };
-    assert!(matches!(
-        p.resolve_playlist(old, &library(None), grant(81)),
-        Err(PlaylistError::Stale)
-    ));
-    assert!(matches!(
-        p.resolve_playlist(pending, &library(Some(6)), grant(81)),
-        Err(PlaylistError::Unavailable)
-    ));
-    let request = p.retry_playlist().unwrap();
-    assert!(matches!(
-        p.resolve_playlist(request, &library(None), grant(75)),
-        Err(PlaylistError::Stale)
-    ));
-    let request = p.retry_playlist().unwrap();
-    let open = p
-        .resolve_playlist(request, &library(None), grant(81))
-        .unwrap();
-    assert_eq!(open.path(), path(6));
+    assert_eq!(
+        p.resolve_playlist(old, &library(None), mat_grant(81, path(6)))
+            .err(),
+        Some(PlaylistError::Stale)
+    );
+    assert_eq!(
+        p.resolve_playlist(pending, &library(Some(6)), mat_grant(81, path(6)))
+            .err(),
+        Some(PlaylistError::Unavailable)
+    );
+    let req = p.retry_playlist().unwrap();
+    assert_eq!(
+        p.resolve_playlist(req, &library(None), mat_grant(75, path(6)))
+            .err(),
+        Some(PlaylistError::Stale)
+    );
+    let req = p.retry_playlist().unwrap();
+    assert_eq!(
+        p.resolve_playlist(req, &library(None), mat_grant(81, path(6)))
+            .unwrap()
+            .path(),
+        path(6)
+    );
     let staged_root = if cfg!(windows) { "C:/temp" } else { "/tmp" };
     let staged = PathBuf::from(staged_root).join(".iris-0123456789abcdef.part");
     let rejected = PathBuf::from(staged_root).join("notes.txt");
-    let request = p.retry_playlist().unwrap();
-    assert!(matches!(
-        p.resolve_playlist(
-            request,
-            &library(None),
-            PlaylistGrant::Materialized {
-                identity: ResourceId {
-                    profile: PROFILE.0,
-                    source: 22,
-                    account: 81,
-                    object: 18,
-                    revision: 1,
-                    representation: 5,
-                },
-                path: rejected,
-            }
-        ),
-        Err(PlaylistError::Unavailable)
-    ));
-    let request = p.retry_playlist().unwrap();
-    let open_staged = p
-        .resolve_playlist(
-            request,
-            &library(None),
-            PlaylistGrant::Materialized {
-                identity: ResourceId {
-                    profile: PROFILE.0,
-                    source: 22,
-                    account: 81,
-                    object: 18,
-                    revision: 1,
-                    representation: 5,
-                },
-                path: staged.clone(),
-            },
-        )
-        .unwrap();
-    assert_eq!(open_staged.path(), staged);
-    let request = p.retry_playlist().unwrap();
+    let req = p.retry_playlist().unwrap();
+    assert_eq!(
+        p.resolve_playlist(req, &library(None), mat_grant(81, rejected))
+            .err(),
+        Some(PlaylistError::Unavailable)
+    );
+    let req = p.retry_playlist().unwrap();
+    assert_eq!(
+        p.resolve_playlist(req, &library(None), mat_grant(81, staged.clone()))
+            .unwrap()
+            .path(),
+        staged
+    );
+    let req = p.retry_playlist().unwrap();
     p.close();
-    assert!(!p.awaiting_playlist(&request));
+    assert!(!p.awaiting_playlist(&req));
     assert!(
-        p.resolve_playlist(request, &library(None), grant(81))
+        p.resolve_playlist(req, &library(None), mat_grant(81, path(6)))
             .is_err()
     );
 }
@@ -308,8 +290,7 @@ fn one_local_item_can_be_interrupted_and_return_to_its_original_grant() {
     };
     assert_eq!(returned.path(), first.path());
     assert_ne!(interlude, returned.id());
-    assert!(p.follows_batch(&local));
-    assert!(p.observe(returned.id(), State::default()));
+    assert!(p.follows_batch(&local) && p.observe(returned.id(), State::default()));
     assert!(p.step_queue(QueueStep::Next).is_none());
 }
 
@@ -323,13 +304,9 @@ fn a_single_local_anchor_is_reopened_once_after_the_last_insert_ends() {
     player
         .play_next(first.id(), PROFILE, &[key(2), key(2)])
         .unwrap();
-    let ended = State {
-        ended: true,
-        ..State::default()
-    };
     let mut playing = first.id();
     for _ in 0..2 {
-        assert!(player.observe(playing, ended));
+        assert!(player.observe(playing, ended()));
         let next = resolving(player.advance_on_eof(playing));
         assert!(player.advance_on_eof(playing).is_none());
         let insert = resolve(&mut player, next, 2);
@@ -337,18 +314,17 @@ fn a_single_local_anchor_is_reopened_once_after_the_last_insert_ends() {
         assert!(!player.follows_batch(&batch));
         playing = insert;
     }
-    assert!(player.observe(playing, ended));
+    assert!(player.observe(playing, ended()));
     let Some(QueueAction::Open(back)) = player.advance_on_eof(playing) else {
         panic!("natural insert EOF must return to the sole user-selected file");
     };
     assert_eq!(back.path(), first.path());
     assert_ne!(back.id(), first.id());
-    assert!(player.follows_batch(&batch));
-    assert_eq!(player.queue_order().collect::<Vec<_>>(), [0]);
-    assert!(player.advance_on_eof(playing).is_none());
-    assert!(player.observe(back.id(), ended));
-    assert!(player.advance_on_eof(back.id()).is_none());
-    assert!(player.step_queue(QueueStep::Next).is_none());
+    assert!(player.follows_batch(&batch) && player.queue_order().collect::<Vec<_>>() == [0]);
+    assert!(player.advance_on_eof(playing).is_none() && player.observe(back.id(), ended()));
+    assert!(
+        player.advance_on_eof(back.id()).is_none() && player.step_queue(QueueStep::Next).is_none()
+    );
 }
 
 #[test]
@@ -362,32 +338,27 @@ fn returning_to_a_single_registered_source_rechecks_its_grant() {
     player.play_next(anchor, PROFILE, &[key(4)]).unwrap();
     let request = resolving(player.step_queue(QueueStep::Next));
     let insert = resolve(&mut player, request, 4);
-    let ended = State {
-        ended: true,
-        ..State::default()
-    };
-    assert!(player.observe(insert, ended));
+    assert!(player.observe(insert, ended()));
     let back = resolving(player.advance_on_eof(insert));
     assert_eq!(back.media(), key(1));
-    assert!(matches!(
-        player.resolve_playlist(back, &library(Some(1)), PlaylistGrant::Local(path(1))),
-        Err(PlaylistError::Unavailable)
-    ));
-    assert!(player.is_current(insert));
-    assert!(player.advance_on_eof(insert).is_none());
+    assert_eq!(
+        player
+            .resolve_playlist(back, &library(Some(1)), PlaylistGrant::Local(path(1)))
+            .err(),
+        Some(PlaylistError::Unavailable)
+    );
+    assert!(player.is_current(insert) && player.advance_on_eof(insert).is_none());
     let retry = player.retry_playlist().unwrap();
     let restored = resolve(&mut player, retry, 1);
     assert_ne!(restored, anchor);
-    assert!(player.observe(restored, ended));
-    assert!(player.advance_on_eof(restored).is_none());
+    assert!(player.observe(restored, ended()) && player.advance_on_eof(restored).is_none());
 }
 
 #[test]
 fn an_edit_during_an_insert_follows_the_occurrence_and_resume_omits_the_insert() {
     let mut list = list();
     let mut player = Player::default();
-    let second_copy = list.select(2).unwrap();
-    let first_copy = list.select(0).unwrap();
+    let (second_copy, first_copy) = (list.select(2).unwrap(), list.select(0).unwrap());
     let request = player.play_playlist(&list, second_copy).unwrap();
     let anchor = resolve(&mut player, request, 1);
     player.play_next(anchor, PROFILE, &[key(4)]).unwrap();
@@ -397,23 +368,18 @@ fn an_edit_during_an_insert_follows_the_occurrence_and_resume_omits_the_insert()
     list.move_before(second_copy, Some(first_copy.row)).unwrap();
     player.update_playlist(second_copy.version, &list).unwrap();
     let saved = player.playlist_checkpoint().unwrap();
-    assert_eq!(saved.selected, list.select(0).unwrap());
-    assert_eq!(saved.selected.row, second_copy.row);
-    assert!(player.play_playlist(&list, second_copy).is_err());
-    assert!(player.is_current(insert));
+    assert_eq!(
+        (saved.selected, saved.selected.row),
+        (list.select(0).unwrap(), second_copy.row)
+    );
+    assert!(player.play_playlist(&list, second_copy).is_err() && player.is_current(insert));
     let mut restarted = Player::default();
     assert!(restarted.resume_playlist(&list, before).is_err());
     let request = restarted.resume_playlist(&list, saved).unwrap();
     assert!(restarted.playlist_checkpoint().is_none());
     resolve(&mut restarted, request, 1);
     assert_eq!(restarted.playlist_checkpoint(), Some(saved));
-    assert!(player.observe(
-        insert,
-        State {
-            ended: true,
-            ..State::default()
-        }
-    ));
+    assert!(player.observe(insert, ended()));
     let next = resolving(player.advance_on_eof(insert));
     resolve(&mut player, next, 1);
     let resumed_next = resolving(restarted.step_queue(QueueStep::Next));
@@ -437,8 +403,10 @@ fn a_duplicate_insert_does_not_borrow_the_directory_anchor_or_a_reordered_row() 
     let first = resolve(&mut player, request, 1);
     player.play_next(first, PROFILE, &[key(1)]).unwrap();
     let insert = resolving(player.step_queue(QueueStep::Next));
-    assert_eq!(player.source_target(&source), None);
-    assert_eq!(player.queue_target(), Some(1));
+    assert_eq!(
+        (player.source_target(&source), player.queue_target()),
+        (None, Some(1))
+    );
     resolve(&mut player, insert, 1);
     assert_eq!(player.source_target(&source), None);
     let back = resolving(player.step_queue(QueueStep::Previous));
@@ -456,21 +424,22 @@ fn a_duplicate_insert_does_not_borrow_the_directory_anchor_or_a_reordered_row() 
 
 #[test]
 fn a_delivery_from_another_window_or_a_prior_local_filename_is_rejected() {
-    let mut a = Player::default();
-    let mut b = Player::default();
+    let (mut a, mut b) = (Player::default(), Player::default());
     let list = list();
     let first = list.select(0).unwrap();
     let foreign = a.play_playlist(&list, first).unwrap();
     let own = b.play_playlist(&list, first).unwrap();
-    assert!(matches!(
-        b.resolve_playlist(foreign, &library(None), PlaylistGrant::Local(path(1))),
-        Err(PlaylistError::Stale)
-    ));
+    assert_eq!(
+        b.resolve_playlist(foreign, &library(None), PlaylistGrant::Local(path(1)))
+            .err(),
+        Some(PlaylistError::Stale)
+    );
     assert!(b.awaiting_playlist(&own));
-    assert!(matches!(
-        b.resolve_playlist(own, &library(None), PlaylistGrant::Local(path(2))),
-        Err(PlaylistError::Stale)
-    ));
+    assert_eq!(
+        b.resolve_playlist(own, &library(None), PlaylistGrant::Local(path(2)))
+            .err(),
+        Some(PlaylistError::Stale)
+    );
     assert_eq!(b.phase(), Phase::Empty);
     let retry = b.retry_playlist().unwrap();
     resolve(&mut b, retry, 1);
@@ -487,12 +456,9 @@ fn retiring_a_list_revokes_only_the_matching_request_and_keeps_the_active_load()
         id: PlaylistId(33),
         ..list.version()
     }));
-    assert!(p.awaiting_playlist(&next));
-    assert!(p.detach_playlist(list.version()));
-    assert!(p.is_current(active));
-    assert!(!p.awaiting_playlist(&next));
-    assert!(p.playlist_checkpoint().is_none());
-    assert!(p.step_queue(QueueStep::Next).is_none());
+    assert!(p.awaiting_playlist(&next) && p.detach_playlist(list.version()));
+    assert!(p.is_current(active) && !p.awaiting_playlist(&next));
+    assert!(p.playlist_checkpoint().is_none() && p.step_queue(QueueStep::Next).is_none());
 }
 
 #[test]
@@ -508,10 +474,8 @@ fn recover_source_restores_confirmed_library_row_without_resetting_queue_or_inse
     assert_eq!(player.playback_mode(), PlaybackMode::Shuffle);
     let order = player.queue_order().collect::<Vec<_>>();
     player.play_next(first, PROFILE, &[key(3)]).unwrap();
-    // Still playing -> cannot recover yet.
     assert!(player.recover_source(&source, 1, path(2)).is_none());
     assert!(player.failed(first));
-    // Wrong row, relative path, or unrelated browser rejected.
     let other = SourceBrowser::new(PROFILE, [key(1), key(2), key(3)]).unwrap();
     assert!(player.recover_source(&source, 0, path(2)).is_none());
     assert!(player.recover_source(&other, 1, path(2)).is_none());
@@ -522,24 +486,17 @@ fn recover_source_restores_confirmed_library_row_without_resetting_queue_or_inse
     );
     let resumed = player.recover_source(&source, 1, path(2)).unwrap();
     assert_ne!(resumed.id(), first);
-    assert_eq!(resumed.path(), path(2));
-    assert_eq!(player.source_target(&source), Some(1));
+    assert_eq!(
+        (resumed.path(), player.source_target(&source)),
+        (path(2).as_path(), Some(1))
+    );
     assert_eq!(player.queue_order().collect::<Vec<_>>(), order);
     assert_eq!(player.playback_mode(), PlaybackMode::Shuffle);
-    // Once opened, cannot recover twice.
     assert!(player.recover_source(&source, 1, path(2)).is_none());
-    assert!(player.observe(
-        resumed.id(),
-        State {
-            ended: true,
-            ..State::default()
-        }
-    ));
-    // Pending play-next insert survives recovery intact.
+    assert!(player.observe(resumed.id(), ended()));
     assert!(
         matches!(player.advance_on_eof(resumed.id()), Some(QueueAction::Resolve(grant)) if grant.media() == key(3))
     );
-    // Reordering invalidates the old source snapshot.
     source.reorder(&[RowId(2), RowId(1), RowId(3)]).unwrap();
     assert!(player.recover_source(&source, 1, path(2)).is_none());
 }

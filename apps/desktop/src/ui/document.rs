@@ -235,6 +235,14 @@ impl Pane {
     }
 }
 
+pub(super) struct PluginPdfOpen {
+    pub lease: PluginLease,
+    pub title: String,
+    pub source: Arc<ReadSource>,
+    pub size: u64,
+    pub expires: Instant,
+}
+
 impl Desktop {
     fn document_profile(&self) -> Option<(u64, u64)> {
         self.profile
@@ -250,16 +258,30 @@ impl Desktop {
         });
     }
 
+    fn reject_plugin_pdf(
+        &mut self,
+        lease: &PluginLease,
+        source: &ReadSource,
+        owner: Option<&CancelToken>,
+        reason: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(token) = owner {
+            token.cancel();
+        }
+        self.release_plugin_lease(lease, cx);
+        source.revoke_all();
+        if let Some(reason) = reason {
+            self.message = Some(reason);
+            cx.notify();
+        }
+    }
+
     /// Open a PDF that has already been authorized through a verified, enabled,
     /// user-granted PDF viewer plugin whose Wasm guest validated the input.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_plugin_pdf(
         &mut self,
-        lease: PluginLease,
-        title: String,
-        source: Arc<ReadSource>,
-        size: u64,
-        expires: Instant,
+        mut open: PluginPdfOpen,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -268,25 +290,27 @@ impl Desktop {
             || self.choosing
             || self.player.phase() == Phase::Closed
         {
-            self.release_plugin_lease(&lease, cx);
-            source.revoke_all();
+            self.reject_plugin_pdf(&open.lease, &open.source, None, None, cx);
             return;
         }
         let profile = self.document_profile();
-        if profile != Some(lease.profile)
-            || !self.plugin_center.read(cx).viewer_lease_current(&lease)
+        if profile != Some(open.lease.profile)
+            || !self
+                .plugin_center
+                .read(cx)
+                .viewer_lease_current(&open.lease)
         {
-            self.release_plugin_lease(&lease, cx);
-            source.revoke_all();
-            self.message = Some(policy::PLUGIN_REVOKED);
-            cx.notify();
+            self.reject_plugin_pdf(
+                &open.lease,
+                &open.source,
+                None,
+                Some(policy::PLUGIN_REVOKED),
+                cx,
+            );
             return;
         }
-        if let Some(reason) = policy::selection_error(&title, size, true) {
-            self.release_plugin_lease(&lease, cx);
-            source.revoke_all();
-            self.message = Some(reason);
-            cx.notify();
+        if let Some(reason) = policy::selection_error(&open.title, open.size, true) {
+            self.reject_plugin_pdf(&open.lease, &open.source, None, Some(reason), cx);
             return;
         }
         // V01: Discover and verify sibling iris-pdf-worker lazily only when an
@@ -300,64 +324,60 @@ impl Desktop {
                 cx.set_global(discovered);
             }
         }
-        let binding = cx
+        let Some((engine, owner)) = cx
             .try_global::<PdfEngine>()
-            .and_then(|engine| Some((engine.clone(), engine.window_token()?)));
-        let Some((engine, owner)) = binding else {
-            self.release_plugin_lease(&lease, cx);
-            source.revoke_all();
-            self.message = Some(policy::MISSING_ENGINE);
-            cx.notify();
+            .and_then(|engine| Some((engine.clone(), engine.window_token()?)))
+        else {
+            self.reject_plugin_pdf(
+                &open.lease,
+                &open.source,
+                None,
+                Some(policy::MISSING_ENGINE),
+                cx,
+            );
             return;
         };
-        let expires = expires.min(lease.expires);
-        if Instant::now() >= expires || source.revoke_with(&owner).is_err() {
-            owner.cancel();
-            self.release_plugin_lease(&lease, cx);
-            source.revoke_all();
-            self.message = Some(message(ReadError::Revoked.into()));
-            cx.notify();
-            return;
-        }
+        open.expires = open.expires.min(open.lease.expires);
         let source_token = owner.clone();
-        let Ok(source_revoke) = source.on_revoke(move || {
-            source_token.cancel();
-        }) else {
-            owner.cancel();
-            self.release_plugin_lease(&lease, cx);
-            source.revoke_all();
-            self.message = Some(message(ReadError::Revoked.into()));
-            cx.notify();
+        let source_revoke =
+            if Instant::now() >= open.expires || open.source.revoke_with(&owner).is_err() {
+                None
+            } else {
+                open.source
+                    .on_revoke(move || {
+                        source_token.cancel();
+                    })
+                    .ok()
+            };
+        let Some(source_revoke) = source_revoke else {
+            self.reject_plugin_pdf(
+                &open.lease,
+                &open.source,
+                Some(&owner),
+                Some(message(ReadError::Revoked.into())),
+                cx,
+            );
             return;
         };
-        self.present_plugin_document(
+        self.present_plugin_document(open, engine, owner, source_revoke, window, cx);
+    }
+
+    fn present_plugin_document(
+        &mut self,
+        open: PluginPdfOpen,
+        engine: PdfEngine,
+        owner: CancelToken,
+        source_revoke: CancelCallbackRegistration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PluginPdfOpen {
             lease,
-            engine,
-            owner,
-            source_revoke,
             title,
             source,
             size,
             expires,
-            window,
-            cx,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn present_plugin_document(
-        &mut self,
-        lease: PluginLease,
-        engine: PdfEngine,
-        owner: CancelToken,
-        source_revoke: CancelCallbackRegistration,
-        title: String,
-        source: Arc<ReadSource>,
-        size: u64,
-        expires: Instant,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+        } = open;
         self.cancel_preview(cx);
         self.cancel_speed(cx);
         self.gallery.cancel_drag(cx);

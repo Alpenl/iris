@@ -59,6 +59,19 @@ impl Subtitles {
         self.secondary_sub_pos = pos.min(iris_media::MAX_SECONDARY_SUB_POS);
     }
 
+    pub(super) fn has_any(&self) -> bool {
+        !self.snapshot.tracks.is_empty()
+            || !self.snapshot.embedded.is_empty()
+            || self.snapshot.primary.is_some()
+            || self.snapshot.secondary.is_some()
+            || self.rested.is_some()
+    }
+
+    pub(super) fn is_shown(&self) -> bool {
+        self.snapshot.embedded_selected.is_some()
+            || (self.visible && self.snapshot.selected.iter().any(Option::is_some))
+    }
+
     pub(super) fn clear(&mut self) {
         // A late paint of the retired video must not arm the next load.
         self.area = Rc::default();

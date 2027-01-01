@@ -29,6 +29,20 @@ pub fn has_control_or_bidi(s: &str) -> bool {
     s.chars().any(is_control_or_bidi)
 }
 
+/// Returns `true` if `ch` is a Unicode control, bidi formatting, or Unicode line/paragraph
+/// separator (`U+2028` / `U+2029`) character unsafe in single-line fields.
+#[inline]
+pub const fn is_unsafe_line_char(ch: char) -> bool {
+    is_control_or_bidi(ch) || matches!(ch, '\u{2028}' | '\u{2029}')
+}
+
+/// Returns `true` if `s` contains any character disallowed in single-line fields
+/// (controls, bidi formatting, or Unicode line/paragraph separators).
+#[inline]
+pub fn has_unsafe_line_char(s: &str) -> bool {
+    s.chars().any(is_unsafe_line_char)
+}
+
 /// Returns `true` if `ch` is disallowed in multiline text: any control character
 /// other than `\n`, `\r`, and `\t`, or any Unicode bidi formatting character.
 #[inline]
@@ -41,6 +55,31 @@ pub const fn is_disallowed_multiline_char(ch: char) -> bool {
 #[inline]
 pub fn has_disallowed_multiline_char(s: &str) -> bool {
     s.chars().any(is_disallowed_multiline_char)
+}
+
+/// Overwrites `bytes` with zeroes using a compiler barrier so sensitive buffers
+/// are scrubbed before deallocation.
+#[inline]
+pub fn zeroize_bytes(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(bytes);
+}
+
+/// Scrubs and clears a heap-allocated `String` containing sensitive material.
+#[inline]
+pub fn zeroize_string(value: &mut String) {
+    let mut bytes = std::mem::take(value).into_bytes();
+    zeroize_bytes(&mut bytes);
+}
+
+/// Parses a canonical base-10 `u64` (non-empty ASCII digits, no `+`, no leading zeros except `"0"`).
+#[inline]
+pub fn parse_canonical_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    s.parse().ok()
 }
 
 /// Encodes `bytes` as lowercase hexadecimal in a single allocation.
@@ -103,17 +142,19 @@ impl MatchMode {
     }
 
     #[inline]
+    fn ascii_only(check_unicode: bool, text: &str) -> bool {
+        !check_unicode || text.is_ascii() || (!text.contains('İ') && !text.contains('K'))
+    }
+
+    #[inline]
     fn matches(self, lower: &str, haystack: &str, scratch: &mut String) -> bool {
         match self {
             Self::Exact => return haystack.contains(lower),
             Self::Ascii { check_unicode } => {
-                if contains_ascii_ignore_case_raw(haystack.as_bytes(), lower.as_bytes()) {
+                if find_ascii_ignore_case_raw(haystack.as_bytes(), lower.as_bytes()).is_some() {
                     return true;
                 }
-                if !check_unicode
-                    || haystack.is_ascii()
-                    || (!haystack.contains('İ') && !haystack.contains('K'))
-                {
+                if Self::ascii_only(check_unicode, haystack) {
                     return false;
                 }
             }
@@ -175,23 +216,31 @@ impl CaseInsensitiveNeedle {
         if self.is_empty() {
             return Vec::new();
         }
-        let mut folded = String::new();
-        let exact = self.mode == MatchMode::Exact;
-        let search = if exact {
-            text
-        } else {
-            fold_unicode_into(text, &mut folded);
-            &folded
-        };
-        let hits = search.match_indices(&self.lower);
-        if exact || text.is_ascii() {
-            return hits.map(|(i, s)| i..i + s.len()).collect();
+        match self.mode {
+            MatchMode::Exact => {
+                return text
+                    .match_indices(&self.lower)
+                    .map(|(i, s)| i..i + s.len())
+                    .collect();
+            }
+            MatchMode::Ascii { check_unicode } if MatchMode::ascii_only(check_unicode, text) => {
+                let (mut ranges, bytes, needle, mut pos) =
+                    (Vec::new(), text.as_bytes(), self.lower.as_bytes(), 0);
+                while let Some(delta) = find_ascii_ignore_case_raw(&bytes[pos..], needle) {
+                    let start = pos + delta;
+                    pos = start + needle.len();
+                    ranges.push(start..pos);
+                }
+                return ranges;
+            }
+            MatchMode::Unicode if text.is_ascii() => return Vec::new(),
+            _ => {}
         }
+        let mut folded = String::new();
+        fold_unicode_into(text, &mut folded);
         // Walk the original text once in match order. Both lowercase sigma
         // forms have the same byte length, even when folded to one form.
-        let mut chars = text.char_indices();
-        let mut source = 0..0;
-        let mut end = 0;
+        let (mut chars, mut source, mut end) = (text.char_indices(), 0..0, 0);
         let mut locate = |byte| {
             while end <= byte {
                 let (start, c) = chars.next().expect("byte within folded text");
@@ -201,7 +250,7 @@ impl CaseInsensitiveNeedle {
             source.clone()
         };
         let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
-        for (i, s) in hits {
+        for (i, s) in folded.match_indices(&self.lower) {
             let span = locate(i).start..locate(i + s.len() - 1).end;
             // Consecutive hits can share one expanded source character.
             if let Some(last) = ranges.last_mut()
@@ -234,34 +283,30 @@ fn normalize_final_sigma(lower: &str) -> Option<String> {
 // A failed comparison selects the next byte to look for: this skips repeated
 // prefixes without allocating a lowercased copy, even with uncased UTF-8 bytes.
 #[inline]
-fn contains_ascii_ignore_case_raw(haystack: &[u8], needle_lower: &[u8]) -> bool {
+fn find_ascii_ignore_case_raw(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
     let nlen = needle_lower.len();
-    let Some(last) = haystack.len().checked_sub(nlen) else {
-        return false;
-    };
-    let mut start = 0;
-    let Some(mut anchor) = nlen.checked_sub(1) else {
-        return true;
+    let last = haystack.len().checked_sub(nlen)?;
+    let (mut start, Some(mut anchor)) = (0, nlen.checked_sub(1)) else {
+        return Some(0);
     };
     while start <= last {
         let key = needle_lower[anchor];
-        let starts = &haystack[start + anchor..=last + anchor];
-        let Some(delta) = memchr::memchr2(key, key.to_ascii_uppercase(), starts) else {
-            return false;
-        };
-        start += delta;
-        let window = &haystack[start..start + nlen];
-        let Some(mismatch) = window
+        start += memchr::memchr2(
+            key,
+            key.to_ascii_uppercase(),
+            &haystack[start + anchor..=last + anchor],
+        )?;
+        let Some(mismatch) = haystack[start..start + nlen]
             .iter()
             .zip(needle_lower)
             .position(|(a, b)| !a.eq_ignore_ascii_case(b))
         else {
-            return true;
+            return Some(start);
         };
         anchor = mismatch;
         start += 1;
     }
-    false
+    None
 }
 
 #[cfg(test)]
@@ -515,5 +560,30 @@ mod tests {
         assert!(ascii_needle.matches_with_scratch("take-42-999.mp4", &mut zero_buf));
         assert!(!ascii_needle.matches_with_scratch("take-00-0.mp4", &mut zero_buf));
         assert_eq!(zero_buf.capacity(), 0);
+
+        // `match_ranges` ASCII fast-path inside mixed UTF-8/CJK text and Unicode fallback parity.
+        let mixed = "笔记 TODO 一 todo 二";
+        let ranges = CaseInsensitiveNeedle::new("todo").match_ranges(mixed);
+        assert_eq!(
+            ranges.iter().map(|r| &mixed[r.clone()]).collect::<Vec<_>>(),
+            vec!["TODO", "todo"]
+        );
+        let dotted = "İstanbul kelvin K";
+        let i_ranges = CaseInsensitiveNeedle::new("i").match_ranges(dotted);
+        assert_eq!(
+            i_ranges
+                .iter()
+                .map(|r| &dotted[r.clone()])
+                .collect::<Vec<_>>(),
+            vec!["İ", "i"]
+        );
+        let k_ranges = CaseInsensitiveNeedle::new("k").match_ranges(dotted);
+        assert_eq!(
+            k_ranges
+                .iter()
+                .map(|r| &dotted[r.clone()])
+                .collect::<Vec<_>>(),
+            vec!["k", "K"]
+        );
     }
 }

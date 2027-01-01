@@ -400,6 +400,70 @@ mod unit_tests {
         ReadScope::new(len, ReadPurpose::Component, 0..len, expires, Instant::now()).unwrap()
     }
 
+    fn bytes<'a>(
+        id: ResourceId,
+        visibility: Visibility,
+        scope: &'a ReadScope,
+        data: &'a [u8],
+    ) -> Bytes<'a> {
+        Bytes {
+            id,
+            visibility,
+            scope,
+            data,
+        }
+    }
+
+    fn model_approval(
+        id: &str,
+        version: &str,
+        source: ResourceId,
+        visibility: Visibility,
+        data: &[u8],
+    ) -> Approval {
+        Approval {
+            id: id.into(),
+            version: version.into(),
+            variant: PCM_LINEAR.into(),
+            license: LICENSE.into(),
+            source,
+            visibility,
+            bytes: data.len(),
+            sha256: content_sha256(data),
+        }
+    }
+
+    fn pcm_req<'a>(
+        id: u64,
+        owner: &'a Registration,
+        scope: Scope,
+        res: ResourceId,
+        pcm: (Visibility, &'a ReadScope, &'a [u8]),
+        priority: Priority,
+    ) -> Request<'a> {
+        Request {
+            id,
+            owner,
+            scope,
+            pcm: bytes(res, pcm.0, pcm.1, pcm.2),
+            priority,
+        }
+    }
+
+    fn granted_session(
+        index: &ManifestIndex,
+        owner: &Registration,
+        scope: Scope,
+        access: iris_plugin_host::grants::Access,
+        expires: Instant,
+    ) -> Session {
+        let mut session = Session::enabled(owner.clone(), scope);
+        session
+            .grant(index, Requester::User, access, expires)
+            .unwrap();
+        session
+    }
+
     #[test]
     fn ordinary_model_queue_verifies_dedups_pins_isolates_throttles_and_dedups_unknown_outcomes() {
         let temp = tempfile::tempdir().unwrap();
@@ -425,33 +489,20 @@ mod unit_tests {
         let expires = Instant::now() + Duration::from_secs(60);
         let model_res_1 = resource(profile, 0, 10, 1);
         let scope_v1 = read_scope(MODEL_V1, expires);
-        let approval_v1 = Approval {
-            id: "sample.detector".into(),
-            version: "0.0.1".into(),
-            variant: PCM_LINEAR.into(),
-            license: LICENSE.into(),
-            source: model_res_1,
-            visibility: Visibility::PublicReadOnly,
-            bytes: MODEL_V1.len(),
-            sha256: content_sha256(MODEL_V1),
-        };
+        let v1_bytes = || bytes(model_res_1, Visibility::PublicReadOnly, &scope_v1, MODEL_V1);
+        let approval_v1 = model_approval(
+            "sample.detector",
+            "0.0.1",
+            model_res_1,
+            Visibility::PublicReadOnly,
+            MODEL_V1,
+        );
 
         // 1. SHA-256 verification, license acceptance & byte quota
         let mut bad_sha = approval_v1.clone();
         bad_sha.sha256[0] ^= 0xff;
         assert_eq!(
-            queue.install(
-                &host,
-                &owner_a,
-                bad_sha,
-                LICENSE,
-                Bytes {
-                    id: model_res_1,
-                    visibility: Visibility::PublicReadOnly,
-                    scope: &scope_v1,
-                    data: MODEL_V1,
-                },
-            ),
+            queue.install(&host, &owner_a, bad_sha, LICENSE, v1_bytes()),
             Err(Error::Digest)
         );
         assert_eq!(
@@ -460,61 +511,23 @@ mod unit_tests {
                 &owner_a,
                 approval_v1.clone(),
                 "WRONG-LICENSE",
-                Bytes {
-                    id: model_res_1,
-                    visibility: Visibility::PublicReadOnly,
-                    scope: &scope_v1,
-                    data: MODEL_V1,
-                },
+                v1_bytes(),
             ),
             Err(Error::License)
         );
         let mut tiny = ModelQueue::new(profile, ProfileMode::Normal, 8).unwrap();
         assert_eq!(
-            tiny.install(
-                &host,
-                &owner_a,
-                approval_v1.clone(),
-                LICENSE,
-                Bytes {
-                    id: model_res_1,
-                    visibility: Visibility::PublicReadOnly,
-                    scope: &scope_v1,
-                    data: MODEL_V1,
-                },
-            ),
+            tiny.install(&host, &owner_a, approval_v1.clone(), LICENSE, v1_bytes()),
             Err(Error::Budget)
         );
 
         // 2. PublicReadOnly dedup across sibling plugins A and B
         queue
-            .install(
-                &host,
-                &owner_a,
-                approval_v1.clone(),
-                LICENSE,
-                Bytes {
-                    id: model_res_1,
-                    visibility: Visibility::PublicReadOnly,
-                    scope: &scope_v1,
-                    data: MODEL_V1,
-                },
-            )
+            .install(&host, &owner_a, approval_v1.clone(), LICENSE, v1_bytes())
             .unwrap();
         let after_a = queue.bytes_in_use();
         queue
-            .install(
-                &host,
-                &owner_b,
-                approval_v1,
-                LICENSE,
-                Bytes {
-                    id: model_res_1,
-                    visibility: Visibility::PublicReadOnly,
-                    scope: &scope_v1,
-                    data: MODEL_V1,
-                },
-            )
+            .install(&host, &owner_b, approval_v1, LICENSE, v1_bytes())
             .unwrap();
         assert_eq!(queue.bytes_in_use(), after_a);
         assert_eq!(queue.reclaimable(&owner_a), 0);
@@ -531,38 +544,24 @@ mod unit_tests {
         let res_b = resource(profile, 0, 82, 1);
         let scope_a = Scope::normal(profile, 1, 1, res_a.object);
         let scope_b = Scope::normal(profile, 1, 2, res_b.object);
-        let req_a = Request {
-            id: 1,
-            owner: &owner_a,
-            scope: scope_a,
-            pcm: Bytes {
-                id: res_a,
-                visibility: Visibility::Private,
-                scope: &pcm_scope,
-                data: &pcm,
-            },
-            priority: Priority::Background,
-        };
-        let req_b = Request {
-            id: 2,
-            owner: &owner_b,
-            scope: scope_b,
-            pcm: Bytes {
-                id: res_b,
-                visibility: Visibility::Private,
-                scope: &pcm_scope,
-                data: &pcm,
-            },
-            priority: Priority::Foreground,
-        };
-        let mut session_a = Session::enabled(owner_a.clone(), scope_a);
-        session_a
-            .grant(&index, Requester::User, req_a.access(), expires)
-            .unwrap();
-        let mut session_b = Session::enabled(owner_b.clone(), scope_b);
-        session_b
-            .grant(&index, Requester::User, req_b.access(), expires)
-            .unwrap();
+        let req_a = pcm_req(
+            1,
+            &owner_a,
+            scope_a,
+            res_a,
+            (Visibility::Private, &pcm_scope, &pcm),
+            Priority::Background,
+        );
+        let req_b = pcm_req(
+            2,
+            &owner_b,
+            scope_b,
+            res_b,
+            (Visibility::Private, &pcm_scope, &pcm),
+            Priority::Foreground,
+        );
+        let mut session_a = granted_session(&index, &owner_a, scope_a, req_a.access(), expires);
+        let mut session_b = granted_session(&index, &owner_b, scope_b, req_b.access(), expires);
         let _ctl_a = queue
             .start(&host, &mut session_a, req_a, Persistence::Temporary)
             .unwrap();
@@ -607,41 +606,27 @@ mod unit_tests {
             .install(
                 &host,
                 &owner_b,
-                Approval {
-                    id: "sample.detector".into(),
-                    version: "0.0.2".into(),
-                    variant: PCM_LINEAR.into(),
-                    license: LICENSE.into(),
-                    source: model_res_2,
-                    visibility: Visibility::PublicReadOnly,
-                    bytes: MODEL_V2.len(),
-                    sha256: content_sha256(MODEL_V2),
-                },
+                model_approval(
+                    "sample.detector",
+                    "0.0.2",
+                    model_res_2,
+                    Visibility::PublicReadOnly,
+                    MODEL_V2,
+                ),
                 LICENSE,
-                Bytes {
-                    id: model_res_2,
-                    visibility: Visibility::PublicReadOnly,
-                    scope: &scope_v2,
-                    data: MODEL_V2,
-                },
+                bytes(model_res_2, Visibility::PublicReadOnly, &scope_v2, MODEL_V2),
             )
             .unwrap();
-        assert_eq!(
-            queue.advance(&host, Pressure::Idle),
-            Ok(Some(Progress {
-                id: 2,
-                frames: 2,
-                total: 3,
-            }))
-        );
-        assert_eq!(
-            queue.advance(&host, Pressure::Idle),
-            Ok(Some(Progress {
-                id: 2,
-                frames: 3,
-                total: 3,
-            }))
-        );
+        for frames in [2, 3] {
+            assert_eq!(
+                queue.advance(&host, Pressure::Idle),
+                Ok(Some(Progress {
+                    id: 2,
+                    frames,
+                    total: 3,
+                }))
+            );
+        }
         // Active job 2 stayed pinned to v0.0.1 weights (`[-100, 1, 0]` -> 2 positives)
         let counts = queue
             .finish(&host, 2, &mut session_b, scope_b, None)
@@ -661,43 +646,29 @@ mod unit_tests {
             .install(
                 &host,
                 &owner_b,
-                Approval {
-                    id: "sample.private".into(),
-                    version: "0.0.1".into(),
-                    variant: PCM_LINEAR.into(),
-                    license: LICENSE.into(),
-                    source: priv_model_res,
-                    visibility: Visibility::Private,
-                    bytes: MODEL_V1.len(),
-                    sha256: content_sha256(MODEL_V1),
-                },
+                model_approval(
+                    "sample.private",
+                    "0.0.1",
+                    priv_model_res,
+                    Visibility::Private,
+                    MODEL_V1,
+                ),
                 LICENSE,
-                Bytes {
-                    id: priv_model_res,
-                    visibility: Visibility::Private,
-                    scope: &scope_v1,
-                    data: MODEL_V1,
-                },
+                bytes(priv_model_res, Visibility::Private, &scope_v1, MODEL_V1),
             )
             .unwrap();
         let cross_account_res = resource(profile, 8, 83, 1);
         let cross_scope = Scope::normal(profile, 1, 3, cross_account_res.object);
-        let cross_req = Request {
-            id: 3,
-            owner: &owner_b,
-            scope: cross_scope,
-            pcm: Bytes {
-                id: cross_account_res,
-                visibility: Visibility::Private,
-                scope: &pcm_scope,
-                data: &pcm,
-            },
-            priority: Priority::Foreground,
-        };
-        let mut cross_session = Session::enabled(owner_b.clone(), cross_scope);
-        cross_session
-            .grant(&index, Requester::User, cross_req.access(), expires)
-            .unwrap();
+        let cross_req = pcm_req(
+            3,
+            &owner_b,
+            cross_scope,
+            cross_account_res,
+            (Visibility::Private, &pcm_scope, &pcm),
+            Priority::Foreground,
+        );
+        let mut cross_session =
+            granted_session(&index, &owner_b, cross_scope, cross_req.access(), expires);
         assert!(matches!(
             private_queue.start(&host, &mut cross_session, cross_req, Persistence::Temporary),
             Err(Error::Denied)
@@ -707,22 +678,19 @@ mod unit_tests {
         let mut journal = MemoryJournal::default();
         let pub_res = resource(profile, 0, 84, 1);
         let pub_scope = Scope::normal(profile, 1, 4, pub_res.object);
-        let pub_req = Request {
-            id: 4,
-            owner: &owner_b,
-            scope: pub_scope,
-            pcm: Bytes {
-                id: pub_res,
-                visibility: Visibility::PublicReadOnly,
-                scope: &pcm_scope,
-                data: &pcm,
-            },
-            priority: Priority::Foreground,
+        let make_pub_req = |id| {
+            pcm_req(
+                id,
+                &owner_b,
+                pub_scope,
+                pub_res,
+                (Visibility::PublicReadOnly, &pcm_scope, &pcm),
+                Priority::Foreground,
+            )
         };
-        let mut src_session = Session::enabled(owner_b.clone(), pub_scope);
-        src_session
-            .grant(&index, Requester::User, pub_req.access(), expires)
-            .unwrap();
+        let pub_req = make_pub_req(4);
+        let mut src_session =
+            granted_session(&index, &owner_b, pub_scope, pub_req.access(), expires);
         queue
             .start(
                 &host,
@@ -760,23 +728,11 @@ mod unit_tests {
         assert_eq!(outcome, DeliveryOutcome::Unknown);
 
         // Attempting to resume an Unknown-outcome delivery is blocked (zero duplicate send!)
-        let retry_req = Request {
-            id: 4,
-            owner: &owner_b,
-            scope: pub_scope,
-            pcm: Bytes {
-                id: pub_res,
-                visibility: Visibility::PublicReadOnly,
-                scope: &pcm_scope,
-                data: &pcm,
-            },
-            priority: Priority::Foreground,
-        };
         assert!(matches!(
             queue.start(
                 &host,
                 &mut src_session,
-                retry_req,
+                make_pub_req(4),
                 Persistence::Resume {
                     journal: &mut journal,
                     recipient: Some(9001),
@@ -791,22 +747,14 @@ mod unit_tests {
 
         // Revoking owner_b immediately blocks further model work
         trust.revoke("sample.model-b", "0.0.1");
-        let after_revoke_req = Request {
-            id: 5,
-            owner: &owner_b,
-            scope: pub_scope,
-            pcm: Bytes {
-                id: pub_res,
-                visibility: Visibility::PublicReadOnly,
-                scope: &pcm_scope,
-                data: &pcm,
-            },
-            priority: Priority::Foreground,
-        };
-        let mut revoked_session = Session::enabled(owner_b.clone(), pub_scope);
-        revoked_session
-            .grant(&index, Requester::User, after_revoke_req.access(), expires)
-            .unwrap();
+        let after_revoke_req = make_pub_req(5);
+        let mut revoked_session = granted_session(
+            &index,
+            &owner_b,
+            pub_scope,
+            after_revoke_req.access(),
+            expires,
+        );
         assert!(matches!(
             queue.start(
                 &host,

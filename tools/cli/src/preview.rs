@@ -40,15 +40,23 @@ impl PartialEq for Frame {
     }
 }
 
-type Prepared = Result<PreparedScript, Diagnostic>;
-
 struct LastBuild {
     kind: Template,
     data: Vec<u8>,
     result: Result<(&'static str, Value, String), Diagnostic>,
 }
 
-fn prepare_script_source(source: &Source, data: &[u8], options: &Options) -> Prepared {
+struct FrameCtx<'a> {
+    options: &'a Options,
+    sample: Landing,
+    last: Option<&'a Frame>,
+}
+
+fn prepare_script_source(
+    source: &Source,
+    data: &[u8],
+    options: &Options,
+) -> Result<PreparedScript, Diagnostic> {
     if options.deno.is_none() && source.kind.requires_pins() {
         return Err(Failure::Untrusted.into());
     }
@@ -70,6 +78,16 @@ fn changed(file: &str) -> Diagnostic {
     )
 }
 
+fn reject_seek_on_script(file: &str, hint: &'static str) -> Diagnostic {
+    Diagnostic::new(
+        file,
+        "entry",
+        "IRIS-PLUGIN-001",
+        "seek-position scenario applies to declarative preset packages only",
+        hint,
+    )
+}
+
 fn expect_position(screen: &Screen, expected: Option<f64>, file: &str) -> Result<(), Diagnostic> {
     if let Some(expected) = expected
         && screen
@@ -87,23 +105,22 @@ fn expect_position(screen: &Screen, expected: Option<f64>, file: &str) -> Result
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_script_frame(
-    file: &str,
-    kind: Template,
+    ctx: &FrameCtx<'_>,
+    (file, kind, scope): (&str, Template, &'static str),
     data: Vec<u8>,
-    scope: &'static str,
     wire: &Value,
     js_source: String,
     archive: Option<Value>,
-    sample: Landing,
-    options: &Options,
-    last: Option<&Frame>,
 ) -> Result<Frame, Diagnostic> {
+    if ctx.options.expected_position.is_some() {
+        return Err(reject_seek_on_script(
+            if archive.is_some() { MANIFEST } else { file },
+            "Run `iris-cli test` without --expect-position for script packages.",
+        ));
+    }
     let perms = screen::preview_permissions(wire)?;
-    // Enforce plugin identity and privilege-expansion guard BEFORE starting a new instance,
-    // ensuring the previous live ScriptInstance stays intact on rejection.
-    if let Some(previous) = last {
+    if let Some(previous) = ctx.last {
         if kind != previous.kind {
             return Err(Diagnostic::new(
                 file,
@@ -113,12 +130,10 @@ fn build_script_frame(
                 "Start a separate dev session for a different source type.",
             ));
         }
-        let mut probe = Screen::from_script(wire, perms.clone(), None, None, sample);
-        probe.inherit(&previous.screen)?;
+        Screen::from_script(wire, perms.clone(), None, None, ctx.sample)
+            .inherit(&previous.screen)?;
     }
-
-    // Fast path when polling an unchanged valid script during --watch: keep existing live instance.
-    if let Some(previous) = last
+    if let Some(previous) = ctx.last
         && previous.kind == kind
         && previous.data == data
         && previous.script_source.as_deref() == Some(js_source.as_str())
@@ -134,24 +149,20 @@ fn build_script_frame(
             screen: previous.screen.clone(),
             archive,
             runtime: previous.runtime.clone(),
-            // Session::update sees candidate == previous and drops candidate, keeping previous.live open.
             live: None,
         });
     }
-
     let declared = sandbox::declared_capabilities(wire);
-    let grants = match &options.grants {
-        Some(requested) => {
-            if !requested.is_subset(&declared) {
-                return Err(Diagnostic::new(
-                    file,
-                    "permissions",
-                    "IRIS-PLUGIN-001",
-                    "cannot grant a permission not declared by the manifest",
-                    "Pass only capabilities declared in the plugin manifest's permissions list.",
-                ));
-            }
-            requested.clone()
+    let grants = match &ctx.options.grants {
+        Some(requested) if requested.is_subset(&declared) => requested.clone(),
+        Some(_) => {
+            return Err(Diagnostic::new(
+                file,
+                "permissions",
+                "IRIS-PLUGIN-001",
+                "cannot grant a permission not declared by the manifest",
+                "Pass only capabilities declared in the plugin manifest's permissions list.",
+            ));
         }
         None => declared,
     };
@@ -160,11 +171,11 @@ fn build_script_frame(
         wire,
         &js_source,
         grants,
-        &options.invocations,
-        Some(options.deadline.clone()),
+        &ctx.options.invocations,
+        Some(ctx.options.deadline.clone()),
     )?;
-    let mut screen = Screen::from_script(wire, perms, live.panel(), live.viewer(), sample);
-    if let Some(previous) = last {
+    let mut screen = Screen::from_script(wire, perms, live.panel(), live.viewer(), ctx.sample);
+    if let Some(previous) = ctx.last {
         screen.inherit(&previous.screen)?;
     }
     let runtime = live.snapshot();
@@ -178,6 +189,25 @@ fn build_script_frame(
         runtime: Some(runtime),
         live: Some(live),
     })
+}
+
+fn declarative_frame(
+    kind: Template,
+    data: Vec<u8>,
+    scope: &'static str,
+    screen: Screen,
+    archive: Option<Value>,
+) -> Frame {
+    Frame {
+        kind,
+        data,
+        script_source: None,
+        scope,
+        screen,
+        archive,
+        runtime: None,
+        live: None,
+    }
 }
 
 fn prepare(
@@ -194,102 +224,69 @@ fn prepare(
             window: 1,
             seconds: 0.0,
         });
+    let ctx = FrameCtx {
+        options,
+        sample,
+        last,
+    };
     if let Some(hash) = options.sha256.as_deref() {
         let mut display = Display::default();
         let checked = archive::open(&options.path, Some(hash), Some(&mut display))?;
         if let Some(js_source) = checked.script_source {
-            if options.expected_position.is_some() {
-                return Err(Diagnostic::new(
-                    MANIFEST,
-                    "entry",
-                    "IRIS-PLUGIN-001",
-                    "seek-position scenario applies to declarative preset packages only",
-                    "Run `iris-cli test --sha256 <HEX> <ARCHIVE>` without --expect-position for script packages.",
-                ));
-            }
             return build_script_frame(
-                SCRIPT_ENTRY,
-                Template::Config,
+                &ctx,
+                (SCRIPT_ENTRY, Template::Config, "local_v2_archive"),
                 Vec::new(),
-                "local_v2_archive",
                 &checked.wire,
                 js_source,
                 Some(checked.report),
-                sample,
-                options,
-                last,
             );
         }
         let screen = Screen::build(Template::Config, &checked.wire, &display, sample)?;
         expect_position(&screen, options.expected_position, MANIFEST)?;
-        return Ok(Frame {
-            kind: Template::Config,
-            data: Vec::new(),
-            script_source: None,
-            scope: "local_v2_archive",
+        return Ok(declarative_frame(
+            Template::Config,
+            Vec::new(),
+            "local_v2_archive",
             screen,
-            archive: Some(checked.report),
-            runtime: None,
-            live: None,
-        });
+            Some(checked.report),
+        ));
     }
     let source = Source::resolve(&options.path)?;
     let data = input::read(&source.path, MESSAGE_LIMIT)
         .map_err(|e| Diagnostic::input(source.name(), "$", e))?;
-    let mut display = Display::default();
     if source.kind == Template::Config {
+        let mut display = Display::default();
         let (scope, wire) =
             package::inspect_with_display(&source.root, &data, Mode::Check, Some(&mut display))?;
-        if let Some(js_source) = display.script_source.take() {
-            if options.expected_position.is_some() {
-                return Err(Diagnostic::new(
-                    source.name(),
-                    "entry",
-                    "IRIS-PLUGIN-001",
-                    "seek-position scenario applies to declarative preset packages only",
-                    "Run `iris-cli test <PROJECT>` without --expect-position for script packages.",
-                ));
-            }
-            let frame = build_script_frame(
-                SCRIPT_ENTRY,
-                source.kind,
+        let frame = if let Some(js_source) = display.script_source.take() {
+            build_script_frame(
+                &ctx,
+                (SCRIPT_ENTRY, source.kind, scope),
                 data.clone(),
-                scope,
                 &wire,
                 js_source,
                 None,
-                sample,
-                options,
-                last,
-            )?;
-            verify_stable_inputs(&source, options, &data, &display.checked, sample)?;
-            return Ok(frame);
-        }
-        let mut screen = Screen::build(source.kind, &wire, &display, sample)?;
-        expect_position(&screen, options.expected_position, source.name())?;
-        if let Some(previous) = last {
-            if source.kind != previous.kind {
-                return Err(Diagnostic::new(
-                    source.name(),
-                    "entry",
-                    "IRIS-PLUGIN-001",
-                    "project entry changed",
-                    "Start a separate preview for a different source type.",
-                ));
+            )?
+        } else {
+            let mut screen = Screen::build(source.kind, &wire, &display, sample)?;
+            expect_position(&screen, options.expected_position, source.name())?;
+            if let Some(previous) = last {
+                if source.kind != previous.kind {
+                    return Err(Diagnostic::new(
+                        source.name(),
+                        "entry",
+                        "IRIS-PLUGIN-001",
+                        "project entry changed",
+                        "Start a separate preview for a different source type.",
+                    ));
+                }
+                screen.inherit(&previous.screen)?;
             }
-            screen.inherit(&previous.screen)?;
-        }
+            declarative_frame(source.kind, data.clone(), scope, screen, None)
+        };
         verify_stable_inputs(&source, options, &data, &display.checked, sample)?;
-        return Ok(Frame {
-            kind: source.kind,
-            data,
-            script_source: None,
-            scope,
-            screen,
-            archive: None,
-            runtime: None,
-            live: None,
-        });
+        return Ok(frame);
     }
 
     let (scope, wire, js_source) = if let Some(previous) = cache
@@ -300,8 +297,6 @@ fn prepare(
     } else {
         let result = prepare_script_source(&source, &data, options)
             .map(|p| (p.scope, p.manifest, p.js_source));
-        // Don't resubmit the same broken source on every poll. A missing
-        // executable may be restored independently, so retry tool errors.
         if !matches!(&result, Err(error) if error.field == "toolchain") {
             *cache = Some(LastBuild {
                 kind: source.kind,
@@ -311,18 +306,13 @@ fn prepare(
         }
         result?
     };
-
     let frame = build_script_frame(
-        source.name(),
-        source.kind,
+        &ctx,
+        (source.name(), source.kind, scope),
         data.clone(),
-        scope,
         &wire,
         js_source,
         None,
-        sample,
-        options,
-        last,
     )?;
     verify_stable_inputs(&source, options, &data, &[], sample)?;
     Ok(frame)
@@ -335,21 +325,15 @@ fn verify_stable_inputs(
     checked: &[(String, Vec<u8>)],
     sample: Landing,
 ) -> Result<(), Diagnostic> {
-    // An editor may replace the entry, lock or translations while a slower
-    // checker is running. Always re-resolve displayed inputs before committing.
     let current = Source::resolve(&options.path)?;
     if current.path != source.path
         || current.kind != source.kind
-        || input::read(&current.path, MESSAGE_LIMIT).as_ref() != Ok(&data.to_vec())
+        || input::read(&current.path, MESSAGE_LIMIT).as_deref() != Ok(data)
     {
         return Err(changed(source.name()));
     }
     for (name, bytes) in checked {
-        if input::reference(&source.root, name)
-            .and_then(|path| input::read(&path, MESSAGE_LIMIT))
-            .as_ref()
-            != Ok(bytes)
-        {
+        if input::read_reference(&source.root, name, MESSAGE_LIMIT).as_ref() != Ok(bytes) {
             return Err(changed(name));
         }
     }
@@ -361,6 +345,22 @@ fn verify_stable_inputs(
     Ok(())
 }
 
+fn is_runtime_error_field(field: &str) -> bool {
+    matches!(
+        field,
+        "runtime"
+            | "sandbox"
+            | "invoke"
+            | "lifecycle"
+            | "media_state"
+            | "controls.layout"
+            | "controls.description"
+            | "viewer.blocks"
+            | "panel.title"
+            | "viewer.title"
+    )
+}
+
 type Live = Session<Frame, Diagnostic>;
 
 fn publish(
@@ -370,38 +370,32 @@ fn publish(
     phase: &str,
     stop: Option<&str>,
 ) -> io::Result<()> {
-    let runtime_executed = state.current.as_ref().is_some_and(|f| f.runtime.is_some())
+    let rt = state.current.as_ref().and_then(|f| f.runtime.as_ref());
+    let runtime_executed = rt.is_some()
         || state.failure.as_ref().is_some_and(|err| {
-            matches!(
-                err.field.as_str(),
-                "runtime" | "sandbox" | "invoke" | "lifecycle" | "media_state"
-            ) || (err.field == "permissions" && err.reason.starts_with("permission denied"))
+            is_runtime_error_field(&err.field)
+                || (err.field == "permissions" && err.reason.starts_with("permission denied"))
         });
-    let grants = state
-        .current
-        .as_ref()
-        .and_then(|f| f.runtime.as_ref())
-        .map(|r| r.grants.clone())
-        .unwrap_or_default();
+    let grants = rt.map(|r| r.grants.clone()).unwrap_or_default();
 
-    if options.plain {
-        let mode_label = if runtime_executed {
-            "sandboxed dev"
-        } else {
-            "offline preview"
-        };
+    let is_plain = options.plain;
+    let mode_label = if runtime_executed {
+        "sandboxed dev"
+    } else {
+        "offline preview"
+    };
+    if is_plain {
         writeln!(
             output,
             "Iris · {mode_label} · {phase} · revision {}",
             state.revision
         )?;
-        if let Some(error) = &state.failure {
+        if let Some(err) = &state.failure {
             writeln!(
                 output,
-                "{} · {} · {} · {}",
-                error.code, error.file, error.field, error.reason
+                "{} · {} · {} · {}\n{}",
+                err.code, err.file, err.field, err.reason, err.hint
             )?;
-            writeln!(output, "{}", error.hint)?;
         }
         if let Some(frame) = &state.current {
             if let Some(hash) = frame.archive.as_ref().and_then(|a| a["sha256"].as_str()) {
@@ -413,16 +407,10 @@ fn publish(
                 writeln!(output, "Archive · SHA-256 {hash} · UNVERIFIED · {note}")?;
             }
             let screen = &frame.screen;
-            if runtime_executed {
-                if !grants.is_empty() {
-                    writeln!(output, "Granted permissions · {}", grants.join(", "))?;
-                }
-            } else if !screen.permissions.is_empty() {
-                let names = screen
-                    .permissions
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>();
+            if runtime_executed && !grants.is_empty() {
+                writeln!(output, "Granted permissions · {}", grants.join(", "))?;
+            } else if !runtime_executed && !screen.permissions.is_empty() {
+                let names: Vec<_> = screen.permissions.iter().map(String::as_str).collect();
                 writeln!(
                     output,
                     "Requested permissions · {} · none granted",
@@ -463,20 +451,16 @@ fn publish(
             "offline_preview"
         };
         let mut result = json!({
-            "scope": scope,
-            "api_version": PLUGIN_API_VERSION,
-            "state": phase,
-            "revision": state.revision,
-            "stop_reason": stop,
+            "scope": scope, "api_version": PLUGIN_API_VERSION, "state": phase,
+            "revision": state.revision, "stop_reason": stop,
             "ok": state.failure.is_none() && state.current.is_some(),
-            "runtime_executed": runtime_executed,
-            "grants": grants,
+            "runtime_executed": runtime_executed, "grants": grants,
             "validation": state.current.as_ref().map(|f| f.scope),
             "archive": state.current.as_ref().and_then(|f| f.archive.as_ref()),
             "preview": state.current.as_ref().map(|f| &f.screen),
             "diagnostics": state.failure.iter().collect::<Vec<_>>()
         });
-        if let Some(rt) = state.current.as_ref().and_then(|f| f.runtime.as_ref()) {
+        if let Some(rt) = rt {
             result["runtime"] = json!(rt);
         }
         writeln!(output, "{result}")?;
@@ -489,15 +473,15 @@ fn run_script_test(options: &Options, output: &mut impl Write) -> io::Result<u8>
         if let Some(hash) = options.sha256.as_deref() {
             let mut display = Display::default();
             let checked = archive::open(&options.path, Some(hash), Some(&mut display))?;
-            let Some(js_source) = checked.script_source else {
-                return Err(Diagnostic::new(
+            let js_source = checked.script_source.ok_or_else(|| {
+                Diagnostic::new(
                     MANIFEST,
                     "entry",
                     "IRIS-PLUGIN-001",
                     "script test requires an archive with entry \"plugin.js\"",
                     "For declarative presets pass --expect-position; Wasm modules are not executed by iris-cli.",
-                ));
-            };
+                )
+            })?;
             return sandbox::run_script_tests(
                 SCRIPT_ENTRY,
                 &checked.wire,
@@ -512,28 +496,23 @@ fn run_script_test(options: &Options, output: &mut impl Write) -> io::Result<u8>
         sandbox::run_script_tests(source.name(), &prepared.manifest, &prepared.js_source, None)
     })();
 
-    match result {
-        Ok(report) => {
-            writeln!(output, "{report}")?;
-            output.flush()?;
-            Ok(0)
-        }
-        Err(diagnostic) => {
-            let report = json!({
+    let (code, report) = match result {
+        Ok(report) => (0, report),
+        Err(diagnostic) => (
+            1,
+            json!({
                 "ok": false,
                 "scope": "script_sandbox_test",
                 "api_version": PLUGIN_API_VERSION,
-                "runtime_executed": matches!(
-                    diagnostic.field.as_str(),
-                    "permissions" | "sandbox" | "runtime" | "lifecycle" | "media_state" | "button.label" | "controls.id" | "controls.role"
-                ),
+                "runtime_executed": is_runtime_error_field(&diagnostic.field)
+                    || matches!(diagnostic.field.as_str(), "permissions" | "button.label" | "controls.id" | "controls.role"),
                 "diagnostics": [diagnostic],
-            });
-            writeln!(output, "{report}")?;
-            output.flush()?;
-            Ok(1)
-        }
-    }
+            }),
+        ),
+    };
+    writeln!(output, "{report}")?;
+    output.flush()?;
+    Ok(code)
 }
 
 pub fn run(options: &Options, output: &mut impl Write) -> io::Result<u8> {
@@ -547,9 +526,7 @@ pub fn run(options: &Options, output: &mut impl Write) -> io::Result<u8> {
         |last| prepare(options, last, &mut cache),
         |state, phase, stop| publish(options, output, state, phase, stop),
     )?;
-    if let Some(frame) = session.current.as_mut()
-        && let Some(live) = frame.live.as_mut()
-    {
+    if let Some(live) = session.current.as_mut().and_then(|f| f.live.as_mut()) {
         live.close();
     }
     Ok(status)

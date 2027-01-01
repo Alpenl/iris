@@ -19,6 +19,7 @@ pub(super) struct Job {
 
 pub(super) struct Queue<F> {
     visible: Vec<(usize, Row)>,
+    visible_ids: HashSet<u64>,
     complete: HashMap<u64, Result<(), F>>,
     working: Vec<Job>,
 }
@@ -27,6 +28,7 @@ impl<F> Default for Queue<F> {
     fn default() -> Self {
         Self {
             visible: Vec::new(),
+            visible_ids: HashSet::new(),
             complete: HashMap::new(),
             working: Vec::new(),
         }
@@ -53,10 +55,12 @@ impl<F> Queue<F> {
         }
         self.complete.retain(|id, _| keep.contains(id));
         self.visible = visible;
+        self.visible_ids = keep;
     }
 
     pub fn cancel(&mut self) {
         self.visible.clear();
+        self.visible_ids.clear();
         self.complete.clear();
         for job in &self.working {
             job.stop.cancel();
@@ -135,7 +139,7 @@ impl<F> Queue<F> {
     }
 
     pub fn visible(&self, id: u64) -> bool {
-        self.visible.iter().any(|(_, row)| row.id == id)
+        self.visible_ids.contains(&id)
     }
 
     pub fn active_count(&self) -> usize {

@@ -224,6 +224,7 @@ fn package_references_cannot_climb_replace_the_root_or_use_a_share() {
         "//server/name",
         r"assets\name",
         "a:b",
+        "assets/a\0b",
     ] {
         assert_eq!(
             reference(Path::new("root"), bad),

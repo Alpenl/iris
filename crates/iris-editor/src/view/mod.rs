@@ -9,7 +9,7 @@ mod style;
 
 use crate::{
     markdown::Link,
-    model::{Edit, Kind, Model, Selection},
+    model::{Kind, Model, Selection},
 };
 use element::EditorElement;
 use find_bar::FindBar;
@@ -17,9 +17,9 @@ use gpui::{
     Context, EventEmitter, FocusHandle, Focusable, Pixels, RenderImage, Role, Task, Window, div,
     prelude::*, px,
 };
-use layout::{Frame, Top};
+use layout::{Frame, LineCache, Top};
 use mouse::Drag;
-use std::{collections::HashMap, ops::Range, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 pub use style::{Labels, Style};
 
@@ -48,17 +48,15 @@ pub struct Editor {
     labels: Labels,
     focus: FocusHandle,
     find_links: Option<FindLinks>,
-    /// By link target.
     pictures: HashMap<String, Arc<RenderImage>>,
     find_bar: Option<FindBar>,
+    last_query: String,
     top: Top,
-    /// Sideways scroll. Only one-line editors use it, others wrap.
     left: Pixels,
-    /// Width text wraps at, known once the editor has been laid out.
     wrap: Pixels,
-    /// Bring the main caret into view on the next frame.
     reveal: bool,
     frame: Option<Frame>,
+    cache: RefCell<LineCache>,
     drag: Option<Drag>,
     caret_on: bool,
     blink: Option<Task<()>>,
@@ -91,24 +89,44 @@ impl Editor {
             find_links: None,
             pictures: HashMap::new(),
             find_bar: None,
+            last_query: String::new(),
             top: Top::default(),
             left: px(0.),
             wrap: px(600.),
             reveal: false,
             frame: None,
+            cache: RefCell::new(LineCache::default()),
             drag: None,
             caret_on: true,
             blink: None,
         }
     }
 
-    pub fn text(&self) -> &str {
-        self.model.text()
+    pub(super) fn clear_cache(&self) {
+        *self.cache.borrow_mut() = LineCache::default();
     }
-
-    /// Changes with every edit, so a host can tell whether a save is current.
+    pub fn text(&self) -> &str {
+        &self.model.text
+    }
     pub fn revision(&self) -> u64 {
         self.model.revision
+    }
+    pub fn set_limit(&mut self, bytes: usize) {
+        self.model.limit = bytes;
+    }
+    pub fn selections(&self) -> &[Selection] {
+        &self.model.selections
+    }
+    pub fn caret(&self) -> usize {
+        self.model.primary().head
+    }
+    pub fn line(&self) -> usize {
+        self.model.line_of(self.caret()) + 1
+    }
+
+    fn refresh(&self, cx: &mut Context<Self>) {
+        self.clear_cache();
+        cx.notify();
     }
 
     /// Open another text. The undo history starts over.
@@ -117,12 +135,7 @@ impl Editor {
         self.top = Top::default();
         self.left = px(0.);
         self.drag = None;
-        cx.notify();
-    }
-
-    /// Refuse edits that would make the text longer than this many bytes.
-    pub fn set_limit(&mut self, bytes: usize) {
-        self.model.limit = bytes;
+        self.refresh(cx);
     }
 
     pub fn set_style(&mut self, style: Style, cx: &mut Context<Self>) {
@@ -131,7 +144,7 @@ impl Editor {
                 bar.set_style(&style, cx);
             }
             self.style = style;
-            cx.notify();
+            self.refresh(cx);
         }
     }
 
@@ -143,104 +156,86 @@ impl Editor {
         }
     }
 
-    /// Call this before the editor moves to another window: the find bar
-    /// belongs to the one it was opened in.
+    /// Call this before the editor moves to another window: the find bar belongs to one window.
     pub fn hide_find(&mut self, cx: &mut Context<Self>) {
+        if !self.model.find.query().is_empty() {
+            self.last_query = self.model.find.query().to_owned();
+            self.model.set_query("");
+        }
         self.find_bar = None;
         cx.notify();
     }
 
     pub fn set_find_links(&mut self, find: FindLinks, cx: &mut Context<Self>) {
         self.find_links = Some(find);
-        cx.notify();
+        self.refresh(cx);
     }
 
-    /// Draw links to these targets as their label only. The caret steps over
-    /// each one and a delete takes the whole link.
+    /// Draw links to these targets as their label only.
     pub fn conceal(&mut self, which: Rc<dyn Fn(&str) -> bool>, cx: &mut Context<Self>) {
         self.model.conceal = Some(which);
-        cx.notify();
+        self.model.search();
+        self.refresh(cx);
     }
 
-    /// Drawn in place of a line that holds only a concealed picture link,
-    /// found by the target of that link.
+    /// Drawn in place of a line that holds only a concealed picture link.
     pub fn set_pictures(
         &mut self,
-        pictures: HashMap<String, Arc<RenderImage>>,
+        pics: HashMap<String, Arc<RenderImage>>,
         cx: &mut Context<Self>,
     ) {
-        self.pictures = pictures;
-        cx.notify();
-    }
-
-    pub fn selections(&self) -> &[Selection] {
-        self.model.selections()
-    }
-
-    /// Offset of the caret that scrolling follows.
-    pub fn caret(&self) -> usize {
-        self.model.primary().head
-    }
-
-    /// Line of that caret, counted from one.
-    pub fn line(&self) -> usize {
-        self.model.line_of(self.caret()) + 1
+        self.pictures = pics;
+        self.refresh(cx);
     }
 
     /// Change part of the text and leave the carets where they are.
-    pub fn replace(
-        &mut self,
-        range: Range<usize>,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.model.text().get(range.clone()).is_some() {
-            let text = self.model.clean(text);
-            self.edit(window, cx, |model| {
-                model.apply(vec![Edit { range, text }], Kind::Other)
-            });
+    pub fn replace(&mut self, r: Range<usize>, text: &str, w: &mut Window, cx: &mut Context<Self>) {
+        if self.model.text.get(r.clone()).is_some() {
+            let clean = self.model.clean(text);
+            self.edit(w, cx, |m| m.apply(vec![(r, clean)], None, Kind::Other));
         }
     }
 
     /// Insert at every caret, for example a time from the player.
-    pub fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit(window, cx, |model| model.insert(text, Kind::Other));
+    pub fn insert(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
+        self.edit(w, cx, |m| m.insert(text, Kind::Other));
     }
 
     /// Select a byte range and scroll to it.
-    pub fn select(&mut self, selection: Selection, window: &mut Window, cx: &mut Context<Self>) {
-        self.model.select_one(selection);
-        self.moved(window, cx);
+    pub fn select(&mut self, sel: Selection, w: &mut Window, cx: &mut Context<Self>) {
+        self.step(w, cx, |m| m.select_one(sel));
     }
 
-    /// Run an edit and tell everyone who needs to know.
-    fn edit(
+    pub(super) fn step(
         &mut self,
-        window: &mut Window,
+        w: &mut Window,
         cx: &mut Context<Self>,
-        act: impl FnOnce(&mut Model) -> bool,
+        f: impl FnOnce(&mut Model),
     ) {
-        let revision = self.model.revision;
-        if !act(&mut self.model) {
+        f(&mut self.model);
+        self.moved(w, cx);
+    }
+
+    fn edit(&mut self, w: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut Model) -> bool) {
+        let rev = self.model.revision;
+        if !f(&mut self.model) {
             cx.emit(EditorEvent::Full);
         }
-        if self.model.revision != revision {
-            window.notify_text_input_changed(&self.focus);
+        if self.model.revision != rev {
+            w.notify_text_input_changed(&self.focus);
             cx.emit(EditorEvent::Changed);
         }
-        self.moved(window, cx);
+        self.moved(w, cx);
     }
 
-    fn moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn moved(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.reveal = true;
         self.caret_on = true;
         self.blink = None;
-        window.notify_text_selection_changed(&self.focus);
+        w.notify_text_selection_changed(&self.focus);
         cx.notify();
     }
 
-    /// Blink only while someone can type here.
     fn sync_blink(&mut self, active: bool, cx: &mut Context<Self>) {
         if !active {
             self.blink = None;
@@ -249,11 +244,11 @@ impl Editor {
             self.blink = Some(cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(BLINK).await;
-                    let alive = this.update(cx, |editor, cx| {
-                        editor.caret_on = !editor.caret_on;
+                    let ok = this.update(cx, |e, cx| {
+                        e.caret_on = !e.caret_on;
                         cx.notify();
                     });
-                    if alive.is_err() {
+                    if ok.is_err() {
                         break;
                     }
                 }
@@ -264,34 +259,25 @@ impl Editor {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let multiline = self.model.multiline;
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .map(|v| {
-                if multiline {
-                    v.h_full().bg(self.style.background)
-                } else {
-                    v.h(self.style.line_height)
-                }
-            })
-            .children(self.find_bar.as_ref().map(|bar| bar.render(self, cx)))
-            .child(
-                div()
-                    .id("text")
-                    .role(if multiline {
-                        Role::MultilineTextInput
-                    } else {
-                        Role::TextInput
-                    })
-                    .aria_label(self.labels.editor.clone())
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .track_focus(&self.focus)
-                    .on_key_down(cx.listener(Self::key))
-                    .child(EditorElement::new(cx.entity())),
-            )
+        let multi = self.model.multiline;
+        let role = if multi {
+            Role::MultilineTextInput
+        } else {
+            Role::TextInput
+        };
+        let body = div().id("text").role(role);
+        let body = body.aria_label(self.labels.editor.clone()).w_full();
+        let body = body.flex_1().min_h_0().track_focus(&self.focus);
+        let body = body.on_key_down(cx.listener(Self::key));
+        let root = div().flex().flex_col().w_full();
+        let root = if multi {
+            root.h_full().bg(self.style.background)
+        } else {
+            root.h(self.style.line_height)
+        };
+        root.children(self.find_bar.as_ref().map(|b| b.render(self, cx)))
+            .child(body.child(EditorElement {
+                editor: cx.entity(),
+            }))
     }
 }

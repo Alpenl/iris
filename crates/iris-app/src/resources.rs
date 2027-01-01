@@ -246,6 +246,38 @@ impl ReadHandle {
         consumer.link(&self.cancel).map_err(|_| ReadError::Revoked)
     }
 
+    pub(super) fn is_open_full(&self) -> bool {
+        self.purpose() == ReadPurpose::Open
+            && !self.cacheable()
+            && self.range() == (0..self.size())
+            && self.identity().revision != 0
+    }
+
+    pub(super) fn link_bidirectional(&self, cancel: &CancelToken) -> Result<(), ReadError> {
+        self.cancel.link(cancel).map_err(|_| ReadError::Revoked)?;
+        cancel.link(&self.cancel).map_err(|_| ReadError::Revoked)
+    }
+
+    pub(super) fn narrow_expiry(
+        &mut self,
+        expires: Instant,
+        now: Instant,
+    ) -> Result<(), ReadError> {
+        self.scope = ReadScope::new(self.size(), self.purpose(), self.range(), expires, now)?;
+        Ok(())
+    }
+
+    pub(super) fn same_scope_as(&self, other: &Self) -> bool {
+        let (a, b) = (self.identity(), other.identity());
+        a.profile == b.profile
+            && a.account == b.account
+            && a.source == b.source
+            && a.representation == b.representation
+            && a.object != b.object
+            && std::mem::discriminant(&self.source.data)
+                == std::mem::discriminant(&other.source.data)
+    }
+
     pub(crate) fn cancellation(&self) -> CancelToken {
         self.cancel.clone()
     }
@@ -328,19 +360,17 @@ impl ReadHandle {
     /// Absolute offsets, exact positive length. No implicit full fetch on a failed range.
     pub fn read_at(&self, offset: u64, length: usize) -> Result<Vec<u8>, ReadError> {
         self.check()?;
-        let requested = self.scope.select(offset, length)?;
+        let req = self.scope.select(offset, length)?;
         let result = match &self.source.data {
-            Data::Bytes(bytes) => {
-                // The scope is bounded by this immutable allocation's usize length.
-                Ok(bytes[requested.start as usize..requested.end as usize].to_vec())
-            }
+            // The scope is bounded by this immutable allocation's usize length.
+            Data::Bytes(bytes) => Ok(bytes[req.start as usize..req.end as usize].to_vec()),
             Data::File(file) => {
                 let mut bytes = vec![0; length];
-                file.read_exact_at(requested.start, &mut bytes)
+                file.read_exact_at(req.start, &mut bytes)
                     .map(|()| bytes)
                     .map_err(file_error)
             }
-            Data::Http(remote) => remote.read(requested, self),
+            Data::Http(remote) => remote.read(req, self),
         };
         // open_stream_once rejects a redirect with Location before returning
         // headers. Treat that protocol failure like a changed representation:

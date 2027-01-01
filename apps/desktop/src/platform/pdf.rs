@@ -89,6 +89,56 @@ impl PdfEngine {
 pub(crate) mod fixture;
 
 #[cfg(test)]
+pub(crate) fn stage_test_worker(stage_dir: &std::path::Path) -> Option<host::InstalledPdfHost> {
+    use iris_base::{fs_util::new_file::content_sha256, text::hex_encode};
+    use std::{fs, path::PathBuf};
+
+    let worker_bin = std::env::var_os("IRIS_PDF_WORKER_BIN")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            let mut cur = exe.parent()?;
+            for _ in 0..5 {
+                let candidate = cur.join(host::WORKER_NAME);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+                cur = cur.parent()?;
+            }
+            None
+        })
+        .filter(|p| p.is_file())?;
+    let fake_exe = stage_dir.join(if cfg!(windows) { "iris.exe" } else { "iris" });
+    let staged_worker = stage_dir.join(host::WORKER_NAME);
+    fs::write(&fake_exe, b"host").unwrap();
+    fs::copy(&worker_bin, &staged_worker).unwrap();
+    let digest = hex_encode(&content_sha256(&fs::read(&staged_worker).unwrap()));
+    fs::write(
+        stage_dir.join(host::DIGEST_NAME),
+        format!("{digest}  {}\n", host::WORKER_NAME),
+    )
+    .unwrap();
+    Some(host::verify_sibling(&fake_exe).expect("verified sibling pdf worker"))
+}
+
+#[cfg(test)]
+pub(crate) fn test_pdf_engine_if_available() -> Option<(tempfile::TempDir, PdfEngine, CancelToken)>
+{
+    let stage = tempfile::tempdir().unwrap();
+    let root = stage.path().canonicalize().unwrap();
+    let Some(installed) = stage_test_worker(&root) else {
+        assert!(
+            std::env::var_os("IRIS_REQUIRE_PDF_WORKER").is_none(),
+            "IRIS_REQUIRE_PDF_WORKER set but iris-pdf-worker binary was not found"
+        );
+        return None;
+    };
+    let revoke = installed.revocation().clone();
+    let engine = PdfEngine::from(Arc::new(installed) as Arc<dyn ApprovedPdfHost>);
+    Some((stage, engine, revoke))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -137,53 +187,11 @@ mod tests {
             document::{DocumentView, PageTarget, PageText},
             resources::{ReadPurpose, ReadSource, ResourceId},
         };
-        use iris_base::{fs_util::new_file::content_sha256, text::hex_encode};
-        use std::{
-            fs,
-            path::PathBuf,
-            time::{Duration, Instant},
-        };
+        use std::time::{Duration, Instant};
 
-        let worker_bin = std::env::var_os("IRIS_PDF_WORKER_BIN")
-            .map(PathBuf::from)
-            .or_else(|| {
-                let exe = std::env::current_exe().ok()?;
-                let mut cur = exe.parent()?;
-                for _ in 0..5 {
-                    let candidate = cur.join(host::WORKER_NAME);
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
-                    cur = cur.parent()?;
-                }
-                None
-            });
-        let Some(worker_bin) = worker_bin.filter(|p| p.is_file()) else {
-            // Only skip if running `cargo test -p iris` without having built `iris-pdf-worker` first.
-            assert!(
-                std::env::var_os("IRIS_REQUIRE_PDF_WORKER").is_none(),
-                "IRIS_REQUIRE_PDF_WORKER set but iris-pdf-worker binary was not found"
-            );
+        let Some((stage, engine, revoke)) = test_pdf_engine_if_available() else {
             return;
         };
-
-        let stage = tempfile::tempdir().unwrap();
-        let root = stage.path().canonicalize().unwrap();
-        let fake_exe = root.join(if cfg!(windows) { "iris.exe" } else { "iris" });
-        let staged_worker = root.join(host::WORKER_NAME);
-        fs::write(&fake_exe, b"host").unwrap();
-        fs::copy(&worker_bin, &staged_worker).unwrap();
-        let bytes = fs::read(&staged_worker).unwrap();
-        let digest = hex_encode(&content_sha256(&bytes));
-        fs::write(
-            root.join(host::DIGEST_NAME),
-            format!("{digest}  {}\n", host::WORKER_NAME),
-        )
-        .unwrap();
-
-        let installed = host::verify_sibling(&fake_exe).expect("verified sibling worker");
-        let revoke = installed.revocation().clone();
-        let engine = PdfEngine::from(Arc::new(installed) as Arc<dyn ApprovedPdfHost>);
         assert!(engine.available());
 
         let data = fixture::sample(80);
@@ -276,6 +284,7 @@ mod tests {
         // cleanly under `sandbox-exec` BUNDLE_POLICY.
         #[cfg(target_os = "macos")]
         {
+            use std::fs;
             let bundle_dir = tempfile::tempdir().unwrap();
             let app = bundle_dir.path().canonicalize().unwrap().join("Iris.app");
             let contents = app.join("Contents");
@@ -300,8 +309,16 @@ mod tests {
             .unwrap();
             let bundle_exe = macos.join("iris");
             fs::write(&bundle_exe, b"host").unwrap();
-            fs::copy(&worker_bin, macos.join(host::WORKER_NAME)).unwrap();
-            fs::write(resources.join(host::DIGEST_NAME), format!("{digest}\n")).unwrap();
+            fs::copy(
+                stage.path().join(host::WORKER_NAME),
+                macos.join(host::WORKER_NAME),
+            )
+            .unwrap();
+            fs::copy(
+                stage.path().join(host::DIGEST_NAME),
+                resources.join(host::DIGEST_NAME),
+            )
+            .unwrap();
 
             let bundle_host =
                 host::verify_sibling(&bundle_exe).expect("verified .app bundle worker");

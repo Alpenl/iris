@@ -120,6 +120,15 @@ fn compose(
     Ok(parts)
 }
 
+fn deny_append(model: &ReadHandle, member: &ReadHandle, digest: &str, out: &mut Vec<u8>) {
+    assert_eq!(
+        append_verified(model, member, digest, out, TOTAL, || panic!(
+            "unexpected read"
+        )),
+        Err(ReadError::Denied)
+    );
+}
+
 #[test]
 fn equal_length_replacement_during_selection_is_not_an_approved_revision() {
     let files = Files::new(RED, GREEN);
@@ -129,7 +138,6 @@ fn equal_length_replacement_during_selection_is_not_an_approved_revision() {
     assert_eq!(RED.len(), BLUE.len());
     fs_util::atomic_write_private(&files.textures[0], BLUE).unwrap();
     let replacement = grant(&selected(&files.textures[0]), &view);
-    // The newer file passes its own stamp check and has the very same length.
     assert_eq!(replacement.read_at(0, RED.len()).unwrap(), BLUE);
     let mut output = Vec::new();
     assert_eq!(
@@ -142,19 +150,16 @@ fn equal_length_replacement_during_selection_is_not_an_approved_revision() {
 #[test]
 fn each_window_uses_only_its_selected_texture_and_its_own_cancellation() {
     let files = Files::new(RED, GREEN);
-    let root = selected(&files.model);
-    let first = selected(&files.textures[0]);
-    let other = selected(&files.textures[1]);
-    let a = CancelToken::new();
-    let b = CancelToken::new();
-    let alice = grant(&root, &a);
-    let bob = grant(&root, &b);
-    let red = grant(&first, &a);
-    let green = grant(&other, &b);
+    let (root, first, other) = (
+        selected(&files.model),
+        selected(&files.textures[0]),
+        selected(&files.textures[1]),
+    );
+    let (a, b) = (CancelToken::new(), CancelToken::new());
+    let (alice, bob) = (grant(&root, &a), grant(&root, &b));
+    let (red, green) = (grant(&first, &a), grant(&other, &b));
     let [_, right] = references(&alice);
-    assert!(alice.same_authority(&bob));
-    assert_ne!(red.identity(), green.identity());
-    // Window A declines green. Its absence cannot block reading red.
+    assert!(alice.same_authority(&bob) && red.identity() != green.identity());
     assert_eq!(
         compose(&alice, [Some(&red), None], || Ok(())),
         Ok([Some(RED.to_vec()), None])
@@ -164,8 +169,10 @@ fn each_window_uses_only_its_selected_texture_and_its_own_cancellation() {
         Err(ReadError::Changed)
     );
     a.cancel();
-    assert_eq!(red.check(), Err(ReadError::Revoked));
-    assert_eq!(alice.check(), Err(ReadError::Revoked));
+    assert_eq!(
+        (red.check(), alice.check()),
+        (Err(ReadError::Revoked), Err(ReadError::Revoked))
+    );
     let mut second = Vec::new();
     append_verified(&bob, &green, &right, &mut second, TOTAL, || Ok(())).unwrap();
     assert_eq!(second, GREEN);
@@ -176,7 +183,6 @@ fn each_window_uses_only_its_selected_texture_and_its_own_cancellation() {
 fn no_grant_or_collection_proof_means_no_child_can_be_read() {
     let files = Files::new(RED, GREEN);
     let view = CancelToken::new();
-    // A bare filename cannot bind a dependency to this model's revision.
     let original = fs_util::read_regular_utf8_bounded(&files.model, 4096)
         .unwrap()
         .unwrap();
@@ -185,16 +191,10 @@ fn no_grant_or_collection_proof_means_no_child_can_be_read() {
     let selected_red = selected(&files.textures[0]);
     let red = grant(&selected_red, &view);
     let [bare, _] = references(&model);
-    // Neither the unapproved sibling nor its path participates in validation.
     fs::remove_file(&files.textures[1]).unwrap();
     assert_eq!(compose(&model, [None, None], || Ok(())), Ok([None, None]));
     let mut out = vec![7];
-    assert_eq!(
-        append_verified(&model, &red, &bare, &mut out, TOTAL, || panic!(
-            "unbound read"
-        )),
-        Err(ReadError::Denied)
-    );
+    deny_append(&model, &red, &bare, &mut out);
     assert_eq!(out, [7]);
     let preview = selected_red
         .grant(ReadPurpose::Preview, 0..selected_red.size(), expires())
@@ -202,14 +202,8 @@ fn no_grant_or_collection_proof_means_no_child_can_be_read() {
     let partial = selected_red
         .grant(ReadPurpose::Open, 1..selected_red.size(), expires())
         .unwrap();
-    // Even a valid digest cannot upgrade a preview, a partial grant or a cycle.
     for denied in [&preview, &partial, &model] {
-        assert_eq!(
-            append_verified(&model, denied, &hash(RED), &mut out, TOTAL, || panic!(
-                "invalid grant"
-            )),
-            Err(ReadError::Denied)
-        );
+        deny_append(&model, denied, &hash(RED), &mut out);
     }
     assert_eq!(
         append_verified(&model, &red, &hash(RED), &mut out, RED.len(), || panic!(
@@ -250,25 +244,14 @@ fn matching_content_never_overrides_the_selection_domain_or_purpose() {
                 .unwrap(),
         )
         .unwrap();
-        let source = ReadSource::from_file(id, file).unwrap().no_store();
-        let handle = grant(&source, &view);
-        assert_eq!(
-            append_verified(&model, &handle, &digest, &mut out, TOTAL, || panic!(
-                "foreign grant"
-            )),
-            Err(ReadError::Denied)
-        );
+        let handle = grant(&ReadSource::from_file(id, file).unwrap().no_store(), &view);
+        deny_append(&model, &handle, &digest, &mut out);
     }
     let source = selected(&files.textures[0]);
     let download = source
         .grant(ReadPurpose::Download, 0..source.size(), expires())
         .unwrap();
-    assert_eq!(
-        append_verified(&model, &download, &digest, &mut out, TOTAL, || panic!(
-            "wrong purpose"
-        )),
-        Err(ReadError::Denied)
-    );
+    deny_append(&model, &download, &digest, &mut out);
     assert!(out.is_empty());
 }
 
@@ -276,13 +259,15 @@ fn matching_content_never_overrides_the_selection_domain_or_purpose() {
 fn replacing_a_selected_leaf_after_partial_review_aborts_the_set() {
     let files = Files::new(RED, GREEN);
     let view = CancelToken::new();
-    let model = grant(&selected(&files.model), &view);
-    let first = grant(&selected(&files.textures[0]), &view);
-    let second = grant(&selected(&files.textures[1]), &view);
+    let (model, first, second) = (
+        grant(&selected(&files.model), &view),
+        grant(&selected(&files.textures[0]), &view),
+        grant(&selected(&files.textures[1]), &view),
+    );
     let stamps = files
         .textures
         .each_ref()
-        .map(|path| FileStamp::read(path).unwrap().unwrap());
+        .map(|p| FileStamp::read(p).unwrap().unwrap());
     let [red, green] = references(&model);
     let current = || {
         for (path, stamp) in files.textures.iter().zip(&stamps) {
@@ -293,8 +278,6 @@ fn replacing_a_selected_leaf_after_partial_review_aborts_the_set() {
     let mut pending = Vec::new();
     let read = || -> Result<Vec<u8>, ReadError> {
         append_verified(&model, &first, &red, &mut pending, TOTAL, current)?;
-        // Same leaf name and length, different object. The prior descriptor
-        // may still refer to the old file even after an atomic replacement.
         fs::rename(&files.textures[0], files.textures[0].with_extension("old")).unwrap();
         fs_util::atomic_write_private(&files.textures[0], BLUE).unwrap();
         append_verified(&model, &second, &green, &mut pending, TOTAL, current)?;
@@ -311,13 +294,9 @@ fn withdrawal_during_a_large_read_retains_no_partial_leaf_and_spares_the_other_v
     let mut pixels = b"P6\n640 600\n255\n".to_vec();
     pixels.resize(pixels.len() + 640 * 600 * 3, 0);
     let files = Files::new(&pixels, GREEN);
-    let source = selected(&files.model);
-    let texture = selected(&files.textures[0]);
-    let a = CancelToken::new();
-    let b = CancelToken::new();
-    let model = grant(&source, &a);
-    let leaf = grant(&texture, &a);
-    let sibling = grant(&texture, &b);
+    let (source, texture) = (selected(&files.model), selected(&files.textures[0]));
+    let (a, b) = (CancelToken::new(), CancelToken::new());
+    let (model, leaf, sibling) = (grant(&source, &a), grant(&texture, &a), grant(&texture, &b));
     let [digest, _] = references(&model);
     let started = Cell::new(false);
     let mut out = vec![8, 9];
@@ -327,8 +306,7 @@ fn withdrawal_during_a_large_read_retains_no_partial_leaf_and_spares_the_other_v
         }
         Ok(())
     });
-    assert_eq!(result, Err(ReadError::Revoked));
-    assert_eq!(out, [8, 9]);
+    assert_eq!((result, out), (Err(ReadError::Revoked), vec![8, 9]));
     assert_eq!(sibling.read_at(0, 3).unwrap(), b"P6\n");
     let model_b = grant(&source, &b);
     assert_eq!(
@@ -341,98 +319,50 @@ fn withdrawal_during_a_large_read_retains_no_partial_leaf_and_spares_the_other_v
 fn related_selection_approves_per_file_declines_unapproved_and_rejects_swapped_members() {
     let files = Files::new(RED, GREEN);
     let view = CancelToken::new();
-    let model_src = selected(&files.model);
-    let red_src = selected(&files.textures[0]);
-    let green_src = selected(&files.textures[1]);
-    let [red_hash, green_hash] = references(&grant(&model_src, &view));
-
-    // Explicit approval of red + decline of green succeeds without touching green.
-    let selection = RelatedSelection::approve(
-        grant(&model_src, &view),
-        vec![
-            RelatedMember {
-                expected_digest: red_hash.clone(),
-                handle: Some(grant(&red_src, &view)),
-            },
-            RelatedMember {
-                expected_digest: green_hash.clone(),
-                handle: None,
-            },
-        ],
-        TOTAL,
-    )
-    .unwrap();
-    assert_eq!(
-        selection.read_all(|| Ok(())),
-        Ok(vec![Some(RED.to_vec()), None])
+    let (model_src, red_src, green_src) = (
+        selected(&files.model),
+        selected(&files.textures[0]),
+        selected(&files.textures[1]),
     );
-
-    // Duplicate object handle across two slots is denied upfront.
-    assert_eq!(
+    let [red_hash, green_hash] = references(&grant(&model_src, &view));
+    let approve = |first: Option<&ReadSource>, second: Option<&ReadSource>| {
         RelatedSelection::approve(
             grant(&model_src, &view),
             vec![
                 RelatedMember {
                     expected_digest: red_hash.clone(),
-                    handle: Some(grant(&red_src, &view)),
+                    handle: first.map(|s| grant(s, &view)),
                 },
                 RelatedMember {
                     expected_digest: green_hash.clone(),
-                    handle: Some(grant(&red_src, &view)),
+                    handle: second.map(|s| grant(s, &view)),
                 },
             ],
             TOTAL,
         )
-        .err(),
+    };
+    assert_eq!(
+        approve(Some(&red_src), None).unwrap().read_all(|| Ok(())),
+        Ok(vec![Some(RED.to_vec()), None])
+    );
+    assert_eq!(
+        approve(Some(&red_src), Some(&red_src)).err(),
         Some(ReadError::Denied)
     );
 
-    // Swapping one approved member's content aborts the whole set:
-    // (a) post-selection swap detected by the host's FileStamp check callback
     let green_stamp = FileStamp::read(&files.textures[1]).unwrap().unwrap();
-    let swapped = RelatedSelection::approve(
-        grant(&model_src, &view),
-        vec![
-            RelatedMember {
-                expected_digest: red_hash.clone(),
-                handle: Some(grant(&red_src, &view)),
-            },
-            RelatedMember {
-                expected_digest: green_hash.clone(),
-                handle: Some(grant(&green_src, &view)),
-            },
-        ],
-        TOTAL,
-    )
-    .unwrap();
+    let swapped = approve(Some(&red_src), Some(&green_src)).unwrap();
     fs_util::atomic_write_private(&files.textures[1], BLUE).unwrap();
     assert_eq!(
-        swapped.read_all(|| {
-            FileStamp::verify(&files.textures[1], Some(&green_stamp))
-                .map_err(|_| ReadError::Changed)
-        }),
+        swapped.read_all(|| FileStamp::verify(&files.textures[1], Some(&green_stamp))
+            .map_err(|_| ReadError::Changed)),
         Err(ReadError::Changed)
     );
-
-    // (b) equal-length swap before selection rejected via SHA-256 verification
     let reopened_green = selected(&files.textures[1]);
-    let swapped_reopened = RelatedSelection::approve(
-        grant(&model_src, &view),
-        vec![
-            RelatedMember {
-                expected_digest: red_hash,
-                handle: Some(grant(&red_src, &view)),
-            },
-            RelatedMember {
-                expected_digest: green_hash,
-                handle: Some(grant(&reopened_green, &view)),
-            },
-        ],
-        TOTAL,
-    )
-    .unwrap();
     assert_eq!(
-        swapped_reopened.read_all(|| Ok(())),
+        approve(Some(&red_src), Some(&reopened_green))
+            .unwrap()
+            .read_all(|| Ok(())),
         Err(ReadError::Changed)
     );
 }
@@ -448,49 +378,43 @@ fn renewing_reader_refreshes_short_lease_without_retry_loops_and_isolates_window
         revision: 3,
         representation: 1,
     };
-    let src_a = ReadSource::from_bytes(id, Arc::clone(&payload)).no_store();
-    let src_b = ReadSource::from_bytes(id, Arc::clone(&payload)).no_store();
+    let (src_a, src_b) = (
+        ReadSource::from_bytes(id, Arc::clone(&payload)).no_store(),
+        ReadSource::from_bytes(id, Arc::clone(&payload)).no_store(),
+    );
+    let grant_for = |src: &ReadSource, ttl| {
+        src.grant(ReadPurpose::Open, 0..32, Instant::now() + ttl)
+            .unwrap()
+    };
+    let (view_a, view_b) = (CancelToken::new(), CancelToken::new());
+    let mut reader_a = RenewingReader::new(
+        grant_for(&src_a, Duration::from_millis(50)),
+        view_a.clone(),
+        Duration::from_secs(1),
+        2,
+    )
+    .unwrap();
+    let mut reader_b = RenewingReader::new(
+        grant_for(&src_b, Duration::from_millis(50)),
+        view_b,
+        Duration::from_secs(1),
+        2,
+    )
+    .unwrap();
 
-    let view_a = CancelToken::new();
-    let view_b = CancelToken::new();
-    let short_a = src_a
-        .grant(
-            ReadPurpose::Open,
-            0..32,
-            Instant::now() + Duration::from_millis(50),
-        )
-        .unwrap();
-    let short_b = src_b
-        .grant(
-            ReadPurpose::Open,
-            0..32,
-            Instant::now() + Duration::from_millis(50),
-        )
-        .unwrap();
-
-    let mut reader_a =
-        RenewingReader::new(short_a, view_a.clone(), Duration::from_secs(1), 2).unwrap();
-    let mut reader_b =
-        RenewingReader::new(short_b, view_b.clone(), Duration::from_secs(1), 2).unwrap();
-
-    // Margin triggers one clean host-coordinated lease renewal per window.
     let mut calls_a = 0;
     let chunk_a = reader_a
         .read_at(0, 16, |expected| {
             assert_eq!(expected, &id);
             calls_a += 1;
-            src_a.grant(
-                ReadPurpose::Open,
-                0..32,
-                Instant::now() + Duration::from_secs(30),
-            )
+            Ok(grant_for(&src_a, Duration::from_secs(30)))
         })
         .unwrap();
-    assert_eq!(chunk_a, vec![0x5a; 16]);
-    assert_eq!(calls_a, 1);
-    assert_eq!(reader_a.renewals(), 1);
+    assert_eq!(
+        (chunk_a, calls_a, reader_a.renewals()),
+        (vec![0x5a; 16], 1, 1)
+    );
 
-    // Closing/revoking Window A terminates ONLY Window A; Window B keeps renewing & reading.
     view_a.cancel();
     let mut denied_calls = 0;
     assert_eq!(
@@ -501,45 +425,32 @@ fn renewing_reader_refreshes_short_lease_without_retry_loops_and_isolates_window
         Err(ReadError::Revoked)
     );
     assert_eq!(denied_calls, 0);
-
-    let chunk_b = reader_b
-        .read_at(0, 32, |_| {
-            src_b.grant(
-                ReadPurpose::Open,
-                0..32,
-                Instant::now() + Duration::from_secs(30),
-            )
-        })
-        .unwrap();
-    assert_eq!(chunk_b, vec![0x5a; 32]);
+    assert_eq!(
+        reader_b
+            .read_at(0, 32, |_| Ok(grant_for(&src_b, Duration::from_secs(30))))
+            .unwrap(),
+        vec![0x5a; 32]
+    );
     assert!(reader_b.is_active());
 
-    // Account switch or revision mismatch during renewal terminates immediately (zero retry loop).
     let src_other_account =
         ReadSource::from_bytes(ResourceId { account: 99, ..id }, Arc::clone(&payload)).no_store();
-    let short_c = src_b
-        .grant(
-            ReadPurpose::Open,
-            0..32,
-            Instant::now() + Duration::from_millis(10),
-        )
-        .unwrap();
-    let mut reader_c =
-        RenewingReader::new(short_c, CancelToken::new(), Duration::from_secs(1), 4).unwrap();
+    let mut reader_c = RenewingReader::new(
+        grant_for(&src_b, Duration::from_millis(10)),
+        CancelToken::new(),
+        Duration::from_secs(1),
+        4,
+    )
+    .unwrap();
     let mut attempts = 0;
     assert_eq!(
         reader_c.read_at(0, 8, |_| {
             attempts += 1;
-            src_other_account.grant(
-                ReadPurpose::Open,
-                0..32,
-                Instant::now() + Duration::from_secs(30),
-            )
+            Ok(grant_for(&src_other_account, Duration::from_secs(30)))
         }),
         Err(ReadError::Denied)
     );
     assert_eq!(attempts, 1);
-    // Subsequent call after failure does NOT retry renewal.
     assert_eq!(
         reader_c.read_at(0, 8, |_| {
             attempts += 1;

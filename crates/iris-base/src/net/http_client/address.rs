@@ -3,7 +3,9 @@
 //! `2001:2::/48`, `fc00::/18`) and RFC 6052 Well-Known NAT64 (`64:ff9b::/96`
 //! wrapping globally routable IPv4).
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+const AWS_IMDS_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddressKind {
@@ -37,15 +39,11 @@ pub fn address_kind(address: IpAddr) -> AddressKind {
             }
         }
         IpAddr::V6(ip) => {
-            let [a, b, _, _, _, _, _, _] = ip.segments();
+            let [a, b, ..] = ip.segments();
             if ip.is_loopback() {
                 AddressKind::Loopback
             } else if ip.is_unique_local() {
-                if ip
-                    == "fd00:ec2::254"
-                        .parse::<std::net::Ipv6Addr>()
-                        .expect("constant address")
-                {
+                if ip == AWS_IMDS_V6 {
                     AddressKind::Forbidden
                 } else {
                     AddressKind::Private
@@ -75,24 +73,16 @@ pub fn address_kind(address: IpAddr) -> AddressKind {
 ///   (blocking NAT64-wrapped private/loopback/benchmark IPv4 such as `64:ff9b::c0a8:1`).
 pub fn is_tun_or_nat64_domain_ip(address: IpAddr) -> bool {
     match address.to_canonical() {
-        IpAddr::V4(ip) => {
-            let [a, b, _, _] = ip.octets();
-            a == 198 && (b == 18 || b == 19)
-        }
-        IpAddr::V6(ip) => {
-            let [a, b, c, d, e, f, g, h] = ip.segments();
-            if a == 0x2001 && b == 0x0002 && c == 0 {
-                return true;
+        IpAddr::V4(ip) => matches!(ip.octets(), [198, 18 | 19, ..]),
+        IpAddr::V6(ip) => match ip.segments() {
+            [0x2001, 0x0002, 0, ..] => true,
+            [0xfc00, b, ..] if b & 0xc000 == 0 => true,
+            [0x0064, 0xff9b, 0, 0, 0, 0, g, h] => {
+                let v4 = Ipv4Addr::from((u32::from(g) << 16) | u32::from(h));
+                address_kind(IpAddr::V4(v4)) == AddressKind::Public
             }
-            if a == 0xfc00 && (b & 0xc000) == 0 {
-                return true;
-            }
-            if a == 0x0064 && b == 0xff9b && c == 0 && d == 0 && e == 0 && f == 0 {
-                let embedded = Ipv4Addr::from((u32::from(g) << 16) | u32::from(h));
-                return address_kind(IpAddr::V4(embedded)) == AddressKind::Public;
-            }
-            false
-        }
+            _ => false,
+        },
     }
 }
 

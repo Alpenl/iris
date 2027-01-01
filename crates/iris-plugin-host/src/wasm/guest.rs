@@ -6,8 +6,8 @@ use iris_api::v2::{ABI_VERSION, ErrorCode, MESSAGE_LIMIT, unpack};
 use iris_base::rt::{CancelToken, Deadline};
 use std::time::Duration;
 use wasmtime::{
-    Engine, ExternType, InstancePre, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
-    TypedFunc, UpdateDeadline,
+    Engine, ExternType, InstancePre, Linker, Memory, Module, Store, StoreLimits,
+    StoreLimitsBuilder, Trap, TypedFunc, UpdateDeadline,
 };
 
 const MEMORY_LIMIT: usize = 128 << 20;
@@ -78,7 +78,17 @@ fn trap(store: &Store<State>, error: wasmtime::Error) -> ErrorCode {
     }
 }
 
+#[cfg(test)]
 pub(super) fn compile(engine: &Engine, bytes: &[u8]) -> Result<InstancePre<State>, ErrorCode> {
+    let linker = super::imports::linker(engine)?;
+    compile_with_linker(&linker, engine, bytes)
+}
+
+pub(super) fn compile_with_linker(
+    linker: &Linker<State>,
+    engine: &Engine,
+    bytes: &[u8],
+) -> Result<InstancePre<State>, ErrorCode> {
     if bytes.len() > iris_api::WASM_LIMIT {
         return Err(ErrorCode::QuotaExceeded);
     }
@@ -110,7 +120,7 @@ pub(super) fn compile(engine: &Engine, bytes: &[u8]) -> Result<InstancePre<State
     if ty.minimum().saturating_mul(ty.page_size()) > MEMORY_LIMIT as u64 {
         return Err(ErrorCode::QuotaExceeded);
     }
-    super::imports::linker(engine)?
+    linker
         .instantiate_pre(&module)
         .map_err(|_| ErrorCode::Unsupported)
 }
@@ -200,8 +210,12 @@ impl Guest {
     /// Only a successful control invocation can retain this instance.
     pub fn rearm(&mut self, gate: Gate) -> Result<(), ErrorCode> {
         gate.check()?;
-        self.store.data_mut().gate = gate;
-        self.store.data_mut().remaining = MESSAGE_LIMIT;
+        let data = self.store.data_mut();
+        data.gate = gate;
+        data.remaining = MESSAGE_LIMIT;
+        data.cause = None;
+        data.blob = None;
+        data.event = None;
         self.store.set_epoch_deadline(1);
         self.store.set_fuel(FUEL).map_err(|_| ErrorCode::Internal)
     }

@@ -5,8 +5,9 @@ use crate::{
     input::Template,
     package::{Display, SCRIPT_ENTRY},
     reference::Landing,
+    samples,
 };
-use iris_api::validate_single_line;
+use iris_api::{v2::Capability, validate_single_line};
 use iris_script::{ControlAction, ControlDescriptor, PanelOutput, ViewerOutput};
 use serde::Serialize;
 use serde_json::Value;
@@ -94,43 +95,44 @@ pub(super) fn preview_permissions(wire: &Value) -> Result<BTreeSet<String>, Diag
             return Err(blocked(field));
         }
     }
-    if let Some(permissions) = wire["permissions"].as_array() {
-        for value in permissions.iter().filter_map(Value::as_str) {
-            let allowed = if is_script {
-                matches!(
-                    value,
-                    "read_state"
-                        | "control_playback"
-                        | "annotations"
-                        | "notifications"
-                        | "read_selected_resource"
-                        | "ui_theme"
-                        | "ui_status"
-                        | "ui_sidebar"
-                        | "ui_dock_panel"
-                        | "ui_toolbar"
-                        | "ui_modal"
-                        | "ui_overlay"
-                )
+    for value in wire["permissions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let allowed = samples::parse_capability(value).is_some_and(|cap| {
+            if is_script {
+                samples::is_allowed_script_capability(cap)
             } else {
                 matches!(
-                    value,
-                    "read_state"
-                        | "control_playback"
-                        | "ui_theme"
-                        | "ui_status"
-                        | "ui_sidebar"
-                        | "ui_modal"
-                        | "ui_overlay"
+                    cap,
+                    Capability::ReadState
+                        | Capability::ControlPlayback
+                        | Capability::UiTheme
+                        | Capability::UiStatus
+                        | Capability::UiSidebar
+                        | Capability::UiModal
+                        | Capability::UiOverlay
                 )
-            };
-            if !allowed {
-                return Err(blocked("permissions"));
             }
-            requested.insert(value.into());
+        });
+        if !allowed {
+            return Err(blocked("permissions"));
         }
+        requested.insert(value.into());
     }
     Ok(requested)
+}
+
+fn ui_err(
+    file: &str,
+    field: &str,
+    code: &'static str,
+    reason: &'static str,
+    hint: &'static str,
+) -> Diagnostic {
+    Diagnostic::new(file, field, code, reason, hint)
 }
 
 /// Unified semantic control gate enforcing non-empty accessible names and valid ARIA roles.
@@ -139,7 +141,7 @@ pub(crate) fn validate_control_descriptor(
     control: &ControlDescriptor,
 ) -> Result<(), Diagnostic> {
     if control.id.trim().is_empty() || validate_single_line(&control.id, 128).is_err() {
-        return Err(Diagnostic::new(
+        return Err(ui_err(
             file,
             "controls.id",
             "IRIS-UI-003",
@@ -151,7 +153,7 @@ pub(crate) fn validate_control_descriptor(
         control.role.as_str(),
         "button" | "text" | "toggle" | "range" | "command" | "viewer" | "preset"
     ) {
-        return Err(Diagnostic::new(
+        return Err(ui_err(
             file,
             "controls.role",
             "IRIS-UI-003",
@@ -160,7 +162,7 @@ pub(crate) fn validate_control_descriptor(
         ));
     }
     if control.label.trim().is_empty() || validate_single_line(&control.label, 256).is_err() {
-        return Err(Diagnostic::new(
+        return Err(ui_err(
             file,
             "button.label",
             "IRIS-UI-002",
@@ -171,7 +173,7 @@ pub(crate) fn validate_control_descriptor(
     if let Some(desc) = &control.description
         && validate_single_line(desc, 512).is_err()
     {
-        return Err(Diagnostic::new(
+        return Err(ui_err(
             file,
             "controls.description",
             "IRIS-UI-002",
@@ -182,7 +184,7 @@ pub(crate) fn validate_control_descriptor(
     if let ControlAction::Command(cmd) = &control.action
         && (cmd.trim().is_empty() || validate_single_line(cmd, 128).is_err())
     {
-        return Err(Diagnostic::new(
+        return Err(ui_err(
             file,
             "button.command",
             "IRIS-UI-003",
@@ -202,7 +204,7 @@ pub(crate) fn validate_control_set(
     for control in controls {
         validate_control_descriptor(file, control)?;
         if !ids.insert(control.id.as_str()) {
-            return Err(Diagnostic::new(
+            return Err(ui_err(
                 file,
                 "controls.id",
                 "IRIS-UI-003",
@@ -214,7 +216,70 @@ pub(crate) fn validate_control_set(
     Ok(())
 }
 
-fn text(value: &str) -> String {
+fn validate_optional_title(file: &str, field: &str, title: Option<&str>) -> Result<(), Diagnostic> {
+    if title.is_some_and(|t| validate_single_line(t, 256).is_err()) {
+        return Err(ui_err(
+            file,
+            field,
+            "IRIS-UI-002",
+            "invalid output title",
+            "Use a single-line title within 256 bytes free of control or bidi characters.",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate panel title, layout slots, and emitted controls.
+pub(crate) fn validate_panel_output(file: &str, panel: &PanelOutput) -> Result<(), Diagnostic> {
+    validate_optional_title(file, "panel.title", panel.title.as_deref())?;
+    let mut slots = BTreeSet::new();
+    for slot in &panel.layout {
+        if slot.trim().is_empty()
+            || validate_single_line(slot, 128).is_err()
+            || !slots.insert(slot.as_str())
+        {
+            return Err(ui_err(
+                file,
+                "controls.layout",
+                "IRIS-UI-003",
+                "invalid or duplicate panel layout slot",
+                "Use unique single-line slot identifiers within 128 bytes.",
+            ));
+        }
+    }
+    validate_control_set(file, &panel.controls)
+}
+
+/// Validate viewer title, blocks (forbidding NUL, non-whitespace controls, and bidi overrides),
+/// and emitted controls.
+pub(crate) fn validate_viewer_output(file: &str, viewer: &ViewerOutput) -> Result<(), Diagnostic> {
+    validate_optional_title(file, "viewer.title", viewer.title.as_deref())?;
+    for block in &viewer.blocks {
+        if block.kind.trim().is_empty() || validate_single_line(&block.kind, 64).is_err() {
+            return Err(ui_err(
+                file,
+                "viewer.blocks",
+                "IRIS-UI-003",
+                "invalid viewer block kind",
+                "Use a non-empty single-line viewer block kind within 64 bytes.",
+            ));
+        }
+        if block.text.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || iris_api::is_bidi_control(c)
+        }) {
+            return Err(ui_err(
+                file,
+                "viewer.blocks",
+                "IRIS-UI-002",
+                "disallowed control or bidi character in viewer text",
+                "Remove NUL, control and bidirectional override characters from viewer output.",
+            ));
+        }
+    }
+    validate_control_set(file, &viewer.controls)
+}
+
+pub(crate) fn sanitize_text(value: &str) -> String {
     value
         .chars()
         .filter(|&c| !c.is_control() && !iris_api::is_bidi_control(c))
@@ -230,11 +295,24 @@ fn action_label(action: &ControlAction) -> Option<String> {
 }
 
 impl Screen {
+    fn empty(identity: &str, title: &str, permissions: BTreeSet<String>, sample: Landing) -> Self {
+        Self {
+            identity: identity.into(),
+            title: sanitize_text(title),
+            focus: None,
+            controls: Vec::new(),
+            permissions,
+            sample_window: sample.window,
+            sample_position_seconds: sample.seconds,
+            sample_seek_target_seconds: None,
+        }
+    }
+
     fn add(&mut self, id: &str, role: &str, label: &str) {
         self.controls.push(Control {
-            id: text(id),
-            role: text(role),
-            label: text(label),
+            id: sanitize_text(id),
+            role: sanitize_text(role),
+            label: sanitize_text(label),
             action: None,
             description: None,
             disabled: false,
@@ -243,21 +321,22 @@ impl Screen {
 
     fn add_descriptor(&mut self, desc: &ControlDescriptor) {
         self.controls.push(Control {
-            id: text(&desc.id),
-            role: text(&desc.role),
-            label: text(&desc.label),
+            id: sanitize_text(&desc.id),
+            role: sanitize_text(&desc.role),
+            label: sanitize_text(&desc.label),
             action: action_label(&desc.action),
-            description: desc.description.as_deref().map(text),
+            description: desc.description.as_deref().map(sanitize_text),
             disabled: desc.disabled,
         });
     }
 
-    fn binding(&self, key: &str) -> String {
-        match key {
-            "playback.position" => format!("{} s", self.sample_position_seconds),
-            "playback.duration" => "180 s".into(),
-            "playback.paused" => "Paused".into(),
-            _ => format!("[{key}]"),
+    fn add_manifest_commands(&mut self, wire: &Value) {
+        for command in wire["commands"].as_array().into_iter().flatten() {
+            self.add(
+                command["id"].as_str().unwrap_or_default(),
+                "command",
+                command["title"].as_str().unwrap_or_default(),
+            );
         }
     }
 
@@ -274,16 +353,21 @@ impl Screen {
                 .as_str()
                 .and_then(|key| display.messages.get(key).cloned())
                 .or_else(|| label["value"].as_str().map(str::to_owned))
-                .or_else(|| label["bind"].as_str().map(|key| self.binding(key)))
+                .or_else(|| {
+                    label["bind"].as_str().map(|key| match key {
+                        "playback.position" => format!("{} s", self.sample_position_seconds),
+                        "playback.duration" => "180 s".into(),
+                        "playback.paused" => "Paused".into(),
+                        _ => format!("[{key}]"),
+                    })
+                })
                 .or_else(|| node["action"].as_str().map(str::to_owned))
                 .unwrap_or_else(|| id.to_owned());
             self.add(id, role, &value);
         }
-        if let Some(children) = node["children"].as_array() {
-            for child in children {
-                if role != "pages" || node["start"] == child["id"] {
-                    self.view(child, display);
-                }
+        for child in node["children"].as_array().into_iter().flatten() {
+            if role != "pages" || node["start"] == child["id"] {
+                self.view(child, display);
             }
         }
     }
@@ -312,18 +396,18 @@ impl Screen {
         sample: Landing,
     ) -> Result<Self, Diagnostic> {
         let identity = wire["id"].as_str().unwrap_or_default();
-        let mut screen = Self {
-            identity: identity.into(),
-            title: text(wire["name"].as_str().unwrap_or(identity)),
-            focus: None,
-            controls: Vec::new(),
-            permissions: BTreeSet::new(),
-            sample_window: sample.window,
-            sample_position_seconds: sample.seconds,
-            sample_seek_target_seconds: None,
+        let perms = if kind == Template::Config {
+            preview_permissions(wire)?
+        } else {
+            BTreeSet::new()
         };
+        let mut screen = Self::empty(
+            identity,
+            wire["name"].as_str().unwrap_or(identity),
+            perms,
+            sample,
+        );
         if kind == Template::Config {
-            screen.permissions = preview_permissions(wire)?;
             if let Some(preset) = wire["preset"]["name"].as_str() {
                 screen.add("preset", "preset", preset);
             }
@@ -336,15 +420,7 @@ impl Screen {
                 screen.view(main, display);
             }
         }
-        if let Some(commands) = wire["commands"].as_array() {
-            for command in commands {
-                screen.add(
-                    command["id"].as_str().unwrap_or_default(),
-                    "command",
-                    command["title"].as_str().unwrap_or_default(),
-                );
-            }
-        }
+        screen.add_manifest_commands(wire);
         screen.pick_initial_focus();
         Ok(screen)
     }
@@ -358,23 +434,12 @@ impl Screen {
         sample: Landing,
     ) -> Self {
         let identity = wire["id"].as_str().unwrap_or_default();
-        let mut screen = Self {
-            identity: identity.into(),
-            title: text(
-                panel
-                    .and_then(|p| p.title.as_deref())
-                    .or_else(|| viewer.and_then(|v| v.title.as_deref()))
-                    .or_else(|| wire["name"].as_str())
-                    .unwrap_or(identity),
-            ),
-            focus: None,
-            controls: Vec::new(),
-            permissions,
-            sample_window: sample.window,
-            sample_position_seconds: sample.seconds,
-            sample_seek_target_seconds: None,
-        };
-
+        let title = panel
+            .and_then(|p| p.title.as_deref())
+            .or_else(|| viewer.and_then(|v| v.title.as_deref()))
+            .or_else(|| wire["name"].as_str())
+            .unwrap_or(identity);
+        let mut screen = Self::empty(identity, title, permissions, sample);
         if let Some(panel) = panel {
             if !panel.layout.is_empty() {
                 for slot in &panel.layout {
@@ -383,9 +448,7 @@ impl Screen {
                         "close" => screen.add("close", "button", "Close"),
                         other => {
                             if let Some(desc) = panel.controls.iter().find(|c| c.id == other) {
-                                if screen.focus.is_none() {
-                                    screen.focus = Some(desc.id.clone());
-                                }
+                                screen.focus.get_or_insert_with(|| desc.id.clone());
                                 screen.add_descriptor(desc);
                             }
                         }
@@ -403,14 +466,8 @@ impl Screen {
             for desc in &viewer.controls {
                 screen.add_descriptor(desc);
             }
-        } else if let Some(commands) = wire["commands"].as_array() {
-            for command in commands {
-                screen.add(
-                    command["id"].as_str().unwrap_or_default(),
-                    "command",
-                    command["title"].as_str().unwrap_or_default(),
-                );
-            }
+        } else {
+            screen.add_manifest_commands(wire);
         }
         screen.pick_initial_focus();
         screen

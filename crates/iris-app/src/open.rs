@@ -138,18 +138,28 @@ const VIDEO: [&str; 23] = [
     "m2ts", "ts", "mpg", "mpeg", "vob", "m2v", "y4m", "rm", "rmvb", "mxf",
 ];
 
+fn lower_ext<'a>(path: &Path, buf: &'a mut [u8; 10]) -> Option<&'a str> {
+    let bytes = path.extension()?.to_str()?.as_bytes();
+    if bytes.len() > buf.len() || !bytes.is_ascii() {
+        return None;
+    }
+    buf[..bytes.len()].copy_from_slice(bytes);
+    buf[..bytes.len()].make_ascii_lowercase();
+    std::str::from_utf8(&buf[..bytes.len()]).ok()
+}
+
 /// A name that promises moving pictures. Playback still decides by content.
 pub fn is_video(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| VIDEO.contains(&ext.to_ascii_lowercase().as_str()))
+    let mut buf = [0u8; 10];
+    lower_ext(path, &mut buf).is_some_and(|ext| VIDEO.contains(&ext))
 }
 
 pub fn file_intent(path: &Path) -> OpenIntent {
-    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+    let mut buf = [0u8; 10];
+    let Some(ext) = lower_ext(path, &mut buf) else {
         return OpenIntent::Unknown;
     };
-    match ext.to_ascii_lowercase().as_str() {
+    match ext {
         ext if VIDEO.contains(&ext) => OpenIntent::Media,
         "mp3" | "m4a" | "m4b" | "aac" | "alac" | "flac" | "opus" | "ogg" | "oga" | "wav"
         | "aif" | "aiff" | "wma" | "ac3" | "eac3" | "dts" | "ape" | "wv" | "mka" => {

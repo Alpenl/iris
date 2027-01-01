@@ -34,9 +34,13 @@ impl<'p> Lease<'p> {
     }
 
     fn path(&self) -> Result<PathBuf, DbError> {
-        let lock = self.profile.checked_file(LOCK)?;
+        let root = self.profile.root()?;
+        let lock = root.join(LOCK);
+        crate::profile::validate_file(&lock)?;
         FileStamp::verify(&lock, Some(&self.lock_stamp)).map_err(|_| DbError::Stale)?;
-        Ok(self.profile.checked_file(FILE)?)
+        let file = root.join(FILE);
+        crate::profile::validate_file(&file)?;
+        Ok(file)
     }
 
     pub(super) fn current_stamp(&self) -> Result<FileStamp, DbError> {
@@ -81,8 +85,9 @@ fn connect(path: &Path, access: OpenFlags) -> Result<Connection, DbError> {
         access | OpenFlags::SQLITE_OPEN_NOFOLLOW | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(Duration::ZERO)?;
+    conn.set_prepared_statement_cache_capacity(64);
     conn.execute_batch(
-        "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;",
+        "PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON; PRAGMA cache_size=-16384;",
     )?;
     if access == OpenFlags::SQLITE_OPEN_READ_WRITE {
         conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;")?;
@@ -106,9 +111,9 @@ pub(super) fn read_only(path: &Path) -> Result<(Connection, FileStamp), DbError>
     let conn = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     // SQLite can report integrity_check=ok with an unknown trailer. Its
     // backup API would silently omit those bytes when staging an upgrade.
-    let pages: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-    let size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
-    if super::from_sql_int(pages)?.checked_mul(super::from_sql_int(size)?) != Some(stamp.len()) {
+    let pages = super::from_sql_int(conn.query_row("PRAGMA page_count", [], |r| r.get(0))?)?;
+    let size = super::from_sql_int(conn.query_row("PRAGMA page_size", [], |r| r.get(0))?)?;
+    if pages.checked_mul(size) != Some(stamp.len()) {
         return Err(DbError::Corrupt);
     }
     FileStamp::verify(path, Some(&stamp)).map_err(|_| DbError::Stale)?;
@@ -146,8 +151,7 @@ fn verify(temp: &NamedTempFile, profile: u64, expected: (i64, u64)) -> Result<()
 fn copy(source: &Connection, profile: u64, target: &NamedTempFile) -> Result<(i64, u64), DbError> {
     let expected = schema::inspect(source, profile)?;
     let mut output = connect(target.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    let result = Backup::new(source, &mut output)?.step(-1)?;
-    if result != StepResult::Done {
+    if Backup::new(source, &mut output)?.step(-1)? != StepResult::Done {
         return Err(DbError::Busy);
     }
     drop(output);
@@ -239,13 +243,13 @@ pub(super) fn existing(profile: &Profile, inspect: bool) -> Result<Database<'_>,
         return Err(DbError::Unsupported);
     }
     lease.check(&stamp)?;
-    let conn = if inspect {
-        reader
+    let (conn, stamp) = if inspect {
+        (reader, stamp)
     } else {
         drop(reader);
         let writer = connect(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         lease.check(&stamp)?;
-        writer
+        (writer, stamp)
     };
     Ok(Database {
         conn,

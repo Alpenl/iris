@@ -1,6 +1,6 @@
 //! Signed inputs and immutable staged programs. No network or executable launch.
 use super::engine::*;
-use crate::{apply::is_safe_single_filename, manifest::parse_trusted_update_url};
+use crate::{is_safe_single_filename, manifest::parse_trusted_update_url};
 use iris_base::fs_util::FileStamp;
 use ring::digest::{Context, SHA256, digest};
 use serde::{Deserialize, Serialize};
@@ -294,7 +294,13 @@ pub(super) fn hash_file(
     while remaining > 0 {
         before_chunk()?;
         let limit = remaining.min(buffer.len() as u64) as usize;
-        let n = file.read(&mut buffer[..limit])?;
+        let n = loop {
+            match file.read(&mut buffer[..limit]) {
+                Ok(n) => break n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            }
+        };
         if n == 0 {
             return Err(Failure::DamagedPackage);
         }

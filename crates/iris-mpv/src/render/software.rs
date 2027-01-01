@@ -1,9 +1,8 @@
 //! Bounded software presentation for a desktop without a usable GPU video backend.
 
 use std::ffi::c_int;
-use std::ptr;
 
-use super::{RenderContext, RenderHandle};
+use super::{END_PARAM, RenderContext, RenderHandle, param, param_ptr};
 use crate::{Error, Result, check, sys};
 
 /// Output limits apply after scaling, independently of the input resolution.
@@ -35,14 +34,11 @@ impl SoftwareRenderer {
     pub fn new(mpv: RenderHandle) -> Result<Self> {
         // This fallback needs no decoder texture allocation or advanced control.
         let mut params = [
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_API_TYPE,
-                data: c"sw".as_ptr().cast_mut().cast(),
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_INVALID,
-                data: ptr::null_mut(),
-            },
+            param_ptr(
+                sys::MPV_RENDER_PARAM_API_TYPE,
+                c"sw".as_ptr().cast_mut().cast(),
+            ),
+            END_PARAM,
         ];
         // SAFETY: the SW API needs only its NUL-terminated name and the sentinel.
         unsafe { RenderContext::create(mpv, &mut params, "sw").map(Self) }
@@ -75,30 +71,18 @@ impl SoftwareRenderer {
         let mut frame = vec![0u8; bytes + 3];
         let offset = frame.as_ptr().align_offset(4);
         let mut params = [
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_SW_SIZE,
-                data: size.as_mut_ptr().cast(),
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_SW_FORMAT,
-                data: c"bgr0".as_ptr().cast_mut().cast(),
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_SW_STRIDE,
-                data: ptr::from_mut(&mut stride).cast(),
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_SW_POINTER,
-                data: frame[offset..].as_mut_ptr().cast(),
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
-                data: ptr::from_mut(&mut block).cast(),
-            },
-            sys::mpv_render_param {
-                type_: sys::MPV_RENDER_PARAM_INVALID,
-                data: ptr::null_mut(),
-            },
+            param_ptr(sys::MPV_RENDER_PARAM_SW_SIZE, size.as_mut_ptr().cast()),
+            param_ptr(
+                sys::MPV_RENDER_PARAM_SW_FORMAT,
+                c"bgr0".as_ptr().cast_mut().cast(),
+            ),
+            param(sys::MPV_RENDER_PARAM_SW_STRIDE, &mut stride),
+            param_ptr(
+                sys::MPV_RENDER_PARAM_SW_POINTER,
+                frame[offset..].as_mut_ptr().cast(),
+            ),
+            param(sys::MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &mut block),
+            END_PARAM,
         ];
         // SAFETY: layout bounds the signed sizes, row stride and writable storage;
         // all parameters live through this synchronous call, with an INVALID terminator.

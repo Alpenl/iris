@@ -21,6 +21,90 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// `Iris.app` (macOS) to opt into self-contained portable mode (#340).
 pub const PORTABLE_DATA_DIR_NAME: &str = "portable_data";
 
+/// Opens an existing directory without following symlinks or Windows reparse points.
+pub fn open_directory(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+            FILE_SHARE_WRITE,
+        };
+        options
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(err) if is_symlink_open_error(&err) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_dir() || is_symlink_or_reparse(&meta) {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+pub(super) fn windows_file_info(
+    file: &std::fs::File,
+) -> io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the open handle and caller-owned structure outlive the call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+/// Returns `(device/volume, object_id)` for any open file or directory handle.
+pub fn file_object_id(file: &std::fs::File) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let info = windows_file_info(file)?;
+        Ok((
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        ))
+    }
+}
+
+/// Returns `true` when two open handles refer to the same underlying filesystem object.
+pub fn same_directory(a: &std::fs::File, b: &std::fs::File) -> io::Result<bool> {
+    Ok(file_object_id(a)? == file_object_id(b)?)
+}
+
+/// Returns `true` when the open file handle has link count 1 (no hard-link aliases).
+pub fn has_single_link(file: &std::fs::File) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink() == 1)
+    }
+    #[cfg(windows)]
+    {
+        Ok(windows_file_info(file)?.nNumberOfLinks == 1)
+    }
+}
+
 /// Returns `true` when `meta` (obtained from `symlink_metadata` or an
 /// unfollowed file handle) describes a symbolic link or Windows reparse point
 /// (including NTFS directory junctions and mount points).
@@ -39,24 +123,18 @@ pub fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
 
 /// If `exe_path` lies at `<bundle>.app/Contents/MacOS/<bin>`, returns `<bundle>.app`.
 pub fn enclosing_macos_app_bundle(exe_path: &Path) -> Option<&Path> {
-    let exe_dir = exe_path.parent()?;
-    if !exe_dir.file_name()?.to_str()?.eq_ignore_ascii_case("MacOS") {
-        return None;
-    }
-    let contents = exe_dir.parent()?;
-    if !contents
-        .file_name()?
-        .to_str()?
-        .eq_ignore_ascii_case("Contents")
-    {
-        return None;
-    }
-    let bundle = contents.parent()?;
-    bundle
-        .extension()?
-        .to_str()?
-        .eq_ignore_ascii_case("app")
-        .then_some(bundle)
+    let name_eq = |p: &Path, want: &str| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(want))
+    };
+    let exe_dir = exe_path.parent().filter(|p| name_eq(p, "MacOS"))?;
+    let contents = exe_dir.parent().filter(|p| name_eq(p, "Contents"))?;
+    contents.parent().filter(|b| {
+        b.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+    })
 }
 
 /// Resolves a portable data directory beside `exe_path` when a real (non-symlink,
@@ -243,16 +321,13 @@ fn lock_file_impl(
     mut open: impl FnMut(&Path) -> io::Result<std::fs::File>,
 ) -> io::Result<std::fs::File> {
     create_parent(path)?;
-    let lock = match retry_sharing_violation(|| open(path)) {
-        Ok(file) => file,
-        Err(error) if is_symlink_open_error(&error) => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "lock path is a symlink",
-            ));
+    let lock = retry_sharing_violation(|| open(path)).map_err(|e| {
+        if is_symlink_open_error(&e) {
+            io::Error::new(io::ErrorKind::InvalidInput, "lock path is a symlink")
+        } else {
+            e
         }
-        Err(error) => return Err(error),
-    };
+    })?;
     let deadline = Deadline::after(timeout);
     loop {
         let attempt = if shared {
@@ -263,9 +338,9 @@ fn lock_file_impl(
         match attempt {
             Ok(()) => return Ok(lock),
             Err(std::fs::TryLockError::WouldBlock) => {
-                let Ok(left) = deadline.remaining_capped(Duration::from_millis(5)) else {
-                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
-                };
+                let left = deadline
+                    .remaining_capped(Duration::from_millis(5))
+                    .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
                 std::thread::sleep(left);
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
@@ -341,11 +416,14 @@ pub fn read_file_bounded(file: &std::fs::File, max_bytes: usize) -> io::Result<V
 }
 
 fn read_bounded(file: &std::fs::File, len: u64, max_bytes: usize) -> io::Result<Vec<u8>> {
-    if len > max_bytes as u64 {
-        return Err(io::Error::new(
+    let too_big = || {
+        io::Error::new(
             io::ErrorKind::InvalidData,
             "file exceeds maximum byte limit",
-        ));
+        )
+    };
+    if len > max_bytes as u64 {
+        return Err(too_big());
     }
     let mut bytes = Vec::new();
     bytes
@@ -354,10 +432,7 @@ fn read_bounded(file: &std::fs::File, len: u64, max_bytes: usize) -> io::Result<
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file exceeds maximum byte limit",
-        ));
+        return Err(too_big());
     }
     Ok(bytes)
 }
@@ -415,6 +490,37 @@ pub fn open_regular_file(path: &Path) -> io::Result<Option<std::fs::File>> {
     Ok(open_regular_with_metadata(path)?.map(|(file, _)| file))
 }
 
+fn require_regular_file(meta: &std::fs::Metadata) -> io::Result<()> {
+    let ft = meta.file_type();
+    if ft.is_dir() && !is_symlink_or_reparse(meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            "path is a directory",
+        ));
+    }
+    if !ft.is_file() || is_symlink_or_reparse(meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    Ok(())
+}
+
+fn apply_no_follow(options: &mut std::fs::OpenOptions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+}
+
 fn open_regular_with_metadata(
     path: &Path,
 ) -> io::Result<Option<(std::fs::File, std::fs::Metadata)>> {
@@ -423,20 +529,11 @@ fn open_regular_with_metadata(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let ft = meta.file_type();
-    if ft.is_dir() && !is_symlink_or_reparse(&meta) {
-        return Err(io::Error::new(
-            io::ErrorKind::IsADirectory,
-            "path is a directory",
-        ));
-    }
-    if !ft.is_file() || is_symlink_or_reparse(&meta) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path is not a regular file",
-        ));
-    }
-    let file = match retry_sharing_violation(|| open_without_following_symlink(path)) {
+    require_regular_file(&meta)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    apply_no_follow(&mut opts);
+    let file = match retry_sharing_violation(|| opts.open(path)) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) if is_symlink_open_error(&e) => {
@@ -448,19 +545,7 @@ fn open_regular_with_metadata(
         Err(e) => return Err(e),
     };
     let open_meta = file.metadata()?;
-    let open_ft = open_meta.file_type();
-    if open_ft.is_dir() && !is_symlink_or_reparse(&open_meta) {
-        return Err(io::Error::new(
-            io::ErrorKind::IsADirectory,
-            "opened target is a directory",
-        ));
-    }
-    if !open_ft.is_file() || is_symlink_or_reparse(&open_meta) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "opened target is not a regular file",
-        ));
-    }
+    require_regular_file(&open_meta)?;
     Ok(Some((file, open_meta)))
 }
 
@@ -469,7 +554,6 @@ fn is_symlink_open_error(error: &io::Error) -> bool {
     {
         error.raw_os_error() == Some(libc::ELOOP)
     }
-
     #[cfg(not(unix))]
     {
         let _ = error;
@@ -477,70 +561,27 @@ fn is_symlink_open_error(error: &io::Error) -> bool {
     }
 }
 
-fn open_without_following_symlink(path: &Path) -> io::Result<std::fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    {
-        std::fs::File::open(path)
-    }
-}
-
 fn open_lock_file(path: &Path) -> io::Result<std::fs::File> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
-                return Err(io::Error::new(
+    let check = |meta: &std::fs::Metadata| {
+        (!is_symlink_or_reparse(meta) && meta.file_type().is_file())
+            .then_some(())
+            .ok_or_else(|| {
+                io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "lock path is not a regular file",
-                ));
-            }
-        }
+                )
+            })
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => check(&meta)?,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = options.open(path)?;
-    let open_meta = file.metadata()?;
-    if !open_meta.file_type().is_file() || is_symlink_or_reparse(&open_meta) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "lock path is not a regular file",
-        ));
-    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    apply_no_follow(&mut opts);
+    let file = opts.open(path)?;
+    check(&file.metadata()?)?;
     Ok(file)
 }
 
@@ -629,25 +670,27 @@ fn write_impl(
             Err(e) => return Err(e),
         }
     }
-    let Some((tmp, mut file)) = opened else {
-        return Err(io::Error::new(
+    let (tmp, mut file) = opened.ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::AlreadyExists,
             "exhausted atomic temp file retries",
-        ));
-    };
-    let write = file.write_all(bytes).and_then(|()| {
-        if private {
-            file.sync_all()
-        } else {
-            file.sync_data()
-        }
-    });
-    let result = write.and_then(|()| {
-        retry_sharing_violation(|| {
-            check()?;
-            std::fs::rename(&tmp, path)
+        )
+    })?;
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| {
+            if private {
+                file.sync_all()
+            } else {
+                file.sync_data()
+            }
         })
-    });
+        .and_then(|()| {
+            retry_sharing_violation(|| {
+                check()?;
+                std::fs::rename(&tmp, path)
+            })
+        });
     if let Err(err) = result {
         drop(file);
         let _ = retry_sharing_violation(|| std::fs::remove_file(&tmp));
@@ -849,6 +892,9 @@ mod tests {
     #[test]
     fn read_regular_bounded_distinguishes_non_regular_targets_from_invalid_data() {
         use super::{open_regular_file, read_regular_file_bounded, read_regular_utf8_bounded};
+        fn assert_kind<T: std::fmt::Debug>(res: io::Result<T>, kind: io::ErrorKind) {
+            assert_eq!(res.unwrap_err().kind(), kind);
+        }
 
         let dir = TestDir::new("fs-read-regular");
         let missing = dir.join("missing.json");
@@ -857,13 +903,13 @@ mod tests {
 
         let subdir = dir.join("as-dir.json");
         std::fs::create_dir_all(&subdir).unwrap();
-        assert_eq!(
-            read_regular_file_bounded(&subdir, 64).unwrap_err().kind(),
-            io::ErrorKind::IsADirectory
+        assert_kind(
+            read_regular_file_bounded(&subdir, 64),
+            io::ErrorKind::IsADirectory,
         );
-        assert_eq!(
-            read_regular_utf8_bounded(&subdir, 64).unwrap_err().kind(),
-            io::ErrorKind::IsADirectory
+        assert_kind(
+            read_regular_utf8_bounded(&subdir, 64),
+            io::ErrorKind::IsADirectory,
         );
 
         let regular = dir.join("ok.json");
@@ -873,30 +919,27 @@ mod tests {
             Some("hello")
         );
         assert!(open_regular_file(&regular).unwrap().is_some());
-        assert_eq!(
-            read_regular_file_bounded(&regular, 4).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
+        assert_kind(
+            read_regular_file_bounded(&regular, 4),
+            io::ErrorKind::InvalidData,
         );
 
         let bad_utf8 = dir.join("bad-utf8.json");
         std::fs::write(&bad_utf8, [0xFF, 0xFE]).unwrap();
-        assert_eq!(
-            read_regular_utf8_bounded(&bad_utf8, 64).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
+        assert_kind(
+            read_regular_utf8_bounded(&bad_utf8, 64),
+            io::ErrorKind::InvalidData,
         );
 
         #[cfg(unix)]
         {
             let link = dir.join("link.json");
             std::os::unix::fs::symlink(&regular, &link).unwrap();
-            assert_eq!(
-                read_regular_file_bounded(&link, 64).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput
+            assert_kind(
+                read_regular_file_bounded(&link, 64),
+                io::ErrorKind::InvalidInput,
             );
-            assert_eq!(
-                open_regular_file(&link).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput
-            );
+            assert_kind(open_regular_file(&link), io::ErrorKind::InvalidInput);
         }
     }
 

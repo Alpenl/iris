@@ -118,6 +118,9 @@ pub(super) fn drag_region(area: Stateful<Div>, window: &Window) -> Stateful<Div>
         }
         grip_window(event, window);
     })
+    .on_mouse_up(MouseButton::Left, |_, _, _| {
+        crate::ui::window_drag::keep_press();
+    })
     .on_mouse_move(|event: &MouseMoveEvent, window, cx| pull_window(event, window, cx))
 }
 
@@ -201,27 +204,19 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let snapshot = self.presets_snapshot(a);
-        let label = snapshot
-            .active_name
-            .unwrap_or_else(|| a.label("默认", "Default").to_owned());
+        let (label, non_default) = self.active_preset_label(a);
         let menu_open = window.use_keyed_state::<bool>("titlebar-preset-menu", cx, |_, _| false);
         let open = *menu_open.read(cx);
         let focus = window
             .use_keyed_state::<FocusHandle>("preset-pill-focus", cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
-        let non_default = snapshot
-            .items
-            .iter()
-            .any(|item| item.active && item.id != "default");
         let disabled = self.modal_open();
         let icon_color = if open || non_default {
             t.accent
         } else {
             t.text_dim
         };
-        let toggle_menu = menu_open.clone();
         let tip_label = if a.english() {
             format!("Workspace preset · {label}")
         } else {
@@ -249,19 +244,32 @@ impl Desktop {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .tooltip(kit::tooltip_view(t, tip_label, None))
             .when(!disabled, |el| {
+                let toggle_click = menu_open.clone();
+                let toggle_ax = menu_open.clone();
+                let weak = cx.weak_entity();
                 el.cursor_pointer()
                     .hover(move |s| s.bg(t.hover))
                     .active(move |s| s.bg(t.selected))
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        if view.modal_open() {
-                            return;
-                        }
-                        toggle_menu.update(cx, |state, cx| {
-                            *state = !*state;
+                        if !view.modal_open() {
+                            toggle_click.update(cx, |state, cx| {
+                                *state = !*state;
+                                cx.notify();
+                            });
                             cx.notify();
-                        });
-                        cx.notify();
+                        }
                     }))
+                    .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                        let _ = weak.update(cx, |view, cx| {
+                            if !view.modal_open() {
+                                toggle_ax.update(cx, |state, cx| {
+                                    *state = !*state;
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            }
+                        });
+                    })
             })
             .when(disabled, |el| el.opacity(0.45))
             .child(icons::render(
@@ -297,105 +305,104 @@ impl Desktop {
         let close_bg = menu_open.clone();
         let right = px(if platform::DRAWS_CAPTION { 172. } else { 88. });
         let weak = cx.weak_entity();
+        let weak_dismiss = weak.clone();
         Some(
-            div()
-                .id("titlebar-preset-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |_, _, _, cx| {
-                        close_bg.update(cx, |open, cx| {
-                            *open = false;
-                            cx.notify();
-                        });
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .id("titlebar-preset-menu")
-                        .role(Role::Menu)
-                        .aria_label(a.label("工作区预设", "Workspace presets"))
-                        .absolute()
-                        .top(t.titlebar_h + px(4.))
-                        .right(right)
-                        .w(px(220.))
-                        .p(px(4.))
-                        .rounded(t.r_md)
-                        .bg(t.surface_raised)
-                        .border_1()
-                        .border_color(t.line_strong)
-                        .shadow(t.popover_shadow())
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .children(snapshot.items.into_iter().map(|item| {
-                            let id = item.id.clone();
-                            let close = menu_open.clone();
-                            let weak = weak.clone();
-                            div()
-                                .id(kit::stable_element_id("titlebar-preset", &item.id))
-                                .role(Role::MenuItem)
-                                .aria_label(item.label.clone())
-                                .w_full()
-                                .px(px(8.))
-                                .py(px(6.))
-                                .rounded(t.r_sm)
-                                .cursor_pointer()
-                                .bg(if item.active {
-                                    t.selected
-                                } else {
-                                    gpui::rgba(0)
-                                })
-                                .hover(move |s| s.bg(t.hover))
-                                .on_click(move |_, window, cx| {
-                                    let _ = weak.update(cx, |view, cx| {
-                                        view.select_preset_id(&id, window, cx);
-                                        close.update(cx, |open, cx| {
-                                            *open = false;
-                                            cx.notify();
-                                        });
-                                        cx.notify();
-                                    });
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            kit::ellipsis_text(item.label)
-                                                .text_size(t.text_sm)
-                                                .text_color(if item.active {
-                                                    t.accent
-                                                } else {
-                                                    t.text
-                                                }),
-                                        )
-                                        .child(
-                                            kit::ellipsis_text(item.desc)
-                                                .text_size(t.text_xs)
-                                                .text_color(t.text_dim),
-                                        ),
-                                )
-                                .when(item.active, |el| {
-                                    el.child(icons::render(
-                                        Glyph::Check,
-                                        kit::IconSize::Sm,
-                                        t.accent,
-                                        t,
-                                    ))
-                                })
-                        })),
-                ),
+            kit::menu_backdrop("titlebar-preset-backdrop", move |_, cx| {
+                close_bg.update(cx, |open, cx| {
+                    *open = false;
+                    cx.notify();
+                });
+                let _ = weak_dismiss.update(cx, |_, cx| cx.notify());
+            })
+            .child(
+                div()
+                    .id("titlebar-preset-menu")
+                    .role(Role::Menu)
+                    .aria_label(a.label("工作区预设", "Workspace presets"))
+                    .absolute()
+                    .top(t.titlebar_h + px(4.))
+                    .right(right)
+                    .w(px(220.))
+                    .p(px(4.))
+                    .rounded(t.r_md)
+                    .bg(t.surface_raised)
+                    .border_1()
+                    .border_color(t.line_strong)
+                    .shadow(t.popover_shadow())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(snapshot.items.into_iter().map(|item| {
+                        let id = item.id.clone();
+                        let close = menu_open.clone();
+                        let weak = weak.clone();
+                        let pick = move |window: &mut Window, cx: &mut App| {
+                            let _ = weak.update(cx, |view, cx| {
+                                view.select_preset_id(&id, window, cx);
+                                close.update(cx, |open, cx| {
+                                    *open = false;
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            });
+                        };
+                        let pick_ax = pick.clone();
+                        div()
+                            .id(kit::stable_element_id("titlebar-preset", &item.id))
+                            .role(Role::MenuItem)
+                            .aria_label(item.label.clone())
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(t.r_sm)
+                            .cursor_pointer()
+                            .bg(if item.active {
+                                t.selected
+                            } else {
+                                gpui::rgba(0)
+                            })
+                            .hover(move |s| s.bg(t.hover))
+                            .on_click(move |_, window, cx| pick(window, cx))
+                            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                                pick_ax(window, cx)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        kit::ellipsis_text(item.label)
+                                            .text_size(t.text_sm)
+                                            .text_color(if item.active {
+                                                t.accent
+                                            } else {
+                                                t.text
+                                            }),
+                                    )
+                                    .child(
+                                        kit::ellipsis_text(item.desc)
+                                            .text_size(t.text_xs)
+                                            .text_color(t.text_dim),
+                                    ),
+                            )
+                            .when(item.active, |el| {
+                                el.child(icons::render(
+                                    Glyph::Check,
+                                    kit::IconSize::Sm,
+                                    t.accent,
+                                    t,
+                                ))
+                            })
+                    })),
+            ),
         )
     }
 
@@ -495,7 +502,7 @@ impl Desktop {
             .then(|| self.titlebar_media_info())
             .flatten();
         let files = Some(self.gallery_button(window, cx));
-        let notes = self.keeps_notes().then(|| self.notes_button(window, cx));
+        let notes = self.notes_eligible().then(|| self.notes_button(window, cx));
         let (left, notes_right, files_right) = if self.gallery.right {
             (notes, None, files)
         } else {

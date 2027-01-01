@@ -101,6 +101,48 @@ fn offline_signed_culling() {
     });
 }
 
+async fn prepare_plan(
+    client: &ProfileClient,
+    photos: &Arc<[iris_plugin_host::culling::Photo]>,
+    filter: PhotoFilter,
+    dest: &std::path::Path,
+    job: &Job,
+) -> copy::Plan {
+    copy::Review::selected(client.clone(), photos.clone(), filter, job.clone())
+        .await
+        .unwrap()
+        .prepare(dest.to_path_buf(), job.clone())
+        .unwrap()
+}
+
+async fn setup_library(
+    root: &std::path::Path,
+    folder_name: &str,
+    leaves: &[&str],
+) -> (
+    ProfileWorker,
+    iris_app::LocalBatch,
+    Vec<Option<MediaKey>>,
+    SourceBrowser,
+) {
+    let source = root.join(folder_name);
+    fs::create_dir(&source).unwrap();
+    for leaf in leaves {
+        fs::write(source.join(leaf), IMAGE).unwrap();
+    }
+    let worker = ProfileWorker::start(root.to_path_buf(), ProfileMode::Normal)
+        .await
+        .unwrap();
+    let client = worker.client();
+    let prepared = library::prepare(&client, source, CancelToken::new())
+        .await
+        .unwrap();
+    let (batch, keys) = prepared.publish(&client).await.unwrap();
+    let rows = keys.iter().skip(1).map(|key| key.unwrap());
+    let browser = SourceBrowser::new(keys[1].unwrap().profile, rows).unwrap();
+    (worker, batch, keys, browser)
+}
+
 fn exercise<F, R>(activate: impl FnOnce(ProfileClient, std::path::PathBuf, Folder) -> F)
 where
     F: Future<Output = (Job, R)>,
@@ -110,31 +152,21 @@ where
     let root = temp.path().canonicalize().unwrap();
     let source = root.join("source");
     let output = root.join("copies");
-    fs::create_dir(&source).unwrap();
     fs::create_dir(&output).unwrap();
-    for leaf in ["a.jpg", "b.jpg", "c.jpg"] {
-        fs::write(source.join(leaf), IMAGE).unwrap();
-    }
     fs::write(output.join("b.jpg"), b"keep").unwrap();
     block_on(async {
-        let worker = ProfileWorker::start(root.clone(), ProfileMode::Normal)
-            .await
-            .unwrap();
+        let (worker, mut batch, keys, browser) =
+            setup_library(&root, "source", &["a.jpg", "b.jpg", "c.jpg"]).await;
         let client = worker.client();
-        let prepared = library::prepare(&client, source.clone(), CancelToken::new())
-            .await
-            .unwrap();
-        let (mut batch, keys) = prepared.publish(&client).await.unwrap();
         let left = keys[1].unwrap();
         let right = keys[2].unwrap();
-        let rows = || keys.iter().skip(1).map(|key| key.unwrap());
-        let browser = SourceBrowser::new(left.profile, rows()).unwrap();
         let scope = Scope::normal(left.profile.0, 5, 1, 9);
         assert!(selected_directory(&batch, &browser, scope, left).is_none());
         batch.select_media(1).unwrap();
         let folder = selected_directory(&batch, &browser, scope, left).unwrap();
         assert!(selected_directory(&batch, &browser, scope, right).is_none());
-        let another = SourceBrowser::new(left.profile, rows()).unwrap();
+        let another =
+            SourceBrowser::new(left.profile, keys.iter().skip(1).map(|k| k.unwrap())).unwrap();
         assert!(directory_album(&batch, &another, folder).is_none());
         let mut album = directory_album(&batch, &browser, folder).unwrap();
         let (job, revoke) = activate(client.clone(), root.clone(), folder).await;
@@ -261,10 +293,7 @@ where
         let bulk = root.join("bulk");
         fs::create_dir(&bulk).unwrap();
         fs::write(bulk.join("b.jpg"), b"existing").unwrap();
-        let review = copy::Review::selected(client.clone(), photos.clone(), full, job.clone())
-            .await
-            .unwrap();
-        let plan = review.prepare(bulk.clone(), job.clone()).unwrap();
+        let plan = prepare_plan(&client, &photos, full, &bulk, &job).await;
         assert_eq!(
             plan.names().collect::<Vec<_>>(),
             ["a.jpg", "b.jpg → b (2).jpg", "c.jpg"]
@@ -304,10 +333,7 @@ where
         // Cancel the limited retry. A new explicit selection still creates
         // one copy of every match, including a new copy of the first item.
         drop(retried);
-        let review = copy::Review::selected(client.clone(), photos.clone(), full, job.clone())
-            .await
-            .unwrap();
-        let plan = review.prepare(bulk.clone(), job.clone()).unwrap();
+        let plan = prepare_plan(&client, &photos, full, &bulk, &job).await;
         assert_eq!(
             plan.names().collect::<Vec<_>>(),
             ["a.jpg → a (2).jpg", "b.jpg → b (3).jpg", "c.jpg"]
@@ -322,10 +348,7 @@ where
         assert_eq!(bulk.read_dir().unwrap().count(), 6);
         let retry_folder = root.join("retry");
         fs::create_dir(&retry_folder).unwrap();
-        let review = copy::Review::selected(client.clone(), photos.clone(), full, job.clone())
-            .await
-            .unwrap();
-        let plan = review.prepare(retry_folder.clone(), job.clone()).unwrap();
+        let plan = prepare_plan(&client, &photos, full, &retry_folder, &job).await;
         fs::write(retry_folder.join("b.jpg"), b"late").unwrap();
         let result = plan
             .publish(client.clone(), photos.clone(), full, job.clone())
@@ -366,10 +389,7 @@ where
             color: PhotoColorFilter::Label(ColorLabel::Green),
             hide_rejected: true,
         };
-        let review = copy::Review::selected(client.clone(), photos.clone(), filter, job.clone())
-            .await
-            .unwrap();
-        let plan = review.prepare(output.clone(), job.clone()).unwrap();
+        let plan = prepare_plan(&client, &photos, filter, &output, &job).await;
         assert_eq!(plan.names().len(), 1);
         assert!(!output.join("b (2).jpg").exists());
         recolor(&client, right, ColorLabel::Red).await;
@@ -381,19 +401,13 @@ where
         assert_eq!(output.read_dir().unwrap().count(), 1);
 
         filter.color = PhotoColorFilter::Any;
-        let review = copy::Review::selected(client.clone(), photos.clone(), filter, job.clone())
-            .await
-            .unwrap();
-        let plan = review.prepare(output.clone(), job.clone()).unwrap();
+        let plan = prepare_plan(&client, &photos, filter, &output, &job).await;
         plan.publish(client.clone(), photos.clone(), filter, job.clone())
             .await
             .unwrap();
         assert_eq!(fs::read(output.join("b.jpg")).unwrap(), b"keep");
         assert_eq!(fs::read(output.join("b (2).jpg")).unwrap(), IMAGE);
-        let review = copy::Review::selected(client.clone(), photos.clone(), filter, job.clone())
-            .await
-            .unwrap();
-        let plan = review.prepare(output.clone(), job.clone()).unwrap();
+        let plan = prepare_plan(&client, &photos, filter, &output, &job).await;
         revoke();
         assert!(job.check().is_err());
         assert!(redone.replay(client.clone(), job.clone()).await.is_err());
@@ -438,23 +452,12 @@ where
 fn undo_rejects_another_grant_a_peer_round_trip_and_a_replaced_file() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let source = root.join("photos");
-    fs::create_dir(&source).unwrap();
-    for leaf in ["a.jpg", "b.jpg"] {
-        fs::write(source.join(leaf), IMAGE).unwrap();
-    }
     block_on(async {
-        let worker = ProfileWorker::start(root.clone(), ProfileMode::Normal)
-            .await
-            .unwrap();
+        let (worker, mut batch, keys, browser) =
+            setup_library(&root, "photos", &["a.jpg", "b.jpg"]).await;
         let client = worker.client();
-        let prepared = library::prepare(&client, source.clone(), CancelToken::new())
-            .await
-            .unwrap();
-        let (mut batch, keys) = prepared.publish(&client).await.unwrap();
         let left = keys[1].unwrap();
         let key = keys[2].unwrap();
-        let browser = SourceBrowser::new(left.profile, [left, key]).unwrap();
         batch.select_media(1).unwrap();
         let scope = Scope::normal(left.profile.0, 1, 2, 3);
         let folder = selected_directory(&batch, &browser, scope, left).unwrap();
@@ -470,20 +473,14 @@ fn undo_rejects_another_grant_a_peer_round_trip_and_a_replaced_file() {
             .await
             .unwrap();
         assert!(review.prepare(target.clone(), other.clone()).is_err());
-        let review = copy::Review::selected(client.clone(), photos.clone(), full, job.clone())
-            .await
-            .unwrap();
-        let plan = review.prepare(target.clone(), job.clone()).unwrap();
+        let plan = prepare_plan(&client, &photos, full, &target, &job).await;
         assert!(
             plan.publish(client.clone(), photos.clone(), full, other.clone())
                 .await
                 .is_err()
         );
         assert_eq!(target.read_dir().unwrap().count(), 0);
-        let review = copy::Review::selected(client.clone(), photos.clone(), full, job.clone())
-            .await
-            .unwrap();
-        let plan = review.prepare(target.clone(), job.clone()).unwrap();
+        let plan = prepare_plan(&client, &photos, full, &target, &job).await;
         fs::write(target.join("a.jpg"), b"late").unwrap();
         let conflict = plan
             .publish(client.clone(), photos.clone(), full, job.clone())

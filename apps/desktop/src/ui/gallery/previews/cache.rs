@@ -1,66 +1,110 @@
 //! The image value is opaque here. Only the owning window can release its
 //! atlas entry, including after a failed revalidation of an older picture.
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
-pub(super) struct Cache<V>(VecDeque<(u64, V)>);
+pub(super) struct Cache<V> {
+    entries: HashMap<u64, (V, u64)>,
+    order: VecDeque<(u64, u64)>,
+    clock: u64,
+    stale: usize,
+}
 
 impl<V> Default for Cache<V> {
     fn default() -> Self {
-        Self(VecDeque::new())
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            clock: 0,
+            stale: 0,
+        }
     }
 }
 
 impl<V> Cache<V> {
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.entries.len()
     }
 
     pub fn get(&self, id: u64) -> Option<&V> {
-        self.0
-            .iter()
-            .find(|(key, _)| *key == id)
-            .map(|(_, value)| value)
+        self.entries.get(&id).map(|(value, _)| value)
     }
 
-    fn remove(&mut self, id: u64) -> Option<V> {
-        let index = self.0.iter().position(|(key, _)| *key == id)?;
-        Some(self.0.remove(index)?.1)
+    fn next_stamp(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.stale > self.entries.len().saturating_mul(2) + 64 {
+            let entries = &self.entries;
+            self.order
+                .retain(|&(id, stamp)| entries.get(&id).is_some_and(|(_, cur)| *cur == stamp));
+            self.stale = 0;
+        }
     }
 
     /// Only a successful stamp check can refresh an existing tile.
     pub fn promote(&mut self, id: u64) -> bool {
-        let Some(value) = self.remove(id) else {
+        let stamp = self.next_stamp();
+        let Some((_, current)) = self.entries.get_mut(&id) else {
             return false;
         };
-        self.0.push_back((id, value));
+        *current = stamp;
+        self.stale += 1;
+        self.order.push_back((id, stamp));
+        self.compact_if_needed();
         true
     }
 
     pub fn replace(&mut self, id: u64, value: Option<V>) -> Option<V> {
-        let previous = self.remove(id);
-        if let Some(next) = value {
-            self.0.push_back((id, next));
-        }
+        let previous = match value {
+            Some(next) => {
+                let stamp = self.next_stamp();
+                let old = self.entries.insert(id, (next, stamp)).map(|(v, _)| v);
+                if old.is_some() {
+                    self.stale += 1;
+                }
+                self.order.push_back((id, stamp));
+                old
+            }
+            None => {
+                let old = self.entries.remove(&id).map(|(v, _)| v);
+                if old.is_some() {
+                    self.stale += 1;
+                }
+                old
+            }
+        };
+        self.compact_if_needed();
         previous
     }
 
     /// Evict in least-recently-validated order, preserving every visible row.
-    /// Visit each entry at most once even after a large viewport shrinks.
+    /// Visit only until enough entries are evicted, preserving relative order
+    /// of kept entries at the front without touching the remaining queue.
     pub fn trim(&mut self, limit: usize, keep: impl Fn(u64) -> bool, mut release: impl FnMut(V)) {
-        let mut excess = self.0.len().saturating_sub(limit);
+        let mut excess = self.entries.len().saturating_sub(limit);
         if excess == 0 {
             return;
         }
-        for _ in 0..self.0.len() {
-            let Some((id, value)) = self.0.pop_front() else {
+        let mut kept = Vec::new();
+        while excess > 0 {
+            let Some((id, stamp)) = self.order.pop_front() else {
                 break;
             };
-            if excess == 0 || keep(id) {
-                self.0.push_back((id, value));
-            } else {
+            if self.entries.get(&id).map(|(_, cur)| *cur) != Some(stamp) {
+                self.stale = self.stale.saturating_sub(1);
+                continue;
+            }
+            if keep(id) {
+                kept.push((id, stamp));
+            } else if let Some((value, _)) = self.entries.remove(&id) {
                 release(value);
                 excess -= 1;
             }
+        }
+        for entry in kept.into_iter().rev() {
+            self.order.push_front(entry);
         }
     }
 }
@@ -115,7 +159,7 @@ mod tests {
                     assert_eq!(tiles.replace(id, Some(id)), None);
                 }
                 tiles.trim(80, |id| visible.contains(&id), |value| released.push(value));
-                assert!(tiles.0.len() <= 80);
+                assert!(tiles.len() <= 80);
             }
             assert!(
                 visible
@@ -127,5 +171,25 @@ mod tests {
         tiles.trim(0, |_| false, |value| released.push(value));
         released.sort_unstable();
         assert_eq!(released, (0..398).step_by(2).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn repeated_promotions_and_removals_preserve_exact_lru_order_and_compact() {
+        let mut tiles = Cache::default();
+        for id in 0..10 {
+            tiles.replace(id, Some(id));
+        }
+        for _ in 0..100 {
+            assert!(tiles.promote(0));
+            assert!(tiles.promote(1));
+        }
+        assert_eq!(tiles.replace(2, None), Some(2));
+        let mut evicted = Vec::new();
+        tiles.trim(4, |id| id == 3, |v| evicted.push(v));
+        assert_eq!(evicted, [4, 5, 6, 7, 8]);
+        assert_eq!(tiles.get(3), Some(&3));
+        assert_eq!(tiles.get(9), Some(&9));
+        assert_eq!(tiles.get(0), Some(&0));
+        assert_eq!(tiles.get(1), Some(&1));
     }
 }

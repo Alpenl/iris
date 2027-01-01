@@ -15,9 +15,10 @@ use ring::digest::{Context as ShaContext, SHA256};
 use serde::{Deserialize, Serialize};
 
 use super::delta::{
-    DeltaReconstructExpectation, check_no_file_or_symlink_ancestors,
+    DeltaReconstructExpectation, apply_unix_mode, check_no_file_or_symlink_ancestors,
     compute_dir_canonical_tree_sha256, ensure_no_symlink_ancestors, fold_rel_path_key, hex_encode,
-    reconstruct_from_delta_zip_with_cancel, sanitize_delete_rel_path, validate_symlink_chains,
+    read_chunk_cancellable, reconstruct_from_delta_zip_with_cancel, sanitize_delete_rel_path,
+    validate_symlink_chains,
 };
 use super::manifest::{HttpRequestError, normalize_sha256_hex, parse_trusted_update_url};
 #[cfg(target_os = "windows")]
@@ -27,8 +28,8 @@ use super::{
     DeltaTargetKind, FallbackReason, MAX_EXTRACTED_BYTES, MAX_SYMLINK_TARGET_BYTES,
     MAX_ZIP_ENTRIES, ReleaseAssetSpec, ReleaseDeltaSpec, ReleaseUpdateInfo, ReplacementCapability,
     StageError, StagedUpdate, TargetAssetKind, UpdaterErrorKind, create_new_regular_file,
-    create_truncated_regular_file, invalid_archive, open_regular_nofollow, parse_semver,
-    probe_dir_writable, validate_relative_symlink_target, validate_relative_zip_path,
+    create_truncated_regular_file, invalid_archive, is_safe_single_filename, open_regular_nofollow,
+    parse_semver, probe_dir_writable, validate_relative_symlink_target, validate_relative_zip_path,
 };
 
 pub(super) const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
@@ -367,6 +368,14 @@ pub(super) fn inspect_exe_install_target(exe: &Path) -> InstallTargetKind {
     }
 }
 
+fn remove_staged_helper_if_regular(path: &Path, name: &str) {
+    if is_staged_helper_filename(name)
+        && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
 /// Removes stale `<updates_root>/v*` directories whose version is `<= current_version`
 /// (along with any partial downloads staged inside them) and any unlocked staged
 /// Windows swap helper copies (`.iris-updater-*.exe`) left behind after a completed swap.
@@ -383,16 +392,11 @@ pub fn cleanup_stale_updates(updates_root: &Path, current_version: &str) {
             continue;
         };
         if let Some(ver_str) = name.strip_prefix('v')
-            && let Some(dir_ver) = parse_semver(ver_str)
-            && dir_ver <= cur_semver
+            && parse_semver(ver_str).is_some_and(|dir_ver| dir_ver <= cur_semver)
         {
             let _ = fs::remove_dir_all(&path);
-        } else if is_staged_helper_filename(name)
-            && fs::symlink_metadata(&path)
-                .map(|m| m.file_type().is_file())
-                .unwrap_or(false)
-        {
-            let _ = fs::remove_file(&path);
+        } else {
+            remove_staged_helper_if_regular(&path, name);
         }
     }
 }
@@ -549,28 +553,23 @@ pub(super) fn download_and_stage_update(
         cancel,
         on_progress,
         |stage_dir, archive_path| {
-            let (payload_rel, payload_sha256) = match asset.kind {
-                TargetAssetKind::WindowsSetupExe => {
-                    verify_pe_executable_magic(archive_path)?;
-                    (asset.name.clone(), expected_sha.clone())
-                }
-                TargetAssetKind::MacAppZip => {
-                    let extract_dir = stage_dir.join("extracted");
-                    fs::create_dir_all(&extract_dir)
-                        .context("failed to create extraction directory")?;
+            let (payload_rel, payload_sha256) = if asset.kind == TargetAssetKind::WindowsSetupExe {
+                verify_pe_executable_magic(archive_path)?;
+                (asset.name.clone(), expected_sha.clone())
+            } else {
+                let extract_dir = stage_dir.join("extracted");
+                fs::create_dir_all(&extract_dir)
+                    .context("failed to create extraction directory")?;
+                let res = if asset.kind == TargetAssetKind::MacAppZip {
                     stage_macos_zip(archive_path, &extract_dir, cancel)?;
-                    let _ = fs::remove_file(archive_path);
                     ("extracted/Iris.app".to_owned(), expected_sha.clone())
-                }
-                TargetAssetKind::WindowsPortableZip | TargetAssetKind::WindowsDirDelta => {
-                    let extract_dir = stage_dir.join("extracted");
-                    fs::create_dir_all(&extract_dir)
-                        .context("failed to create extraction directory")?;
+                } else {
                     let rel = stage_windows_portable_zip(archive_path, &extract_dir, cancel)?;
-                    let _ = fs::remove_file(archive_path);
                     let tree_sha = compute_dir_canonical_tree_sha256(&stage_dir.join(&rel))?;
                     (rel, tree_sha)
-                }
+                };
+                let _ = fs::remove_file(archive_path);
+                res
             };
             Ok(StagedPayload {
                 payload_rel,
@@ -897,6 +896,14 @@ fn stream_download_verified_once(
         if downloaded > MAX_ARCHIVE_BYTES {
             return Err(DownloadAttemptError::Stage(StageError::ArchiveTooLarge));
         }
+        if let Some(expected_len) = declared_asset_size
+            && downloaded > expected_len
+        {
+            return Err(DownloadAttemptError::Stage(StageError::SizeMismatch {
+                expected: expected_len,
+                actual: downloaded,
+            }));
+        }
         hasher.update(&buf[..n]);
         file.write_all(&buf[..n])
             .context("failed to write update package to disk")
@@ -943,7 +950,7 @@ fn verify_pe_executable_magic(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify_macho_magic(path: &Path) -> Result<()> {
+fn verify_macho_executable(path: &Path) -> Result<()> {
     let mut f = open_regular_nofollow(path).context("failed to open macOS executable")?;
     let mut magic = [0u8; 4];
     f.read_exact(&mut magic)
@@ -959,6 +966,14 @@ fn verify_macho_magic(path: &Path) -> Result<()> {
         return Err(invalid_archive(
             "updated macOS binary is not a valid Mach-O executable",
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Check mode on the already-opened nofollow descriptor (zero TOCTOU).
+        if f.metadata()?.permissions().mode() & 0o111 == 0 {
+            return Err(invalid_archive("macOS update binary is not executable"));
+        }
     }
     Ok(())
 }
@@ -1014,16 +1029,16 @@ fn preflight_zip_archive(
             ));
         }
         let folded_key = fold_rel_path_key(&rel);
+        let seen_any = symlink_map.contains_key(&folded_key)
+            || file_paths.contains(&folded_key)
+            || dir_paths.contains_key(&folded_key);
         if entry.is_symlink() {
             if require_mac_app_root && !rel.starts_with("Iris.app") {
                 return Err(invalid_archive(format!(
                     "ZIP symlink outside Iris.app bundle: {raw_name}"
                 )));
             }
-            if symlink_map.contains_key(&folded_key)
-                || file_paths.contains(&folded_key)
-                || dir_paths.contains_key(&folded_key)
-            {
+            if seen_any {
                 return Err(invalid_archive(format!(
                     "duplicate or colliding ZIP symlink path: {raw_name}"
                 )));
@@ -1072,10 +1087,7 @@ fn preflight_zip_archive(
                 dir_paths.insert(folded_key, rel);
             }
         } else {
-            if symlink_map.contains_key(&folded_key)
-                || file_paths.contains(&folded_key)
-                || dir_paths.contains_key(&folded_key)
-            {
+            if seen_any {
                 return Err(invalid_archive(format!(
                     "duplicate or colliding ZIP entry path: {raw_name}"
                 )));
@@ -1115,23 +1127,13 @@ fn prepare_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
 fn verify_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
     ensure_no_symlink_ancestors(app_bundle, Path::new("Contents/MacOS/iris"))?;
     let macos_bin = app_bundle.join("Contents/MacOS/iris");
-    let macos_meta = fs::symlink_metadata(&macos_bin).map_err(|_| {
-        StageError::InvalidArchive("update archive is missing Iris.app/Contents/MacOS/iris".into())
-    })?;
-    if !macos_meta.file_type().is_file() {
-        return Err(invalid_archive(
-            "updated macOS executable must be a regular file",
-        ));
-    }
-    verify_macho_magic(&macos_bin)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if macos_bin.metadata()?.permissions().mode() & 0o111 == 0 {
-            return Err(invalid_archive("macOS update binary is not executable"));
-        }
-    }
+    require_regular_or_dir(
+        &macos_bin,
+        false,
+        "update archive is missing Iris.app/Contents/MacOS/iris",
+        "updated macOS executable must be a regular file",
+    )?;
+    verify_macho_executable(&macos_bin)?;
     if cfg!(target_os = "macos") {
         let verify = Command::new("/usr/bin/codesign")
             .args(["--verify", "--deep", "--strict"])
@@ -1167,8 +1169,9 @@ fn verify_file_sha256_bounded(path: &Path, expected_sha256: &str, max_bytes: u64
     let mut hasher = ShaContext::new(&SHA256);
     let mut total = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
+    let never = CancelToken::new();
     loop {
-        let n = file.read(&mut buf)?;
+        let n = read_chunk_cancellable(&mut file, &mut buf, &never)?;
         if n == 0 {
             break;
         }
@@ -1189,15 +1192,32 @@ fn verify_file_sha256_bounded(path: &Path, expected_sha256: &str, max_bytes: u64
     Ok(())
 }
 
+fn require_regular_or_dir(
+    path: &Path,
+    want_dir: bool,
+    missing: &str,
+    wrong: &str,
+) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).map_err(|_| invalid_archive(missing))?;
+    let ok = if want_dir {
+        meta.file_type().is_dir()
+    } else {
+        meta.file_type().is_file()
+    };
+    if !ok || iris_base::fs_util::is_symlink_or_reparse(&meta) {
+        return Err(invalid_archive(wrong));
+    }
+    Ok(meta)
+}
+
 fn verify_cached_windows_payload(
     kind: TargetAssetKind,
     stage_dir: &Path,
     payload: &Path,
     expected_payload_sha256: &str,
 ) -> Result<()> {
-    let expected_sha = normalize_sha256_hex(expected_payload_sha256).ok_or_else(|| {
-        StageError::InvalidArchive("staged Windows update missing valid SHA-256 digest".into())
-    })?;
+    let expected_sha = normalize_sha256_hex(expected_payload_sha256)
+        .ok_or_else(|| invalid_archive("staged Windows update missing valid SHA-256 digest"))?;
     if fs::symlink_metadata(stage_dir)
         .is_ok_and(|meta| iris_base::fs_util::is_symlink_or_reparse(&meta))
     {
@@ -1207,24 +1227,22 @@ fn verify_cached_windows_payload(
     }
     match kind {
         TargetAssetKind::WindowsSetupExe => {
-            let Some(file_name) = payload.file_name().and_then(|s| s.to_str()) else {
-                return Err(invalid_archive("unexpected staged Windows installer path"));
-            };
+            let file_name = payload
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| invalid_archive("unexpected staged Windows installer path"))?;
             if payload.parent() != Some(stage_dir) || !is_safe_single_filename(file_name) {
                 return Err(invalid_archive(
                     "unexpected staged Windows installer location",
                 ));
             }
-            let rel = Path::new(file_name);
-            ensure_no_symlink_ancestors(stage_dir, rel)?;
-            let meta = fs::symlink_metadata(payload).map_err(|_| {
-                StageError::InvalidArchive("missing staged Windows installer".into())
-            })?;
-            if !meta.file_type().is_file() || iris_base::fs_util::is_symlink_or_reparse(&meta) {
-                return Err(invalid_archive(
-                    "staged Windows installer is not a regular file",
-                ));
-            }
+            ensure_no_symlink_ancestors(stage_dir, Path::new(file_name))?;
+            let meta = require_regular_or_dir(
+                payload,
+                false,
+                "missing staged Windows installer",
+                "staged Windows installer is not a regular file",
+            )?;
             if meta.len() > MAX_ARCHIVE_BYTES {
                 return Err(StageError::ArchiveTooLarge.into());
             }
@@ -1239,26 +1257,20 @@ fn verify_cached_windows_payload(
                 ));
             }
             ensure_no_symlink_ancestors(stage_dir, rel)?;
-            let meta = fs::symlink_metadata(payload).map_err(|_| {
-                StageError::InvalidArchive("missing staged Windows payload directory".into())
-            })?;
-            if !meta.file_type().is_dir() || iris_base::fs_util::is_symlink_or_reparse(&meta) {
-                return Err(invalid_archive(
-                    "staged Windows payload path is not a directory",
-                ));
-            }
+            require_regular_or_dir(
+                payload,
+                true,
+                "missing staged Windows payload directory",
+                "staged Windows payload path is not a directory",
+            )?;
             ensure_no_symlink_ancestors(payload, Path::new("iris.exe"))?;
             let exe = payload.join("iris.exe");
-            let exe_meta = fs::symlink_metadata(&exe).map_err(|_| {
-                StageError::InvalidArchive("staged Windows payload missing iris.exe".into())
-            })?;
-            if !exe_meta.file_type().is_file()
-                || iris_base::fs_util::is_symlink_or_reparse(&exe_meta)
-            {
-                return Err(invalid_archive(
-                    "staged Windows iris.exe is not a regular file",
-                ));
-            }
+            require_regular_or_dir(
+                &exe,
+                false,
+                "staged Windows payload missing iris.exe",
+                "staged Windows iris.exe is not a regular file",
+            )?;
             verify_pe_executable_magic(&exe)?;
             let actual_tree = compute_dir_canonical_tree_sha256(payload)?;
             if actual_tree != expected_sha {
@@ -1284,9 +1296,13 @@ fn verify_delta_delete_list_file(stage_dir: &Path, paths: &[String]) -> Result<(
     let rel = Path::new("delete-list.txt");
     ensure_no_symlink_ancestors(stage_dir, rel)?;
     let path = stage_dir.join(rel);
-    let meta =
-        fs::symlink_metadata(&path).context("missing delete-list.txt for staged Windows delta")?;
-    if !meta.is_file() || meta.len() != expected.len() as u64 {
+    let meta = require_regular_or_dir(
+        &path,
+        false,
+        "missing delete-list.txt for staged Windows delta",
+        "invalid Windows delta delete list",
+    )?;
+    if meta.len() != expected.len() as u64 {
         return Err(invalid_archive("invalid Windows delta delete list"));
     }
     verify_file_sha256_bounded(&path, &delete_list_sha256(&expected), meta.len())
@@ -1399,29 +1415,26 @@ fn extract_zip_pure_rust_with_root_cancel(
             fs::create_dir_all(parent)?;
         }
         let mut out = create_new_regular_file(&dest)?;
-        loop {
-            if cancel.is_cancelled() {
-                return Err(StageError::Cancelled.into());
+        let res: Result<()> = (|| {
+            loop {
+                let n = read_chunk_cancellable(&mut entry, &mut copy_buf, cancel)?;
+                if n == 0 {
+                    break;
+                }
+                written_total = written_total.saturating_add(n as u64);
+                if written_total > MAX_EXTRACTED_BYTES {
+                    return Err(invalid_archive("extracted ZIP size exceeds 512 MiB limit"));
+                }
+                out.write_all(&copy_buf[..n])?;
             }
-            let n = entry.read(&mut copy_buf)?;
-            if n == 0 {
-                break;
-            }
-            written_total = written_total.saturating_add(n as u64);
-            if written_total > MAX_EXTRACTED_BYTES {
-                return Err(invalid_archive("extracted ZIP size exceeds 512 MiB limit"));
-            }
-            out.write_all(&copy_buf[..n])?;
-        }
+            Ok(())
+        })();
         drop(out);
-        #[cfg(unix)]
-        if let Some(mode) = entry.unix_mode() {
-            use std::os::unix::fs::PermissionsExt;
-            let perm = mode & 0o777;
-            if perm != 0 {
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(perm));
-            }
+        if let Err(err) = res {
+            let _ = fs::remove_file(&dest);
+            return Err(err);
         }
+        apply_unix_mode(&dest, entry.unix_mode());
     }
 
     // Pass 2: create validated symlinks after all regular files and directories exist.
@@ -1509,15 +1522,6 @@ fn load_valid_ready_marker(
         }
     }
     Some((existing_payload, marker))
-}
-
-pub(super) fn is_safe_single_filename(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 160
-        && !name.contains("..")
-        && !name.contains(['/', '\\', ':'])
-        && !name.ends_with([' ', '.'])
-        && !iris_base::text::has_control_or_bidi(name)
 }
 
 /// Spawns a detached OS process that waits for the current Iris process to exit,
@@ -1633,15 +1637,8 @@ fn sweep_stale_staged_helpers(updates_root: &Path) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if is_staged_helper_filename(name)
-            && fs::symlink_metadata(&path)
-                .map(|m| m.file_type().is_file())
-                .unwrap_or(false)
-        {
-            let _ = fs::remove_file(&path);
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            remove_staged_helper_if_regular(&path, name);
         }
     }
 }
@@ -1835,13 +1832,27 @@ mod tests {
         );
     }
 
+    fn download_spec<'a>(
+        raw_url: &'a str,
+        part_path: &'a Path,
+        expected_sha256: &'a str,
+        declared_asset_size: Option<u64>,
+        allow_loopback_http: bool,
+    ) -> super::VerifiedDownload<'a> {
+        super::VerifiedDownload {
+            raw_url,
+            part_path,
+            expected_sha256,
+            declared_asset_size,
+            allow_loopback_http,
+        }
+    }
+
     #[test]
     fn cancellation_during_payload_preparation_does_not_publish_ready_marker() {
         use std::io::{BufRead, BufReader};
 
-        let root =
-            std::env::temp_dir().join(format!("iris-updater-cancel-stage-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/setup.exe", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
@@ -1859,7 +1870,7 @@ mod tests {
         let cancel = CancelToken::new();
         let err = super::stage_update_transaction(
             &super::StageTransactionSpec {
-                updates_root: &root,
+                updates_root: root.path(),
                 version: "0.0.5",
                 file_name: "setup.exe",
                 raw_url: &url,
@@ -1888,18 +1899,12 @@ mod tests {
             super::classify_download_error(&err),
             super::UpdaterErrorKind::DownloadCancelled
         );
-        assert!(!root.join("v0.0.5/ready.json").exists());
-        std::fs::remove_dir_all(root).unwrap();
+        assert!(!root.path().join("v0.0.5/ready.json").exists());
     }
 
     #[test]
     fn transient_download_eof_retries_and_discards_partial_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "iris-updater-download-retry-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let body = (0..8192u32)
             .flat_map(|value| value.to_le_bytes())
             .collect::<Vec<_>>();
@@ -1920,37 +1925,26 @@ mod tests {
                     server_body.len()
                 );
                 stream.write_all(header.as_bytes()).unwrap();
-                if attempt == 0 {
-                    stream
-                        .write_all(&server_body[..server_body.len() / 2])
-                        .unwrap();
-                    // Dropping the stream advertises EOF before the declared
-                    // Content-Length. The retry must discard this partial file.
+                let slice = if attempt == 0 {
+                    &server_body[..server_body.len() / 2]
                 } else {
-                    stream.write_all(&server_body).unwrap();
-                }
+                    &server_body[..]
+                };
+                stream.write_all(slice).unwrap();
             }
         });
 
-        let part = dir.join("asset.zip.part");
-        let cancel = CancelToken::new();
+        let part = dir.path().join("asset.zip.part");
         let url = format!("http://{address}/asset.zip");
         super::stream_download_verified(
-            &super::VerifiedDownload {
-                raw_url: &url,
-                part_path: &part,
-                expected_sha256: &expected,
-                declared_asset_size: Some(body.len() as u64),
-                allow_loopback_http: true,
-            },
-            &cancel,
+            &download_spec(&url, &part, &expected, Some(body.len() as u64), true),
+            &CancelToken::new(),
             &mut |_, _| {},
         )
         .expect("a transient truncated response must be retried");
         server.join().unwrap();
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(std::fs::read(&part).unwrap(), body);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1959,13 +1953,8 @@ mod tests {
         use iris_base::rt::RetryPolicy;
         use std::time::{Duration, Instant};
 
-        let dir = std::env::temp_dir().join(format!(
-            "iris-updater-download-strict-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let part = dir.join("asset.zip.part");
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("asset.zip.part");
         let sha = "a".repeat(64);
 
         // The deadline can expire before connect. Never block in accept after
@@ -1982,13 +1971,7 @@ mod tests {
             thread::scope(|scope| {
                 let client = scope.spawn(|| {
                     super::stream_download_verified_with_policy(
-                        &super::VerifiedDownload {
-                            raw_url: &url,
-                            part_path: &part,
-                            expected_sha256: &sha,
-                            declared_asset_size: Some(16),
-                            allow_loopback_http: true,
-                        },
+                        &download_spec(&url, &part, &sha, Some(16), true),
                         &cancel,
                         RetryPolicy {
                             max_attempts: 3,
@@ -2006,7 +1989,6 @@ mod tests {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             if expected == DownloadCancelled {
-                                // Cancel after the request has reached the server.
                                 stream.set_nonblocking(false).unwrap();
                                 stream
                                     .set_read_timeout(Some(Duration::from_secs(2)))
@@ -2040,13 +2022,13 @@ mod tests {
         // Untrusted URL and local disk errors are classified non-retryable.
         let started = Instant::now();
         let err = super::stream_download_verified_with_policy(
-            &super::VerifiedDownload {
-                raw_url: "https://evil.invalid/update.zip",
-                part_path: &part,
-                expected_sha256: &sha,
-                declared_asset_size: Some(16),
-                allow_loopback_http: false,
-            },
+            &download_spec(
+                "https://evil.invalid/update.zip",
+                &part,
+                &sha,
+                Some(16),
+                false,
+            ),
             &CancelToken::new(),
             RetryPolicy {
                 max_attempts: 3,
@@ -2062,47 +2044,59 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_millis(500));
 
-        // Non-retryable DownloadAttemptError checks (407 proxy, TLS InvalidData, local I/O).
-        let proxy_407 = super::DownloadAttemptError::Transport(super::HttpRequestError::Proxy(
-            iris_base::net::http_client::proxy::HttpConnectRejected { status: 407 },
-        ));
-        assert!(!proxy_407.retryable());
-        let tls_bad = super::DownloadAttemptError::Transport(super::HttpRequestError::Io(
-            iris_base::net::http_client::HttpPhase::TlsHandshake,
-            std::io::ErrorKind::InvalidData,
-        ));
-        assert!(!tls_bad.retryable());
-        let disk_full = super::DownloadAttemptError::NonRetryable(anyhow::anyhow!("ENOSPC"));
-        assert!(!disk_full.retryable());
-        assert!(!super::DownloadAttemptError::Stage(super::StageError::Timeout).retryable());
+        for non_retryable in [
+            super::DownloadAttemptError::Transport(super::HttpRequestError::Proxy(
+                iris_base::net::http_client::proxy::HttpConnectRejected { status: 407 },
+            )),
+            super::DownloadAttemptError::Transport(super::HttpRequestError::Io(
+                iris_base::net::http_client::HttpPhase::TlsHandshake,
+                std::io::ErrorKind::InvalidData,
+            )),
+            super::DownloadAttemptError::NonRetryable(anyhow::anyhow!("ENOSPC")),
+            super::DownloadAttemptError::Stage(super::StageError::Timeout),
+        ] {
+            assert!(!non_retryable.retryable());
+        }
+    }
 
-        let _ = std::fs::remove_dir_all(dir);
+    fn write_marker(
+        dir: &Path,
+        sha: &str,
+        payload_sha: &str,
+        kind: super::TargetAssetKind,
+        payload_rel: &str,
+        used_delta: bool,
+        deleted: &[&str],
+    ) {
+        let marker = super::ReadyMarker {
+            version: "1.0.0".into(),
+            sha256: sha.into(),
+            payload_sha256: payload_sha.into(),
+            kind,
+            payload_rel: payload_rel.into(),
+            used_delta,
+            deleted_rel_paths: deleted.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        std::fs::write(dir.join("ready.json"), serde_json::to_vec(&marker).unwrap()).unwrap();
     }
 
     #[test]
     fn ready_marker_rejects_traversal_payload_and_unsafe_delete_paths() {
-        let dir =
-            std::env::temp_dir().join(format!("iris-updater-marker-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("stage");
         std::fs::create_dir_all(&dir).unwrap();
         let sha = "a".repeat(64);
-        let outside = dir.parent().unwrap().join("iris-outside-probe");
-        let _ = std::fs::write(&outside, b"x");
+        std::fs::write(tmp.path().join("iris-outside-probe"), b"x").unwrap();
 
-        let bad_payload = super::ReadyMarker {
-            version: "1.0.0".into(),
-            sha256: sha.clone(),
-            payload_sha256: sha.clone(),
-            kind: super::TargetAssetKind::MacAppZip,
-            payload_rel: "../iris-outside-probe".into(),
-            used_delta: false,
-            deleted_rel_paths: Vec::new(),
-        };
-        std::fs::write(
-            dir.join("ready.json"),
-            serde_json::to_vec(&bad_payload).unwrap(),
-        )
-        .unwrap();
+        write_marker(
+            &dir,
+            &sha,
+            &sha,
+            super::TargetAssetKind::MacAppZip,
+            "../iris-outside-probe",
+            false,
+            &[],
+        );
         assert!(
             super::load_valid_ready_marker(
                 &dir,
@@ -2119,140 +2113,69 @@ mod tests {
         std::fs::write(payload_dir.join("iris.exe"), b"MZ-valid-pe").unwrap();
         let tree_sha = super::compute_dir_canonical_tree_sha256(&payload_dir).unwrap();
 
-        let bad_delete = super::ReadyMarker {
-            version: "1.0.0".into(),
-            sha256: tree_sha.clone(),
-            payload_sha256: tree_sha.clone(),
-            kind: super::TargetAssetKind::WindowsDirDelta,
-            payload_rel: "extracted/Iris".into(),
-            used_delta: true,
-            deleted_rel_paths: vec!["../../etc/passwd".into()],
-        };
-        std::fs::write(
-            dir.join("ready.json"),
-            serde_json::to_vec(&bad_delete).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            super::load_valid_ready_marker(
-                &dir,
-                "1.0.0",
-                &tree_sha,
-                super::TargetAssetKind::WindowsDirDelta,
-                true
-            )
-            .is_none()
+        let kind = super::TargetAssetKind::WindowsDirDelta;
+        write_marker(
+            &dir,
+            &tree_sha,
+            &tree_sha,
+            kind,
+            "extracted/Iris",
+            true,
+            &["../../etc/passwd"],
         );
+        assert!(super::load_valid_ready_marker(&dir, "1.0.0", &tree_sha, kind, true).is_none());
 
-        let valid_delta_with_delete = super::ReadyMarker {
-            version: "1.0.0".into(),
-            sha256: tree_sha.clone(),
-            payload_sha256: tree_sha.clone(),
-            kind: super::TargetAssetKind::WindowsDirDelta,
-            payload_rel: "extracted/Iris".into(),
-            used_delta: true,
-            deleted_rel_paths: vec!["old.dll".into()],
-        };
-        std::fs::write(
-            dir.join("ready.json"),
-            serde_json::to_vec(&valid_delta_with_delete).unwrap(),
-        )
-        .unwrap();
+        write_marker(
+            &dir,
+            &tree_sha,
+            &tree_sha,
+            kind,
+            "extracted/Iris",
+            true,
+            &["old.dll"],
+        );
         // Missing delete-list.txt must invalidate the WindowsDirDelta cache hit.
-        assert!(
-            super::load_valid_ready_marker(
-                &dir,
-                "1.0.0",
-                &tree_sha,
-                super::TargetAssetKind::WindowsDirDelta,
-                true
-            )
-            .is_none()
-        );
+        assert!(super::load_valid_ready_marker(&dir, "1.0.0", &tree_sha, kind, true).is_none());
         std::fs::write(dir.join("delete-list.txt"), "old.dll\n").unwrap();
-        assert!(
-            super::load_valid_ready_marker(
-                &dir,
-                "1.0.0",
-                &tree_sha,
-                super::TargetAssetKind::WindowsDirDelta,
-                true
-            )
-            .is_some()
-        );
+        assert!(super::load_valid_ready_marker(&dir, "1.0.0", &tree_sha, kind, true).is_some());
 
         // Old schema missing payload_sha256 must fail closed as a cache miss.
-        let legacy_json = serde_json::json!({
-            "version": "1.0.0",
-            "sha256": tree_sha,
-            "kind": "windows_dir_delta",
-            "payload_rel": "extracted/Iris",
-            "used_delta": true,
-            "deleted_rel_paths": ["old.dll"]
+        let legacy = serde_json::json!({
+            "version": "1.0.0", "sha256": tree_sha, "kind": "windows_dir_delta",
+            "payload_rel": "extracted/Iris", "used_delta": true, "deleted_rel_paths": ["old.dll"]
         });
-        std::fs::write(
-            dir.join("ready.json"),
-            serde_json::to_vec(&legacy_json).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            super::load_valid_ready_marker(
-                &dir,
-                "1.0.0",
-                &tree_sha,
-                super::TargetAssetKind::WindowsDirDelta,
-                true
-            )
-            .is_none()
-        );
-
-        let _ = std::fs::remove_file(&outside);
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::write(dir.join("ready.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(super::load_valid_ready_marker(&dir, "1.0.0", &tree_sha, kind, true).is_none());
     }
 
     #[test]
     fn windows_cached_payload_and_handoff_detect_tampering_across_all_kinds() {
-        let dir = std::env::temp_dir().join(format!(
-            "iris-updater-win-verify-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
 
         // 1. WindowsSetupExe: valid PE + matching SHA-256 passes; tampered file fails both gates.
         let setup_bytes = b"MZ-installer-payload";
-        let setup_path = dir.join("Iris-1.0.0-windows-x86_64-setup.exe");
+        let setup_name = "Iris-1.0.0-windows-x86_64-setup.exe";
+        let setup_path = dir.join(setup_name);
         std::fs::write(&setup_path, setup_bytes).unwrap();
-        let setup_sha =
-            super::hex_encode(ring::digest::digest(&ring::digest::SHA256, setup_bytes).as_ref());
-        let setup_marker = super::ReadyMarker {
-            version: "1.0.0".into(),
-            sha256: setup_sha.clone(),
-            payload_sha256: setup_sha.clone(),
-            kind: super::TargetAssetKind::WindowsSetupExe,
-            payload_rel: "Iris-1.0.0-windows-x86_64-setup.exe".into(),
-            used_delta: false,
-            deleted_rel_paths: Vec::new(),
-        };
-        std::fs::write(
-            dir.join("ready.json"),
-            serde_json::to_vec(&setup_marker).unwrap(),
-        )
-        .unwrap();
+        let setup_sha = super::hex_encode(digest(&SHA256, setup_bytes).as_ref());
+        let setup_kind = super::TargetAssetKind::WindowsSetupExe;
+        write_marker(
+            dir,
+            &setup_sha,
+            &setup_sha,
+            setup_kind,
+            setup_name,
+            false,
+            &[],
+        );
         assert!(
-            super::load_valid_ready_marker(
-                &dir,
-                "1.0.0",
-                &setup_sha,
-                super::TargetAssetKind::WindowsSetupExe,
-                false
-            )
-            .is_some()
+            super::load_valid_ready_marker(dir, "1.0.0", &setup_sha, setup_kind, false).is_some()
         );
         let staged_setup = super::StagedUpdate {
             version: "1.0.0".into(),
-            kind: super::TargetAssetKind::WindowsSetupExe,
-            staging_dir: dir.clone(),
+            kind: setup_kind,
+            staging_dir: dir.to_path_buf(),
             payload_path: setup_path.clone(),
             payload_sha256: setup_sha.clone(),
             used_delta: false,
@@ -2260,17 +2183,9 @@ mod tests {
         };
         assert!(staged_setup.verify_for_handoff().is_ok());
 
-        // Tamper installer bytes -> both cache hit and handoff verification reject.
         std::fs::write(&setup_path, b"MZ-tampered-payload!").unwrap();
         assert!(
-            super::load_valid_ready_marker(
-                &dir,
-                "1.0.0",
-                &setup_sha,
-                super::TargetAssetKind::WindowsSetupExe,
-                false
-            )
-            .is_none()
+            super::load_valid_ready_marker(dir, "1.0.0", &setup_sha, setup_kind, false).is_none()
         );
         assert_eq!(
             staged_setup.verify_for_handoff().unwrap_err().0,
@@ -2284,34 +2199,21 @@ mod tests {
         std::fs::write(portable_dir.join("mpv-2.dll"), b"dll-bytes").unwrap();
         let tree_sha = super::compute_dir_canonical_tree_sha256(&portable_dir).unwrap();
         let zip_sha = "c".repeat(64);
-        let portable_marker = super::ReadyMarker {
-            version: "1.0.0".into(),
-            sha256: zip_sha.clone(),
-            payload_sha256: tree_sha.clone(),
-            kind: super::TargetAssetKind::WindowsPortableZip,
-            payload_rel: "extracted/Iris".into(),
-            used_delta: false,
-            deleted_rel_paths: Vec::new(),
-        };
-        std::fs::write(
-            dir.join("ready.json"),
-            serde_json::to_vec(&portable_marker).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            super::load_valid_ready_marker(
-                &dir,
-                "1.0.0",
-                &zip_sha,
-                super::TargetAssetKind::WindowsPortableZip,
-                false
-            )
-            .is_some()
+        let pkind = super::TargetAssetKind::WindowsPortableZip;
+        write_marker(
+            dir,
+            &zip_sha,
+            &tree_sha,
+            pkind,
+            "extracted/Iris",
+            false,
+            &[],
         );
+        assert!(super::load_valid_ready_marker(dir, "1.0.0", &zip_sha, pkind, false).is_some());
         let staged_portable = super::StagedUpdate {
             version: "1.0.0".into(),
-            kind: super::TargetAssetKind::WindowsPortableZip,
-            staging_dir: dir.clone(),
+            kind: pkind,
+            staging_dir: dir.to_path_buf(),
             payload_path: portable_dir.clone(),
             payload_sha256: tree_sha,
             used_delta: false,
@@ -2319,82 +2221,90 @@ mod tests {
         };
         assert!(staged_portable.verify_for_handoff().is_ok());
 
-        // Tamper mpv-2.dll -> both cache hit and handoff reject.
         std::fs::write(portable_dir.join("mpv-2.dll"), b"evil-dll!").unwrap();
-        assert!(
-            super::load_valid_ready_marker(
-                &dir,
-                "1.0.0",
-                &zip_sha,
-                super::TargetAssetKind::WindowsPortableZip,
-                false
-            )
-            .is_none()
-        );
+        assert!(super::load_valid_ready_marker(dir, "1.0.0", &zip_sha, pkind, false).is_none());
         assert_eq!(
             staged_portable.verify_for_handoff().unwrap_err().0,
             super::UpdaterErrorKind::Sha256Mismatch
         );
 
-        // Corrupt iris.exe magic -> handoff rejects as InvalidArchive.
         std::fs::write(portable_dir.join("iris.exe"), b"NOT_PE").unwrap();
         assert_eq!(
             staged_portable.verify_for_handoff().unwrap_err().0,
             super::UpdaterErrorKind::InvalidArchive
         );
+    }
 
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn download_aborts_immediately_when_stream_exceeds_declared_asset_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let part = tmp.path().join("oversized.part");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/big.bin", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req);
+            let body = vec![0xABu8; 4096];
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&body);
+        });
+        let err = super::stream_download_verified_with_policy(
+            &download_spec(&url, &part, &"0".repeat(64), Some(64), true),
+            &CancelToken::new(),
+            iris_base::rt::RetryPolicy {
+                max_attempts: 1,
+                timeout: std::time::Duration::from_secs(5),
+                backoff: std::time::Duration::ZERO,
+            },
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            super::classify_download_error(&err),
+            super::UpdaterErrorKind::SizeMismatch
+        );
+        assert_eq!(std::fs::metadata(&part).unwrap().len(), 0);
     }
 
     #[cfg(unix)]
     #[test]
     fn update_file_helpers_reject_symlink_targets() {
-        use std::os::unix::fs::symlink;
-
-        let dir = std::env::temp_dir().join(format!(
-            "iris-updater-nofollow-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let outside = dir.join("outside.txt");
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside.txt");
         std::fs::write(&outside, b"keep").unwrap();
-        let link = dir.join("payload");
-        symlink(&outside, &link).unwrap();
+        let link = dir.path().join("payload");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
 
         assert!(super::open_regular_nofollow(&link).is_err());
         assert!(super::create_new_regular_file(&link).is_err());
         assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
     fn extract_zip_pure_rust_caps_oversized_symlink_target() {
-        let dir =
-            std::env::temp_dir().join(format!("iris-updater-symlink-cap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let zip_path = dir.join("bomb.zip");
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("bomb.zip");
         {
-            let file = std::fs::File::create(&zip_path).unwrap();
-            let mut writer = zip::ZipWriter::new(file);
-            let huge_target = "a/".repeat(3000);
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
             writer
                 .add_symlink(
                     "Iris.app/link",
-                    &huge_target,
+                    "a/".repeat(3000),
                     zip::write::SimpleFileOptions::default(),
                 )
                 .unwrap();
             writer.finish().unwrap();
         }
-        let out_dir = dir.join("out");
+        let out_dir = dir.path().join("out");
         std::fs::create_dir_all(&out_dir).unwrap();
         let err = super::extract_zip_pure_rust(&zip_path, &out_dir).unwrap_err();
         assert!(err.to_string().contains("4096"), "got: {err:#}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

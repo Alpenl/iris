@@ -1,5 +1,6 @@
 //! Validated user markers and exports for a verified media revision.
 use super::{Action, MediaKey};
+use iris_base::text::is_unsafe_line_char;
 use iris_core::history::{TimeLink, valid_digest};
 use std::{fmt::Write, time::Duration};
 
@@ -55,7 +56,7 @@ impl Markers {
             || marker
                 .label
                 .chars()
-                .any(|ch| hidden(ch) && !matches!(ch, '\t' | '\n'))
+                .any(|ch| is_unsafe_line_char(ch) && !matches!(ch, '\t' | '\n'))
             || self.sorted.iter().any(|m| m.id == marker.id)
         {
             return false;
@@ -187,8 +188,15 @@ impl Markers {
                 "\n[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={end}"
             );
             out.push_str("title=");
-            for ch in title.replace("\r\n", "\n").replace('\r', "\n").chars() {
-                if !matches!(ch, '\n' | '\t') && hidden(ch) {
+            let mut chars = title.chars().peekable();
+            while let Some(raw) = chars.next() {
+                let ch = if raw == '\r' {
+                    chars.next_if_eq(&'\n');
+                    '\n'
+                } else {
+                    raw
+                };
+                if !matches!(ch, '\n' | '\t') && is_unsafe_line_char(ch) {
                     continue;
                 }
                 if matches!(ch, '=' | ';' | '#' | '\\' | '\n') {
@@ -223,10 +231,6 @@ fn stamp(ms: u64) -> String {
     }
 }
 
-fn hidden(ch: char) -> bool {
-    iris_base::text::is_control_or_bidi(ch) || matches!(ch, '\u{2028}' | '\u{2029}')
-}
-
 fn markdown_text(text: &str, fallback: &str) -> String {
     let mut out = String::new();
     // Keep one physical line per marker. Distinguish significant whitespace
@@ -241,7 +245,7 @@ fn markdown_text(text: &str, fallback: &str) -> String {
             ' ' if boundary || chars.peek().is_none_or(|c| c.is_whitespace()) => {
                 out.push_str("&#32;");
             }
-            _ if hidden(ch) => out.push(' '),
+            _ if is_unsafe_line_char(ch) => out.push(' '),
             _ => {
                 if ch.is_ascii_punctuation() && !matches!(ch, '.' | ',' | '-' | ':') {
                     out.push('\\');

@@ -68,7 +68,7 @@ fn lint(output: Output, file: &str, panel: bool) -> Result<Value, Diagnostic> {
         if let (Some(line), Some(col)) = (start["line"].as_u64(), start["col"].as_u64()) {
             error.position = Some(Position {
                 line: line as usize,
-                column: col as usize + 1,
+                column: (col as usize).saturating_add(1),
             });
         }
         return Err(error);
@@ -228,6 +228,14 @@ pub(crate) fn script(
         )
     })?;
     let module = samples::compile_static(file, compiled_text)?;
+    let header_changed = || {
+        problem(
+            file,
+            "@iris",
+            "transpilation changed the declaration",
+            "Use a single unchanged first-line header.",
+        )
+    };
     if panel {
         let compiled_controls = lint(tool.lint_compiled()?, file, true)?;
         if controls.get("layout").is_some() && compiled_controls != controls {
@@ -246,25 +254,18 @@ pub(crate) fn script(
                 "Export a panel(ui, context) function.",
             ));
         }
-        if samples::optional_header(file, utf8)?.is_some()
-            && input::script(compiled_text).map(|s| s.0) != input::script(utf8).map(|s| s.0)
+        let had_header = samples::optional_header(file, utf8)?.is_some();
+        let compiled_has_header = samples::optional_header(file, compiled_text)?.is_some();
+        if had_header != compiled_has_header
+            || (had_header
+                && input::script(compiled_text).map(|s| s.0) != input::script(utf8).map(|s| s.0))
         {
-            return Err(problem(
-                file,
-                "@iris",
-                "transpilation changed the declaration",
-                "Use a single unchanged first-line header.",
-            ));
+            return Err(header_changed());
         }
     } else {
         samples::javascript_checked(file, &output.stdout)?;
         if input::script(compiled_text).map(|s| s.0) != input::script(utf8).map(|s| s.0) {
-            return Err(problem(
-                file,
-                "@iris",
-                "transpilation changed the declaration",
-                "Use a single unchanged first-line header.",
-            ));
+            return Err(header_changed());
         }
     }
     Ok(VerifiedScript {

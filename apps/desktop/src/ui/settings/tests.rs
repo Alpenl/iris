@@ -6,8 +6,8 @@ use super::{
         stepper_value, toggle_value,
     },
     types::{
-        AboutLink, AboutSnapshot, Category, GeneralSnapshot, PluginEntry, PluginsSnapshot,
-        PresetsSnapshot, SettingsState, ShortcutRow, ShortcutsSnapshot, Subpage,
+        AboutLink, AboutSnapshot, Category, GeneralSnapshot, GestureRow, PluginEntry,
+        PluginsSnapshot, PresetsSnapshot, SettingsState, ShortcutRow, ShortcutsSnapshot, Subpage,
     },
 };
 use crate::ui::kit::UiSize;
@@ -20,12 +20,17 @@ fn sample_state() -> SettingsState {
         resolved_english: false,
         notice: None,
         alternate_mono: Some("Menlo"),
-        installed_ui_fonts: vec!["PingFang SC".into()],
-        installed_mono_fonts: vec!["Menlo".into()],
         plugin_themes: Vec::new(),
         general: GeneralSnapshot::default(),
         presets: PresetsSnapshot::default(),
-        gestures: Vec::new(),
+        gestures: vec![GestureRow {
+            content: "video".into(),
+            slot: "wheel".into(),
+            label_zh: "滚轮".into(),
+            label_en: "Scroll wheel".into(),
+            value: "volume".into(),
+            options: Vec::new(),
+        }],
         shortcuts: ShortcutsSnapshot {
             rows: vec![ShortcutRow {
                 id: "toggle_pause".into(),
@@ -50,7 +55,6 @@ fn sample_state() -> SettingsState {
                 is_error: false,
                 can_uninstall: true,
                 permissions: Vec::new(),
-                diagnostics: String::new(),
             }],
             ..PluginsSnapshot::default()
         },
@@ -149,6 +153,13 @@ fn search_matches_all_7_categories_aliases_themes_subpages_and_empty() {
     // Empty / unmatched
     assert!(search(&state, "   ", false).is_empty());
     assert!(search(&state, "definitely-no-such-setting-xyz", true).is_empty());
+
+    // Gesture search targets Playback -> Advanced -> Mouse & Gestures
+    assert!(
+        search(&state, "滚轮", false)
+            .iter()
+            .any(|h| matches!(h.target, SearchTarget::Gestures))
+    );
 }
 
 #[test]
@@ -239,6 +250,23 @@ fn jump_expands_advanced_and_epoch_guards_stale_clear() {
     assert_eq!(nav.subpage, Some(Subpage::Backup));
     nav.select_category(Category::About);
     assert_eq!(nav.subpage, None);
+
+    // Opening gestures expands Playback Advanced and points past Playback rows.
+    let mut gnav = JumpState::default();
+    let gslot = gnav.open_gestures();
+    assert_eq!(gnav.category, Category::Playback);
+    assert!(gnav.advanced_open[Category::Playback.index()]);
+    // Page title (1) + 10 main rows + 2 non-Playback headings (Window, Screenshots)
+    // + Advanced toggle (1) + 8 adv rows + 2 non-Playback headings (Screenshots, Photos) = 24.
+    assert_eq!(gslot, 24);
+    // Page title (1) + 0 heading for first Playback group -> EndBehavior sits at child 1.
+    assert_eq!(
+        scroll_slot_for(SettingId::EndBehavior, Category::Playback),
+        1
+    );
+    // Appearance: title (0), hero (1), UiSize (2); Theme jumps to top (0).
+    assert_eq!(scroll_slot_for(SettingId::Theme, Category::Appearance), 0);
+    assert_eq!(scroll_slot_for(SettingId::UiSize, Category::Appearance), 2);
 }
 
 #[test]

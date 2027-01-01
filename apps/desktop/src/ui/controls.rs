@@ -522,6 +522,24 @@ impl Desktop {
         }
     }
 
+    pub(super) fn step_queue_action(
+        &mut self,
+        step: QueueStep,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.gallery.cancel_drag(cx);
+        self.cancel_preview(cx);
+        self.cancel_speed(cx);
+        if self.step_slideshow(step, window, cx) {
+            return;
+        }
+        self.checkpoint_progress(cx);
+        if let Some(action) = self.player.step_queue(step) {
+            self.queue_action(action, window, cx);
+        }
+    }
+
     fn step_dock_queue(
         &mut self,
         owner: LoadId,
@@ -536,16 +554,7 @@ impl Desktop {
         {
             return;
         }
-        self.gallery.cancel_drag(cx);
-        self.cancel_preview(cx);
-        self.cancel_speed(cx);
-        if self.step_slideshow(step, window, cx) {
-            return;
-        }
-        self.checkpoint_progress(cx);
-        if let Some(action) = self.player.step_queue(step) {
-            self.queue_action(action, window, cx);
-        }
+        self.step_queue_action(step, window, cx);
     }
 
     /// The dock lies on the picture. Only the floating style is a narrow card.
@@ -553,17 +562,12 @@ impl Desktop {
         window.is_fullscreen() || self.chrome_over_picture(window) || self.dock_floating
     }
 
-    fn dock_slot_occupancy(&self, cx: &Context<Self>) -> DockSlotOccupancy {
-        let mode = self.plugins_profile_mode();
-        let center = self.plugin_center.read(cx);
-        DockSlotOccupancy {
-            toolbar_buttons: center.toolbar_items(mode).len(),
-            status_badges: center.status_badges(mode).len(),
-            has_stream_variant: false,
-        }
-    }
-
-    fn dock_visibility(&self, window: &Window, cx: &Context<Self>) -> DockVisibility {
+    fn dock_visibility_for(
+        &self,
+        occupancy: DockSlotOccupancy,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> DockVisibility {
         let [left, right] = self.gallery.insets(window);
         let [over_left, over_right] = self.gallery.dock_sides(window);
         let width = f32::from(window.viewport_size().width) - left - right - over_left - over_right;
@@ -572,14 +576,23 @@ impl Desktop {
         } else {
             width
         };
-        let is_photo = self.player.state().still_image;
-        let occupancy = self.dock_slot_occupancy(cx);
         DockVisibility::for_width_with_occupancy(
             width,
             self.workspace_appearance(cx).tokens().ui_scale,
-            is_photo,
+            self.player.state().still_image,
             occupancy,
         )
+    }
+
+    fn dock_visibility(&self, window: &Window, cx: &Context<Self>) -> DockVisibility {
+        let mode = self.plugins_profile_mode();
+        let center = self.plugin_center.read(cx);
+        let occupancy = DockSlotOccupancy {
+            toolbar_buttons: center.toolbar_items(mode).len(),
+            status_badges: center.status_badges(mode).len(),
+            has_stream_variant: false,
+        };
+        self.dock_visibility_for(occupancy, window, cx)
     }
 
     pub(super) fn step_dock_button(
@@ -915,6 +928,54 @@ impl Desktop {
         true
     }
 
+    fn dispatch_modal_key(
+        &mut self,
+        key: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.viewer_picker.is_some() {
+            self.viewer_picker_key(key, window, cx);
+        } else if self.document.is_some() {
+            self.document_key(key, window, cx);
+        } else if self.sources.is_some() {
+            self.sources_key(key, window, cx);
+        } else if self.culling.is_open() {
+            self.culling_key(key, window, cx);
+        } else if self.study.is_open() {
+            self.study_key(key, window, cx);
+        } else if self.marker_panel_open() {
+            self.marker_panel_key(key, window, cx);
+        } else if self.details.is_open() {
+            self.details_key(key, window, cx);
+        } else if self.plugins.is_some() {
+            self.plugins_key(key, window, cx);
+        } else if self.feedback.is_some() {
+            self.feedback_key(key, window, cx);
+        } else if self.feed.is_some() {
+            self.feed_key(key, window, cx);
+        } else if self.jump.is_some() {
+            self.jump_key(key, window, cx);
+        } else if self.more.is_open() {
+            self.more_key(key, window, cx);
+        } else if self.stage_menu.is_some() {
+            self.context_menu_key(key, window, cx);
+        } else if self.gallery_menu_open() {
+            self.gallery_menu_key(key, window, cx);
+        } else if self.speed.menu.is_some() {
+            self.speed_menu_key(key, window, cx);
+        } else if self.subtitles.is_open() {
+            self.subtitle_key(key, window, cx);
+        } else if self.audio_output.is_open() {
+            self.output_key(key, window, cx);
+        } else if self.audio_controls.is_open() {
+            self.audio_panel_key(key, window, cx);
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub(super) fn key(
         &mut self,
         owner: Option<LoadId>,
@@ -954,85 +1015,25 @@ impl Desktop {
             return;
         }
         if !closing {
-            if self.viewer_picker.is_some() {
-                self.viewer_picker_key(key, window, cx);
-                return;
-            }
-            if self.document.is_some() {
-                self.document_key(key, window, cx);
-                return;
-            }
-            if self.sources.is_some() {
-                self.sources_key(key, window, cx);
-                return;
-            }
-            if self.culling.is_open() {
-                self.culling_key(key, window, cx);
-                return;
-            }
-            if self.study.is_open() {
-                self.study_key(key, window, cx);
-                return;
-            }
-            if self.marker_panel_open() {
-                self.marker_panel_key(key, window, cx);
-                return;
-            }
-            if self.details.is_open() {
-                self.details_key(key, window, cx);
-                return;
-            }
-            if self.plugins.is_some() {
-                self.plugins_key(key, window, cx);
-                return;
-            }
-            if self.feedback.is_some() {
-                self.feedback_key(key, window, cx);
-                return;
-            }
-            if self.feed.is_some() {
-                self.feed_key(key, window, cx);
-                return;
-            }
-            if self.jump.is_some() {
-                self.jump_key(key, window, cx);
-                return;
-            }
-            if self.more.is_open() {
-                self.more_key(key, window, cx);
-                return;
-            }
-            if self.stage_menu.is_some() {
-                self.context_menu_key(key, window, cx);
-                return;
-            }
-            if self.gallery_menu_open() {
-                self.gallery_menu_key(key, window, cx);
-                return;
-            }
-            if self.speed.menu.is_some() {
-                self.speed_menu_key(key, window, cx);
-                return;
-            }
-            if self.subtitles.is_open() {
-                self.subtitle_key(key, window, cx);
-                return;
-            }
-            if self.audio_output.is_open() {
-                self.output_key(key, window, cx);
-                return;
-            }
-            if self.audio_controls.is_open() {
-                self.audio_panel_key(key, window, cx);
-                return;
-            }
-            if self.choosing {
+            if self.dispatch_modal_key(key, window, cx) || self.choosing {
                 return;
             }
             if stroke.key == "f6" {
                 self.window_activity(window, cx);
             }
             if self.gallery.search_focused(window, cx) {
+                if stroke.key == "escape"
+                    && !key.is_held
+                    && let Some(has_draft) = self.gallery.search_escape_has_draft(cx)
+                {
+                    if has_draft {
+                        self.clear_gallery_search(window, cx);
+                    } else {
+                        self.focus_gallery_list(window, cx);
+                    }
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
                 return;
             }
             if self.gallery_key(key, window, cx) {
@@ -1210,7 +1211,23 @@ impl Desktop {
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
         let floating = self.dock_floats(window);
-        let vis = self.dock_visibility(window, cx);
+        let plugin_mode = self.plugins_profile_mode();
+        let (all_toolbar_items, all_status_items) = {
+            let center = self.plugin_center.read(cx);
+            (
+                center.toolbar_items(plugin_mode),
+                center.status_badges(plugin_mode),
+            )
+        };
+        let vis = self.dock_visibility_for(
+            DockSlotOccupancy {
+                toolbar_buttons: all_toolbar_items.len(),
+                status_badges: all_status_items.len(),
+                has_stream_variant: false,
+            },
+            window,
+            cx,
+        );
         let pad_x = dock_row_pad_x(vis.compact);
         let elapsed = time_label(state.position);
         let range = self.timeline_range();
@@ -1452,77 +1469,71 @@ impl Desktop {
             (self.fine_tools && !state.still_image && state.duration.is_some()).then(|| {
                 let can_step = state.can_step_frames;
                 let can_fwd = can_step && !state.ended;
-                let back_btn = kit::style_mono_button(
-                    command_button(
+                let ab_active = state.ab_loop != iris_app::AbLoop::Off;
+                let fine_btn = |id: &'static str,
+                                label: &'static str,
+                                text: &'static str,
+                                px_pad: f32,
+                                focus: &gpui::FocusHandle,
+                                cmd: iris_app::shortcuts::Command,
+                                action: Action,
+                                enabled: bool,
+                                active: bool| {
+                    kit::style_mono_button(
+                        command_button(id, label, focus, cx, move |view, _, cx| {
+                            if enabled && owner.is_some_and(|id| view.player.is_current(id)) {
+                                view.perform(action, cx);
+                            }
+                        })
+                        .when(!enabled, |el| {
+                            el.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+                        })
+                        .tooltip(kit::tooltip_view(
+                            t,
+                            label,
+                            self.key_hint(cmd),
+                        )),
+                        active,
+                        !enabled,
+                        t,
+                    )
+                    .px(px(px_pad))
+                    .child(text)
+                };
+                group()
+                    .child(fine_btn(
                         "dock-frame-back",
                         a.label("上一帧", "Previous frame"),
+                        "−1f",
+                        5.,
                         &frame_back_h,
-                        cx,
-                        move |view, _, cx| {
-                            if can_step && owner.is_some_and(|id| view.player.is_current(id)) {
-                                view.perform(Action::FrameBack, cx);
-                            }
-                        },
-                    )
-                    .tooltip(kit::tooltip_view(
-                        t,
-                        a.label("上一帧", "Previous frame"),
-                        self.key_hint(iris_app::shortcuts::Command::FrameBack),
-                    )),
-                    false,
-                    !can_step,
-                    t,
-                )
-                .px(px(5.))
-                .child("−1f");
-                let fwd_btn = kit::style_mono_button(
-                    command_button(
+                        iris_app::shortcuts::Command::FrameBack,
+                        Action::FrameBack,
+                        can_step,
+                        false,
+                    ))
+                    .child(fine_btn(
                         "dock-frame-fwd",
                         a.label("下一帧", "Next frame"),
+                        "+1f",
+                        5.,
                         &frame_fwd_h,
-                        cx,
-                        move |view, _, cx| {
-                            if can_fwd && owner.is_some_and(|id| view.player.is_current(id)) {
-                                view.perform(Action::FrameForward, cx);
-                            }
-                        },
-                    )
-                    .tooltip(kit::tooltip_view(
-                        t,
-                        a.label("下一帧", "Next frame"),
-                        self.key_hint(iris_app::shortcuts::Command::FrameForward),
-                    )),
-                    false,
-                    !can_fwd,
-                    t,
-                )
-                .px(px(5.))
-                .child("+1f");
-                let ab_active = state.ab_loop != iris_app::AbLoop::Off;
-                let ab_btn = kit::style_mono_button(
-                    command_button(
+                        iris_app::shortcuts::Command::FrameForward,
+                        Action::FrameForward,
+                        can_fwd,
+                        false,
+                    ))
+                    .child(fine_btn(
                         "dock-ab-loop",
                         a.label("A-B 循环", "A-B loop"),
+                        "A-B",
+                        6.,
                         &ab_h,
-                        cx,
-                        move |view, _, cx| {
-                            if owner.is_some_and(|id| view.player.is_current(id)) {
-                                view.perform(Action::CycleAbLoop, cx);
-                            }
-                        },
-                    )
-                    .tooltip(kit::tooltip_view(
-                        t,
-                        a.label("A-B 循环", "A-B loop"),
-                        self.key_hint(iris_app::shortcuts::Command::CycleAbLoop),
-                    )),
-                    ab_active,
-                    false,
-                    t,
-                )
-                .px(px(6.))
-                .child("A-B");
-                group().child(back_btn).child(fwd_btn).child(ab_btn)
+                        iris_app::shortcuts::Command::CycleAbLoop,
+                        Action::CycleAbLoop,
+                        true,
+                        ab_active,
+                    ))
             });
         let fav_uri = self.current_favorite_uri();
         let is_fav = fav_uri
@@ -1541,6 +1552,9 @@ impl Desktop {
                         view.toggle_current_favorite(cx);
                     }
                 })
+                .when(!can_fav, |el| {
+                    el.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+                })
                 .tooltip(kit::tooltip_view(t, label, None)),
                 if is_fav { Glyph::StarFill } else { Glyph::Star },
                 is_fav,
@@ -1558,6 +1572,9 @@ impl Desktop {
                         view.begin_details(window, cx);
                     }
                 })
+                .when(!can_info, |el| {
+                    el.a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+                })
                 .tooltip(kit::tooltip_view(t, label, None)),
                 Glyph::Info,
                 self.details.is_open(),
@@ -1566,27 +1583,14 @@ impl Desktop {
                 t,
             )
         });
-        let plugin_mode = self.plugins_profile_mode();
-        let plugin_toolbar_items: Vec<_> = if vis.toolbar_inline > 0 {
-            self.plugin_center
-                .read(cx)
-                .toolbar_items(plugin_mode)
-                .into_iter()
-                .take(vis.toolbar_inline)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let plugin_status_items: Vec<_> = if vis.status_inline > 0 {
-            self.plugin_center
-                .read(cx)
-                .status_badges(plugin_mode)
-                .into_iter()
-                .take(vis.status_inline)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let plugin_toolbar_items: Vec<_> = all_toolbar_items
+            .into_iter()
+            .take(vis.toolbar_inline)
+            .collect();
+        let plugin_status_items: Vec<_> = all_status_items
+            .into_iter()
+            .take(vis.status_inline)
+            .collect();
         let options = group()
             .when(!plugin_status_items.is_empty(), |v| {
                 v.children(
@@ -1618,6 +1622,8 @@ impl Desktop {
                         .enumerate()
                         .map(|(i, item)| {
                             let plugin_id = item.plugin_id;
+                            let plugin_id_ax = plugin_id.clone();
+                            let weak_ax = cx.weak_entity();
                             let label = item.label;
                             kit::style_mono_button(
                                 div()
@@ -1628,6 +1634,18 @@ impl Desktop {
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         view.begin_plugins_for(Some(&plugin_id), window, cx);
                                     }))
+                                    .on_a11y_action(
+                                        AccessibleAction::Click,
+                                        move |_, window, cx| {
+                                            let _ = weak_ax.update(cx, |view, cx| {
+                                                view.begin_plugins_for(
+                                                    Some(&plugin_id_ax),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    )
                                     .px(px(5.))
                                     .child(label),
                                 false,
@@ -1677,22 +1695,30 @@ impl Desktop {
                 cx.notify();
             }
         });
-        if floating {
-            // Keep the floating dock card free of `overflow_hidden` so the hover
-            // preview card (`seek-preview`) can float cleanly above Row 0.
-            let card_bg = if self.chrome_over_picture(window) {
+        let dock_body = div()
+            .on_children_prepainted(measure)
+            .id(if floating {
+                "playback-dock-card"
+            } else {
+                "playback-dock"
+            })
+            .w_full()
+            .flex()
+            .flex_col()
+            .bg(if floating && self.chrome_over_picture(window) {
                 t.overlay
             } else {
                 t.dock_bg
-            };
-            let card = div()
-                .on_children_prepainted(measure)
-                .id("playback-dock-card")
-                .w_full()
-                .flex()
-                .flex_col()
-                .bg(card_bg)
-                .border_color(t.line_strong)
+            })
+            .border_color(t.line_strong)
+            .on_hover(hover_listener)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(timeline)
+            .child(footer);
+        if floating {
+            // Keep the floating dock card free of `overflow_hidden` so the hover
+            // preview card (`seek-preview`) can float cleanly above Row 0.
+            let card = dock_body
                 .map(|v| {
                     if self.dock_floating {
                         v.max_w(px(FLOATING_DOCK_MAX_W))
@@ -1704,12 +1730,8 @@ impl Desktop {
                     }
                 })
                 .occlude()
-                .on_hover(hover_listener)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_scroll(|_, _, cx| cx.stop_propagation())
-                .children(timeline)
-                .child(footer);
+                .on_scroll(|_, _, cx| cx.stop_propagation());
             let [left, right] = self.gallery.dock_sides(window);
             div()
                 .absolute()
@@ -1722,21 +1744,7 @@ impl Desktop {
                 .child(card)
                 .into_any_element()
         } else {
-            div()
-                .on_children_prepainted(measure)
-                .id("playback-dock")
-                .flex_none()
-                .w_full()
-                .flex()
-                .flex_col()
-                .bg(t.dock_bg)
-                .border_t_1()
-                .border_color(t.line_strong)
-                .on_hover(hover_listener)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .children(timeline)
-                .child(footer)
-                .into_any_element()
+            dock_body.flex_none().border_t_1().into_any_element()
         }
     }
 

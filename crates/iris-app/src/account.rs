@@ -336,7 +336,7 @@ impl Account {
         true
     }
 
-    fn check_request(&mut self, req: &Request, now: Instant) -> Result<(), Error> {
+    fn check_request(&mut self, req: &Request, now: Instant) -> Result<&mut Pending, Error> {
         if !self.matches(req) {
             return Err(Error::Stale);
         }
@@ -344,7 +344,7 @@ impl Account {
             self.pending = None;
             return Err(Error::Expired);
         }
-        Ok(())
+        self.pending.as_mut().ok_or(Error::Stale)
     }
 
     /// Called only after the browser adapter validates its one-use OAuth
@@ -355,11 +355,10 @@ impl Account {
         provider: Provider,
         now: Instant,
     ) -> Result<(), Error> {
-        self.check_request(req, now)?;
+        let pending = self.check_request(req, now)?;
         if req.action.browser() != Some(provider) {
             return Err(Error::WrongTarget);
         }
-        let pending = self.pending.as_mut().ok_or(Error::Stale)?;
         if pending.callback_used {
             return Err(Error::Stale);
         }
@@ -375,8 +374,7 @@ impl Account {
         now: Instant,
         send: impl FnOnce(&Request) -> T,
     ) -> Result<Response<T>, Error> {
-        self.check_request(req, now)?;
-        let pending = self.pending.as_mut().ok_or(Error::Stale)?;
+        let pending = self.check_request(req, now)?;
         if pending.in_flight {
             return Err(Error::Stale);
         }
@@ -427,12 +425,7 @@ impl Account {
         now: Instant,
         remember: impl FnOnce(Slot) -> Result<(), VaultError>,
     ) -> Result<Retention, Error> {
-        self.check_request(req, now)?;
-        if self
-            .pending
-            .as_ref()
-            .is_none_or(|p| p.in_flight != dispatched)
-        {
+        if self.check_request(req, now)?.in_flight != dispatched {
             return Err(Error::Stale);
         }
         let callback_used = self.pending.take().ok_or(Error::Stale)?.callback_used;
