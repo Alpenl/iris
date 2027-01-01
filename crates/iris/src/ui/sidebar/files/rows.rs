@@ -170,6 +170,7 @@ fn entry_action_buttons(
             let fid = folder_id.cloned();
             let aid = action.id.clone();
             let row_uri = uri.clone();
+            let comment_button = action.icon.as_deref() == Some("message-circle");
             let svg_path = action
                 .icon
                 .as_deref()
@@ -178,6 +179,13 @@ fn entry_action_buttons(
             div()
                 .id(directory_action_id(id_prefix, uri, &action.id))
                 .size(px(ENTRY_ACTION_BTN_SIZE))
+                .when(comment_button, |d| {
+                    d.w(px(50.))
+                        .px(px(4.))
+                        .gap(px(3.))
+                        .text_size(t.text_xs)
+                        .text_color(t.text_dim)
+                })
                 .flex_none()
                 .flex()
                 .items_center()
@@ -202,6 +210,7 @@ fn entry_action_buttons(
                     );
                 }))
                 .child(svg().path(svg_path).size(t.icon_sm).text_color(t.text_dim))
+                .when(comment_button, |d| d.child("评论"))
                 .into_any_element()
         })
         .collect()
