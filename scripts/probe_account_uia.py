@@ -22,11 +22,17 @@ else:
 LABELS = {
     "google": "模拟登录 A · Google",
     "github": "模拟登录 B · GitHub",
-    "edit": "发送一条模拟收藏修改",
+    "create": "创建模拟空间并保管恢复码",
+    "samples": "在本机添加四类合成记录",
+    "favorites": "切换收藏",
+    "all": "选择全部四类",
+    "preview": "预览选中类别的合并结果",
+    "confirm": "确认合并并发送所选修改",
+    "recover": "使用模拟恢复码解锁并换码",
     "logout": "退出模拟账号",
     "cancel": "取消一次 A 登录，保留回执",
     "login-reply": "送回旧登录回执",
-    "edit-reply": "送回收藏回执",
+    "edit-reply": "送回同步回执",
     "link": "尝试绑定同邮箱的另一账号",
     "unlink": "尝试移除最后一种登录方式",
     "repository": "授权模拟私库",
@@ -46,28 +52,48 @@ PENDING = "修改待确认。可先退出再送回回执。"
 OUT = "已退出，未确认的修改留在原账号。"
 STALE = "已拒收失效的回执或操作。"
 REVOKED = "已撤回所选模拟授权。"
+DEVICE = "设备 1"
+LOCKED = DEVICE + " · 未解锁"
+OPEN = DEVICE + " · 已解锁 · "
+EMPTY = OPEN + "尚未选择"
+FAVORITES = OPEN + "收藏"
+ALL = OPEN + "收藏 / 书签 / 命名列表 / 进度"
+SELECTED = "范围已更新，请重新预览。"
+REVIEWED = "已读取模拟服务，未上传。"
+DISCLOSURE = "模拟服务可见账号、设备、编号、修订和用量。"
+
 
 # The helper receives only control IDs and search terms. Check the returned
 # state, count and status separately, including consecutive rejected replies.
 STEPS = (
-    ("google", A + "0", 1, NONE, ACCESS),
-    ("edit", A + "1", 2, NONE, PENDING),
-    ("logout", GUEST, 2, NONE, OUT),
-    ("cancel", GUEST, 3, NONE, "登录已取消。可切换账号再送回旧回执。"),
-    ("github", B + "0", 4, NONE, ACCESS),
-    ("login-reply", B + "0", 4, NONE, STALE),
-    ("edit-reply", B + "0", 4, NONE, STALE),
-    ("link", B + "0", 5, NONE, "登录方式属于另一账号，未合并。"),
-    ("unlink", B + "0", 5, NONE, "须保留一种登录方式。"),
-    ("repository", B + "0", 6, REPO, ACCESS),
-    ("source", B + "0", 7, BOTH, ACCESS),
-    ("revoke-repository", B + "0", 7, SOURCE, REVOKED),
-    ("repository", B + "0", 8, BOTH, ACCESS),
-    ("revoke-source", B + "0", 8, REPO, REVOKED),
-    ("logout", GUEST, 8, REPO, OUT),
-    ("google", A + "1", 9, REPO, ACCESS),
-    ("edit", A + "1", 10, REPO, PENDING),
-    ("edit-reply", A + "0", 10, REPO, "模拟收藏已确认。"),
+    ("google", A + "0", 1, NONE, LOCKED, ACCESS),
+    ("create", A + "0", 2, NONE, EMPTY, "已保管模拟恢复码。请选择同步范围。"),
+    ("samples", A + "0", 2, NONE, EMPTY, "已修改本机样本，未上传。"),
+    ("favorites", A + "0", 2, NONE, FAVORITES, SELECTED),
+    ("preview", A + "0", 3, NONE, FAVORITES + f" 本机 4 · 远端 0 · 未选 3 · 冲突 0 {DISCLOSURE}", REVIEWED),
+    ("confirm", A + "1", 4, NONE, FAVORITES, PENDING),
+    ("logout", GUEST, 4, NONE, DEVICE, OUT),
+    ("cancel", GUEST, 5, NONE, DEVICE, "登录已取消。可切换账号再送回旧回执。"),
+    ("github", B + "0", 6, NONE, LOCKED, ACCESS),
+    ("login-reply", B + "0", 6, NONE, LOCKED, STALE),
+    ("edit-reply", B + "0", 6, NONE, LOCKED, STALE),
+    ("link", B + "0", 7, NONE, LOCKED, "登录方式属于另一账号，未合并。"),
+    ("unlink", B + "0", 7, NONE, LOCKED, "须保留一种登录方式。"),
+    ("repository", B + "0", 8, REPO, LOCKED, ACCESS),
+    ("source", B + "0", 9, BOTH, LOCKED, ACCESS),
+    ("revoke-repository", B + "0", 9, SOURCE, LOCKED, REVOKED),
+    ("repository", B + "0", 10, BOTH, LOCKED, ACCESS),
+    ("revoke-source", B + "0", 10, REPO, LOCKED, REVOKED),
+    ("logout", GUEST, 10, REPO, DEVICE, OUT),
+    ("google", A + "1", 11, REPO, LOCKED, ACCESS),
+    ("recover", A + "1", 12, REPO, EMPTY, "已解锁，原模拟恢复码失效。"),
+    ("favorites", A + "1", 12, REPO, FAVORITES, SELECTED),
+    ("preview", A + "1", 13, REPO, FAVORITES + f" 本机 4 · 远端 1 · 未选 3 · 冲突 0 {DISCLOSURE}", REVIEWED),
+    ("confirm", A + "0", 13, REPO, FAVORITES, "已合并，无需上传。"),
+    ("all", A + "0", 13, REPO, ALL, SELECTED),
+    ("preview", A + "0", 14, REPO, ALL + f" 本机 4 · 远端 1 · 未选 0 · 冲突 0 {DISCLOSURE}", REVIEWED),
+    ("confirm", A + "3", 15, REPO, ALL, PENDING),
+    ("edit-reply", A + "0", 15, REPO, ALL, "已核对模拟回执并保存修订。"),
 )
 
 TRIAL = r"""
@@ -110,17 +136,17 @@ TRIAL = r"""
             Assert-IrisOwner $node
             $lines = $node.Current.Name -split '\r?\n'
             if ($lines[0] -cne '仅在本机模拟，离开演练即清空。') { continue }
-            if ($lines.Count -ne 3 -or $node.Current.IsKeyboardFocusable -or
-                $lines[1] -cnotmatch '^(访客|[AB] · (Google|GitHub) · 待确认 [01]) · 模拟请求 [0-9]{1,2}$' -or
+            if ($lines.Count -notin 4,6 -or $node.Current.IsKeyboardFocusable -or
+                $lines[1] -cnotmatch '^(访客|[AB] · (Google|GitHub) · 待确认 [0-4]) · 模拟请求 [0-9]{1,2}$' -or
                 $lines[2] -cnotmatch '^私库[未已]授权 · 来源[未已]授权$') { throw 'bad summary' }
             $count++
-            [Console]::WriteLine(('{0} trial {1} {2}' -f $player.Id, $lines[1], $lines[2]))
+            [Console]::WriteLine(('{0} trial {1} {2} {3}' -f $player.Id, $lines[1], $lines[2], ($lines[3..($lines.Count-1)] -join ' ')))
         }
         if ($count -ne 1) { throw 'missing or ambiguous summary' }
         $note = Find-IrisNode 'palette-status' $trial
         if ($step -cin 'guest', 'reentry') {
             if ($note) { throw 'old status' }
-            foreach ($id in 'trial-logout','trial-login-reply','trial-edit','trial-edit-reply',
+            foreach ($id in 'trial-logout','trial-login-reply','trial-confirm','trial-edit-reply','trial-create','trial-recover','trial-preview',
                 'trial-revoke-repository','trial-revoke-source','trial-link','trial-unlink') {
                 if (Find-IrisNode $id $trial) { throw 'old authority' }
             }
@@ -208,14 +234,14 @@ def expected(stage):
     elif stage in ("exercise", "reopen"):
         entry = button("palette-account-trial", "离线账号演练")
         trial = dialog("离线账号演练")
-        fresh = [trial, f"trial 访客 · 模拟请求 0 {NONE}"]
+        fresh = [trial, f"trial 访客 · 模拟请求 0 {NONE} {DEVICE}"]
         back = [search, page, entry]
         rows += ["local recording", search, "text 离线账号演练", entry, *fresh]
         if stage == "exercise":
-            for name, owner, count, rights, note in STEPS:
+            for name, owner, count, rights, review, note in STEPS:
                 label = LABELS[name]
                 rows += [search, f"text {label}", button(f"trial-{name}", label), trial,
-                         f"trial {owner} · 模拟请求 {count} {rights}",
+                         f"trial {owner} · 模拟请求 {count} {rights} {review}",
                          f"palette-status ControlType.StatusBar {note} observed"]
                 if name == "google":
                     rows.append("retired google rejected")
@@ -235,7 +261,7 @@ def window(binary, root, env, fixture, stage):
     try:
         output = profile._command(
             [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command", code],
-            root, dict(env, IRIS_UIA_PID=str(player.pid), IRIS_UIA_M2="1"), 75,
+            root, dict(env, IRIS_UIA_PID=str(player.pid), IRIS_UIA_M2="1"), 105,
         )
         if player.wait(timeout=3):
             raise RuntimeError("account window failed to exit")

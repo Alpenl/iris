@@ -85,12 +85,21 @@ fn compare(
     remote: &[RemoteRow],
     now: Instant,
 ) -> Result<Preview, PreviewError> {
+    compare_at(a, local, snap(at(8), remote), now)
+}
+
+fn compare_at(
+    a: &Account,
+    local: &[LocalRow],
+    remote: Snapshot<'_, RemoteRow>,
+    now: Instant,
+) -> Result<Preview, PreviewError> {
     preview(
         a,
         a.lease(Authority::Iris(space(10)), now).unwrap(),
         CATEGORIES,
         snap(at(4), local),
-        snap(at(8), remote),
+        remote,
         now,
     )
 }
@@ -98,21 +107,24 @@ fn compare(
 fn deliver(
     a: &mut Account,
     left: &[LocalRow],
-    right: &[RemoteRow],
+    right: Snapshot<'_, RemoteRow>,
     now: Instant,
     quota: Quota,
     costs: &[Cost],
     expected: &[Id],
 ) {
-    let batch = compare(a, left, right, now)
+    let head = right.stamp;
+    let batch = compare_at(a, left, right, now)
         .unwrap()
-        .confirm_pending(a, at(4), at(8), now, quota, costs)
+        .confirm_pending(a, at(4), head, now, quota, costs)
         .unwrap();
     let (delivery, ack) = batch
-        .dispatch(a, at(4), at(8), now, |_, ids| ids.to_vec())
+        .dispatch(a, at(4), head, now, |_, ids| {
+            accepted(head.revision.get() + 1, ids)
+        })
         .unwrap();
     delivery
-        .acknowledge(a, at(4), at(8), now, ack, |ids| ids == expected)
+        .acknowledge(a, at(4), head, now, ack, |ack| ack.changes == expected)
         .unwrap();
 }
 
@@ -281,7 +293,7 @@ fn quota_defers_only_growth_and_rechecks_the_exact_active_bytes() {
     let (delivery, response) = batch
         .dispatch(&a, at(4), at(8), now, |_, ids| {
             assert_eq!(ids, [erase.change]);
-            ids.to_vec()
+            accepted(9, ids)
         })
         .unwrap();
     assert_eq!(a.pending_count(now), Some(2));
@@ -292,13 +304,27 @@ fn quota_defers_only_growth_and_rechecks_the_exact_active_bytes() {
             .is_err()
     );
     assert_eq!(a.pending_count(now), Some(2));
-    deliver(&mut a, &left, &right, now, over(), &[grow, erase], &[id(7)]);
+    deliver(
+        &mut a,
+        &left,
+        snap(at(8), &right),
+        now,
+        over(),
+        &[grow, erase],
+        &[id(7)],
+    );
     assert_eq!(a.pending_count(now), Some(1));
+    assert_eq!(
+        compare(&a, &left[1..], &[], now).err(),
+        Some(PreviewError::Stale)
+    );
+    let deleted = [remote_row(favorite(false), 9)];
+    let after_delete = snap(at(9), &deleted);
     let near_max = quota(u64::MAX - 1, u64::MAX);
     assert_eq!(
-        compare(&a, &left[1..], &[], now)
+        compare_at(&a, &left[1..], after_delete, now)
             .unwrap()
-            .confirm_pending(&mut a, at(4), at(8), now, near_max, &[grow])
+            .confirm_pending(&mut a, at(4), at(9), now, near_max, &[grow])
             .err(),
         Some(PreviewError::OverQuota)
     );
@@ -306,7 +332,7 @@ fn quota_defers_only_growth_and_rechecks_the_exact_active_bytes() {
     deliver(
         &mut a,
         &left[1..],
-        &[],
+        after_delete,
         now,
         quota(93, 100),
         &[grow],
@@ -324,7 +350,7 @@ fn successful_delivery_fences_a_second_preview_of_the_same_change() {
     let stale = compare(&a, &left, &[], now).unwrap();
     let costs = [cost(11, 0, 40)];
     let q = || quota(60, 100);
-    deliver(&mut a, &left, &[], now, q(), &costs, &[id(11)]);
+    deliver(&mut a, &left, snap(at(8), &[]), now, q(), &costs, &[id(11)]);
     assert!(stale.review(&a, now).is_none());
     assert_eq!(
         stale
@@ -390,7 +416,7 @@ fn resolving_a_parked_edit_clears_only_the_committed_change() {
     let (pending, reply) = approved
         .dispatch(&a, at(4), at(8), now, |_, ids| {
             assert_eq!(ids, [id(3)]);
-            ids.to_vec()
+            accepted(9, ids)
         })
         .unwrap();
     assert_eq!(a.pending_count(now), Some(2));

@@ -7,6 +7,13 @@ use std::time::Duration;
 fn id(n: u64) -> Id {
     Id::new(n).unwrap()
 }
+fn accepted(head: u64, changes: &[Id]) -> Result<super::sync::Receipt, super::sync::PreviewError> {
+    Ok(super::sync::Receipt {
+        revision: id(head),
+        changes: changes.to_vec(),
+    })
+}
+
 fn later(now: Instant) -> Instant {
     now + Duration::from_secs(60)
 }

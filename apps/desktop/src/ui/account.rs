@@ -4,7 +4,7 @@ use crate::startup::Mode;
 use iris_app::diagnostics::{Channel, Diagnostics, LocalStatus, Scope, Status};
 
 #[cfg(any(test, feature = "devtools"))]
-use crate::platform::credentials::{CredentialVault, SystemVault};
+use crate::platform::credentials::CredentialVault;
 #[cfg(any(test, feature = "devtools"))]
 use iris_app::account::{
     Account, Authority, Error as AccountError, External, Lease, Reply, Request, Response,
@@ -16,24 +16,35 @@ use std::time::Instant;
 #[cfg(feature = "devtools")]
 pub(super) mod trial;
 
-/// Thin account-to-vault bridge for explicit user-confirmed sign-in, lease
-/// resolution, and compare-and-delete cleanup. Construction performs zero OS
-/// credential store probing.
 #[cfg(any(test, feature = "devtools"))]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(in crate::ui) struct VaultAdapter<V: CredentialVault = SystemVault> {
-    vault: V,
+struct Secret(Vec<u8>);
+
+#[cfg(any(test, feature = "devtools"))]
+impl Drop for Secret {
+    fn drop(&mut self) {
+        iris_base::text::zeroize_bytes(&mut self.0);
+    }
+}
+
+/// Own the session fallback in the same adapter that resolves, replaces and
+/// retires the slot. A missing system service never causes a plaintext write.
+#[cfg(any(test, feature = "devtools"))]
+struct VaultAdapter {
+    vault: Box<dyn CredentialVault>,
+    session: Vec<(Slot, Secret)>,
 }
 
 #[cfg(any(test, feature = "devtools"))]
-#[cfg_attr(not(test), allow(dead_code))]
-impl<V: CredentialVault> VaultAdapter<V> {
-    pub(in crate::ui) fn new(vault: V) -> Self {
-        Self { vault }
+impl VaultAdapter {
+    fn new(vault: Box<dyn CredentialVault>) -> Self {
+        Self {
+            vault,
+            session: Vec::new(),
+        }
     }
 
-    pub(in crate::ui) fn finish_response(
-        &self,
+    fn finish_response(
+        &mut self,
         account: &mut Account,
         request: &Request,
         response: Response<Result<Reply, AccountError>>,
@@ -41,48 +52,64 @@ impl<V: CredentialVault> VaultAdapter<V> {
         now: Instant,
     ) -> Result<Retention, AccountError> {
         account.finish_response(request, response, now, |slot| {
-            self.vault.store(slot, secret)
+            let stored = self.vault.store(slot, secret);
+            if stored != Err(VaultError::ChangedOrUnreadable) {
+                self.session
+                    .retain(|(s, _)| s.local != slot.local || s.authority != slot.authority);
+                if stored == Err(VaultError::Unavailable) {
+                    self.session.push((slot, Secret(secret.to_vec())));
+                }
+            }
+            stored
         })
     }
 
-    pub(in crate::ui) fn load_for_lease(
+    fn load_for_lease(
         &self,
         account: &Account,
         lease: &Lease,
         target: Authority,
         now: Instant,
-    ) -> Result<Option<Vec<u8>>, VaultError> {
+    ) -> Result<Option<Secret>, VaultError> {
         let Some(slot) = account.resolve(lease, target, now) else {
             return Ok(None);
         };
+        if lease.retention() == Retention::SessionOnly {
+            return Ok(self
+                .session
+                .iter()
+                .find(|(s, _)| *s == slot)
+                .map(|(_, secret)| Secret(secret.0.clone())));
+        }
         let Some((stored_id, secret)) = self.vault.load(slot)? else {
             return Ok(None);
         };
+        let secret = Secret(secret);
         if stored_id != slot.credential {
             return Err(VaultError::ChangedOrUnreadable);
         }
         Ok(Some(secret))
     }
 
-    pub(in crate::ui) fn logout(&self, account: &mut Account) -> Result<Option<bool>, VaultError> {
-        let Some(slot) = account.logout() else {
-            return Ok(None);
-        };
-        self.vault.remove_if_matches(slot).map(Some)
+    fn logout(&mut self, account: &mut Account) -> Result<Option<bool>, VaultError> {
+        account
+            .logout()
+            .map(|slot| self.remove_slot(slot))
+            .transpose()
     }
 
-    pub(in crate::ui) fn revoke(
-        &self,
-        account: &mut Account,
-        key: External,
-    ) -> Result<Option<bool>, VaultError> {
-        let Some(slot) = account.revoke(key) else {
-            return Ok(None);
-        };
-        self.vault.remove_if_matches(slot).map(Some)
+    fn revoke(&mut self, account: &mut Account, key: External) -> Result<Option<bool>, VaultError> {
+        account
+            .revoke(key)
+            .map(|slot| self.remove_slot(slot))
+            .transpose()
     }
 
-    pub(in crate::ui) fn remove_slot(&self, slot: Slot) -> Result<bool, VaultError> {
+    fn remove_slot(&mut self, slot: Slot) -> Result<bool, VaultError> {
+        if let Some(index) = self.session.iter().position(|(s, _)| *s == slot) {
+            self.session.swap_remove(index);
+            return Ok(true);
+        }
         self.vault.remove_if_matches(slot)
     }
 }
@@ -389,48 +416,54 @@ mod tests {
         };
 
         let now = Instant::now();
-        let adapter = VaultAdapter::new(TestVault::default());
+        let mut adapter = VaultAdapter::new(Box::new(TestVault::default()));
         let mut account = Account::for_profile(ProfileMode::Normal, loc, id(1), Some(id(5)));
-        let login_google = |acc: &mut Account, cred: u64, secret: &[u8]| {
-            let req = acc
-                .begin(
-                    Action::Login(Provider::Google),
-                    now,
-                    now + Duration::from_secs(60),
-                )
-                .unwrap();
-            acc.accept_callback(&req, Provider::Google, now).unwrap();
-            let resp = acc
-                .exchange(&req, now, |_| {
-                    Ok(Reply {
-                        device: loc.device,
-                        expires_at: now + Duration::from_secs(300),
-                        grant: Granted::Iris(Identity {
-                            space,
-                            methods: Methods::Only(Provider::Google),
-                        }),
-                        credential: id(cred),
+        let login_google =
+            |adapter: &mut VaultAdapter, acc: &mut Account, cred: u64, secret: &[u8]| {
+                let req = acc
+                    .begin(
+                        Action::Login(Provider::Google),
+                        now,
+                        now + Duration::from_secs(60),
+                    )
+                    .unwrap();
+                acc.accept_callback(&req, Provider::Google, now).unwrap();
+                let resp = acc
+                    .exchange(&req, now, |_| {
+                        Ok(Reply {
+                            device: loc.device,
+                            expires_at: now + Duration::from_secs(300),
+                            grant: Granted::Iris(Identity {
+                                space,
+                                methods: Methods::Only(Provider::Google),
+                            }),
+                            credential: id(cred),
+                        })
                     })
-                })
-                .unwrap();
-            adapter.finish_response(acc, &req, resp, secret, now)
-        };
+                    .unwrap();
+                adapter.finish_response(acc, &req, resp, secret, now)
+            };
 
         // 1. Login v1 stores into system vault -> Retention::System.
         assert_eq!(
-            login_google(&mut account, 1, b"token-v1"),
+            login_google(&mut adapter, &mut account, 1, b"token-v1"),
             Ok(Retention::System)
         );
         let lease1 = account.lease(Authority::Iris(space), now).unwrap();
         assert_eq!(
-            adapter.load_for_lease(&account, &lease1, Authority::Iris(space), now),
-            Ok(Some(b"token-v1".to_vec()))
+            adapter
+                .load_for_lease(&account, &lease1, Authority::Iris(space), now)
+                .unwrap()
+                .unwrap()
+                .0
+                .as_slice(),
+            b"token-v1"
         );
 
         // Capture old slot before a newer login overwrites the same slot.
         let stale_slot = account.logout().unwrap();
         assert_eq!(
-            login_google(&mut account, 2, b"token-v2"),
+            login_google(&mut adapter, &mut account, 2, b"token-v2"),
             Ok(Retention::System)
         );
         // Delayed cleanup from stale login 1 must NOT delete login 2's secret.
@@ -440,8 +473,13 @@ mod tests {
         );
         let lease2 = account.lease(Authority::Iris(space), now).unwrap();
         assert_eq!(
-            adapter.load_for_lease(&account, &lease2, Authority::Iris(space), now),
-            Ok(Some(b"token-v2".to_vec()))
+            adapter
+                .load_for_lease(&account, &lease2, Authority::Iris(space), now)
+                .unwrap()
+                .unwrap()
+                .0
+                .as_slice(),
+            b"token-v2"
         );
 
         // 2. External repo authorization stores independently & matching revoke deletes only repo.
@@ -465,8 +503,13 @@ mod tests {
         assert_eq!(adapter.revoke(&mut account, repo), Ok(Some(true)));
         // Iris login 2 remains untouched; matching logout deletes login 2 cleanly.
         assert_eq!(
-            adapter.load_for_lease(&account, &lease2, Authority::Iris(space), now),
-            Ok(Some(b"token-v2".to_vec()))
+            adapter
+                .load_for_lease(&account, &lease2, Authority::Iris(space), now)
+                .unwrap()
+                .unwrap()
+                .0
+                .as_slice(),
+            b"token-v2"
         );
         assert_eq!(adapter.logout(&mut account), Ok(Some(true)));
         assert_eq!(adapter.logout(&mut account), Ok(None));
@@ -483,7 +526,7 @@ mod tests {
             time::Duration,
         };
 
-        struct SpyVault(AtomicUsize);
+        struct SpyVault(std::sync::Arc<AtomicUsize>);
         impl CredentialVault for SpyVault {
             fn store(&self, _slot: Slot, _secret: &[u8]) -> Result<(), VaultError> {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -499,8 +542,8 @@ mod tests {
             }
         }
 
-        let spy = SpyVault(AtomicUsize::new(0));
-        let adapter = VaultAdapter::new(spy);
+        let probes = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut adapter = VaultAdapter::new(Box::new(SpyVault(probes.clone())));
         let temp = tempfile::tempdir().unwrap();
         let now = Instant::now();
         let loc = Local {
@@ -567,7 +610,7 @@ mod tests {
         }
 
         // Zero OS vault probes and zero plaintext files on disk across all modes.
-        assert_eq!(adapter.vault.0.load(Ordering::SeqCst), 0);
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
     }
 }

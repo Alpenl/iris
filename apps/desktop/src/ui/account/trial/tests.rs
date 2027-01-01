@@ -1,5 +1,24 @@
 use super::{Choice::*, Outcome::*, *};
 
+fn send_favorite(client: &mut Client, now: Instant) {
+    assert_eq!(client.act(Confirm, now), Rejected(Error::Stale));
+    assert_eq!(client.act(CreateSpace, now), Created);
+    assert_eq!(client.act(Samples, now), Edited);
+    assert_eq!(client.act(Favorites, now), Selected);
+    assert_eq!(client.act(Preview, now), Reviewed);
+    assert!(
+        client
+            .summary(false, now)
+            .contains("本机 4 · 远端 0 · 未选 3 · 冲突 0")
+    );
+    let space = client.active.space(now).unwrap();
+    assert!(client.service.spaces[&space].data.rows.is_empty());
+    assert_eq!(client.act(Confirm, now), EditHeld);
+    let uploaded = &client.service.spaces[&space].data.rows;
+    assert_eq!(uploaded.len(), 1);
+    assert!(uploaded.contains_key(&id(11)));
+}
+
 #[test]
 fn guest_queries_do_not_contact_even_the_mock_and_closed_openings_cannot_resume() {
     let now = Instant::now();
@@ -17,7 +36,20 @@ fn guest_queries_do_not_contact_even_the_mock_and_closed_openings_cannot_resume(
     );
     for choice in [
         SignOut,
-        SendEdit,
+        ReadRepo,
+        ReadSource,
+        Confirm,
+        Preview,
+        Samples,
+        Recover,
+        CreateSpace,
+        Backup,
+        Restore,
+        Clear,
+        Close,
+        ConfirmClose,
+        ConfirmClear,
+        ConfirmRevoke,
         ReturnEdit,
         ReturnLogin,
         Bind,
@@ -30,17 +62,17 @@ fn guest_queries_do_not_contact_even_the_mock_and_closed_openings_cannot_resume(
     }
     assert_eq!(client.service.calls, 0);
     assert_eq!(client.act(Google, now), SessionOnly);
-    assert_eq!(client.act(SendEdit, now), EditHeld);
+    send_favorite(&mut client, now);
     let authority = Authority::Iris(subject(Provider::Google));
-    let lease = client.account.lease(authority, now).unwrap();
+    let lease = client.active.account.lease(authority, now).unwrap();
     let mut reopened = Client::new(1, 2).unwrap();
-    assert_eq!(reopened.account.pending_count(now), None);
+    assert_eq!(reopened.active.account.pending_count(now), None);
     assert_eq!(reopened.act(Google, now), SessionOnly);
-    assert_eq!(reopened.account.pending_count(now), Some(0));
-    assert!(!reopened.account.current(&lease, now));
+    assert_eq!(reopened.active.account.pending_count(now), Some(0));
+    assert!(!reopened.active.account.current(&lease, now));
     assert_eq!(reopened.act(ReturnEdit, now), Rejected(Error::Stale));
     drop(client);
-    assert!(!reopened.account.current(&lease, now));
+    assert!(!reopened.active.account.current(&lease, now));
 }
 
 #[test]
@@ -49,32 +81,42 @@ fn late_login_and_favorite_do_not_relabel_a_as_b_or_silently_retry() {
     let mut client = Client::new(1, 2).unwrap();
     assert_eq!(client.act(Google, now), SessionOnly);
     assert_eq!(client.act(GitHub, now), Rejected(Error::Stale));
-    assert_eq!(client.act(SendEdit, now), EditHeld);
-    assert_eq!(client.account.pending_count(now), Some(1));
-    assert_eq!(client.act(SendEdit, now), Rejected(Error::Stale));
+    send_favorite(&mut client, now);
+    assert_eq!(client.active.account.pending_count(now), Some(1));
+    assert_eq!(client.act(Confirm, now), Rejected(Error::Stale));
     assert_eq!(client.act(SignOut, now), SignedOut);
-    assert_eq!(client.account.pending_count(now), None);
+    assert_eq!(client.active.account.pending_count(now), None);
     assert!(!client.summary(true, now).contains("pending"));
     assert!(!client.summary(false, now).contains("待确认"));
     assert_eq!(client.act(CancelLogin, now), LoginHeld);
     assert_eq!(client.act(GitHub, now), SessionOnly);
-    assert_eq!(client.service.calls, 4);
+    assert_eq!(client.service.calls, 6);
     assert_eq!(client.act(ReturnLogin, now), Rejected(Error::Stale));
     assert_eq!(client.act(ReturnEdit, now), Rejected(Error::Stale));
-    assert_eq!(client.service.calls, 4);
-    assert!(client.account.identity(now).unwrap().space == subject(Provider::GitHub));
+    assert_eq!(client.service.calls, 6);
+    assert!(client.active.account.identity(now).unwrap().space == subject(Provider::GitHub));
     assert!(client.summary(false, now).contains("B · GitHub · 待确认 0"));
-    assert_eq!(client.act(SendEdit, now), EditHeld);
+    send_favorite(&mut client, now);
     assert_eq!(client.act(ReturnEdit, now), Committed);
-    assert_eq!(client.account.pending_count(now), Some(0));
+    assert_eq!(client.active.account.pending_count(now), Some(0));
     assert_eq!(client.act(SignOut, now), SignedOut);
     assert_eq!(client.act(Google, now), SessionOnly);
-    assert_eq!(client.service.calls, 6);
+    assert_eq!(client.service.calls, 10);
     assert!(client.summary(true, now).contains("A · Google · 1 pending"));
-    assert_eq!(client.act(SendEdit, now), EditHeld);
-    assert_eq!(client.account.pending_count(now), Some(1));
-    assert_eq!(client.act(ReturnEdit, now), Committed);
-    assert_eq!(client.account.pending_count(now), Some(0));
+    assert_eq!(client.act(Recover, now), Recovered);
+    assert_eq!(client.act(Favorites, now), Selected);
+    assert_eq!(client.act(Preview, now), Reviewed);
+    assert_eq!(client.active.account.pending_count(now), Some(1));
+    // A's original transfer was accepted. Reconcile without a second send.
+    assert_eq!(client.act(Confirm, now), Merged);
+    assert_eq!(client.service.calls, 12);
+    assert_eq!(
+        client.service.spaces[&subject(Provider::Google)]
+            .data
+            .revision,
+        id(2)
+    );
+    assert_eq!(client.active.account.pending_count(now), Some(0));
     assert_eq!(client.act(ReturnEdit, now), Rejected(Error::Stale));
 }
 
@@ -88,31 +130,53 @@ fn grants_have_separate_lifetimes_and_do_not_replace_a_sign_in_method() {
     let mut client = Client::new(1, 2).unwrap();
     assert_eq!(client.act(GrantSource, now), SessionOnly);
     assert_eq!(client.act(GrantRepo, now), SessionOnly);
-    assert!(client.account.identity(now).is_none());
+    assert!(client.active.account.identity(now).is_none());
     let guest = client
+        .active
         .account
         .lease(Authority::External(source()), now)
         .unwrap();
     assert_eq!(client.act(GitHub, now), SessionOnly);
-    assert!(!client.account.current(&guest, now));
+    assert!(!client.active.account.current(&guest, now));
     let iris = client
+        .active
         .account
         .lease(Authority::Iris(subject(Provider::GitHub)), now)
         .unwrap();
     let web = client
+        .active
         .account
         .lease(Authority::External(source()), now)
         .unwrap();
+    assert_eq!(client.act(ReadRepo, now), RepoRead);
+    let repo = client
+        .active
+        .account
+        .lease(Authority::External(repository()), now)
+        .unwrap();
     assert_eq!(client.act(RevokeRepo, now), Revoked);
-    assert!(client.account.current(&web, now));
+    assert_eq!(client.act(ReadRepo, now), Rejected(Error::Stale));
+    assert_eq!(client.act(ReadSource, now), SourceRead);
+    assert!(client.active.account.current(&web, now));
     assert!(
         client
             .summary(true, now)
             .contains("Repository off · Source on")
     );
     assert_eq!(client.act(GrantRepo, now), SessionOnly);
+    assert!(
+        client
+            .active
+            .checked_slot(
+                &client.service,
+                &repo,
+                Authority::External(repository()),
+                now
+            )
+            .is_err()
+    );
     assert_eq!(client.act(RevokeSource, now), Revoked);
-    assert!(!client.account.current(&web, now));
+    assert!(!client.active.account.current(&web, now));
     assert!(
         client
             .summary(false, now)
@@ -122,12 +186,12 @@ fn grants_have_separate_lifetimes_and_do_not_replace_a_sign_in_method() {
     assert!(!client.summary(false, now).contains(first_address));
     assert!(!client.summary(true, now).contains(first_address));
     assert_eq!(client.act(Remove, now), Rejected(Error::LastProvider));
-    assert_eq!(client.service.calls, 5);
-    assert!(client.account.current(&iris, now));
+    assert_eq!(client.service.calls, 7);
+    assert!(client.active.account.current(&iris, now));
     assert_eq!(client.act(SignOut, now), SignedOut);
-    assert!(!client.account.current(&iris, now));
+    assert!(!client.active.account.current(&iris, now));
     assert_eq!(client.act(RevokeRepo, now), Revoked);
-    assert!(!client.granted(repository(), now));
+    assert!(!client.active.granted(repository(), now));
 }
 
 #[test]
@@ -135,12 +199,12 @@ fn expired_snapshot_never_clears_the_pending_change() {
     let now = Instant::now();
     let mut client = Client::new(1, 2).unwrap();
     assert_eq!(client.act(Google, now), SessionOnly);
-    assert_eq!(client.act(SendEdit, now), EditHeld);
+    send_favorite(&mut client, now);
     let later = now + LIFETIME;
-    assert_eq!(client.account.pending_count(later), None);
+    assert_eq!(client.active.account.pending_count(later), None);
     assert_eq!(client.act(ReturnEdit, later), Rejected(Error::Stale));
     assert_eq!(client.act(Google, later), SessionOnly);
-    assert_eq!(client.account.pending_count(later), Some(1));
+    assert_eq!(client.active.account.pending_count(later), Some(1));
 }
 
 #[test]
@@ -180,11 +244,13 @@ fn vault_wired_trial_exercises_system_retention_and_stale_delete_protection() {
 
     assert_eq!(client.act(Google, now), SystemStored);
     let iris_lease = client
+        .active
         .account
         .lease(Authority::Iris(subject(Provider::Google)), now)
         .unwrap();
     assert_eq!(iris_lease.retention(), Retention::System);
     let iris_slot = client
+        .active
         .account
         .resolve(&iris_lease, Authority::Iris(subject(Provider::Google)), now)
         .unwrap();
@@ -216,4 +282,326 @@ fn vault_wired_trial_exercises_system_retention_and_stale_delete_protection() {
     // Matching deletion clears it cleanly.
     assert_eq!(shared.remove_if_matches(newer_slot), Ok(true));
     assert!(shared.is_empty());
+}
+
+fn seeded(now: Instant) -> Client {
+    let mut client = Client::new(1, 2).unwrap();
+    assert_eq!(client.act(Google, now), SessionOnly);
+    assert!(client.active.key(now).is_err());
+    assert_eq!(client.act(CreateSpace, now), Created);
+    assert_eq!(client.act(Samples, now), Edited);
+    assert_eq!(client.act(SelectAll, now), Selected);
+    assert_eq!(client.act(Preview, now), Reviewed);
+    assert_eq!(client.act(Bookmarks, now), Selected);
+    assert_eq!(client.act(Confirm, now), Rejected(Error::Stale));
+    assert_eq!(client.act(Bookmarks, now), Selected);
+    assert_eq!(client.act(Preview, now), Reviewed);
+    assert_eq!(client.act(Confirm, now), EditHeld);
+    assert_eq!(client.active.account.pending_count(now), Some(4));
+    assert_eq!(client.act(ReturnEdit, now), Committed);
+    assert_eq!(client.active.account.pending_count(now), Some(0));
+    client
+}
+
+fn paired(now: Instant) -> Client {
+    let mut client = seeded(now);
+    assert_eq!(client.act(SwitchDevice, now), Switched);
+    assert_eq!(client.act(Google, now), SessionOnly);
+    assert!(client.summary(false, now).contains("设备 2 · 未解锁"));
+    for action in [SelectAll, Samples, Preview, Confirm, Restore, CreateSpace] {
+        assert_eq!(client.act(action, now), Rejected(Error::Stale));
+    }
+    assert_eq!(client.act(SwitchDevice, now), Switched);
+    assert_eq!(client.act(ApprovePeer, now), Approved);
+    assert_eq!(client.act(SwitchDevice, now), Switched);
+    assert!(client.summary(false, now).contains("设备 2 · 已解锁"));
+    client
+}
+
+#[test]
+fn two_devices_read_four_encrypted_records_and_keep_a_deliberate_rewatch() {
+    use records::Body;
+    let now = Instant::now();
+    let mut c = paired(now);
+    let space = c.active.space(now).unwrap();
+    let first = c.service.calls;
+    assert_eq!(c.act(Samples, now), Edited);
+    assert_eq!(c.act(SelectAll, now), Selected);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert_eq!(c.service.calls, first + 2, "two bounded pages");
+    let text = c.summary(false, now);
+    assert!(text.contains("本机 4 · 远端 4 · 未选 0 · 冲突 1"));
+    assert!(text.contains("进度 · 本机 5:00 · 远端 60:00"));
+    assert_eq!(c.act(Confirm, now), Rejected(Error::Stale));
+    assert_eq!(c.act(KeepBoth, now), Preserved);
+    assert_eq!(c.service.calls, first + 2);
+    assert!(c.summary(false, now).contains("保留副本 1"));
+    let saved = &c.active.edits.replicas[&space].items[&id(14)];
+    assert!(matches!(
+        saved.doc.body,
+        Body::Progress {
+            millis: 300_000,
+            ..
+        }
+    ));
+    assert!(matches!(
+        saved.alternate.as_ref().unwrap().body,
+        Body::Progress {
+            millis: 3_600_000,
+            ..
+        }
+    ));
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert_eq!(c.act(KeepLocal, now), EditHeld);
+    assert_eq!(c.active.account.pending_count(now), Some(1));
+    assert_eq!(c.act(ReturnEdit, now), Committed);
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert!(
+        c.summary(true, now)
+            .contains("Progress · This device 60:00 · Remote 5:00")
+    );
+    assert_eq!(c.act(TakeRemote, now), Merged);
+    assert_eq!(c.service.spaces[&space].data.rows.len(), 4);
+    for d in [&c.active, &c.other] {
+        let rows = &d.edits.replicas[&space].items;
+        assert_eq!(rows.len(), 4);
+        assert!(
+            rows.values()
+                .all(|r| r.change.is_none() && r.alternate.is_none())
+        );
+        assert!(matches!(
+            rows[&id(14)].doc.body,
+            Body::Progress {
+                millis: 300_000,
+                ..
+            }
+        ));
+        let Body::NamedList { entries, .. } = &rows[&id(13)].doc.body else {
+            panic!()
+        };
+        assert_eq!(entries.as_slice(), &[(id(31), id(11)), (id(32), id(11))]);
+    }
+}
+
+#[test]
+fn switching_accounts_while_a_receipt_is_held_does_not_block_the_other_owner() {
+    let now = Instant::now();
+    let mut c = Client::new(1, 2).unwrap();
+    assert_eq!(c.act(Google, now), SessionOnly);
+    send_favorite(&mut c, now);
+    assert_eq!(c.act(SignOut, now), SignedOut);
+    assert_eq!(c.act(GitHub, now), SessionOnly);
+    send_favorite(&mut c, now);
+    assert_eq!(c.active.edits.waiting.len(), 2);
+    assert_eq!(c.act(ReturnEdit, now), Committed);
+    assert_eq!(c.act(ReturnEdit, now), Rejected(Error::Stale));
+    assert_eq!(c.active.account.pending_count(now), Some(0));
+    assert_eq!(c.act(SignOut, now), SignedOut);
+    assert_eq!(c.act(Google, now), SessionOnly);
+    assert_eq!(c.active.account.pending_count(now), Some(1));
+}
+
+#[test]
+fn device_revocation_rotates_keys_and_survives_restoring_an_old_backup() {
+    let now = Instant::now();
+    let mut c = paired(now);
+    let space = c.active.space(now).unwrap();
+    let peer = c.active.local.device;
+    let old = c.active.key(now).unwrap().clone();
+    let expired = c.recovery[&space].clone();
+    let stale = c
+        .active
+        .access(&c.service, Authority::Iris(space), now)
+        .unwrap();
+    assert_eq!(c.act(SelectAll, now), Selected);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert!(c.summary(false, now).contains("本机 0 · 远端 4"));
+    assert_eq!(c.act(Confirm, now), Merged);
+    assert_eq!(c.active.edits.replicas[&space].items.len(), 4);
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert_eq!(c.act(Backup, now), BackedUp);
+    assert_eq!(c.act(RemoveFavorite, now), Edited);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert_eq!(c.act(Confirm, now), EditHeld);
+    assert_eq!(c.act(ReturnEdit, now), Committed);
+    assert_eq!(c.act(ConfirmRevoke, now), Rejected(Error::Stale));
+    assert_eq!(c.act(RevokePeer, now), WarnRevoke);
+    assert_eq!(c.act(ConfirmClear, now), Rejected(Error::Stale));
+    assert_eq!(c.act(ConfirmRevoke, now), DeviceRevoked);
+    assert!(c.service.pull(stale, None, now).is_err());
+    assert_eq!(c.act(Restore, now), Restored);
+    let store = &c.service.spaces[&space];
+    assert!(!store.devices.contains(&peer));
+    assert!(store.data.rows[&id(11)].deleted);
+    for row in store.data.rows.values() {
+        assert!(old.open(space, row).is_err());
+        assert!(c.active.key(now).unwrap().open(space, row).is_ok());
+    }
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert!(c.active.account.identity(now).is_none());
+    assert_eq!(c.active.edits.replicas[&space].items.len(), 4);
+    assert_eq!(c.act(Google, now), SessionOnly);
+    assert_eq!(c.recover(expired, now), Err(Error::Stale));
+    assert_eq!(c.act(Preview, now), Rejected(Error::Stale));
+}
+
+#[test]
+fn recovery_code_is_single_use_and_clearing_cloud_is_separate_from_closing_an_account() {
+    let now = Instant::now();
+    let mut c = seeded(now);
+    let space = c.active.space(now).unwrap();
+    let first = c.recovery[&space].clone();
+    assert_eq!(c.act(SignOut, now), SignedOut);
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert_eq!(c.act(Google, now), SessionOnly);
+    assert_eq!(c.act(Recover, now), Recovered);
+    assert_eq!(c.recover(first, now), Err(Error::Stale));
+    assert_eq!(c.act(SignOut, now), SignedOut);
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert_eq!(c.act(Google, now), SessionOnly);
+    c.recovery.clear();
+    assert_eq!(c.act(Recover, now), Rejected(Error::Stale));
+    assert!(!c.allows(ApprovePeer, now));
+    assert_eq!(c.act(Clear, now), WarnClear);
+    assert_eq!(c.act(Cancel, now), Cancelled);
+    assert_eq!(c.act(ConfirmClear, now), Rejected(Error::Stale));
+    assert!(c.service.spaces.contains_key(&space));
+    assert_eq!(c.act(Clear, now), WarnClear);
+    assert_eq!(c.act(ConfirmClear, now), Cleared);
+    assert!(!c.service.spaces.contains_key(&space));
+    assert!(c.active.account.identity(now).is_none());
+    assert_eq!(c.active.edits.replicas[&space].items.len(), 4);
+    assert_eq!(c.act(Google, now), SessionOnly);
+    let next = c.active.space(now).unwrap();
+    assert!(next.account == space.account && next != space);
+    assert_eq!(c.act(CreateSpace, now), Created);
+    assert!(c.service.spaces[&next].data.rows.is_empty());
+    assert!(c.active.edits.replicas[&next].items.is_empty());
+    assert_eq!(c.act(Close, now), WarnClose);
+    assert_eq!(c.act(ConfirmClose, now), AccountRemoved);
+    assert_eq!(c.act(Google, now), Rejected(Error::Disabled));
+    assert!(c.service.spaces.is_empty());
+    assert_eq!(c.active.edits.replicas[&space].items.len(), 4);
+    assert_eq!(c.act(GitHub, now), SessionOnly);
+}
+
+#[test]
+fn a_stale_remote_or_corrupt_input_cannot_overwrite_either_copy() {
+    let now = Instant::now();
+    let mut c = paired(now);
+    let space = c.active.space(now).unwrap();
+    assert_eq!(c.act(SelectAll, now), Selected);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert_eq!(c.act(RemoveFavorite, now), Edited);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert_eq!(c.act(Confirm, now), EditHeld);
+    assert_eq!(c.act(ReturnEdit, now), Committed);
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert_eq!(c.act(Confirm, now), Rejected(Error::Stale));
+    let store = c.service.spaces.get_mut(&space).unwrap();
+    store.data.rows.get_mut(&id(11)).unwrap().deleted = false;
+    assert_eq!(c.act(Preview, now), Rejected(Error::WrongTarget));
+    assert_eq!(c.act(Confirm, now), Rejected(Error::Stale));
+    assert!(c.active.edits.replicas[&space].items.is_empty());
+}
+
+#[test]
+fn quota_blocks_only_growth_pause_prevents_late_ack_and_a_recheck_does_not_resend() {
+    let now = Instant::now();
+    let mut c = Client::new(1, 2).unwrap();
+    assert_eq!(c.act(Google, now), SessionOnly);
+    send_favorite(&mut c, now);
+    let space = c.active.space(now).unwrap();
+    assert_eq!(c.act(Pause, now), Paused);
+    assert_eq!(c.act(ReturnEdit, now), Rejected(Error::Stale));
+    assert_eq!(c.active.account.pending_count(now), Some(1));
+    assert_eq!(c.act(Limit, now), AtLimit);
+    assert_eq!(c.act(SelectAll, now), Selected);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert!(c.summary(false, now).contains("用量已达 80%"));
+    assert_eq!(c.act(Confirm, now), AtLimit);
+    assert_eq!(c.active.account.pending_count(now), Some(3));
+    assert_eq!(c.service.spaces[&space].data.revision, id(2));
+    assert_eq!(c.act(RemoveFavorite, now), Edited);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert_eq!(c.act(Confirm, now), EditHeld);
+    assert_eq!(c.act(ReturnEdit, now), Committed);
+    assert_eq!(c.active.account.pending_count(now), Some(3));
+    assert_eq!(c.service.spaces[&space].quota().used, 0);
+    assert_eq!(c.act(LiftLimit, now), LimitLifted);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert_eq!(c.act(Confirm, now), EditHeld);
+    assert_eq!(c.act(ReturnEdit, now), Committed);
+    assert_eq!(c.active.account.pending_count(now), Some(0));
+    assert_eq!(c.service.spaces[&space].data.rows.len(), 4);
+}
+
+#[test]
+fn submitted_changes_are_idempotent_only_for_the_same_device_and_batch() {
+    use iris_app::account::sync::PreviewError;
+    let now = Instant::now();
+    let mut c = paired(now);
+    let space = c.active.space(now).unwrap();
+    let from = c
+        .other
+        .access(&c.service, Authority::Iris(space), now)
+        .unwrap();
+    let other = c
+        .active
+        .access(&c.service, Authority::Iris(space), now)
+        .unwrap();
+    let rows: Vec<_> = c.service.spaces[&space]
+        .data
+        .rows
+        .values()
+        .cloned()
+        .collect();
+    assert_eq!(
+        c.service.submit(other, id(1), rows.clone(), now).err(),
+        Some(PreviewError::WrongOwner)
+    );
+    let ack = c.service.submit(from, id(1), rows.clone(), now).unwrap();
+    assert_eq!(ack.revision, id(2));
+    assert_eq!(
+        c.service.submit(from, id(1), rows[1..].to_vec(), now).err(),
+        Some(PreviewError::Stale)
+    );
+    assert_eq!(c.service.spaces[&space].data.revision, id(2));
+}
+
+#[test]
+fn an_expired_cursor_forces_a_complete_comparison_without_reviving_deletes() {
+    let now = Instant::now();
+    let mut c = paired(now);
+    let space = c.active.space(now).unwrap();
+    assert_eq!(c.act(SelectAll, now), Selected);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert_eq!(c.act(Confirm, now), Merged);
+    assert_eq!(c.act(SwitchDevice, now), Switched);
+    assert_eq!(c.act(Backup, now), BackedUp);
+    assert_eq!(c.act(RemoveFavorite, now), Edited);
+    assert_eq!(c.act(Preview, now), Reviewed);
+    assert_eq!(c.act(Confirm, now), EditHeld);
+    assert_eq!(c.act(ReturnEdit, now), Committed);
+    let after_retention = now + Duration::from_secs(31 * 86_400);
+    assert_eq!(c.act(SwitchDevice, after_retention), Switched);
+    assert_eq!(c.act(Google, after_retention), SessionOnly);
+    assert_eq!(c.act(Recover, after_retention), Recovered);
+    assert_eq!(c.act(SelectAll, after_retention), Selected);
+    assert_eq!(c.act(Preview, after_retention), Reviewed);
+    assert!(
+        c.summary(false, after_retention)
+            .contains("游标已过期，已全量比对")
+    );
+    assert_eq!(c.act(Confirm, after_retention), Merged);
+    assert!(c.service.spaces[&space].backup.is_none());
+    assert!(
+        c.active.edits.replicas[&space].items[&id(11)]
+            .doc
+            .record()
+            .value
+            .is_none()
+    );
 }

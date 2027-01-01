@@ -35,10 +35,10 @@ fn delayed_retry_cannot_change_the_position_or_the_session_under_a_parked_id() {
     }
     let retry = queue(&mut a, original, now).unwrap();
     let (delivery, ack) = retry
-        .dispatch(&a, at(4), at(8), now, |_, ids| ids.to_vec())
+        .dispatch(&a, at(4), at(8), now, |_, ids| accepted(9, ids))
         .unwrap();
     delivery
-        .acknowledge(&mut a, at(4), at(8), now, ack, |ids| ids == [id(7)])
+        .acknowledge(&mut a, at(4), at(8), now, ack, |ack| ack.changes == [id(7)])
         .unwrap();
     assert_eq!(a.pending_count(now), Some(0));
 }
@@ -94,7 +94,7 @@ fn keeping_a_queued_rewatch_replaces_its_id_only_after_the_local_commit() {
     let (delivery, ack) = old
         .dispatch(&a, at(4), at(8), now, |_, ids| {
             assert_eq!(ids, [id(3)]);
-            ids.to_vec()
+            accepted(9, ids)
         })
         .unwrap();
     let changed = LocalRow {
@@ -146,10 +146,107 @@ fn keeping_a_queued_rewatch_replaces_its_id_only_after_the_local_commit() {
         .unwrap();
     assert_eq!(a.pending_count(now), Some(1));
     let (delivery, ack) = next
-        .dispatch(&a, at(5), at(8), now, |_, ids| ids.to_vec())
+        .dispatch(&a, at(5), at(8), now, |_, ids| accepted(9, ids))
         .unwrap();
     delivery
-        .acknowledge(&mut a, at(5), at(8), now, ack, |ids| ids == [id(9)])
+        .acknowledge(&mut a, at(5), at(8), now, ack, |ack| ack.changes == [id(9)])
         .unwrap();
     assert_eq!(a.pending_count(now), Some(0));
+}
+
+#[test]
+fn broken_costs_cannot_cancel_a_valid_in_flight_change() {
+    let now = Instant::now();
+    let mut a = profile();
+    let _lease = login(&mut a, 10, now);
+    let original = edit(progress(1, 3_600_000), 7);
+    let batch = queue(&mut a, original, now).unwrap();
+    let (delivery, response) = batch
+        .dispatch(&a, at(4), at(8), now, |_, ids| accepted(9, ids))
+        .unwrap();
+
+    let bad = compare(&a, &[original], &[], now).unwrap().confirm_pending(
+        &mut a,
+        at(4),
+        at(8),
+        now,
+        quota(0, 1),
+        &[],
+    );
+    assert_eq!(bad.err(), Some(PreviewError::InconsistentRecord));
+    delivery
+        .acknowledge(&mut a, at(4), at(8), now, response, |ack| {
+            ack.changes == [id(7)]
+        })
+        .unwrap();
+    assert_eq!(a.pending_count(now), Some(0));
+}
+
+#[test]
+fn replacing_a_parked_offline_edit_keeps_one_pending_position() {
+    let now = Instant::now();
+    let mut a = profile();
+    let _lease = login(&mut a, 10, now);
+    let original = edit(progress(1, 3_600_000), 7);
+    let first = queue(&mut a, original, now).unwrap();
+    a.pause_sync();
+    let later = edit(progress(2, 300_000), 8);
+    let next = preview(
+        &a,
+        a.lease(Authority::Iris(space(10)), now).unwrap(),
+        CATEGORIES,
+        snap(at(5), &[later]),
+        snap(at(8), &[]),
+        now,
+    )
+    .unwrap()
+    .confirm_pending(&mut a, at(5), at(8), now, quota(0, 1), &[cost(8, 0, 1)])
+    .unwrap();
+    assert_eq!(a.pending_count(now), Some(1));
+    assert_eq!(
+        first.dispatch(&a, at(4), at(8), now, |_, _| panic!()).err(),
+        Some(PreviewError::Stale)
+    );
+    let (delivery, response) = next
+        .dispatch(&a, at(5), at(8), now, |_, ids| accepted(9, ids))
+        .unwrap();
+    delivery
+        .acknowledge(&mut a, at(5), at(8), now, response, |ack| {
+            ack.changes == [id(8)]
+        })
+        .unwrap();
+    assert_eq!(a.pending_count(now), Some(0));
+}
+
+#[test]
+fn only_a_new_committed_head_can_advance_the_local_receipt() {
+    let now = Instant::now();
+    let mut a = profile();
+    let _lease = login(&mut a, 10, now);
+    let original = edit(progress(1, 3_600_000), 7);
+    for head in [7, 8] {
+        let batch = queue(&mut a, original, now).unwrap();
+        let (delivery, response) = batch
+            .dispatch(&a, at(4), at(8), now, |_, ids| accepted(head, ids))
+            .unwrap();
+        assert_eq!(
+            delivery.acknowledge(&mut a, at(4), at(8), now, response, |_| panic!()),
+            Err(PreviewError::Stale)
+        );
+        assert_eq!(a.pending_count(now), Some(1));
+    }
+    let batch = queue(&mut a, original, now).unwrap();
+    let (delivery, response) = batch
+        .dispatch(&a, at(4), at(8), now, |_, ids| accepted(11, ids))
+        .unwrap();
+    delivery
+        .acknowledge(&mut a, at(4), at(8), now, response, |ack| {
+            ack.revision == id(11)
+        })
+        .unwrap();
+    assert_eq!(
+        compare_at(&a, &[], snap(at(10), &[]), now).err(),
+        Some(PreviewError::Stale)
+    );
+    assert!(compare_at(&a, &[], snap(at(11), &[]), now).is_ok());
 }

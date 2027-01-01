@@ -75,13 +75,21 @@ impl Client {
         .unwrap()
     }
 
-    fn send(&self, batch: Batch, head: Stamp, expected: &[Id]) -> (Delivery, Response<Vec<Id>>) {
+    fn send(
+        &self,
+        batch: Batch,
+        head: Stamp,
+        expected: &[Id],
+    ) -> (
+        Delivery,
+        Response<Result<crate::account::sync::Receipt, PreviewError>>,
+    ) {
         batch
             .dispatch(&self.account, self.local, head, self.now, |slot, ids| {
                 assert!(slot.local == self.local.local);
                 assert!(slot.authority == Authority::Iris(self.local.space));
                 assert_eq!(ids, expected);
-                ids.to_vec()
+                accepted(head.revision.get() + 1, ids)
             })
             .unwrap()
     }
@@ -96,7 +104,7 @@ impl Client {
                 head,
                 self.now,
                 reply,
-                |ids| ids == expected,
+                |ack| ack.changes == expected,
             )
             .unwrap();
     }

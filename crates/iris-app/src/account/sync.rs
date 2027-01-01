@@ -6,7 +6,7 @@ mod pending;
 pub use fields::{Comparison, Field, Side};
 mod recovery;
 pub(super) use pending::Outbox;
-pub use pending::{Batch, Cost, Delivery};
+pub use pending::{Batch, Cost, Delivery, Receipt};
 pub use recovery::{Cursor, Merged, Resolution};
 
 use super::{Account, Authority, Id, Lease, Local, Space};

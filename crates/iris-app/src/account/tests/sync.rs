@@ -379,7 +379,7 @@ fn pending_ids_never_follow_a_different_login_or_a_replayed_approval() {
     let (inflight, response) = first
         .dispatch(&account, st.0, st.1, now, |_, ids| {
             assert_eq!(ids, [id(1)]);
-            ids.to_vec()
+            accepted(9, ids)
         })
         .unwrap();
     let next = approve_favs(&mut account, 10, st, &rows, &[], 1, now).unwrap();
@@ -389,7 +389,7 @@ fn pending_ids_never_follow_a_different_login_or_a_replayed_approval() {
             .is_err()
     );
     let (inflight, response) = next
-        .dispatch(&account, st.0, st.1, now, |_, ids| ids.to_vec())
+        .dispatch(&account, st.0, st.1, now, |_, ids| accepted(9, ids))
         .unwrap();
     assert!(
         inflight
@@ -426,7 +426,7 @@ fn queued_identity_and_receipts_must_match_before_a_local_commit() {
     for receipt in [&[][..], &[id(8)], &[id(7), id(7)]] {
         let batch = approve(&mut account, 1, None).unwrap();
         let (delivery, receipt) = batch
-            .dispatch(&account, st.0, st.1, now, |_, _| receipt)
+            .dispatch(&account, st.0, st.1, now, |_, _| accepted(3, receipt))
             .unwrap();
         assert_eq!(
             delivery.acknowledge(&mut account, st.0, st.1, now, receipt, |_| panic!()),
@@ -502,10 +502,12 @@ fn a_reused_change_number_cannot_replace_or_clear_a_parked_edit_after_switching_
     );
     // An invalid review must not retire the still-valid approval either.
     let (delivery, reply) = batch
-        .dispatch(&account, ours, theirs, now, |_, ids| ids.to_vec())
+        .dispatch(&account, ours, theirs, now, |_, ids| accepted(9, ids))
         .unwrap();
     delivery
-        .acknowledge(&mut account, ours, theirs, now, reply, |ids| ids == [id(7)])
+        .acknowledge(&mut account, ours, theirs, now, reply, |ack| {
+            ack.changes == [id(7)]
+        })
         .unwrap();
     assert_eq!(account.pending_count(now), Some(0));
     assert!(account.logout().is_some());
@@ -542,7 +544,7 @@ fn guest_and_two_accounts_keep_late_successes_grants_and_unsent_edits_separate()
             batch
                 .dispatch(client, st.0, st.1, now, |slot, ids| {
                     sent.push((slot.authority, ids.to_vec()));
-                    ids.to_vec()
+                    accepted(9, ids)
                 })
                 .unwrap(),
         )
@@ -613,8 +615,8 @@ fn guest_and_two_accounts_keep_late_successes_grants_and_unsent_edits_separate()
     );
     assert_eq!(client.pending_count(now), Some(1));
     delivery_b
-        .acknowledge(&mut client, stamp(11, 4), stamp(11, 8), now, ack_b, |ids| {
-            ids == [id(7)]
+        .acknowledge(&mut client, stamp(11, 4), stamp(11, 8), now, ack_b, |ack| {
+            ack.changes == [id(7)]
         })
         .unwrap();
     assert_eq!(client.pending_count(now), Some(0));

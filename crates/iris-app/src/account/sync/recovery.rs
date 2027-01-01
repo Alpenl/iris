@@ -158,21 +158,16 @@ impl Preview {
             return Err(PreviewError::InconsistentRecord);
         }
         let revision = commit(&rows).ok_or(PreviewError::CommitFailed)?;
-        let pending = account.outbox.pending.entry(local.space).or_default();
-        for (row, next) in self.summary.rows.iter().zip(&rows) {
-            let prev = row.local.and_then(|edit| edit.change);
-            if prev != next.local.change {
-                if let Some(id) = prev {
-                    pending.remove(&id);
-                }
-                if let Some(change) = next.local.change {
-                    pending.insert(change, next.local);
-                }
-            }
-        }
-        if pending.is_empty() {
-            account.outbox.pending.remove(&local.space);
-        }
+        account.outbox.record(
+            local.space,
+            self.summary
+                .rows
+                .iter()
+                .zip(&rows)
+                .filter_map(|(row, next)| {
+                    (row.local?.change != next.local.change).then_some(next.local)
+                }),
+        );
         account.accepted_sync(remote);
         Ok(Cursor {
             lease: self.lease,

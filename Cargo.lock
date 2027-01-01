@@ -2740,6 +2740,7 @@ version = "0.0.67"
 dependencies = [
  "accesskit",
  "async-channel",
+ "base64 0.22.1",
  "block2 0.6.2",
  "futures",
  "gpui",

@@ -7,7 +7,7 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-devtools = ["dep:block2"]
+devtools = ["dep:base64", "dep:block2", "dep:ring"]
 leak-check = ["devtools", "gpui/leak-detection"]
 
 [dependencies]
@@ -20,6 +20,9 @@ iris-plugin-host = { path = "../../crates/iris-plugin-host" }
 iris-updater = { path = "../../crates/iris-updater" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+# Only the isolated account exercise creates PKCE challenges and encrypted sample records.
+base64 = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
 tempfile = "3.27"
 async-channel = "2"
 gpui.workspace = true

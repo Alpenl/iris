@@ -6,7 +6,7 @@ use super::{
 };
 use crate::account::{Response, Slot};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Weak},
     time::Instant,
 };
@@ -21,7 +21,27 @@ pub(in crate::account) struct Outbox {
     pub(super) pending: BTreeMap<Space, PendingEdits>,
     pub(super) latest: BTreeMap<Space, Id>,
     pub(super) scope: Arc<()>,
-    approval: Arc<()>,
+}
+
+impl Outbox {
+    // A fresh offline edit supersedes the parked change to the same object
+    // only after the owning profile commits it. Unselected rows stay parked.
+    pub(super) fn record(&mut self, space: Space, rows: impl Iterator<Item = LocalRow>) {
+        let mut replaced = BTreeSet::new();
+        let mut next = PendingEdits::new();
+        for row in rows {
+            replaced.insert(row.record.key);
+            if let Some(change) = row.change {
+                next.insert(change, row);
+            }
+        }
+        let pending = self.pending.entry(space).or_default();
+        pending.retain(|_, row| !replaced.contains(&row.record.key));
+        pending.append(&mut next);
+        if pending.is_empty() {
+            self.pending.remove(&space);
+        }
+    }
 }
 
 impl Account {
@@ -29,7 +49,6 @@ impl Account {
     /// A subsequent operation requires a fresh user-reviewed comparison.
     pub fn pause_sync(&mut self) {
         self.outbox.scope = Arc::new(());
-        self.outbox.approval = Arc::new(());
     }
 
     // The durable local transaction changed the snapshot on which all
@@ -58,6 +77,13 @@ pub struct Batch {
 
 /// Held by the originating adapter, never decoded from a service response.
 pub struct Delivery(Batch);
+
+/// The authenticated result of an atomic conditional write. The revision is
+/// the server head *after* committing these changes, not the preview base.
+pub struct Receipt {
+    pub revision: Id,
+    pub changes: Vec<Id>,
+}
 
 /// Authenticated active ciphertext sizes for this exact remote revision.
 /// A tombstone occupies no active bytes. Do not budget unconfirmed savings.
@@ -112,8 +138,6 @@ impl Preview {
         costs: &[Cost],
     ) -> Result<Batch, PreviewError> {
         self.verify(account, local, remote, now)?;
-        let outbox = &mut account.outbox;
-        outbox.approval = Arc::new(());
         let offered: BTreeMap<_, _> = self
             .summary
             .rows
@@ -125,12 +149,12 @@ impl Preview {
             return Err(PreviewError::NoPendingChanges);
         }
         let ids = quota.eligible(&offered, costs)?;
-        let pending = outbox.pending.entry(local.space).or_default();
-        pending.extend(
-            offered
-                .into_iter()
-                .filter_map(|(id, row)| Some((id, row.local?))),
-        );
+        // A malformed review must not cancel an earlier valid transfer.
+        // A valid approval supersedes both prior transfers and earlier plans.
+        account.pause_sync();
+        account
+            .outbox
+            .record(local.space, offered.values().filter_map(|row| row.local));
         if ids.is_empty() {
             return Err(PreviewError::OverQuota);
         }
@@ -138,7 +162,7 @@ impl Preview {
             local,
             remote,
             lease: self.lease,
-            approval: Arc::downgrade(&outbox.approval),
+            approval: Arc::downgrade(&account.outbox.scope),
             ids,
         })
     }
@@ -183,15 +207,18 @@ impl Delivery {
         local: Stamp,
         remote: Stamp,
         now: Instant,
-        response: Response<impl AsRef<[Id]>>,
-        commit: impl FnOnce(&[Id]) -> bool,
+        response: Response<Result<Receipt, PreviewError>>,
+        commit: impl FnOnce(&Receipt) -> bool,
     ) -> Result<(), PreviewError> {
         self.0.resolve(account, local, remote, now)?;
         if !response.origin.ptr_eq(&self.0.approval) {
             return Err(PreviewError::Stale);
         }
-        let received = response.value.as_ref();
-        if received != self.0.ids {
+        let received = response.value?;
+        if received.revision <= remote.revision {
+            return Err(PreviewError::Stale);
+        }
+        if received.changes != self.0.ids {
             return Err(PreviewError::InconsistentRecord);
         }
         let pending = account
@@ -199,16 +226,19 @@ impl Delivery {
             .pending
             .get_mut(&local.space)
             .ok_or(PreviewError::Stale)?;
-        if !commit(received) {
+        if !commit(&received) {
             return Err(PreviewError::CommitFailed);
         }
-        for id in received {
+        for id in &received.changes {
             pending.remove(id);
         }
         if pending.is_empty() {
             account.outbox.pending.remove(&local.space);
         }
-        account.accepted_sync(remote);
+        account.accepted_sync(Stamp {
+            revision: received.revision,
+            ..remote
+        });
         Ok(())
     }
 }

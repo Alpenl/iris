@@ -1,19 +1,32 @@
-//! Explicit dev-profile exercise. The palette owns the whole client until
-//! Back or Close. Only the opening IDs cross the fixture boundary.
+//! Explicit dev-profile exercise. The palette owns the two synthetic
+//! endpoints, the user's recovery copies and the in-memory recipient.
+//! Only the opening IDs cross the fixture boundary. Back or Close drops it.
+mod auth;
+mod devices;
 mod labels;
 mod pending;
+mod records;
+mod store;
 #[cfg(test)]
 mod tests;
 
+use super::VaultAdapter;
 use crate::platform::credentials::CredentialVault;
+use auth::{Code, Exchange, Grant};
+use devices::Recovery;
 use iris_app::account::{
     Account, Action, Authority, Error, External, Granted, Id, Identity, Local, Methods, Provider,
-    Reply, Request, Response, Retention, Slot, Space, VaultError,
+    Reply, Request, Response, Retention, Slot, Space, VaultError, sync::Category,
 };
 use iris_data::ProfileMode;
-use std::time::{Duration, Instant};
-
-use pending::Edits;
+pub(in crate::ui) use labels::{Choice, Outcome};
+use pending::{Edits, Resolve};
+use records::{CATEGORIES, DeviceKey};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+use store::Store;
 
 struct UnavailableVault;
 
@@ -31,35 +44,6 @@ impl CredentialVault for UnavailableVault {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::ui) enum Choice {
-    Google,
-    GitHub,
-    SignOut,
-    CancelLogin,
-    ReturnLogin,
-    SendEdit,
-    ReturnEdit,
-    Bind,
-    Remove,
-    GrantRepo,
-    RevokeRepo,
-    GrantSource,
-    RevokeSource,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::ui) enum Outcome {
-    SystemStored,
-    SessionOnly,
-    SignedOut,
-    Revoked,
-    LoginHeld,
-    EditHeld,
-    Committed,
-    Rejected(Error),
-}
-
 const LIFETIME: Duration = Duration::from_secs(15 * 60);
 
 fn id(value: u64) -> Id {
@@ -73,7 +57,6 @@ fn provider_record(provider: Provider) -> (u64, &'static str) {
     }
 }
 
-// Deliberately discard the address at the adapter, including on bind.
 fn subject(provider: Provider) -> Space {
     let (account, _) = provider_record(provider);
     Space {
@@ -100,78 +83,54 @@ fn source() -> External {
     }
 }
 
-/// Holds no secrets and only returns responses to explicit local actions.
 #[derive(Default)]
 struct Service {
     calls: u64,
+    code: Option<Code>,
+    grants: BTreeMap<Id, Grant>,
+    owners: BTreeMap<Id, Option<Id>>,
+    spaces: BTreeMap<Space, Store>,
 }
 
 impl Service {
-    fn answer(&mut self, request: &Request, now: Instant) -> Result<Reply, Error> {
-        self.calls += 1;
-        let grant = match request.action() {
-            // A bind returns the other provider's existing owner too.
-            // Account::finish_response must reject that mismatched space.
-            Action::Login(provider) | Action::Bind(provider) => Granted::Iris(Identity {
-                space: subject(provider),
-                methods: Methods::Only(provider),
-            }),
-            Action::Authorize(key) => Granted::External(key),
-            Action::Unbind(_) => return Err(Error::WrongTarget),
-        };
-        Ok(Reply {
-            device: request.local().device,
-            expires_at: now + LIFETIME,
-            grant,
-            credential: id(self.calls),
-        })
+    fn subject(&self, provider: Provider) -> Result<Space, Error> {
+        let mut owner = subject(provider);
+        if let Some(current) = self.owners.get(&owner.account) {
+            owner.space = current.ok_or(Error::Disabled)?;
+        }
+        Ok(owner)
     }
 }
 
-struct Exchange {
-    request: Request,
-    response: Response<Result<Reply, Error>>,
-}
-
-pub(in crate::ui) struct Client {
+struct Device {
     account: Account,
     local: Local,
     opening: Id,
-    service: Service,
-    vault: Box<dyn CredentialVault>,
+    vault: VaultAdapter,
+    unlocked: Option<(Space, DeviceKey)>,
     late: Option<Exchange>,
     edits: Edits,
+    change: Id,
 }
 
-impl Client {
-    pub(in crate::ui) fn new(profile: u64, session: u64) -> Option<Self> {
-        Self::with_vault(profile, session, Box::new(UnavailableVault))
-    }
-
-    pub(in crate::ui) fn with_vault(
-        profile: u64,
-        session: u64,
-        vault: Box<dyn CredentialVault>,
-    ) -> Option<Self> {
-        let local = Local {
-            channel: id(1),
-            profile: Id::new(profile)?,
-            device: id(3),
-        };
-        let opening = Id::new(session)?;
-        Some(Self {
+impl Device {
+    fn new(local: Local, opening: Id, vault: Box<dyn CredentialVault>) -> Self {
+        Self {
             account: Account::for_profile(ProfileMode::Normal, local, opening, Some(id(5))),
             local,
             opening,
-            service: Service::default(),
-            vault,
+            vault: VaultAdapter::new(vault),
+            unlocked: None,
             late: None,
             edits: Edits::default(),
-        })
+            change: local.device,
+        }
     }
 
-    pub(in crate::ui) fn owns(&self, profile: u64, session: u64) -> bool {
-        self.local.profile.get() == profile && self.opening.get() == session
+    fn next_change(&mut self) -> Result<Id, Error> {
+        // The two synthetic devices have disjoint odd and even sequences.
+        self.change = self.change.checked_add(2).ok_or(Error::Unavailable)?;
+        Ok(self.change)
     }
 
     fn granted(&self, target: External, now: Instant) -> bool {
@@ -180,44 +139,126 @@ impl Client {
             .is_some()
     }
 
+    fn revoke(
+        &mut self,
+        service: &mut Service,
+        target: Authority,
+        now: Instant,
+    ) -> Result<Outcome, Error> {
+        let lease = self.account.lease(target, now).ok_or(Error::Stale)?;
+        let slot = self
+            .account
+            .resolve(&lease, target, now)
+            .ok_or(Error::Stale)?;
+        let (result, outcome) = match target {
+            Authority::Iris(_) => {
+                self.lock();
+                (self.vault.logout(&mut self.account), Outcome::SignedOut)
+            }
+            Authority::External(key) => {
+                (self.vault.revoke(&mut self.account, key), Outcome::Revoked)
+            }
+        };
+        service.grants.remove(&slot.credential);
+        result.map_err(|_| Error::VaultConflict)?;
+        Ok(outcome)
+    }
+}
+
+pub(in crate::ui) struct Client {
+    active: Device,
+    other: Device,
+    service: Service,
+    recovery: BTreeMap<Space, Recovery>,
+    confirmation: Option<Choice>,
+}
+
+impl Client {
+    pub(in crate::ui) fn new(profile: u64, session: u64) -> Option<Self> {
+        Self::with_vault(profile, session, Box::new(UnavailableVault))
+    }
+
+    fn with_vault(profile: u64, session: u64, vault: Box<dyn CredentialVault>) -> Option<Self> {
+        let local = Local {
+            channel: id(1),
+            profile: Id::new(profile)?,
+            device: id(3),
+        };
+        let opening = Id::new(session)?;
+        Some(Self {
+            active: Device::new(local, opening, vault),
+            other: Device::new(
+                Local {
+                    device: id(4),
+                    ..local
+                },
+                opening,
+                Box::new(UnavailableVault),
+            ),
+            service: Service::default(),
+            recovery: BTreeMap::new(),
+            confirmation: None,
+        })
+    }
+
+    pub(in crate::ui) fn owns(&self, profile: u64, session: u64) -> bool {
+        self.active.local.profile.get() == profile && self.active.opening.get() == session
+    }
+
     pub(in crate::ui) fn allows(&self, choice: Choice, now: Instant) -> bool {
         use Choice::*;
-        let signed = self.account.identity(now).is_some();
+        let d = &self.active;
+        let owner = d.space(now).ok();
+        let signed = owner.is_some();
+        let open = d.key(now).is_ok();
+        let store = owner.and_then(|s| self.service.spaces.get(&s));
+        let replica = owner.and_then(|s| d.edits.replicas.get(&s));
+        let idle = open && !owner.is_some_and(|s| d.edits.waiting.contains_key(&s));
+        let reviewing = d.summary(now);
+        if let Some(expected) = self.confirmation {
+            return choice == Cancel || (signed && choice == expected);
+        }
         match choice {
             Google | GitHub => !signed,
+            SwitchDevice => true,
             SignOut | Bind | Remove => signed,
-            CancelLogin => !signed && self.late.is_none(),
-            ReturnLogin => self.late.is_some(),
-            SendEdit => signed && !self.edits.waiting(),
-            ReturnEdit => self.edits.waiting(),
-            GrantRepo => !self.granted(repository(), now),
-            RevokeRepo => self.granted(repository(), now),
-            GrantSource => !self.granted(source(), now),
-            RevokeSource => self.granted(source(), now),
-        }
-    }
-
-    fn exchange(&mut self, action: Action, now: Instant) -> Result<Exchange, Error> {
-        let request = self.account.begin(action, now, now + LIFETIME)?;
-        if let Action::Login(provider) | Action::Bind(provider) = action {
-            self.account.accept_callback(&request, provider, now)?;
-        }
-        let response = self
-            .account
-            .exchange(&request, now, |request| self.service.answer(request, now))?;
-        Ok(Exchange { request, response })
-    }
-
-    fn finish(&mut self, exchange: Exchange, now: Instant) -> Result<Outcome, Error> {
-        let vault = self.vault.as_ref();
-        match self
-            .account
-            .finish_response(&exchange.request, exchange.response, now, |slot| {
-                let token = format!("trial-opaque-credential-{}", slot.credential);
-                vault.store(slot, token.as_bytes())
-            })? {
-            Retention::System => Ok(Outcome::SystemStored),
-            Retention::SessionOnly => Ok(Outcome::SessionOnly),
+            CancelLogin => !signed && d.late.is_none(),
+            ReturnLogin => d.late.is_some(),
+            GrantRepo => !d.granted(repository(), now),
+            RevokeRepo | ReadRepo => d.granted(repository(), now),
+            GrantSource => !d.granted(source(), now),
+            RevokeSource | ReadSource => d.granted(source(), now),
+            CreateSpace => signed && store.is_none(),
+            Recover => !open && owner.is_some_and(|s| self.recovery.contains_key(&s)),
+            ApprovePeer => {
+                open && self.other.space(now).ok() == owner && self.other.key(now).is_err()
+            }
+            RevokePeer => {
+                open && store.is_some_and(|s| s.devices.contains(&self.other.local.device))
+            }
+            Samples => idle && replica.is_some_and(|r| r.items.is_empty()),
+            RemoveFavorite => {
+                idle && replica.is_some_and(|r| {
+                    r.items
+                        .get(&id(11))
+                        .is_some_and(|item| item.doc.record().value.is_some())
+                })
+            }
+            SelectAll | Favorites | Lists | Bookmarks | Progress => idle,
+            Preview => idle && !d.edits.selected.is_empty(),
+            Confirm => idle && reviewing.is_some_and(|(_, s)| s.conflicts() == 0),
+            KeepLocal | TakeRemote | KeepBoth => {
+                idle && reviewing.is_some_and(|(_, s)| s.conflicts() > 0)
+            }
+            ReturnEdit => !d.edits.waiting.is_empty(),
+            Pause => open && (d.edits.review.is_some() || !d.edits.selected.is_empty()),
+            Backup => idle && store.is_some_and(|s| !s.data.rows.is_empty()),
+            Restore => idle && store.is_some_and(|s| s.backup.is_some()),
+            Limit => idle && store.is_some_and(|s| s.limit == store::LIMIT),
+            LiftLimit => idle && store.is_some_and(|s| s.limit != store::LIMIT),
+            Clear => store.is_some(),
+            Close => signed,
+            Cancel | ConfirmRevoke | ConfirmClear | ConfirmClose => false,
         }
     }
 
@@ -225,35 +266,38 @@ impl Client {
         if !self.allows(choice, now) {
             return Outcome::Rejected(Error::Stale);
         }
+        self.confirmation = None;
         self.perform(choice, now).unwrap_or_else(Outcome::Rejected)
     }
 
     fn perform(&mut self, choice: Choice, now: Instant) -> Result<Outcome, Error> {
         use Choice::*;
+        let d = &mut self.active;
+        let service = &mut self.service;
         let action = match choice {
             Google => Action::Login(Provider::Google),
             GitHub => Action::Login(Provider::GitHub),
+            SwitchDevice => {
+                std::mem::swap(d, &mut self.other);
+                d.clear_stale_access(service, now)?;
+                return Ok(Outcome::Switched);
+            }
             CancelLogin => {
-                let login = self.exchange(Action::Login(Provider::Google), now)?;
-                if !self.account.cancel(&login.request) {
+                let login = d.exchange(service, Action::Login(Provider::Google), now)?;
+                if !d.account.cancel(&login.request) {
                     return Err(Error::Stale);
                 }
-                self.late = Some(login);
+                service.grants.remove(&login.credential);
+                d.late = Some(login);
                 return Ok(Outcome::LoginHeld);
             }
             ReturnLogin => {
-                let login = self.late.take().ok_or(Error::Stale)?;
-                return self.finish(login, now);
+                let login = d.late.take().ok_or(Error::Stale)?;
+                return d.finish(service, login, now);
             }
-            SignOut => {
-                let slot = self.account.logout().ok_or(Error::Stale)?;
-                match self.vault.remove_if_matches(slot) {
-                    Ok(_) | Err(VaultError::Unavailable) => return Ok(Outcome::SignedOut),
-                    Err(VaultError::ChangedOrUnreadable) => return Err(Error::VaultConflict),
-                }
-            }
+            SignOut => return d.revoke(service, Authority::Iris(d.space(now)?), now),
             Bind | Remove => {
-                let identity = self.account.identity(now).ok_or(Error::SignInRequired)?;
+                let identity = d.account.identity(now).ok_or(Error::SignInRequired)?;
                 let Methods::Only(provider) = identity.methods else {
                     return Err(Error::WrongTarget);
                 };
@@ -268,22 +312,82 @@ impl Client {
             }
             GrantRepo => Action::Authorize(repository()),
             GrantSource => Action::Authorize(source()),
-            RevokeRepo | RevokeSource => {
-                let key = if choice == RevokeRepo {
+            RevokeRepo | RevokeSource | ReadRepo | ReadSource => {
+                let key = if matches!(choice, RevokeRepo | ReadRepo) {
                     repository()
                 } else {
                     source()
                 };
-                let slot = self.account.revoke(key).ok_or(Error::Stale)?;
-                match self.vault.remove_if_matches(slot) {
-                    Ok(_) | Err(VaultError::Unavailable) => return Ok(Outcome::Revoked),
-                    Err(VaultError::ChangedOrUnreadable) => return Err(Error::VaultConflict),
+                let target = Authority::External(key);
+                if matches!(choice, RevokeRepo | RevokeSource) {
+                    return d.revoke(service, target, now);
                 }
+                d.access(service, target, now)?;
+                service.calls += 1;
+                return Ok(if choice == ReadRepo {
+                    Outcome::RepoRead
+                } else {
+                    Outcome::SourceRead
+                });
             }
-            SendEdit => return self.send_edit(now),
+            CreateSpace => return self.create(now),
+            Recover => {
+                let copy = self
+                    .recovery
+                    .get(&d.space(now)?)
+                    .ok_or(Error::Disabled)?
+                    .clone();
+                return self.recover(copy, now);
+            }
+            ApprovePeer => return self.approve_peer(now),
+            Samples | RemoveFavorite => return d.sample_edit(now, choice == RemoveFavorite),
+            SelectAll | Favorites | Lists | Bookmarks | Progress => {
+                let selected = &mut d.edits.selected;
+                if choice == SelectAll {
+                    selected.extend(CATEGORIES);
+                } else {
+                    let category = match choice {
+                        Favorites => Category::Favorite,
+                        Lists => Category::NamedList,
+                        Bookmarks => Category::Bookmark,
+                        Progress => Category::Progress,
+                        _ => return Err(Error::WrongTarget),
+                    };
+                    if !selected.insert(category) {
+                        selected.remove(&category);
+                    }
+                }
+                d.edits.review = None;
+                return Ok(Outcome::Selected);
+            }
+            Preview => return self.preview(now),
+            Confirm | KeepBoth => return self.confirm(Resolve::Retain, now),
+            KeepLocal => return self.confirm(Resolve::Local, now),
+            TakeRemote => return self.confirm(Resolve::Remote, now),
             ReturnEdit => return self.receive_edit(now),
+            Pause => {
+                d.stop();
+                return Ok(Outcome::Paused);
+            }
+            Backup | Restore | Limit | LiftLimit => return self.checkpoint(choice, now),
+            RevokePeer | Clear | Close => {
+                let (expected, message) = match choice {
+                    RevokePeer => (ConfirmRevoke, Outcome::WarnRevoke),
+                    Clear => (ConfirmClear, Outcome::WarnClear),
+                    Close => (ConfirmClose, Outcome::WarnClose),
+                    _ => return Err(Error::WrongTarget),
+                };
+                self.confirmation = Some(expected);
+                return Ok(message);
+            }
+            ConfirmRevoke => return self.revoke_peer(now),
+            ConfirmClear | ConfirmClose => return self.remove(choice == ConfirmClose, now),
+            Cancel => return Ok(Outcome::Cancelled),
         };
-        let exchange = self.exchange(action, now)?;
-        self.finish(exchange, now)
+        if matches!(action, Action::Login(_)) {
+            d.clear_stale_access(service, now)?;
+        }
+        let exchange = d.exchange(service, action, now)?;
+        d.finish(service, exchange, now)
     }
 }
