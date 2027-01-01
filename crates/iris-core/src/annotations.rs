@@ -301,11 +301,18 @@ impl Addition {
     }
 }
 
+/// Byte ranges in source order. A bare timestamp has an empty digest range
+/// at the end of its destination, before any Markdown title.
+enum Destination<'a> {
+    Image(Range<usize>, &'a str),
+    Time(Range<usize>),
+}
+
 /// Recognize the inline tokens emitted by the native editor. The Markdown
 /// stays authoritative, including unrecognized syntax and line endings.
 pub struct References<'a> {
     source: &'a str,
-    images: Vec<(Range<usize>, &'a str)>,
+    destinations: Vec<Destination<'a>>,
     pub times: Vec<TimeLink>,
     pub points: Vec<PointLink>,
     /// The file each time or point link leads to, in document order. `None`
@@ -343,7 +350,7 @@ impl<'a> References<'a> {
     fn parse(source: &'a str, mut indexed: Option<&mut ReferenceLines<'a>>) -> Self {
         let mut refs = Self {
             source,
-            images: Vec::new(),
+            destinations: Vec::new(),
             times: Vec::new(),
             points: Vec::new(),
             media: Vec::new(),
@@ -438,15 +445,23 @@ impl<'a> References<'a> {
                         {
                             match &mut indexed {
                                 Some(l) => l.frames.push((row, &line[ls..i], d)),
-                                None => self
-                                    .images
-                                    .push((offset + start..offset + start + dest.len(), d)),
+                                None => self.destinations.push(Destination::Image(
+                                    offset + start..offset + start + dest.len(),
+                                    d,
+                                )),
                             }
                         }
                     } else if let Some(link) = TimeLink::parse(dest) {
                         match &mut indexed {
                             Some(l) => l.times.push((row, link)),
-                            None => (self.media.push(link.media.clone()), self.times.push(link)).1,
+                            None => {
+                                let leading = rest.len() - rest.trim_ascii_start().len();
+                                let end = offset + start + leading + dest.len();
+                                let len = link.media.as_ref().map_or(0, String::len);
+                                self.destinations.push(Destination::Time(end - len..end));
+                                self.media.push(link.media.clone());
+                                self.times.push(link);
+                            }
                         }
                     } else if let Some(link) = PointLink::parse(dest) {
                         match &mut indexed {
@@ -472,17 +487,39 @@ impl<'a> References<'a> {
     }
 
     pub fn frames(&self) -> impl Iterator<Item = &'a str> {
-        self.images
+        self.destinations
             .iter()
-            .map(|(_, digest)| *digest)
+            .filter_map(|dest| match dest {
+                Destination::Image(_, digest) => Some(*digest),
+                Destination::Time(_) => None,
+            })
             .collect::<BTreeSet<_>>()
             .into_iter()
+    }
+
+    /// Rebind only the explicit media tokens an importer could verify.
+    /// Leave bare times, unresolved links, code and all surrounding bytes intact.
+    pub fn bind_times(&self, mut resolve: impl FnMut(&str) -> Option<String>) -> String {
+        let mut output = self.source.to_owned();
+        for dest in &self.destinations {
+            if let Destination::Time(range) = dest
+                && !range.is_empty()
+                && let Some(digest) = resolve(&self.source[range.clone()])
+                && valid_digest(&digest)
+            {
+                output.replace_range(range.clone(), &digest);
+            }
+        }
+        output
     }
 
     pub fn portable(&self) -> String {
         let mut output = String::with_capacity(self.source.len());
         let mut start = 0;
-        for (range, digest) in &self.images {
+        for dest in &self.destinations {
+            let Destination::Image(range, digest) = dest else {
+                continue;
+            };
             output.push_str(&self.source[start..range.start]);
             output.push_str("attachments/");
             output.push_str(digest);
@@ -583,6 +620,34 @@ mod tests {
         assert_eq!(refs.frames().count(), 0);
         assert!(refs.times.is_empty());
         assert_eq!(refs.portable(), body);
+    }
+
+    #[test]
+    fn rebinding_changes_only_verified_time_digests_in_the_original_bytes() {
+        let (old, new, unknown) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        let prefix = format!(
+            "旧摘要 {old}\r\n![同名图片](attachment:{old})\r\n[裸](#t=12) [点](#p=1,2&media={old})\r"
+        );
+        let tail = format!(
+            "\n    [纪要](#t=7&media={old})\r\n~~~\r\n[代码](#t=2&media={old})\r\n~~~\n\
+             `[字面](#t=3&media={old})` \\[字面](#t=4&media={old})"
+        );
+        let body = |id: &str| {
+            format!(
+                "{prefix}[一](#t=0009&media={id} \"原文\") [二](  #t=0&media={id}) [三](#t=3&media={unknown}){tail}"
+            )
+        };
+        let original = body(&old);
+        let refs = References::read(&original);
+        let mut seen = Vec::new();
+        let edited = refs.bind_times(|digest| {
+            seen.push(digest.to_owned());
+            (digest == old).then(|| new.clone())
+        });
+        assert_eq!(seen, [&old, &old, &unknown].map(String::clone));
+        assert_eq!(edited, body(&new));
+        assert_eq!(edited.len(), original.len());
+        assert_eq!(refs.bind_times(|_| Some("bad digest".into())), original);
     }
 
     #[test]
