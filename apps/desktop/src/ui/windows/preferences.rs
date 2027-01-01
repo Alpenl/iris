@@ -4,7 +4,7 @@
 use super::{Desktop, Playback, ProfileClient, Windows};
 use crate::{
     platform::photo_actions::capture::Format,
-    profile::{Pending, PreferenceEdit, SubmitError},
+    profile::{Pending, PreferenceEdit, PreferenceImport, SubmitError},
     startup::Mode,
     ui::{
         kit::{Appearance, UiSize},
@@ -20,6 +20,7 @@ use iris_app::{
     locale::{AppLocale, detect_env_locale_tag},
 };
 use iris_data::config::{Change, Preferences, Revision};
+use iris_data::import::{self, ImportError};
 use iris_media::{SubtitleAssOverride, SubtitleLang, SubtitleStyle};
 use std::{collections::VecDeque, io::ErrorKind};
 
@@ -296,6 +297,27 @@ impl Windows {
         Ok(Some((session, order, pending)))
     }
 
+    // A reviewed import cannot be rebased on an uncommitted edit. Reserve
+    // the writer before dispatch so later edits queue behind it as usual.
+    fn submit_import(
+        &mut self,
+        mode: Mode,
+        client: &ProfileClient,
+        review: import::Preview,
+    ) -> Result<(u64, Pending<PreferenceImport>), SubmitError> {
+        self.edit_session(mode, Some(client))
+            .ok_or(SubmitError::Disabled)?;
+        let writes = self.edits.as_mut().ok_or(SubmitError::Disabled)?;
+        if writes.in_flight {
+            return Err(SubmitError::Busy);
+        }
+        let order = writes.submitted.checked_add(1).ok_or(SubmitError::Closed)?;
+        let pending = client.import_preferences(writes.revision, review)?;
+        writes.submitted = order;
+        writes.in_flight = true;
+        Ok((order, pending))
+    }
+
     fn complete_queued(
         &mut self,
         session: u64,
@@ -449,6 +471,28 @@ impl Windows {
         }
     }
 
+    fn finish_preference_write(
+        session: u64,
+        order: u64,
+        snapshot: (Revision, Preferences),
+        client: Option<&ProfileClient>,
+        cx: &mut App,
+    ) -> Result<Option<(u64, Pending<PreferenceEdit>)>, SubmitError> {
+        let windows = cx.global_mut::<Self>();
+        if !windows.matches_session(session) {
+            return Ok(None);
+        }
+        let next = windows.complete_queued(session, order, snapshot, client)?;
+        if next.is_none() {
+            let persisted = windows.preferences.clone();
+            let policy = Policy::from(&persisted);
+            cx.global_mut::<super::LayoutState>().policy = policy;
+            Self::broadcast_normal_preferences(&persisted, policy, None, cx);
+            Self::sync_settings_for(Mode::Normal, None, None, cx);
+        }
+        Ok(next)
+    }
+
     fn pump_preference_queue(
         session: u64,
         mut order: u64,
@@ -461,22 +505,16 @@ impl Windows {
                 let result = pending.recv().await;
                 let step = cx.update(|cx| match result {
                     Ok(Ok(snapshot)) => {
-                        let next = cx.global_mut::<Self>().complete_queued(
+                        let next = Self::finish_preference_write(
                             session,
                             order,
                             snapshot,
                             client.as_ref(),
+                            cx,
                         );
                         match next {
                             Ok(Some(item)) => Some(Ok(item)),
-                            Ok(None) => {
-                                let persisted = cx.global::<Self>().preferences.clone();
-                                let policy = Policy::from(&persisted);
-                                cx.global_mut::<super::LayoutState>().policy = policy;
-                                Self::broadcast_normal_preferences(&persisted, policy, None, cx);
-                                Self::sync_settings_for(Mode::Normal, None, None, cx);
-                                None
-                            }
+                            Ok(None) => None,
                             Err(_) => Some(Err(Some(ErrorKind::PermissionDenied))),
                         }
                     }
@@ -539,6 +577,51 @@ impl Windows {
 }
 
 impl Desktop {
+    pub(in crate::ui) fn import_preferences(
+        &self,
+        review: import::Preview,
+        cx: &mut App,
+    ) -> Result<gpui::Task<Result<(), ImportError>>, SubmitError> {
+        let client = self.profile.clone().ok_or(SubmitError::Disabled)?;
+        let session = client.session_id();
+        let windows = cx.global_mut::<Windows>();
+        let (order, pending) = windows.submit_import(self.mode, &client, review)?;
+        Ok(cx.spawn(async move |cx| {
+            let result = pending
+                .recv()
+                .await
+                .unwrap_or(Err(ImportError::TargetChanged));
+            cx.update(|cx| {
+                let windows = cx.global::<Windows>();
+                if !windows.matches_session(session) {
+                    return Err(ImportError::TargetChanged);
+                }
+                // A rejected preview did not modify the live preferences.
+                // Preserve unrelated edits that arrived during validation.
+                let (snapshot, outcome) = match result {
+                    Ok(current) => (current, Ok(())),
+                    Err(error) => {
+                        let writes = windows.edits.as_ref().ok_or(ImportError::TargetChanged)?;
+                        ((writes.revision, writes.persisted.clone()), Err(error))
+                    }
+                };
+                match Windows::finish_preference_write(session, order, snapshot, Some(&client), cx)
+                {
+                    Ok(Some((next_order, next))) => {
+                        Windows::pump_preference_queue(session, next_order, next, Some(client), cx)
+                    }
+                    Ok(None) => {}
+                    Err(_) => Windows::rollback_and_broadcast(
+                        session,
+                        Some(ErrorKind::PermissionDenied),
+                        cx,
+                    ),
+                }
+                outcome
+            })
+        }))
+    }
+
     pub(in crate::ui) fn save_preference(&mut self, change: Change, cx: &mut Context<Self>) {
         self.save_preferences(vec![change], cx);
     }
@@ -636,6 +719,71 @@ mod tests {
         let u = apply_appearance(Appearance::new(Some("Test Mono")), &prefs);
         assert_eq!((u.theme_id(), u.ui_size()), ("oled", UiSize::Large));
         assert!(u.english() && u.system_ui() && u.alternate_mono() && !u.timeline_curve());
+    }
+
+    #[test]
+    fn reviewed_preferences_and_later_peer_edits_share_the_live_writer_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let (writer, mut windows) = open(&parent, None);
+        let client = writer.client();
+        let peer = writer.client();
+        let session = client.session_id();
+        let old = parent.join("selected");
+        fs::create_dir(&old).unwrap();
+        for name in [".iris-instance.lock", ".iris-profile-restore.lock"] {
+            fs::write(old.join(name), []).unwrap();
+        }
+        fs::write(old.join("settings.conf"), "seek_step=2.5\n").unwrap();
+        let preview = || {
+            let folder = old.clone();
+            let pending = client
+                .submit(move |db| import::preview(&folder, db.profile()))
+                .unwrap();
+            block_on(pending.recv()).unwrap().unwrap()
+        };
+        for mode in [Mode::Private, Mode::Safe] {
+            assert!(matches!(
+                windows.submit_import(mode, &client, preview()),
+                Err(SubmitError::Disabled)
+            ));
+        }
+        let review = preview();
+        let other = preview();
+        let (order, pending) = windows
+            .submit_import(Mode::Normal, &client, review)
+            .unwrap();
+        assert!(matches!(
+            windows.submit_import(Mode::Normal, &peer, other),
+            Err(SubmitError::Busy)
+        ));
+        assert!(
+            windows
+                .enqueue_changes(
+                    Mode::Normal,
+                    Some(&peer),
+                    vec![Change::Theme("oled".into())]
+                )
+                .unwrap()
+                .is_none()
+        );
+        let imported = block_on(pending.recv()).unwrap().unwrap();
+        assert_eq!(imported.1.seek_step, 2.5);
+        let (next_order, queued) = windows
+            .complete_queued(session, order, imported, Some(&client))
+            .unwrap()
+            .unwrap();
+        let result = block_on(queued.recv()).unwrap().unwrap();
+        assert!(
+            windows
+                .complete_queued(session, next_order, result, Some(&client))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(windows.preferences.seek_step, 2.5);
+        assert_eq!(windows.preferences.theme, "oled");
+        assert_eq!(preview().status(), import::Status::AlreadyMatches);
+        writer.shutdown().unwrap();
     }
 
     #[test]

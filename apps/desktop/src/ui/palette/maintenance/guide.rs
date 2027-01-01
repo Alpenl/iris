@@ -31,7 +31,7 @@ impl Access {
             };
         }
         msg! {
-            Standard => ("可查看资料位置、备份已保存的偏好。预览旧资料前请关闭旧版。导入与恢复须退出 Iris 后另行确认。", "View your profile location or back up saved preferences. Close the old app before previewing. Quit Iris to import or restore.");
+            Standard => ("关闭旧版后逐项预览，确认才会导入。恢复数据库或偏好前请退出 Iris。", "Close the old app, preview each selection, then confirm to import. Quit Iris before restoring a database or preferences.");
             Temporary => ("退出时会清除临时资料。请先导出作品。预览与备份请使用指定的普通资料。", "Temporary data is cleared on exit. Export your work first. Use a regular saved profile for previews and backups.");
             Portable => ("便携资料在程序旁的 iris-next-portable 目录。请保留原件，另选普通资料进行维护。", "Portable data lives in iris-next-portable beside the app. Keep the originals. Maintenance requires a separate regular profile.");
             Restricted => ("此窗口只显示说明。请在已指定普通资料的主窗口维护资料。", "Instructions only. Use the main window of a regular saved profile for maintenance.");
@@ -45,7 +45,7 @@ macro_rules! define_topics {
         pub(crate) enum Topic { $( $variant ),+ }
 
         impl Topic {
-            pub const ALL: [Self; 9] = [ $( Self::$variant ),+ ];
+            pub const ALL: [Self; 12] = [ $( Self::$variant ),+ ];
             pub fn title(self, en: bool) -> &'static str {
                 let (zh, eng) = match self { $( Self::$variant => ($zh, $en) ),+ };
                 if en { eng } else { zh }
@@ -64,7 +64,10 @@ define_topics! {
     Backup => ("maintenance-backup-preferences", "备份已保存的偏好", "Back up saved preferences"),
     Preferences => ("maintenance-preview-preferences", "预览旧版偏好", "Preview preferences"),
     Favorites => ("maintenance-preview-favorites", "预览旧版收藏", "Preview favorites"),
+    Progress => ("maintenance-preview-progress", "预览旧版进度和已看区间", "Preview playback progress and watched ranges"),
+    Recent => ("maintenance-preview-recent", "预览旧版最近打开，另存播放列表", "Preview recent items as a playlist"),
     Queue => ("maintenance-preview-queue", "预览旧版播放队列", "Preview playback queue"),
+    Note => ("maintenance-preview-note", "预览一篇旧版笔记和帧图", "Preview one legacy note and frames"),
     Annotations => ("maintenance-preview-annotations", "预览旧版评分、色标和时间标记", "Preview ratings, labels and time markers"),
     FolderSkips => ("maintenance-preview-folder-skips", "预览旧版目录片头片尾规则", "Preview folder intro and credit rules"),
 }
@@ -78,6 +81,14 @@ impl Topic {
         match self {
             Self::Location => "view profile location folder parent 资料目录 父目录",
             Self::Backup => "back up saved preferences backup settings 备份偏好 备份设置",
+            Self::Progress => "import progress watched ranges resume 续播 导入进度 已看区间",
+            Self::Recent => "import recent history playlist 导入最近打开 导入历史",
+            Self::Note => "import legacy note markdown attachments 导入笔记 帧图 附件",
+            Self::Preferences => "import preferences 导入偏好",
+            Self::Queue => "import playback queue 导入队列",
+            Self::Favorites => "import favorites 导入收藏",
+            Self::Annotations => "import ratings labels time markers 导入标记 导入评分 色标",
+            Self::FolderSkips => "import intro credit rules 导入目录规则 跳过片头",
             Self::Recovery => {
                 "how to back up repair and restore backup recovery settings preferences 恢复偏好 恢复设置 还原 资料备份"
             }
@@ -90,7 +101,7 @@ impl Topic {
             Self::Location => ("显示本机路径", "Shows local paths"),
             Self::Backup => ("核对后另存", "Review first"),
             Self::Import | Self::Recovery => ("操作说明", "Instructions"),
-            _ => ("只读预览", "Read only"),
+            _ => ("预览后确认", "Review first"),
         };
         if en { eng } else { zh }
     }
@@ -99,12 +110,12 @@ impl Topic {
         let (steps, commands) = match self {
             Self::Import => (
                 if en {
-                    "Use a separate regular profile. Keep the original folder unchanged. Preview preferences, favorites, the queue, annotations or folder rules here. For unmatched local media, use Gallery > Add folder in the regular profile, then preview again.\n\n\
-                 In a terminal, run one example at a time. Replace PARENT with the folder containing iris-next and OLD with the old profile folder. Use separate, existing local folders and full paths. For a new profile only, start with iris --profile-dir \"PARENT\" --init-profile. To preview in a regular window, run iris --profile-dir \"PARENT\". Quit Iris before importing.\n\n\
+                    "Choose an item here and select the old profile folder. For a note, select its .md file in the old notes folder. Review before confirming. Esc cancels. Recent items and the queue become separate playlists. If a note conflicts, review an independent copy. For unmatched local media, use Gallery > Add folder and preview again.\n\n\
+                 For terminal use, quit Iris and run one example at a time. Replace PARENT with the folder containing iris-next and OLD with the old profile folder. Use separate, existing local folders and full paths. For a new profile only, start with iris --profile-dir \"PARENT\" --init-profile. To open the profile, run iris --profile-dir \"PARENT\".\n\n\
                  The note example imports the general note and verified frames. For a media note, replace notes with the original 64-character lowercase hexadecimal name without the extension. Accounts and permissions stay separate."
                 } else {
-                    "使用独立的普通资料，保留旧版原件。可以在这里预览偏好、收藏、播放队列、标记和目录规则。若本地媒体未登记，请先在普通资料的图库选择“添加目录”，然后重新预览。\n\n\
-                 在终端中每次运行下面一条命令。把 PARENT 换成包含 iris-next 的父目录，OLD 换成旧资料目录。两处都要使用已存在、互相独立的本地绝对路径。只有新资料才先执行 iris --profile-dir \"PARENT\" --init-profile。用 iris --profile-dir \"PARENT\" 打开普通窗口预览，导入前请退出 Iris。\n\n\
+                    "在这里选一项，再选择旧资料目录。导入笔记请选择旧版 notes 目录内的一篇 .md 文件。核对预览后确认，按 Esc 取消。最近打开和队列各存为独立播放列表。笔记冲突时可以另存副本。若本地媒体未登记，请先到图库选择“添加目录”，再重新预览。\n\n\
+                 如使用终端，请退出 Iris 后每次运行下面一条命令。把 PARENT 换成包含 iris-next 的父目录，OLD 换成旧资料目录。两处都要使用已存在、互相独立的本地绝对路径。只有新资料才先执行 iris --profile-dir \"PARENT\" --init-profile。用 iris --profile-dir \"PARENT\" 打开普通窗口。\n\n\
                  笔记示例导入通用笔记和校验通过的附件。导入媒体笔记时，将 notes 换成旧文件名中 64 位小写十六进制名称，不含扩展名。账号和授权不会迁入。"
                 },
                 IMPORT,
@@ -129,9 +140,9 @@ impl Topic {
             .collect::<Vec<_>>()
             .join("\n");
         let warning = if en {
-            "Save or export unfinished work in every window before quitting both versions. Do not proceed while the profile is busy."
+            "Save or export unfinished work in every window and close the old app. Do not proceed while the profile is busy."
         } else {
-            "请先在所有窗口保存或导出未完成的作品，再退出新旧两个版本。资料仍在使用时请停止操作。"
+            "请先在所有窗口保存或导出未完成的作品，再退出旧版。资料仍在使用时请停止操作。"
         };
         let decision = if en {
             "Review the new preview. Enter cancel to stop. To proceed, type confirm, one space and the full code from this run. If anything changed, start again."
@@ -145,6 +156,8 @@ impl Topic {
 const IMPORT: &[&str] = &[
     "--import-preferences \"OLD\"",
     "--import-favorites \"OLD\"",
+    "--import-progress \"OLD\"",
+    "--import-recent \"OLD\"",
     "--import-queue \"OLD\"",
     "--import-annotations \"OLD\"",
     "--import-folder-skips \"OLD\"",
@@ -238,7 +251,7 @@ mod tests {
                         .filter(|line| line.contains("--profile-dir \"PARENT\" --"))
                         .filter(|line| line.starts_with(COMMAND))
                         .count();
-                    assert_eq!(commands, if topic == Topic::Import { 6 } else { 5 });
+                    assert_eq!(commands, if topic == Topic::Import { 8 } else { 5 });
                 }
             }
         }

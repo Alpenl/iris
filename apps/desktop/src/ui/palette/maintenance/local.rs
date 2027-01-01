@@ -2,6 +2,7 @@
 use super::{
     Access, Desktop, Intent, Topic, Transfer,
     backup::{self, Destination, Problem},
+    inspect::{Issue, Operation},
 };
 use crate::profile::ProfileClient;
 use gpui::{ClipboardItem, Context, PathPromptOptions, Window};
@@ -10,6 +11,11 @@ use iris_data::config::PreferenceBackup;
 
 pub(in crate::ui::palette) enum Choice {
     Repair(usize),
+    Reviewed {
+        owner: (u64, u64),
+        topic: Topic,
+        operation: Operation,
+    },
     CopyGuide(Topic),
     CopyParent {
         owner: (u64, u64),
@@ -29,6 +35,7 @@ impl Choice {
     pub(in crate::ui::palette) fn label(&self, en: bool) -> &'static str {
         let (zh, eng) = match self {
             Self::Repair(_) => ("确认修复", "Confirm repair"),
+            Self::Reviewed { operation, .. } => operation.label(),
             Self::CopyGuide(_) => ("复制说明", "Copy instructions"),
             Self::CopyParent { .. } => ("复制父目录", "Copy parent folder"),
             Self::Backup { .. } => ("选择空目录", "Choose empty folder"),
@@ -98,6 +105,14 @@ impl Desktop {
                 self.commit_repair(index, window, cx);
                 return;
             }
+            Choice::Reviewed {
+                owner,
+                topic,
+                operation,
+            } if self.maintenance_owner(owner, cx) => {
+                self.commit_maintenance(owner, topic, operation, window, cx);
+                return;
+            }
             Choice::CopyGuide(topic) if self.maintenance_access(cx) != Access::Restricted => {
                 topic.instructions(en)
             }
@@ -121,6 +136,73 @@ impl Desktop {
             Problem::Changed.label(en)
         };
         self.end_prompt(false, Some(message), window, cx);
+    }
+
+    fn commit_maintenance(
+        &mut self,
+        owner: (u64, u64),
+        topic: Topic,
+        operation: Operation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.profile.clone() else {
+            return;
+        };
+        let ticket = std::rc::Rc::new(());
+        self.present_prompt(
+            topic.title(self.appearance.english()),
+            self.appearance
+                .label(
+                    "正在核对并写入，此步骤无法取消。",
+                    "Verifying and saving. This step cannot be cancelled.",
+                )
+                .into(),
+            Intent::ApplyingMaintenance(ticket.clone()),
+            window,
+            cx,
+        );
+        let job = match operation {
+            Operation::Preferences(plan) => {
+                let request = self.import_preferences(*plan, cx);
+                cx.spawn(async move |_, _| {
+                    request.map_err(|_| Issue::Busy)?.await.map_err(Issue::from)
+                })
+            }
+            operation => {
+                let pending = client.submit(move |db| operation.commit(owner, db));
+                cx.spawn(async move |_, _| {
+                    pending
+                        .map_err(|_| Issue::Busy)?
+                        .recv()
+                        .await
+                        .map_err(|_| Issue::Busy)?
+                })
+            }
+        };
+        cx.spawn_in(window, async move |view, cx| {
+            let result = job.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                if !matches!(
+                    view.palette.as_ref().and_then(|p| p.prompt.as_ref()).map(|p| &p.intent),
+                    Some(Intent::ApplyingMaintenance(current)) if std::rc::Rc::ptr_eq(current, &ticket)
+                ) {
+                    return;
+                }
+                let en = view.appearance.english();
+                let message = if !view.maintenance_owner(owner, cx) {
+                    Issue::Changed.text(en)
+                } else if let Err(issue) = result {
+                    issue.text(en)
+                } else if topic == Topic::Note {
+                    view.refresh_note_history(cx);
+                    view.appearance.label("已导入。可在笔记历史中查看。", "Imported. Open note history to review it.")
+                } else {
+                    view.appearance.label("已导入当前资料。旧版原件未改动。", "Imported into this profile. Legacy originals are unchanged.")
+                };
+                view.present_prompt(topic.title(en), message.into(), Intent::Maintenance, window, cx);
+            });
+        }).detach();
     }
 
     fn pick_preference_backup(

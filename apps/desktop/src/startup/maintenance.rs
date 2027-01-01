@@ -1,5 +1,5 @@
-//! Imports, repairs and restores require offline confirmation. A running
-//! window can preview old data or save a new copy of its saved preferences.
+//! Offline confirmation for imports, repairs, backups and restores. A
+//! running window may only confirm operations on its own active profile.
 mod command;
 mod inventory;
 mod media;

@@ -1,13 +1,15 @@
-//! Runs on the selected profile's worker. Return plain summary text only.
-//! No path, import plan, transaction ID or confirmation crosses back to the UI.
+//! Run on the selected profile's worker. Display only non-identifying counts
+//! and source row numbers. The opaque reviewed operation lives in one prompt.
 use super::Topic;
 use crate::startup::maintenance::selected_folder;
 use iris_base::rt::CancelToken;
 use iris_data::{
+    annotations::FrameIssue,
     db::{Database, DbError},
     import::{
         self, ImportError, Status,
         media::{self, Report, Selection, UnmatchedReason},
+        notes,
     },
 };
 use std::{fmt::Write as _, path::Path};
@@ -20,6 +22,7 @@ pub(super) enum Issue {
     Cancelled,
     Busy,
     Folder,
+    Note,
     Unfinished,
     Changed,
     Invalid,
@@ -38,6 +41,7 @@ impl Issue {
             Cancelled => ("已取消预览。", "Preview cancelled.");
             Busy => ("资料忙。关闭旧版或等待当前任务结束后重试。", "Profile busy. Close the old app or wait for pending work, then retry.");
             Folder => ("请另选独立的旧资料目录，使用本地绝对路径。", "Choose a separate local legacy folder with an absolute path.");
+            Note => ("请选择旧版 notes 目录中的通用笔记 notes.md 或原名未改的媒体笔记。", "Choose notes.md or an original media note in the old notes folder.");
             Unfinished => ("旧版操作未完成。请在旧版中恢复后再试。", "An old operation is unfinished. Recover it in the old app first.");
             Changed => ("资料已变化，请重新预览。", "The profile changed. Preview again.");
             Invalid => ("旧资料缺失、损坏或无法读取。请保留原件并核对所选目录。", "Missing, damaged or unreadable data. Preserve the originals and check the folder.");
@@ -68,8 +72,8 @@ fn conclusion(status: Status, unmatched: bool, en: bool) -> &'static str {
     let pick = |zh, eng| if en { eng } else { zh };
     match (status, unmatched) {
         (Status::Ready, _) => pick(
-            "可以迁入。请先保存或导出各窗口的作品。按 Esc 返回并查看“如何导入旧资料”，退出 Iris 后在终端重新预览并确认。",
-            "Ready. Save or export all work. Press Esc and see How to import a legacy profile. Quit Iris, then review and confirm in the terminal.",
+            "可以导入。确认时会重新核对两份资料。旧版原件、账号与授权不变。按 Esc 取消。",
+            "Ready to import. Confirmation rechecks both profiles. Originals, accounts and permissions stay unchanged. Esc cancels.",
         ),
         (Status::AlreadyMatches, _) => pick(
             "无需更改。现有资料已匹配或旧版没有选中项。",
@@ -87,7 +91,7 @@ fn conclusion(status: Status, unmatched: bool, en: bool) -> &'static str {
     }
 }
 
-fn media_summary(report: Report, en: bool) -> String {
+fn media_summary(report: &Report, en: bool) -> String {
     const SHOWN: usize = 20;
     let pick = |zh, eng| if en { eng } else { zh };
     let missing = report.unmatched.len();
@@ -154,6 +158,110 @@ fn media_summary(report: Report, en: bool) -> String {
     text
 }
 
+pub(in crate::ui::palette) enum Operation {
+    Preferences(Box<import::Preview>),
+    Media(Box<media::Preview>),
+    Note(Box<notes::Preview>),
+}
+
+impl Operation {
+    pub(super) fn label(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Note(plan) if plan.copy_of().is_some() => ("另存独立副本", "Import as copy"),
+            _ => ("确认导入", "Confirm import"),
+        }
+    }
+
+    pub(super) fn commit(self, owner: (u64, u64), db: &mut Database<'_>) -> Result<(), Issue> {
+        if (db.profile_id(), db.session_id()) != owner || db.is_read_only() {
+            return Err(Issue::Changed);
+        }
+        match self {
+            Self::Media(mut plan) => plan.confirm(db).map(drop).map_err(Into::into),
+            Self::Note(mut plan) => plan.confirm(db).map(drop).map_err(Into::into),
+            // Only the active preference writer can apply this review.
+            Self::Preferences(_) => Err(Issue::Profile),
+        }
+    }
+}
+
+fn selected_note(path: &Path) -> Result<(&Path, &str), Issue> {
+    let dir = path.parent().ok_or(Issue::Note)?;
+    if dir.file_name().and_then(|v| v.to_str()) != Some("notes")
+        || path.extension().and_then(|v| v.to_str()) != Some("md")
+    {
+        return Err(Issue::Note);
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .ok_or(Issue::Note)?;
+    Ok((dir.parent().ok_or(Issue::Note)?, stem))
+}
+
+fn review_note(
+    db: &Database<'_>,
+    folder: &Path,
+    stem: &str,
+    en: bool,
+) -> Result<(String, Option<Operation>), Issue> {
+    let mut plan = notes::preview(folder, stem, db)?;
+    let pick = |zh, eng| if en { eng } else { zh };
+    let mut text = String::new();
+    if plan.status() == Status::Conflict {
+        let existing = db.note(plan.note_id()).map_err(ImportError::from)?;
+        let lines = existing.markdown().lines().count();
+        let incoming = plan.markdown().lines().count();
+        text = if en {
+            format!(
+                "Different versions · Current {lines} lines · Selected {incoming} lines\nAn independent copy preserves your existing note and drafts.\n\n"
+            )
+        } else {
+            format!(
+                "两个版本不同。当前 {lines} 行，所选 {incoming} 行。\n另存副本会保留当前笔记和未保存的草稿。\n\n"
+            )
+        };
+        plan = plan.into_copy(db)?;
+    }
+    let bytes = plan.source_bytes();
+    let writing = plan.write_bytes();
+    let linked = plan.linked_times();
+    let unresolved = plan.unresolved_times();
+    let missing = plan
+        .issues()
+        .iter()
+        .filter(|i| matches!(i, FrameIssue::Missing(_)))
+        .count();
+    let damaged = plan.issues().len() - missing;
+    if en {
+        let _ = write!(
+            text,
+            "Read-only preview · {bytes} bytes · To import {writing} bytes\nLinked times {linked} · Unresolved {unresolved}\nMissing frames {missing} · Damaged {damaged}"
+        );
+    } else {
+        let _ = write!(
+            text,
+            "只读预览 · {bytes} 字节，将导入 {writing} 字节\n已重联 {linked} 处时间链接，未匹配 {unresolved} 处。\n帧图缺失 {missing} 张，损坏 {damaged} 张。"
+        );
+    }
+    if plan.unmatched() || unresolved != 0 {
+        text.push_str(pick(
+            "\n未匹配的媒体将保留原始引用。可先在图库登记并核对原文件，再重新预览。",
+            "\nUnmatched media keep their original references. Register and verify the originals in Gallery, then preview again.",
+        ));
+    }
+    if !plan.issues().is_empty() {
+        text.push_str(pick(
+            "\n仅复制校验通过的帧图。请保留旧版附件，找回原图后可再次导入。",
+            "\nOnly verified frames will be copied. Keep old attachments and import again after recovering missing frames.",
+        ));
+    }
+    text.push_str("\n\n");
+    text.push_str(conclusion(plan.status(), false, en));
+    let action = (plan.status() == Status::Ready).then(|| Operation::Note(Box::new(plan)));
+    Ok((text, action))
+}
+
 pub(super) fn read(
     db: &Database<'_>,
     owner: (u64, u64),
@@ -161,26 +269,31 @@ pub(super) fn read(
     topic: Topic,
     token: &CancelToken,
     en: bool,
-) -> Result<String, Issue> {
+) -> Result<(String, Option<Operation>), Issue> {
     if token.is_cancelled() {
         return Err(Issue::Cancelled);
     }
     if (db.profile_id(), db.session_id()) != owner {
         return Err(Issue::Changed);
     }
+    let (path, stem) = if topic == Topic::Note {
+        let (dir, stem) = selected_note(path)?;
+        (dir, Some(stem))
+    } else {
+        (path, None)
+    };
     let folder = selected_folder(path).ok_or(Issue::Folder)?;
     let root = db.profile().root().map_err(|_| Issue::Changed)?;
     if folder.starts_with(root) || root.starts_with(&folder) {
         return Err(Issue::Folder);
     }
-    let text = match topic {
+    let review = match topic {
         Topic::Preferences => {
             let plan = import::preview(&folder, db.profile())?;
             let (bytes, changed, skipped) =
                 (plan.source_bytes(), plan.difference_count(), plan.omitted());
             let next = conclusion(plan.status(), false, en);
-            plan.cancel();
-            if en {
+            let text = if en {
                 format!(
                     "Read-only preview · {bytes} bytes\nDifferent preferences {changed} · Omitted entries {skipped}\n\n{next}"
                 )
@@ -188,16 +301,54 @@ pub(super) fn read(
                 format!(
                     "只读预览 · {bytes} 字节\n有 {changed} 项偏好不同，另有 {skipped} 项不会迁入。\n\n{next}"
                 )
-            }
+            };
+            let action = (!db.is_read_only() && plan.status() == Status::Ready)
+                .then(|| Operation::Preferences(Box::new(plan)));
+            (text, action)
         }
-        Topic::Favorites | Topic::Queue | Topic::Annotations | Topic::FolderSkips => {
+        Topic::Note => review_note(db, &folder, stem.ok_or(Issue::Note)?, en)?,
+        Topic::Favorites
+        | Topic::Queue
+        | Topic::Annotations
+        | Topic::FolderSkips
+        | Topic::Progress
+        | Topic::Recent => {
             let sel = match topic {
                 Topic::Favorites => Selection::Favorites,
                 Topic::Queue => Selection::Queue,
                 Topic::Annotations => Selection::Annotations,
+                Topic::Progress => Selection::Progress,
+                Topic::Recent => Selection::Recent,
                 _ => Selection::FolderSkips,
             };
-            media_summary(media::inspect(&folder, db, sel)?, en)
+            let (mut summary, action) = if db.is_read_only() {
+                (media_summary(&media::inspect(&folder, db, sel)?, en), None)
+            } else {
+                let plan = media::preview(&folder, db, sel)?;
+                let text = media_summary(plan.report(), en);
+                let action =
+                    (plan.status() == Status::Ready).then(|| Operation::Media(Box::new(plan)));
+                (text, action)
+            };
+            if matches!(sel, Selection::Queue | Selection::Recent) {
+                let name = if sel == Selection::Queue {
+                    media::QUEUE_LIST
+                } else {
+                    media::RECENT_LIST
+                };
+                if en {
+                    let _ = write!(
+                        summary,
+                        "\n\nSeparate playlist · {name}\nPlayback and recent history stay unchanged."
+                    );
+                } else {
+                    let _ = write!(
+                        summary,
+                        "\n\n独立播放列表「{name}」。当前播放和最近打开记录不变。"
+                    );
+                }
+            }
+            (summary, action)
         }
         Topic::Recovery | Topic::Import | Topic::Backup | Topic::Location => {
             return Err(Issue::Folder);
@@ -209,5 +360,5 @@ pub(super) fn read(
     if selected_folder(path).as_ref() != Some(&folder) || db.profile().root().is_err() {
         return Err(Issue::Changed);
     }
-    Ok(text)
+    Ok(review)
 }

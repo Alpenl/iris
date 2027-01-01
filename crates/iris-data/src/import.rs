@@ -1,4 +1,4 @@
-//! Explicit, read-only import of legacy preferences, favorites, queue and selected notes.
+//! Explicit, read-only import of selected preferences, media data and notes.
 //!
 //! No discovery, automatic migration, permission transfer or fallback.
 //! The caller must already own a normal Next profile. Existing preferences
@@ -159,10 +159,24 @@ impl Preview {
     /// Confirm exactly this snapshot in the original profile session. Both
     /// legacy writer locks stay held through the complete Next publication.
     pub fn confirm(&mut self, target: &Profile) -> Result<Outcome, ImportError> {
+        self.apply(target, None)
+    }
+
+    /// A running profile must publish through its existing writer so edits
+    /// still in flight see the correct per-field revisions after import.
+    pub fn confirm_active(&mut self, config: &mut Config<'_>) -> Result<Outcome, ImportError> {
+        self.apply(config.profile(), Some(config))
+    }
+
+    fn apply<'p>(
+        &mut self,
+        target: &'p Profile,
+        active: Option<&mut Config<'p>>,
+    ) -> Result<Outcome, ImportError> {
         if self.status == Status::Expired {
             return Err(ImportError::Expired);
         }
-        let result = self.checked_confirm(target);
+        let result = self.checked_confirm(target, active);
         match result {
             Ok(_) => self.status = Status::AlreadyMatches,
             Err(ImportError::Target(_) | ImportError::Conflict) => return result,
@@ -172,7 +186,11 @@ impl Preview {
         result
     }
 
-    fn checked_confirm(&mut self, target: &Profile) -> Result<Outcome, ImportError> {
+    fn checked_confirm<'p>(
+        &mut self,
+        target: &'p Profile,
+        active: Option<&mut Config<'p>>,
+    ) -> Result<Outcome, ImportError> {
         if self.session != target.session_id() {
             return Err(ImportError::TargetChanged);
         }
@@ -183,10 +201,14 @@ impl Preview {
         {
             return Err(ImportError::SourceChanged);
         }
-        let mut config = Config::open(target).map_err(|err| match err.kind() {
+        let mut disk = Config::open(target).map_err(|err| match err.kind() {
             io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => ImportError::TargetChanged,
             _ => ImportError::from(err),
         })?;
+        if disk.stamp() != self.target || disk.preferences() != &self.current {
+            return Err(ImportError::TargetChanged);
+        }
+        let config = active.unwrap_or(&mut disk);
         if config.stamp() != self.target || config.preferences() != &self.current {
             return Err(ImportError::TargetChanged);
         }

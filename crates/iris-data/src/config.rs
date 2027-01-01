@@ -433,6 +433,9 @@ impl<'a> Config<'a> {
     pub fn revision(&self) -> Revision {
         self.revision
     }
+    pub(crate) fn profile(&self) -> &'a Profile {
+        self.file.profile
+    }
     pub(crate) fn stamp(&self) -> Option<FileStamp> {
         self.file.baseline.as_ref().map(|(_, stamp)| *stamp)
     }

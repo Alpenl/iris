@@ -58,7 +58,9 @@ fn selected_previews_only_return_summaries_on_a_read_only_library() {
         (Topic::Queue, "1 · 非本地来源", "1 · Non-local source"),
     ] {
         for (english, phrase) in [(false, zh), (true, en)] {
-            let text = read(&db, owner, &old, topic, &CancelToken::new(), english).unwrap();
+            let (text, action) =
+                read(&db, owner, &old, topic, &CancelToken::new(), english).unwrap();
+            assert!(action.is_none());
             assert!(text.contains(phrase), "{text}");
             assert!(!text.contains("Add folder") && !text.contains("“添加目录”"));
             for private in [
@@ -90,7 +92,7 @@ fn stale_owners_cancellation_and_unsafe_sources_stop_before_display() {
     let owner = (db.profile_id(), db.session_id());
     let old = parent.join("private-folder");
     let token = CancelToken::new();
-    let run = |path: &Path| read(&db, owner, path, Topic::Queue, &token, false);
+    let run = |path: &Path| read(&db, owner, path, Topic::Queue, &token, false).map(drop);
     for path in [
         Path::new("private-folder"),
         &parent,
@@ -100,7 +102,7 @@ fn stale_owners_cancellation_and_unsafe_sources_stop_before_display() {
     }
     for stale in [(owner.0 ^ 1, owner.1), (owner.0, owner.1 ^ 1)] {
         assert_eq!(
-            read(&db, stale, &old, Topic::Queue, &token, false),
+            read(&db, stale, &old, Topic::Queue, &token, false).map(drop),
             Err(Issue::Changed)
         );
     }
@@ -111,7 +113,7 @@ fn stale_owners_cancellation_and_unsafe_sources_stop_before_display() {
         Topic::Backup,
     ] {
         assert_eq!(
-            read(&db, owner, &old, guide, &token, false),
+            read(&db, owner, &old, guide, &token, false).map(drop),
             Err(Issue::Folder)
         );
     }
@@ -147,10 +149,124 @@ fn long_lists_bound_the_visible_positions_and_explain_how_to_inspect_the_rest() 
         offline: 0,
         duplicates: 0,
     };
-    let text = media_summary(report, false);
+    let text = media_summary(&report, false);
     assert!(text.contains("未匹配 21 项"));
     assert!(text.contains("\n20 · 未登记"));
     assert!(!text.contains("\n21 · 未登记"));
     assert!(text.contains("--explain"));
     assert!(text.contains("添加目录"));
+}
+
+#[test]
+fn indexed_progress_and_recent_items_need_a_fresh_confirmation_and_never_launch_media() {
+    use iris_data::library::{AuthorizedFile, LibraryIndex};
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let profile = setup(&parent);
+    let mut db = Database::open_current(&profile).unwrap();
+    let owner = (db.profile_id(), db.session_id());
+    let old = parent.join("private-folder");
+    let folder = parent.join("media");
+    let path = folder.join("private #1.mkv");
+    fs::create_dir(&folder).unwrap();
+    fs::write(&path, b"movie").unwrap();
+    let mut index = LibraryIndex::open(&db).unwrap();
+    let file = AuthorizedFile {
+        path: path.clone(),
+        captured: None,
+    };
+    let scan = index.revision().scan(&folder, [Ok(file)]).unwrap();
+    index.publish(&mut db, scan).unwrap();
+    let uri = url::Url::from_file_path(&path).unwrap();
+    let key = hex_encode(uri.as_str().as_bytes());
+    let progress = old.join("records.tsv");
+    let recent = old.join("recent.tsv");
+    let record = format!("{key}\t1\t12.345\t120.000\twatched={}\n", "1".repeat(256));
+    let last = format!("{key}\t{}\n", hex_encode(b"private title"));
+    fs::write(&progress, &record).unwrap();
+    fs::write(&recent, &last).unwrap();
+    let review = |db: &Database<'_>, topic| {
+        read(db, owner, &old, topic, &CancelToken::new(), false).unwrap()
+    };
+    let revision = db.revision().unwrap();
+    let stale = review(&db, Topic::Progress).1.unwrap();
+    fs::write(&progress, format!("{key}\t1\t50.000\t120.000\n")).unwrap();
+    assert_eq!(stale.commit(owner, &mut db), Err(Issue::Changed));
+    assert_eq!(db.revision(), Ok(revision));
+    fs::write(&progress, &record).unwrap();
+    let stale_recent = review(&db, Topic::Recent).1.unwrap();
+    let (_, ready) = review(&db, Topic::Progress);
+    ready.unwrap().commit(owner, &mut db).unwrap();
+    assert!(review(&db, Topic::Progress).1.is_none());
+    assert_eq!(stale_recent.commit(owner, &mut db), Err(Issue::Changed));
+    let (summary, action) = review(&db, Topic::Recent);
+    assert!(summary.contains(media::RECENT_LIST) && !summary.contains("private"));
+    action.unwrap().commit(owner, &mut db).unwrap();
+    assert!(review(&db, Topic::Recent).1.is_none());
+    assert_eq!(db.revision(), Ok(revision + 2));
+    assert!(db.recent().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(progress).unwrap(), record);
+    assert_eq!(fs::read_to_string(recent).unwrap(), last);
+}
+
+#[test]
+fn note_selection_never_exposes_text_and_requires_confirmation_for_each_separate_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let profile = setup(&parent);
+    let mut db = Database::open_current(&profile).unwrap();
+    let owner = (db.profile_id(), db.session_id());
+    let old = parent.join("private-folder");
+    let dir = old.join("notes");
+    let path = dir.join("notes.md");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("notes.lock"), []).unwrap();
+    let text = format!(
+        "{PRIVATE}\n![private-title](attachment:{})\n",
+        "a".repeat(64)
+    );
+    fs::write(&path, &text).unwrap();
+    let token = CancelToken::new();
+    let preview = |db: &Database<'_>| read(db, owner, &path, Topic::Note, &token, false).unwrap();
+    for invalid in [
+        old.join("notes.md"),
+        dir.join("notes.txt"),
+        path.with_extension("md.old"),
+    ] {
+        assert_eq!(
+            read(&db, owner, &invalid, Topic::Note, &token, false).err(),
+            Some(Issue::Note)
+        );
+    }
+    let (summary, cancel) = preview(&db);
+    assert!(summary.contains("帧图缺失 1 张"));
+    assert!(!summary.contains("private") && !summary.contains(PRIVATE));
+    assert_eq!(cancel.unwrap().label().0, "确认导入");
+    assert_eq!(db.revision(), Ok(0));
+    assert!(!profile.root().unwrap().join("works").exists());
+    let stale = preview(&db).1.unwrap();
+    assert_eq!(
+        stale.commit((owner.0, owner.1 ^ 1), &mut db),
+        Err(Issue::Changed)
+    );
+    assert_eq!(db.revision(), Ok(0));
+    preview(&db).1.unwrap().commit(owner, &mut db).unwrap();
+    let id = db.search_notes("").unwrap().matches[0];
+    assert_eq!(db.note(id).unwrap().markdown(), text);
+    assert!(preview(&db).1.is_none());
+    fs::write(&path, "private replacement").unwrap();
+    let (summary, action) = preview(&db);
+    assert!(summary.contains("另存副本") && !summary.contains("private"));
+    let action = action.unwrap();
+    assert_eq!(action.label().1, "Import as copy");
+    fs::write(&path, "final source").unwrap();
+    assert_eq!(action.commit(owner, &mut db), Err(Issue::Changed));
+    assert_eq!(db.revision(), Ok(1));
+    preview(&db).1.unwrap().commit(owner, &mut db).unwrap();
+    assert_eq!(db.note(id).unwrap().markdown(), text);
+    let copy_id = db.search_notes("final source").unwrap().matches[0];
+    assert_eq!(db.note(copy_id).unwrap().conflict_of(), Some(id));
+    assert!(preview(&db).1.is_none());
+    assert_eq!(db.revision(), Ok(2));
+    assert_eq!(fs::read_to_string(path).unwrap(), "final source");
 }

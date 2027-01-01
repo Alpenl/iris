@@ -47,6 +47,48 @@ fn contents(path: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 #[test]
+fn active_confirmation_rechecks_both_the_live_writer_and_the_disk_before_any_edit() {
+    let temp = tempfile::tempdir().unwrap();
+    let (source, profile) = setup(temp.path());
+    let settings = profile.root().unwrap().join("settings.toml");
+    let mut writer = Config::open(&profile).unwrap();
+    let base = writer.revision();
+    let mut stale = preview(&source, &profile).unwrap();
+    fs::write(&settings, "seek_step = 12.0\n").unwrap();
+    assert_eq!(
+        stale.confirm_active(&mut writer),
+        Err(ImportError::TargetChanged)
+    );
+    assert_eq!(writer.revision(), base);
+    assert_eq!(fs::read_to_string(&settings).unwrap(), "seek_step = 12.0\n");
+    fs::remove_file(&settings).unwrap();
+    let mut plan = preview(&source, &profile).unwrap();
+    assert_eq!(plan.confirm_active(&mut writer), Ok(Outcome::Imported));
+    let imported = writer.revision();
+    assert_ne!(base, imported);
+    assert_eq!(writer.preferences().seek_step, 2.5);
+    assert!(writer.commit(base, &[Change::SeekStep(20.)]).is_err());
+    assert_eq!(writer.revision(), imported);
+    writer
+        .commit(base, &[Change::Theme("oled".into())])
+        .unwrap();
+    assert_eq!(writer.preferences().seek_step, 2.5);
+    assert_eq!(writer.preferences().theme, "oled");
+    assert_eq!(
+        Config::open(&profile).unwrap().preferences(),
+        writer.preferences()
+    );
+    fs::remove_file(&settings).unwrap();
+    let mut detached = preview(&source, &profile).unwrap();
+    assert_eq!(detached.status(), Status::Ready);
+    assert_eq!(
+        detached.confirm_active(&mut writer),
+        Err(ImportError::TargetChanged)
+    );
+    assert!(!settings.exists());
+}
+
+#[test]
 fn confirm_only_the_allowlist_and_retry_without_rewriting_either_side() {
     let temp = tempfile::tempdir().unwrap();
     let (source, profile) = setup(temp.path());

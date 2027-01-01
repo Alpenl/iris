@@ -8,6 +8,7 @@ use iris_data::{
     Profile, ProfileMode,
     config::{Change as Preference, Config, Preferences, Revision},
     db::{Database, DbError},
+    import::{self, ImportError},
 };
 use std::{io, path::PathBuf, thread::JoinHandle};
 
@@ -19,6 +20,7 @@ mod tests;
 const CAPACITY: usize = 16;
 type Job = Box<dyn FnOnce(&mut Database<'_>, Option<&mut Config<'_>>) + Send>;
 pub(crate) type PreferenceEdit = io::Result<(Revision, Preferences)>;
+pub(crate) type PreferenceImport = Result<(Revision, Preferences), ImportError>;
 type Reply<T> = Result<T, SubmitError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +101,20 @@ impl ProfileClient {
             let config = config.ok_or(io::ErrorKind::PermissionDenied)?;
             let revision = config.commit(base, &changes)?;
             Ok((revision, config.preferences().clone()))
+        }))
+    }
+
+    pub(crate) fn import_preferences(
+        &self,
+        base: Revision,
+        mut review: import::Preview,
+    ) -> Reply<Pending<PreferenceImport>> {
+        self.admit(Self::job(move |_, config| {
+            let config = config
+                .filter(|writer| writer.revision() == base)
+                .ok_or(ImportError::TargetChanged)?;
+            review.confirm_active(config)?;
+            Ok((config.revision(), config.preferences().clone()))
         }))
     }
 

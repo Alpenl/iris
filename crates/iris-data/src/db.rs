@@ -149,6 +149,9 @@ impl<'p> Database<'p> {
     pub fn session_id(&self) -> u64 {
         self.profile().session_id()
     }
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
     pub(crate) fn conn_for_read(&self) -> &Connection {
         &self.conn
     }

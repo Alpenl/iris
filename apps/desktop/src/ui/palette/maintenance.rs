@@ -1,5 +1,5 @@
-//! Explicit, window-local maintenance. Only a reviewed new preference copy
-//! can be published here. Imports and restores remain offline operations.
+//! Explicit, window-local maintenance. Reviews never write and do not
+//! survive cancellation, a window change or a change of profile.
 mod backup;
 mod guide;
 mod inspect;
@@ -98,10 +98,18 @@ impl Desktop {
         }
         let owner = (client.profile_id(), client.session_id());
         let token = CancelToken::new();
-        let body = self.appearance.label(
-            "选择旧资料文件夹。只读预览，不会打开媒体或更改资料。按 Esc 取消。",
-            "Choose the legacy profile folder. Preview opens no media and changes no data. Press Esc to cancel.",
-        );
+        let note = topic == Topic::Note;
+        let body = if note {
+            self.appearance.label(
+                "选择旧版 notes 目录中的一篇 .md 笔记。只读预览，按 Esc 取消。",
+                "Choose a .md file from the old notes folder. Read-only preview. Esc cancels.",
+            )
+        } else {
+            self.appearance.label(
+                "选择旧资料文件夹。只读预览，不会打开媒体或更改资料。按 Esc 取消。",
+                "Choose the legacy profile folder. Preview opens no media and changes no data. Press Esc to cancel.",
+            )
+        };
         self.present_prompt(
             title,
             body.into(),
@@ -110,8 +118,8 @@ impl Desktop {
             cx,
         );
         let selected = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
+            files: note,
+            directories: !note,
             multiple: false,
             prompt: Some(self.appearance.label("只读预览", "Preview only").into()),
         });
@@ -142,7 +150,17 @@ impl Desktop {
                     return;
                 }
                 match result {
-                    Ok(text) => view.present_prompt(title, text, Intent::Maintenance, window, cx),
+                    Ok((text, operation)) => {
+                        let intent = operation.map_or(Intent::Maintenance, |operation| {
+                            Choice::Reviewed {
+                                owner,
+                                topic,
+                                operation,
+                            }
+                            .intent()
+                        });
+                        view.present_prompt(title, text, intent, window, cx);
+                    }
                     Err(issue) => view.end_prompt(false, Some(issue.text(english)), window, cx),
                 }
             });
@@ -180,6 +198,9 @@ mod tests {
             ("profile location", Topic::Location),
             ("资料目录", Topic::Location),
             ("恢复设置", Topic::Recovery),
+            ("导入笔记", Topic::Note),
+            ("导入进度", Topic::Progress),
+            ("导入最近打开", Topic::Recent),
         ] {
             assert_eq!(
                 rows(standard, Page::Maintenance, query),
