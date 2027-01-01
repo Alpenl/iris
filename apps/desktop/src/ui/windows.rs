@@ -50,6 +50,7 @@ struct SettingsHost {
     handle: WindowHandle<SettingsWindow>,
     mode: startup::Mode,
     owner: WeakEntity<Desktop>,
+    editor: settings_bridge::ShortcutEditor,
 }
 
 #[derive(Default)]
@@ -846,7 +847,7 @@ impl Windows {
         }) else {
             return;
         };
-        let state = Self::build_settings_state(mode, Some(&resolved_owner), notice, cx);
+        let state = Self::build_settings_state(mode, &resolved_owner, notice, cx);
         let title = if state.resolved_english {
             "Settings"
         } else {
@@ -897,7 +898,7 @@ impl Windows {
         }
 
         Self::refresh_settings_metadata(mode, cx);
-        let initial = Self::build_settings_state(mode, Some(&owner), None, cx);
+        let initial = Self::build_settings_state(mode, &owner, None, cx);
         let mut options = platform::options(cx);
         options.window_bounds = Some(WindowBounds::centered(None, size(px(880.), px(660.)), cx));
         options.window_min_size = Some(size(px(680.), px(480.)));
@@ -921,14 +922,7 @@ impl Windows {
                 let id = window.window_handle().window_id();
                 let owner = cmd_owner.clone();
                 cx.defer(move |cx| {
-                    if cx.global::<Self>().settings.as_ref().is_some_and(|host| {
-                        host.handle.window_id() == id
-                            && host.mode == mode
-                            && host.owner.entity_id() == owner.entity_id()
-                    }) && settings_bridge::owner_window(mode, &owner, cx).is_some()
-                    {
-                        Self::handle_settings_command(mode, owner, command, cx);
-                    }
+                    Self::handle_settings_command(id, mode, owner, command, cx);
                 });
             }),
         };
@@ -958,6 +952,7 @@ impl Windows {
                             handle,
                             mode,
                             owner,
+                            editor: Default::default(),
                         });
                         let _ = handle.update(cx, |_, window, _| {
                             settings_bridge::raise_window(window);

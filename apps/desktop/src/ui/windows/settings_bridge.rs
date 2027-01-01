@@ -14,7 +14,7 @@ use crate::{
         shortcuts,
     },
 };
-use gpui::{App, ClipboardItem, SharedString, WeakEntity, Window, WindowHandle};
+use gpui::{App, ClipboardItem, SharedString, WeakEntity, Window, WindowHandle, WindowId};
 use iris_app::{
     Phase,
     shortcuts::{Chord, Command, Content, Edit, Gesture, GestureAction, Group, Preview, Scheme},
@@ -30,10 +30,32 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Edits expire with their settings window, including when a different
+/// player opens settings for the same profile.
+pub(super) struct ShortcutEditor {
+    scope: Content,
+    status: Option<SharedString>,
+    pending_conflict: Option<(Command, String, Preview, String)>,
+}
+
+impl Default for ShortcutEditor {
+    fn default() -> Self {
+        Self {
+            scope: Content::Video,
+            status: None,
+            pending_conflict: None,
+        }
+    }
+}
+
+fn editor(cx: &mut App) -> Option<&mut ShortcutEditor> {
+    Some(&mut cx.global_mut::<Windows>().settings.as_mut()?.editor)
+}
+
+/// Only normal windows use the persistent profile. Private and safe windows
+/// may share this process but must not read the cached path or record counts.
+#[derive(Default)]
 pub(super) struct BridgeState {
-    pub(super) shortcut_scope: Content,
-    pub(super) shortcut_status: Option<SharedString>,
-    pub(super) pending_conflict: Option<(Content, Command, String, Preview, String)>,
     pub(super) plugin_status: Option<SharedString>,
     pub(super) backup_status: Option<SharedString>,
     pub(super) history_status: Option<SharedString>,
@@ -49,6 +71,23 @@ pub(super) struct BridgeState {
 }
 
 impl BridgeState {
+    fn metadata(&self, mode: startup::Mode) -> GeneralSnapshot {
+        if mode != startup::Mode::Normal {
+            return GeneralSnapshot::default();
+        }
+        GeneralSnapshot {
+            profile_dir_label: self.profile_root.as_ref().map(|p| p.display().to_string()),
+            backup_status: self.backup_status.clone(),
+            history_status: self.history_status.clone(),
+            recent_count: self.recent_count,
+            progress_count: self.progress_count,
+            bookmarks_count: self.bookmarks_count,
+            shortcuts_persisted: self.shortcuts_persisted,
+            presets_persisted: self.presets_persisted,
+            ..Default::default()
+        }
+    }
+
     fn apply_favorite_toggle(&mut self, uri: &str) -> bool {
         let next = !self.favorites.contains(uri);
         self.set_favorite_local(uri, next);
@@ -65,34 +104,21 @@ impl BridgeState {
     }
 }
 
-impl Default for BridgeState {
-    fn default() -> Self {
-        Self {
-            shortcut_scope: Content::Video,
-            shortcut_status: None,
-            pending_conflict: None,
-            plugin_status: None,
-            backup_status: None,
-            history_status: None,
-            recent_count: 0,
-            progress_count: 0,
-            bookmarks_count: 0,
-            favorites: BTreeSet::new(),
-            saved_keymap: None,
-            shortcuts_persisted: false,
-            presets_persisted: false,
-            profile_root: None,
-            counts_loaded: false,
-        }
-    }
-}
-
 fn tr<'a>(english: bool, zh: &'a str, en: &'a str) -> &'a str {
     if english { en } else { zh }
 }
 
 fn english_pref(cx: &App) -> bool {
-    preferences::resolved_english(&cx.global::<Windows>().preferences.language)
+    let windows = cx.global::<Windows>();
+    if let Some(host) = windows.settings.as_ref()
+        && host.mode != startup::Mode::Normal
+    {
+        return host
+            .owner
+            .upgrade()
+            .is_some_and(|view| view.read(cx).appearance.english());
+    }
+    preferences::resolved_english(&windows.preferences.language)
 }
 
 fn percent_decode(input: &str) -> Option<String> {
@@ -251,6 +277,52 @@ pub(super) fn owner_window(
         })
 }
 
+/// A native picker can outlive both the originating settings surface and
+/// its player. Recheck both before using any selection, even after reopening
+/// settings on the very same player.
+fn settings_target(
+    id: WindowId,
+    mode: startup::Mode,
+    owner: &WeakEntity<Desktop>,
+    cx: &App,
+) -> Option<WindowHandle<Desktop>> {
+    let windows = cx.global::<Windows>();
+    let host = windows.settings.as_ref()?;
+    if windows.quitting
+        || host.handle.window_id() != id
+        || host.mode != mode
+        || host.owner.entity_id() != owner.entity_id()
+        || host.handle.read(cx).is_err()
+    {
+        return None;
+    }
+    owner_window(mode, owner, cx)
+}
+
+fn allowed(mode: startup::Mode, command: &SettingsCommand) -> bool {
+    use SettingsCommand::*;
+    mode == startup::Mode::Normal
+        || !matches!(
+            command,
+            RevealProfileDir
+                | RevealRunLog
+                | RevealEventsLog
+                | BackupExport(_)
+                | BackupRestore(_)
+                | ClearRecent
+                | ClearProgress
+                | PruneMissing
+                | PluginToggle { .. }
+                | PluginRevokePermission { .. }
+                | PluginUninstall(_)
+                | PluginCopyDiagnostics(_)
+                | PluginInstallOffline
+                | PluginInstallBundled(_)
+                | PluginRevealDir
+                | PluginRescan
+        )
+}
+
 fn build_gesture_rows(target: Option<&Desktop>) -> Vec<GestureRow> {
     let map = target.map(|v| &v.keymap);
     let mut rows = Vec::new();
@@ -283,8 +355,12 @@ fn build_gesture_rows(target: Option<&Desktop>) -> Vec<GestureRow> {
     rows
 }
 
-fn build_shortcuts_snapshot(target: Option<&Desktop>, bridge: &BridgeState) -> ShortcutsSnapshot {
-    let (scope, map) = (bridge.shortcut_scope, target.map(|v| &v.keymap));
+fn build_shortcuts_snapshot(
+    target: Option<&Desktop>,
+    editor: &ShortcutEditor,
+    persisted: bool,
+) -> ShortcutsSnapshot {
+    let (scope, map) = (editor.scope, target.map(|v| &v.keymap));
     let scheme = map.map_or(Scheme::Iris, |m| m.scheme()).id().to_owned();
     let schemes = Scheme::ALL
         .into_iter()
@@ -315,10 +391,10 @@ fn build_shortcuts_snapshot(target: Option<&Desktop>, bridge: &BridgeState) -> S
             customized,
         });
     }
-    let conflict = bridge
+    let conflict = editor
         .pending_conflict
         .as_ref()
-        .map(|(_, cmd, key, _, d)| ShortcutConflict {
+        .map(|(cmd, key, _, d)| ShortcutConflict {
             target_id: cmd.id().into(),
             conflict_key: key.clone(),
             displaced_label: d.clone(),
@@ -331,8 +407,8 @@ fn build_shortcuts_snapshot(target: Option<&Desktop>, bridge: &BridgeState) -> S
         modified_count,
         rows,
         conflict,
-        status: bridge.shortcut_status.clone(),
-        persisted: bridge.shortcuts_persisted,
+        status: editor.status.clone(),
+        persisted,
     }
 }
 
@@ -342,12 +418,8 @@ fn build_plugins_snapshot(
     english: bool,
     cx: &App,
 ) -> PluginsSnapshot {
-    let Some(view) = target else {
-        return PluginsSnapshot {
-            available: false,
-            status: bridge.plugin_status.clone(),
-            ..Default::default()
-        };
+    let Some(view) = target.filter(|v| v.mode == startup::Mode::Normal) else {
+        return PluginsSnapshot::default();
     };
     let wmode = view.plugins_profile_mode();
     let center = view.plugin_center.read(cx);
@@ -406,7 +478,7 @@ fn build_plugins_snapshot(
         .as_ref()
         .map(|r| plugins::plugins_dir(r).display().to_string());
     PluginsSnapshot {
-        available: view.mode == startup::Mode::Normal,
+        available: true,
         plugins,
         audit,
         bundled,
@@ -622,7 +694,7 @@ impl Windows {
 
     pub(super) fn build_settings_state(
         mode: startup::Mode,
-        owner: Option<&WeakEntity<Desktop>>,
+        owner: &WeakEntity<Desktop>,
         notice: Option<SharedString>,
         cx: &mut App,
     ) -> SettingsState {
@@ -630,25 +702,19 @@ impl Windows {
         let alternate_mono = base
             .has_alternate_mono()
             .then(|| base.with_alternate_mono(true).mono());
+        let windows = cx.global::<Self>();
+        let target = owner_window(mode, owner, cx).and_then(|h| h.read(cx).ok());
         let (prefs, persisted) = if mode == startup::Mode::Normal {
-            let windows = cx.global::<Self>();
             (windows.preferences.clone(), windows.edits.is_some())
         } else {
-            let prefs = owner
-                .and_then(WeakEntity::upgrade)
-                .map(|entity| entity.read(cx).local_preferences.clone())
+            let prefs = target
+                .map(|v| v.local_preferences.clone())
                 .unwrap_or_default();
             (prefs, false)
         };
         let english = preferences::resolved_english(&prefs.language);
         let appearance = preferences::apply_appearance(base, &prefs);
-        let target_handle = owner.and_then(|o| owner_window(mode, o, cx));
-        let target_entity = target_handle.and_then(|h| {
-            let id = h.window_id();
-            cx.global::<Self>().owners.get(&id).cloned()
-        });
-        let target = target_entity.as_ref().map(|e| e.read(cx));
-        let bridge = &cx.global::<Self>().bridge;
+        let bridge = &windows.bridge;
         let (local_recording, error_count, error_preview) = target
             .map(|v| {
                 let summary = feedback::inspect_local_diagnostics(v.mode, &v.diagnostics);
@@ -659,31 +725,28 @@ impl Windows {
             local_recording,
             error_count,
             error_preview,
-            profile_dir_label: bridge
-                .profile_root
-                .as_ref()
-                .map(|p| p.display().to_string()),
             associations_note: format!(
                 "{}\n{}",
                 file_associations::status_note(english),
                 file_associations::thumbnails_note(english)
             ),
             associations_supported: file_associations::can_register_automatically(),
-            backup_status: bridge.backup_status.clone(),
-            history_status: bridge.history_status.clone(),
-            recent_count: bridge.recent_count,
-            progress_count: bridge.progress_count,
-            bookmarks_count: bridge.bookmarks_count,
-            shortcuts_persisted: bridge.shortcuts_persisted,
-            presets_persisted: bridge.presets_persisted,
+            ..bridge.metadata(mode)
         };
         let presets = target
             .map(|v| v.presets_snapshot(appearance))
             .unwrap_or_default();
         let gestures = build_gesture_rows(target);
-        let shortcuts = build_shortcuts_snapshot(target, bridge);
+        let initial = ShortcutEditor::default();
+        let editor = windows
+            .settings
+            .as_ref()
+            .filter(|host| host.mode == mode && host.owner.entity_id() == owner.entity_id())
+            .map_or(&initial, |host| &host.editor);
+        let shortcuts = build_shortcuts_snapshot(target, editor, general.shortcuts_persisted);
         let plugins = build_plugins_snapshot(target, bridge, english, cx);
         let plugin_themes = target
+            .filter(|v| v.mode == startup::Mode::Normal)
             .map(|v| {
                 let window_mode = v.plugins_profile_mode();
                 v.plugin_center
@@ -725,8 +788,8 @@ impl Windows {
         clear_conflict: bool,
         cx: &mut App,
     ) {
-        if clear_conflict {
-            cx.global_mut::<Self>().bridge.pending_conflict = None;
+        if clear_conflict && let Some(state) = editor(cx) {
+            state.pending_conflict = None;
         }
         if applied {
             Self::persist_and_broadcast_keymap(mode, &owner, cx);
@@ -735,12 +798,13 @@ impl Windows {
     }
 
     pub(super) fn handle_settings_command(
+        settings: WindowId,
         mode: startup::Mode,
         owner: WeakEntity<Desktop>,
         command: SettingsCommand,
         cx: &mut App,
     ) {
-        if cx.global::<Self>().quitting {
+        if !allowed(mode, &command) || settings_target(settings, mode, &owner, cx).is_none() {
             return;
         }
         match command {
@@ -783,8 +847,12 @@ impl Windows {
                     cx.reveal_path(&root);
                 }
             }
-            SettingsCommand::BackupExport(s) => Self::run_backup_flow(mode, owner, true, s, cx),
-            SettingsCommand::BackupRestore(s) => Self::run_backup_flow(mode, owner, false, s, cx),
+            SettingsCommand::BackupExport(s) => {
+                Self::run_backup_flow(settings, mode, owner, true, s, cx)
+            }
+            SettingsCommand::BackupRestore(s) => {
+                Self::run_backup_flow(settings, mode, owner, false, s, cx)
+            }
             SettingsCommand::PruneMissing => {
                 Self::run_history_op(mode, owner, HistoryOp::Prune, cx)
             }
@@ -861,7 +929,7 @@ impl Windows {
                         && let Some(text) = folder.to_str().map(str::to_owned)
                     {
                         cx.update(|cx| {
-                            if !cx.global::<Self>().quitting {
+                            if settings_target(settings, mode, &owner, cx).is_some() {
                                 let changes = vec![iris_data::config::Change::ScreenshotDir(text)];
                                 Self::save_changes(mode, Some(owner), changes, cx);
                             }
@@ -895,8 +963,10 @@ impl Windows {
                 Self::finish_keymap_cmd(mode, owner, applied, true, cx);
             }
             SettingsCommand::ShortcutScope(id) => {
-                if let Some(scope) = content_from_id(&id) {
-                    cx.global_mut::<Self>().bridge.shortcut_scope = scope;
+                if let Some(scope) = content_from_id(&id)
+                    && let Some(state) = editor(cx)
+                {
+                    state.scope = scope;
                 }
                 Self::finish_keymap_cmd(mode, owner, false, scope_changed(&id), cx);
             }
@@ -908,7 +978,9 @@ impl Windows {
                 platform,
                 key,
             } => {
-                let scope = cx.global::<Self>().bridge.shortcut_scope;
+                let Some(scope) = editor(cx).map(|state| state.scope) else {
+                    return;
+                };
                 let Some(&cmd) = Command::ALL.iter().find(|c| c.id() == id) else {
                     return;
                 };
@@ -920,8 +992,11 @@ impl Windows {
                     )
                 };
                 let Ok(chord) = Chord::from_parts(&key, platform, ctrl, alt, shift) else {
-                    cx.global_mut::<Self>().bridge.shortcut_status =
-                        Some(invalid(english_pref(cx)).into());
+                    let message = invalid(english_pref(cx));
+                    if let Some(state) = editor(cx) {
+                        state.status = Some(message.into());
+                        state.pending_conflict = None;
+                    }
                     return Self::sync_settings_for(mode, Some(owner), None, cx);
                 };
                 let (mut status_msg, mut pending, mut applied) = (None, None, false);
@@ -955,21 +1030,22 @@ impl Windows {
                                 })
                                 .collect::<Vec<_>>()
                                 .join(" / ");
-                            pending = Some((scope, cmd, display, preview, displaced));
+                            pending = Some((cmd, display, preview, displaced));
                             cx.notify();
                         }
                         Err(_) => status_msg = Some(invalid(en).into()),
                     }
                 });
-                let bridge = &mut cx.global_mut::<Self>().bridge;
-                bridge.pending_conflict = pending;
-                bridge.shortcut_status = status_msg;
+                if let Some(state) = editor(cx) {
+                    state.pending_conflict = pending;
+                    state.status = status_msg;
+                }
                 Self::finish_keymap_cmd(mode, owner, applied, false, cx);
             }
             SettingsCommand::ShortcutApplyConflict => {
                 let mut applied = false;
-                let had = cx.global_mut::<Self>().bridge.pending_conflict.take();
-                if let Some((_, _, _, preview, _)) = had {
+                let had = editor(cx).and_then(|state| state.pending_conflict.take());
+                if let Some((_, _, preview, _)) = had {
                     with_target(mode, &owner, cx, |view, _, cx| {
                         applied = view.confirm_keymap(preview);
                         cx.notify();
@@ -980,7 +1056,9 @@ impl Windows {
                         } else {
                             "快捷键冲突预览已过期，请重新录制。"
                         };
-                        cx.global_mut::<Self>().bridge.shortcut_status = Some(msg.into());
+                        if let Some(state) = editor(cx) {
+                            state.status = Some(msg.into());
+                        }
                     }
                 }
                 Self::finish_keymap_cmd(mode, owner, applied, false, cx);
@@ -997,7 +1075,7 @@ impl Windows {
             }
             SettingsCommand::ShortcutImport | SettingsCommand::ShortcutExport => {
                 let export = matches!(command, SettingsCommand::ShortcutExport);
-                Self::run_shortcut_transfer(mode, owner, export, cx);
+                Self::run_shortcut_transfer(settings, mode, owner, export, cx);
             }
             SettingsCommand::PluginToggle { id, enabled } => {
                 if enabled {
@@ -1178,6 +1256,7 @@ impl Windows {
     }
 
     fn run_backup_flow(
+        settings: WindowId,
         mode: startup::Mode,
         owner: WeakEntity<Desktop>,
         export: bool,
@@ -1203,6 +1282,15 @@ impl Windows {
         let picked = prompt_single_path(cx, false, true, prompt);
         cx.spawn(async move |cx| {
             let Some(folder) = picked.await else { return };
+            if !cx.update(|cx| {
+                settings_target(settings, mode, &owner, cx).is_some()
+                    && cx.global::<Self>().profile.as_ref().is_some_and(|current| {
+                        current.profile_id() == client.profile_id()
+                            && current.session_id() == client.session_id()
+                    })
+            }) {
+                return;
+            }
             let Ok(reply) = client.submit(move |db| {
                 let res = if export {
                     backup::export_selective(db, &folder, sections)
@@ -1265,12 +1353,16 @@ impl Windows {
     }
 
     fn run_shortcut_transfer(
+        settings: WindowId,
         mode: startup::Mode,
         owner: WeakEntity<Desktop>,
         export: bool,
         cx: &mut App,
     ) {
-        let (scope, en) = (cx.global::<Self>().bridge.shortcut_scope, english_pref(cx));
+        let Some(scope) = editor(cx).map(|state| state.scope) else {
+            return;
+        };
+        let en = english_pref(cx);
         let prompt = if export {
             tr(
                 en,
@@ -1284,9 +1376,8 @@ impl Windows {
         cx.spawn(async move |cx| {
             let Some(path) = picked.await else { return };
             let Some(handle) = cx.update(|cx| {
-                (!cx.global::<Self>().quitting)
-                    .then(|| owner_window(mode, &owner, cx))
-                    .flatten()
+                settings_target(settings, mode, &owner, cx)
+                    .filter(|_| editor(cx).is_some_and(|state| state.scope == scope))
             }) else {
                 return;
             };
@@ -1338,14 +1429,18 @@ impl Windows {
                     .unwrap_or_default()
             });
             cx.update(|cx| {
-                if cx.global::<Self>().quitting {
+                if settings_target(settings, mode, &owner, cx).is_none() {
                     return;
                 }
+                if let Some(state) = editor(cx) {
+                    state.status = Some(message.into());
+                    if imported {
+                        state.pending_conflict = None;
+                    }
+                }
                 if imported {
-                    cx.global_mut::<Self>().bridge.pending_conflict = None;
                     Self::persist_and_broadcast_keymap(mode, &owner, cx);
                 }
-                cx.global_mut::<Self>().bridge.shortcut_status = Some(message.into());
                 Self::sync_settings_for(mode, Some(owner), None, cx);
             });
         })
@@ -1362,7 +1457,88 @@ enum HistoryOp {
 
 #[cfg(test)]
 mod tests {
-    use super::BridgeState;
+    use super::*;
+    use startup::Mode;
+
+    #[test]
+    fn a_warm_normal_profile_exposes_neither_paths_nor_counts_to_restricted_windows() {
+        let bridge = BridgeState {
+            profile_root: Some(PathBuf::from("synthetic-profile")),
+            backup_status: Some("synthetic backup".into()),
+            history_status: Some("synthetic history".into()),
+            plugin_status: Some("synthetic plugin".into()),
+            shortcuts_persisted: true,
+            presets_persisted: true,
+            counts_loaded: true,
+            recent_count: 8,
+            progress_count: 3,
+            bookmarks_count: 2,
+            ..Default::default()
+        };
+        let normal = bridge.metadata(Mode::Normal);
+        assert_eq!(
+            normal.profile_dir_label.as_deref(),
+            Some("synthetic-profile")
+        );
+        assert_eq!(
+            (
+                normal.recent_count,
+                normal.progress_count,
+                normal.bookmarks_count
+            ),
+            (8, 3, 2)
+        );
+        assert!(normal.backup_status.is_some() && normal.history_status.is_some());
+        assert!(normal.shortcuts_persisted && normal.presets_persisted);
+        for mode in [
+            Mode::Private,
+            Mode::Safe,
+            #[cfg(feature = "devtools")]
+            Mode::Probe,
+        ] {
+            assert_eq!(bridge.metadata(mode), GeneralSnapshot::default());
+            for action in [
+                SettingsCommand::RevealProfileDir,
+                SettingsCommand::RevealRunLog,
+                SettingsCommand::RevealEventsLog,
+                SettingsCommand::PluginRevealDir,
+                SettingsCommand::PluginCopyDiagnostics("synthetic".into()),
+                SettingsCommand::BackupRestore(BackupSections::default()),
+                SettingsCommand::BackupExport(BackupSections::default()),
+                SettingsCommand::PruneMissing,
+                SettingsCommand::ClearRecent,
+                SettingsCommand::ClearProgress,
+            ] {
+                assert!(!allowed(mode, &action));
+                assert!(allowed(Mode::Normal, &action));
+            }
+            assert!(allowed(mode, &SettingsCommand::OpenHelp));
+            assert!(allowed(mode, &SettingsCommand::OpenFeedback));
+        }
+        assert_eq!(bridge.metadata(Mode::Normal), normal);
+    }
+
+    #[test]
+    fn reopening_settings_does_not_inherit_another_editors_conflict() {
+        let keymap = iris_app::shortcuts::Keymap::default();
+        let previous = ShortcutEditor {
+            scope: Content::Audio,
+            status: Some("previous owner".into()),
+            pending_conflict: Some((
+                Command::OpenPalette,
+                "a".into(),
+                keymap.switch(Scheme::Mpv),
+                "synthetic".into(),
+            )),
+        };
+        let current = build_shortcuts_snapshot(None, &previous, true);
+        assert!(current.conflict.is_some() && current.status.is_some());
+        assert_eq!(current.scope, "audio");
+        let fresh = build_shortcuts_snapshot(None, &ShortcutEditor::default(), false);
+        assert!(fresh.conflict.is_none() && fresh.status.is_none());
+        assert_eq!(fresh.scope, "video");
+        assert!(!fresh.persisted);
+    }
 
     #[test]
     fn favorite_toggle_and_rollback_restore_previous_set_and_count() {
