@@ -13,7 +13,10 @@ use gpui::{
     AccessibleAction, AnyElement, Context, Div, FontWeight, ObjectFit, Orientation, Role,
     SharedString, Stateful, Window, div, img, list, prelude::*, px, relative,
 };
-use iris_app::feed::Row;
+use iris_app::{
+    Phase,
+    feed::{Locator, Version},
+};
 
 impl Panel {
     fn button(
@@ -63,9 +66,8 @@ impl Panel {
             .then(|| self.trip.as_ref().map(|trip| trip.label(appearance)))
             .flatten()
             .unwrap_or_else(|| caption.to_owned());
-        let playing_trip = button == Button::Play
-            && self.trip.is_some()
-            && (label.starts_with("暂停") || label.starts_with("Pause"));
+        let trip_phase = self.trip.as_ref().map(super::Trip::phase);
+        let split = self.reading.split;
         use {ButtonSize::*, ButtonVariant::*};
         let star = |filled| {
             let glyph = if filled { Glyph::StarFill } else { Glyph::Star };
@@ -77,7 +79,7 @@ impl Panel {
             Button::Audio => (Ghost, Sm, star(sound), false),
             Button::Next | Button::Back | Button::Media => (Secondary, Sm, None, false),
             Button::Play => {
-                let glyph = if playing_trip {
+                let glyph = if trip_phase == Some(Phase::Playing) {
                     Glyph::Pause
                 } else {
                     Glyph::Play
@@ -134,12 +136,22 @@ impl Panel {
                 {
                     return;
                 }
-                // A late Expand must never collapse the same item, or vice versa.
-                if button == Button::Expand {
-                    let current = &panel.reading.views[lane];
-                    if (current.expanded == Some(current.selected())) != expanded {
-                        return;
-                    }
+                // A delayed click must never reverse an already completed
+                // toggle, even when the row and attachment stayed the same.
+                let current = &panel.reading.views[lane];
+                let changed = match button {
+                    Button::Split => panel.reading.split != split,
+                    Button::Play => panel.trip.as_ref().map(super::Trip::phase) != trip_phase,
+                    Button::Expand => (current.expanded == Some(current.selected())) != expanded,
+                    Button::Post => target
+                        .is_none_or(|item| panel.favorites.contains(&item.post.object) != pinned),
+                    Button::Audio => target.is_none_or(|item| {
+                        panel.favorites.contains(&item.attachment.object) != sound
+                    }),
+                    _ => false,
+                };
+                if changed {
+                    return;
                 }
                 view.feed_action(button, window, cx);
             };
@@ -204,7 +216,8 @@ impl Panel {
             .as_ref()
             .filter(|_| expanded)
             .and_then(|job| job.for_row(row));
-        let chosen = view.locator(source).map(|item| item.attachment);
+        let target = view.row_locator(source, row.occurrence)?;
+        let chosen = target.attachment;
         let id = format!("feed-{lane}-row-{}", row.occurrence);
         let title = row.caption();
         let mut label = if post_starred {
@@ -220,7 +233,7 @@ impl Panel {
             .attachments
             .map(|item_id| {
                 let name = slot_name(item_id.object);
-                let focus = if selected && Some(item_id) == chosen {
+                let focus = if selected && item_id == chosen {
                     appearance.label("选中 ", "Selected ")
                 } else {
                     ""
@@ -235,15 +248,16 @@ impl Panel {
             .join("    ");
         let owner = self.owner.clone();
         let version = source.version();
-        let click = move |host: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>| {
-            if host.feed_live()
-                && let Some(p) = &mut host.feed
-                && p.owner.same_token(&owner)
-                && lane < p.count()
-                && p.reading.source.version() == version
-                && p.reading.source.rows().get(index) == Some(&row)
+        let click = move |host: &mut Desktop,
+                          item: Locator,
+                          window: &mut Window,
+                          cx: &mut Context<Desktop>| {
+            if host
+                .feed
+                .as_ref()
+                .is_some_and(|p| p.owner.same_token(&owner))
             {
-                host.select_feed_row(lane, row, window, cx);
+                host.select_feed_row(lane, version, item, window, cx);
             }
         };
         let weak = cx.weak_entity();
@@ -254,14 +268,38 @@ impl Panel {
         );
         let attachment_chips = row.attachments.into_iter().map(|item_id| {
             let name = slot_name(item_id.object);
-            let is_chosen = selected && Some(item_id) == chosen;
+            let is_chosen = selected && item_id == chosen;
             let is_starred = self.favorites.contains(&item_id.object);
+            let item = Locator {
+                attachment: item_id,
+                ..target
+            };
+            let pick = click.clone();
+            let accessible = click.clone();
+            let weak = weak.clone();
+            let id = format!("feed-{lane}-row-{}-audio-{name}", row.occurrence);
+            let caption = appearance.label("选择附件", "Select audio");
             let (bg, border, fg) = if is_chosen {
                 (t.surface_raised, t.line_strong, t.text)
             } else {
                 (t.bg, t.line, t.text_muted)
             };
             div()
+                .id(id.clone())
+                .accessibility_id(id)
+                .role(Role::Button)
+                .aria_label(format!("#{} · {caption} {name}", row.occurrence))
+                .aria_selected(is_chosen)
+                .cursor_pointer()
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    cx.stop_propagation();
+                    pick(v, item, w, cx);
+                }))
+                .on_a11y_action(AccessibleAction::Click, move |_, w, cx| {
+                    cx.stop_propagation();
+                    let _ = weak.update(cx, |v, cx| accessible(v, item, w, cx));
+                })
                 .flex_none()
                 .px(px(8.))
                 .py(px(3.))
@@ -399,9 +437,9 @@ impl Panel {
                 .when(selected && self.focus[lane].is_focused(window), |r| {
                     r.aria_active_descendant()
                 })
-                .on_click(cx.listener(move |v, _, w, cx| pointer(v, w, cx)))
+                .on_click(cx.listener(move |v, _, w, cx| pointer(v, target, w, cx)))
                 .on_a11y_action(AccessibleAction::Click, move |_, w, cx| {
-                    let _ = weak.update(cx, |v, cx| click(v, w, cx));
+                    let _ = weak.update(cx, |v, cx| click(v, target, w, cx));
                 })
                 .w_full()
                 .px(px(10.))
@@ -482,8 +520,12 @@ impl Panel {
                             .unwrap_or_default()
                             .saturating_add_signed(delta)
                             .min(last);
-                        panel.reveal(lane, i);
-                        host.select_feed_row(lane, f.rows()[i], window, cx);
+                        if let Some(item) =
+                            panel.reading.views[lane].row_locator(f, f.rows()[i].occurrence)
+                        {
+                            panel.reveal(lane, i);
+                            host.select_feed_row(lane, version, item, window, cx);
+                        }
                     }
                 });
             });
@@ -548,15 +590,21 @@ impl Desktop {
     fn select_feed_row(
         &mut self,
         lane: usize,
-        row: Row,
+        version: Version,
+        item: Locator,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.feed_live()
+        if window.is_window_active()
+            && window.is_visible()
+            && self.feed_live()
             && let Some(p) = &mut self.feed
             && p.editor.is_none()
+            && lane < p.count()
+            && p.reading.views[lane]
+                .select_current(&p.reading.source, version, item)
+                .is_ok()
         {
-            p.reading.views[lane].select(row);
             p.reading.active = lane;
             p.status = None;
             window.focus(&p.focus[lane], cx);

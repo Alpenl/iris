@@ -2,6 +2,82 @@ use super::*;
 use iris_core::library::{Library, ProfileId};
 
 #[test]
+fn a_direct_attachment_pick_follows_the_exact_repost_and_rejects_reused_row_numbers() {
+    let mut source = Feed::new(7, 41);
+    let mut views = [View::new(&source), View::new(&source)];
+    let session = source.version();
+    let mut original = Vec::new();
+    for (lane, first) in [0, 8].into_iter().enumerate() {
+        let repost = source.rows()[first + 7];
+        assert_eq!(source.rows()[first].post, repost.post);
+        assert_eq!(source.rows()[first].attachments, repost.attachments);
+        let item = Locator {
+            attachment: repost.attachments[1],
+            ..views[lane].row_locator(&source, repost.occurrence).unwrap()
+        };
+        assert_eq!(
+            views[lane].select_current(&source, session, item),
+            Ok(first + 7)
+        );
+        assert_eq!(views[lane].locator(&source), Some(item));
+        views[lane].keep_draft(&source, item, "draft").unwrap();
+        views[lane].save(&source);
+        original.push((item, repost));
+    }
+    for change in [Edit::Prepend, Edit::Reverse, Edit::SwapAttachments] {
+        let before = source.version();
+        let late = views.each_ref().map(|v| v.locator(&source).unwrap());
+        source.edit(before, change, &mut views).unwrap();
+        for lane in 0..2 {
+            let (item, row) = original[lane];
+            let view = &mut views[lane];
+            let current = view.locator(&source).unwrap();
+            assert_eq!(
+                (current.occurrence, current.attachment),
+                (item.occurrence, item.attachment)
+            );
+            assert_eq!(view.row_locator(&source, row.occurrence), Some(current));
+            let stale = Locator {
+                attachment: row.attachments[0],
+                ..late[lane]
+            };
+            assert_eq!(
+                view.select_current(&source, before, stale),
+                Err(Error::Stale)
+            );
+            assert_eq!(view.locator(&source), Some(current));
+            assert_eq!(view.draft(&source, row), Some("draft"));
+            let index = source.index(row.occurrence).unwrap();
+            let first = Locator {
+                attachment: row.attachments[0],
+                ..current
+            };
+            assert_eq!(
+                view.select_current(&source, source.version(), first),
+                Ok(index)
+            );
+            assert_eq!(view.locator(&source), Some(first));
+            assert_eq!(view.restore(&source), Ok(index));
+            assert_eq!(view.locator(&source), Some(current));
+        }
+    }
+    for next in [Feed::new(7, 42), Feed::new(8, 41)] {
+        let mut view = View::new(&next);
+        let start = view.locator(&next);
+        for &(item, _) in &original {
+            assert_eq!(view.select_current(&next, session, item), Err(Error::Stale));
+            let mut wrong = view.row_locator(&next, item.occurrence).unwrap();
+            wrong.attachment.account += 1;
+            assert_eq!(
+                view.select_current(&next, next.version(), wrong),
+                Err(Error::Stale)
+            );
+            assert_eq!(view.locator(&next), start);
+        }
+    }
+}
+
+#[test]
 fn top_insert_reorder_and_asset_swap_keep_both_views_and_the_exact_repost() {
     let mut feed = Feed::new(1, 9);
     let mut v = [View::new(&feed), View::new(&feed)];

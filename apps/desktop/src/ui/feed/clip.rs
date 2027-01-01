@@ -42,9 +42,12 @@ impl Trip {
     pub fn id(&self) -> Option<LoadId> {
         self.media.as_ref().map(|(m, _)| m.id())
     }
+    pub fn phase(&self) -> Phase {
+        self.player.phase()
+    }
     pub fn label(&self, appearance: crate::ui::kit::Appearance) -> String {
         let time = self.player.state().position.as_secs();
-        let label = match self.player.phase() {
+        let label = match self.phase() {
             Phase::Playing => appearance.label("暂停附件", "Pause audio"),
             Phase::Paused => appearance.label("继续附件", "Resume audio"),
             Phase::Ended => return appearance.label("重播附件", "Replay audio").into(),

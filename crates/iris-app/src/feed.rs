@@ -336,20 +336,20 @@ impl View {
             self.attachment = row.attachments[usize::from(row.attachments[0] == self.attachment)];
         }
     }
-    fn make_locator(
-        &self,
-        feed: &Feed,
-        occurrence: u64,
-        attachment: Option<ResourceId>,
-    ) -> Option<Locator> {
+    /// Capture a row by occurrence. An already selected row retains its
+    /// chosen attachment even when the source has changed the display order.
+    pub fn row_locator(&self, feed: &Feed, occurrence: u64) -> Option<Locator> {
         if !self.belongs_to(feed) {
             return None;
         }
         let row = feed.rows[feed.index(occurrence)?];
-        let attachment = match attachment {
-            Some(a) if row.attachments.contains(&a) => a,
-            Some(_) => return None,
-            None => row.attachments[0],
+        let attachment = if occurrence == self.selected {
+            if !row.attachments.contains(&self.attachment) {
+                return None;
+            }
+            self.attachment
+        } else {
+            row.attachments[0]
         };
         Some(Locator {
             version: 1,
@@ -361,14 +361,12 @@ impl View {
     }
 
     pub fn locator(&self, feed: &Feed) -> Option<Locator> {
-        self.make_locator(feed, self.selected, Some(self.attachment))
+        self.row_locator(feed, self.selected)
     }
     /// Expand only one preview per pane. Reopening an unselected expanded
     /// row uses its first attachment. An existing preview can stay in place.
     pub fn expanded_locator(&self, feed: &Feed) -> Option<Locator> {
-        let occurrence = self.expanded?;
-        let attachment = (occurrence == self.selected).then_some(self.attachment);
-        self.make_locator(feed, occurrence, attachment)
+        self.row_locator(feed, self.expanded?)
     }
     /// A finished image may follow its row through a reorder. Never use
     /// the captured index to remeasure another occurrence of the same post.
@@ -389,6 +387,20 @@ impl View {
     pub fn restore(&mut self, feed: &Feed) -> Result<usize, Error> {
         let saved = self.bookmark.ok_or(Error::Missing)?;
         self.go_to(feed, saved)
+    }
+
+    /// A row interaction must still belong to the rendering session and
+    /// revision. Only explicit navigation to a saved position may rebase.
+    pub fn select_current(
+        &mut self,
+        feed: &Feed,
+        version: Version,
+        item: Locator,
+    ) -> Result<usize, Error> {
+        if !feed.current(version, item) {
+            return Err(Error::Stale);
+        }
+        self.go_to(feed, item)
     }
     fn go_to(&mut self, feed: &Feed, saved: Locator) -> Result<usize, Error> {
         if !self.belongs_to(feed) {
