@@ -8,9 +8,13 @@ Open With. Omit it for no file associations. Never changes a system default.
 Its fields are schema (1), identity, version (0.0.x), build (integer), commit
 (full Git revision), and files. Each file maps its package-relative name to
 {size, sha256, executable}. Only listed files are read from the payload tree.
+Include the player, its native iris-pdf-worker sibling and the worker's
+SHA-256 file. The helper digest belongs in Contents/Resources on macOS.
 The output is a new directory, including an unsigned native assembly, the
-original build JSON and a reproducible assembly index. A digest is an input
-pin only. It cannot authorize a source, signing identity or release.
+original build JSON and a reproducible assembly index. Windows ZIP, macOS
+application ZIP and extracted Linux AppDir archives are included for their
+corresponding forms. A digest is an input pin only. It cannot authorize a
+source, signing identity or release.
 "layout" rehearses the directory split in a separate fresh scratch folder.
 It creates empty locations, never a launcher selector or installed profile.
 "rehearse" copies one or two verified assemblies per channel into a fresh
@@ -21,6 +25,7 @@ import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
+import gzip
 import hashlib
 import os
 from pathlib import Path, PureWindowsPath
@@ -30,6 +35,7 @@ import shutil
 import stat
 import struct
 import sys
+import tarfile
 from tempfile import TemporaryDirectory
 import unicodedata
 import zipfile
@@ -330,7 +336,7 @@ def _write(path, data, executable=False):
 
 
 class _Archive:
-    """Produce identical ZIP bytes for writing and verification without extracting anything."""
+    """Produce identical archive bytes for writing and verification without extracting anything."""
     def __init__(self, sink):
         self.sink = sink
         self.digest = hashlib.sha256()
@@ -358,6 +364,22 @@ def _zip(payload, records, sink):
             member.file_size = expected["size"]
             with package.open(member, "w") as target:
                 _transfer(payload / name, expected, target)
+    return dict(sha256=output.digest.hexdigest(), size=output.size, executable=False)
+
+
+def _appdir(payload, records, sink):
+    """The manual Linux package must preserve executable modes even on a non-POSIX builder."""
+    output = _Archive(sink)
+    with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0, compresslevel=6) as compressed:
+        with tarfile.open(mode="w|", fileobj=compressed) as package:
+            for name, expected in sorted(records.items()):
+                member = tarfile.TarInfo(f"{payload.name}/{name}")
+                member.mode = 0o755 if expected["executable"] else 0o644
+                member.size = expected["size"]
+                with _open(payload / name, member.size) as source:
+                    _stream(source, expected)
+                    source.seek(0)
+                    package.addfile(member, source)
     return dict(sha256=output.digest.hexdigest(), size=output.size, executable=False)
 
 
@@ -401,8 +423,9 @@ def _copy_files(source, payload, files, archive=None):
             if archive is None:
                 _transfer(source / name, expected, sink)
             else:
-                # Destinations always come from the verified assembly, never a ZIP path.
-                with archive.open(f"{source.name}/{name}") as member:
+                # Destinations always come from the verified assembly, never an archive path.
+                read = archive.extractfile if isinstance(archive, tarfile.TarFile) else archive.open
+                with read(f"{source.name}/{name}") as member:
                     _stream(member, expected, sink)
         target.chmod(0o755 if expected["executable"] else 0o644)
 
@@ -422,14 +445,15 @@ def _assemble(folder, build, additions, extras, source):
     _check_player(payload, item, files)
     records = {f"payload/{item['root']}/{name}": details for name, details in files.items()}
     records.update({name: record(data) for name, data in extras.items()})
-    if item["install_type"] in ZIP_FORMS:
-        name = artifact_stem(build) + ".zip"
+    if item["install_type"] in ZIP_FORMS or item["install_type"] == "linux-extracted":
+        writer, suffix = (_zip, ".zip") if item["install_type"] in ZIP_FORMS else (_appdir, ".AppDir.tar.gz")
+        name = artifact_stem(build) + suffix
         if write:
             with (folder / name).open("xb") as sink:
-                records[name] = _zip(payload, files, sink)
+                records[name] = writer(payload, files, sink)
             (folder / name).chmod(0o644)
         else:
-            records[name] = _zip(payload, files, None)
+            records[name] = writer(payload, files, None)
     result = dict(stage="offline-unsigned", release_eligible=False, identity=item, program_tree_sha256=_tree(files),
                   version=build["version"], build=build["build"], commit=build["commit"], files=records)
     index = encode(result)
@@ -530,19 +554,25 @@ def layout(output, digest, scratch, *, portable=False):
 
 def _materialize(output, index, destination, files):
     source = _payload(output, index)
-    if index["identity"]["install_type"] not in ZIP_FORMS:
+    form = index["identity"]["install_type"]
+    if form not in ZIP_FORMS and form != "linux-extracted":
         _copy_files(source, destination, files)
         return
-    name = artifact_stem(index) + ".zip"
+    name = artifact_stem(index) + (".zip" if form in ZIP_FORMS else ".AppDir.tar.gz")
     expected = index["files"][name]
     with _open(output / name, expected["size"]) as raw:
         _stream(raw, expected)
         raw.seek(0)
-        with zipfile.ZipFile(raw) as archive:
+        reader = zipfile.ZipFile(raw) if form in ZIP_FORMS else tarfile.open(fileobj=raw, mode="r:gz")
+        with reader as archive:
             # Recovery may need a subset, but must still verify the whole
             # pinned archive and its original member list.
             members = sorted(key.removeprefix("payload/") for key in index["files"] if key.startswith("payload/"))
-            require(archive.namelist() == members, "unexpected ZIP member list")
+            if isinstance(archive, tarfile.TarFile):
+                require(archive.getnames() == members and all(m.isfile() for m in archive),
+                        "unexpected AppDir member list")
+            else:
+                require(archive.namelist() == members, "unexpected ZIP member list")
             _copy_files(source, destination, files, archive)
 
 

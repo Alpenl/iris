@@ -139,7 +139,8 @@ def required_inputs(manifest: dict) -> set[str]:
     required = {
         "Cargo.toml", "Cargo.lock", "deny.toml", "rust-toolchain.toml", "CHANGELOG.md",
         "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
-        "scripts/official_source.py",
+        "scripts/official_source.py", "scripts/official_packages.py", "scripts/build-example-plugins.py",
+        "tools/cli/tests/legacy_packages.py",
         "scripts/iris-plugin.py", "tests/probes/media/timeline.mkv", "tests/probes/media/generate.py",
         "scripts/legacy_snapshot.py", "scripts/docs_baseline.py", "scripts/run_evidence.py", "scripts/iris_tasks.py",
         "scripts/check-windows-installer.py", "scripts/test_next_install.py", "scripts/release/next_install.py",
@@ -147,6 +148,11 @@ def required_inputs(manifest: dict) -> set[str]:
         "scripts/release/next_install_layout.py", "Resources/AppIcon.icns", "Resources/AppIcon.svg",
         "Resources/PluginRollback.json",
         "Resources/NextInstall/AppRun.in", "Resources/NextInstall/desktop.in", "Resources/NextInstall/windows.iss.in",
+        "Resources/NextInstall/type2-runtime.LICENSE",
+        *(f"tests/fixtures/learning/{guest}/{name}"
+          for guest in ("document-viewer", "highlights", "culling", "notebook")
+          for name in ("Cargo.toml", "Cargo.lock", "plugin.json", "src/lib.rs")),
+        *(f"tests/fixtures/learning/{guest}/src/tests.rs" for guest in ("document-viewer", "highlights", "culling")),
         *("scripts/release/" + f for f in (
             "REBUILD.md", "rebuild.py", "verify_payload.py", "package.py", "package_manifest.py",
             "macos_identity.py", "thumbnails.py", "plugin_runtime.py", "windows-installer.iss",

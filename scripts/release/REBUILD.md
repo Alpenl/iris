@@ -1,6 +1,6 @@
 # 从对应源码离线复建桌面程序
 
-适用范围是 Windows x64 MSVC、macOS arm64/x86_64 与 Linux x86_64 的签名前 Rust 主程序（以及 `iris-pdf-worker`；Windows 同时生成更新助手）。只验包或解析 Cargo 依赖时无需目标平台的媒体库。这里没有发布、签名或安装步骤。
+适用范围是 Windows x64 MSVC、macOS arm64/x86_64 与 Linux x86_64 的签名前 Rust 主程序和 `iris-pdf-worker`。原版 Windows 构建另生成更新助手。只验包或解析 Cargo 依赖时无需目标平台的媒体库。复建不会安装或发布程序。
 
 ## 先固定输入
 
@@ -30,6 +30,25 @@ python3 -I -B scripts/release/rebuild.py \
 | `--build --target linux-x86_64`（可选附加 `--sdk` 与 `--sdk-manifest-sha256`） | 在 Linux x86_64 离线构建未签名的 `iris` 与 `iris-pdf-worker` 并打印 SHA-256，不附加 macOS 链接器参数。 | 省略 `--sdk` 时使用系统 `libmpv` 与 `pkg-config`；若传入 `--sdk`，须同时提供 `--sdk-manifest-sha256` 以核对清单、文件摘要、LGPL 配置及 ELF64 x86_64 `libmpv.so`。 |
 
 SDK 目录包含 `prefix/` 及 `compliance/`。传入独立保存的 `compliance/build-manifest.json` 摘要。按目标核对 `scripts/release/media-sdk-prebuilt.lock.json` 中的版本、地址和压缩包摘要，以及 `sources.lock.json` 中的源代码、许可证和工具链锁。使用未发布的同修订 SDK 候选时，先用 `fetch-media-sdk.py consume-candidate` 和来自该构建任务的独立摘要离线提取。复建会核对来源、目标、配置、头文件、库架构和文件清单。仅有媒体源码包或测试运行库无法完成这一步。
+
+## 核对 Next Dev 测试包
+
+先在干净检出上准备好锁定工具链、依赖缓存和新的仓外输出目录名。下例使用 macOS arm64，`$COMMIT` 必须是当前完整提交，`$VERSION` 必须匹配工作区，`$BUILD` 为 1 至 65535 的构建号。准备阶段从媒体锁指定的发行包取得完整 SDK 并核对压缩包摘要，解出 `prefix/` 和 `compliance/`，包括原始许可、声明和对应源码归档。下载步骤与离线构建分开。
+
+```sh
+python3 -B scripts/release/package.py --next-dev \
+  --commit "$COMMIT" --version "$VERSION" --build "$BUILD" \
+  --target macos-arm64 --sdk "$SDK" --sdk-manifest-sha256 "$SDK_MANIFEST_SHA256" \
+  --output "$OUT"
+```
+
+- macOS 两个架构各用自己的 SDK，Intel 使用 `macos-x86_64`。从同一应用目录生成 ZIP 与 DMG，运行 `hdiutil verify`。重写动态库路径和移除调试映射会破坏 Apple Silicon 所需的代码目录，脚本仅在本地用 `codesign --sign -` 重建这些目录。没有 Developer ID、公证或交付资格。
+- Windows 使用 `windows-x86_64`。默认只生成 ZIP，另加 `--windows-setup` 调用预装的 Inno Setup 6 生成当前用户安装器。可按需用 `--open-with mp4 --open-with png` 提供未勾选的安装选项。ZIP 不写注册表。打包脚本只检查安装器的输入和生成文件，未运行安装器。
+- Linux 使用 `linux-x86_64`，省略两个 SDK 参数，依赖系统的 libmpv 和 PDF 运行库。解开 `.AppDir.tar.gz` 后执行目录内的 `./AppRun`。另加 `--appimage-runtime "$RUNTIME" --appimage-runtime-sha256 "$RUNTIME_SHA256"` 生成 AppImage。须事先准备 squashfs-tools 和独立核实的 AppImage/type2-runtime 20251108 x86_64 文件。脚本检查 ELF 边界，用 `unsquashfs` 核对整棵目录和权限。缺少 FUSE 时可以在空目录中执行 `./文件名.AppImage --appimage-extract`，再运行 `./squashfs-root/AppRun`。解包版手动更新。
+
+输出中的 `artifacts/` 只含测试程序包。每种安装形式单独保存 `next-build.json` 和 `assembly.json`。同架构构建在隔离目录核对启动、更新关闭和移走安装身份后拒绝启动。跨架构 macOS 构建将 `startup_checked` 记为 `false`。这些检查不覆盖安装后的实机播放、系统集成、FUSE 挂载或卸载。拿到测试包后保留应用根目录名称及内部文件。程序在选择资料前核对 Dev 身份、版本、构建号与提交。
+
+在上文的 `rebuild.py --build` 命令中追加 `--dev-build "$OUT/dev-build.json" --dev-build-sha256 "$DEV_BUILD_SHA256"`，使用独立保存的回执摘要，另行核实同一修订的源码归档。复建脚本会比对源码清单、工具链、原始宿主架构与 SDK 摘要，按原 Dev 构建号和提交编译，再比较两个程序在重定位前的 SHA-256。原生构建输出在 `target/release/`。差异会导致命令失败，保留文件供复核。这份回执不授予签名、自动更新或发布权限。
 
 ## 如何判定
 

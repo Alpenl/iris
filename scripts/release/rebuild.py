@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -16,7 +17,7 @@ import tomllib
 from typing import BinaryIO
 
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
-from package_manifest import LINUX_RUST_TARGETS, RUST_TARGETS
+from package_manifest import LINUX_RUST_TARGETS, MACOS_RUST_TARGETS, RUST_TARGETS
 from run_evidence import parse_evidence_json
 
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
@@ -241,7 +242,13 @@ def verify_notices(raw, lock, vendor, application, notices):
         raise ValueError("Rust license inventory differs from the source archives")
 
 
-def restore_sources(app, app_digest, rust, rust_digest, output):
+def source_tree_sha256(files):
+    """Bind package-relative file names to bytes independently of tar order, mtimes and owner IDs."""
+    data = json.dumps(files, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(data).hexdigest()
+
+
+def restore_sources(app, app_digest, rust, rust_digest, output, *, dev=None):
     """Only publish a restored tree once both archives pass. No Git or Cargo required."""
     from verify_payload import SOURCE_DIRECTORIES, required_inputs
 
@@ -250,7 +257,7 @@ def restore_sources(app, app_digest, rust, rust_digest, output):
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         source = Path(directory) / "source"
         with _checked_file(app, app_digest) as iris_stream, _checked_file(rust, rust_digest) as rust_stream:
-            names = {name for name, _ in archive_files(iris_stream, source)}
+            names = {name: hashlib.file_digest(stream, "sha256").hexdigest() for name, stream in archive_files(iris_stream, source)}
             manifest = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))
             required = required_inputs(manifest)
             roots = SOURCE_DIRECTORIES | set(manifest["workspace"]["members"])
@@ -262,8 +269,14 @@ def restore_sources(app, app_digest, rust, rust_digest, output):
                         or name.endswith((".pyc", "/.DS_Store"))
                         or (name not in required and (base == "tests" or not name.startswith(prefixes)))):
                     raise ValueError(f"Unexpected build state or non-release file in Iris source: {name}")
-            if missing := required - names:
+            if missing := required - names.keys():
                 raise ValueError(f"Missing required rebuild inputs: {sorted(missing)}")
+            if dev is not None:
+                toolchain = tomllib.loads((source / "rust-toolchain.toml").read_text(encoding="utf-8"))
+                if (source_tree_sha256(names) != dev["source_tree_sha256"]
+                        or manifest["workspace"]["package"]["version"] != dev["version"]
+                        or toolchain["toolchain"]["channel"] != dev["toolchain"]):
+                    raise ValueError("Next Dev source tree, workspace version or toolchain mismatch")
             lock = (source / "Cargo.lock").read_bytes()
             vendor = verify_vendor_archive(rust_stream, lock, destination=source / "rust-vendor")
         (source / ".cargo").mkdir()
@@ -369,7 +382,33 @@ def _verify_linux_sdk_inputs(sdk: Path, target: str, manifest: dict) -> None:
         raise RuntimeError(f"Wrong libmpv architecture for {target}")
 
 
-def build_unsigned(source, lock, env, target, sdk=None, digest=None):
+def checked_sdk(source, target, sdk, digest):
+    """Verify the complete build SDK before either native packaging or a cold rebuild."""
+    import package
+
+    compliance = sdk / "compliance"
+    path = compliance / "build-manifest.json"
+    media = source / "scripts/release/sources.lock.json"
+    if (compliance.is_symlink() or (compliance / media.name).is_symlink()
+            or (compliance / media.name).read_bytes() != media.read_bytes()):
+        raise ValueError("SDK source lock mismatch")
+    prefix = sdk / "prefix"
+    if prefix.is_symlink() or any(p.is_symlink() and not p.resolve().is_relative_to(prefix)
+                                  for p in prefix.rglob("*")):
+        raise ValueError("SDK link escapes its prefix")
+    with _checked_file(path, digest) as stream:
+        manifest = parse_evidence_json(stream.read())
+        package.media_source(compliance, manifest, lock_path=media)
+        if target in LINUX_RUST_TARGETS:
+            _verify_linux_sdk_inputs(sdk, target, manifest)
+        else:
+            # The SDK consumer verifies the exact target sources, licenses, files and native architecture.
+            recipe = runpy.run_path(str(Path(__file__).with_name("fetch-media-sdk.py")))
+            recipe["_verify_build_inputs"](sdk, target)
+        return manifest
+
+
+def build_unsigned(source, lock, env, target, sdk=None, digest=None, *, dev=None):
     import package
 
     if target not in RUST_TARGETS:
@@ -385,35 +424,64 @@ def build_unsigned(source, lock, env, target, sdk=None, digest=None):
         raise ValueError("--build requires --sdk and --sdk-manifest-sha256 for this target")
     prefix = None
     if sdk is not None:
-        compliance = sdk / "compliance"
-        path = compliance / "build-manifest.json"
-        media = source / "scripts/release/sources.lock.json"
-        if (compliance / media.name).read_bytes() != media.read_bytes():
-            raise ValueError("SDK source lock mismatch")
+        checked_sdk(source, target, sdk, digest)
         prefix = sdk / "prefix"
-        if prefix.is_symlink() or any(p.is_symlink() and not p.resolve().is_relative_to(prefix)
-                                      for p in prefix.rglob("*")):
-            raise ValueError("SDK link escapes its prefix")
-        with _checked_file(path, digest) as stream:
-            manifest = parse_evidence_json(stream.read())
-            package.media_source(compliance, manifest, lock_path=media)
-            if linux:
-                _verify_linux_sdk_inputs(sdk, target, manifest)
-            else:
-                # The original SDK consumer already enforces target-specific sources, file inventory,
-                # license flags and PE/Mach-O architecture without loading any candidate library.
-                recipe = runpy.run_path(str(Path(__file__).with_name("fetch-media-sdk.py")))
-                recipe["_verify_build_inputs"](sdk, target)
     triple = RUST_TARGETS[target]
-    command = package.release_build_command(triple, prefix, env)
+    native, binding = False, None
+    if dev is not None:
+        rustc = subprocess.run(["rustc", "-vV"], cwd=source, env=env, check=True,
+                               stdout=subprocess.PIPE, text=True, encoding="utf-8").stdout
+        if f"host: {dev['rust_host']}" not in rustc.splitlines():
+            raise ValueError("Use the original Next Dev host architecture")
+        native = dev["rust_host"] == triple
+        binding = f"{dev['build']}:{dev['commit']}"
+    command = package.release_build_command(triple, prefix, env, native=native, next_dev=binding)
     subprocess.run([*command, "--offline"], check=True, cwd=source, env=env)
     if (source / "Cargo.lock").read_bytes() != lock:
         raise ValueError("Cargo.lock changed during rebuild")
-    for name in (("iris.exe", "iris-updater.exe", "iris-pdf-worker.exe") if windows else ("iris", "iris-pdf-worker")):
-        path = Path(env["CARGO_TARGET_DIR"]) / triple / "release" / name
+    output = Path(env["CARGO_TARGET_DIR"])
+    folder = (output if native else output / triple) / "release"
+    names = ["iris.exe", "iris-pdf-worker.exe"] if windows else ["iris", "iris-pdf-worker"]
+    if windows and dev is None:
+        names.append("iris-updater.exe")
+    actual = {}
+    for name in names:
+        path = folder / name
         if path.is_symlink() or not path.is_file() or not path.stat().st_size:
             raise ValueError(f"Missing unsigned build output: {name}")
-        print(f"{package.sha(path)}  {name}")
+        actual[name] = package.sha(path)
+        print(f"{actual[name]}  {name}")
+    if dev is not None and dev["unsigned"] != actual:
+        raise ValueError("Next Dev unsigned binary mismatch; investigate the two build environments")
+
+
+def _dev_receipt(args):
+    """Only compare a separately pinned local test build. This grants no release authority."""
+    with _checked_file(args.dev_build, args.dev_build_sha256) as stream:
+        raw = stream.read((1 << 20) + 1)
+        if len(raw) > 1 << 20:
+            raise ValueError("Oversized Next Dev build record")
+        row = parse_evidence_json(raw)
+    names = {"iris.exe", "iris-pdf-worker.exe"} if args.target == "windows-x86_64" else {"iris", "iris-pdf-worker"}
+    hosts = set(MACOS_RUST_TARGETS.values()) if args.target in MACOS_RUST_TARGETS else {RUST_TARGETS[args.target]}
+
+    def hex_string(value, width):
+        return isinstance(value, str) and re.fullmatch(f"[0-9a-f]{{{width}}}", value)
+
+    if (not isinstance(row, dict) or type(row.get("schema")) is not int or row["schema"] != 1
+            or row.get("stage") != "offline-unsigned" or row.get("release_eligible") is not False
+            or row.get("channel") != "dev" or row.get("target") != args.target
+            or not isinstance(row.get("rust_host"), str) or row["rust_host"] not in hosts
+            or not isinstance(row.get("toolchain"), str) or not isinstance(row.get("version"), str)
+            or not re.fullmatch(r"0\.0\.(0|[1-9][0-9]{0,4})", row["version"]) or int(row["version"][4:]) > 65535
+            or not hex_string(row.get("commit"), 40) or row["commit"] == "0" * 40
+            or type(row.get("build")) is not int or not 1 <= row["build"] <= 65535
+            or "sdk_manifest_sha256" not in row or row["sdk_manifest_sha256"] != args.sdk_manifest_sha256
+            or not hex_string(row.get("source_tree_sha256"), 64)
+            or not isinstance(row.get("unsigned"), dict) or row["unsigned"].keys() != names
+            or not all(hex_string(value, 64) for value in row["unsigned"].values())):
+        raise ValueError("Invalid or mismatched Next Dev build record")
+    return row
 
 
 def main(argv=None):
@@ -427,6 +495,8 @@ def main(argv=None):
     mode.add_argument("--build", action="store_true", help="Resolve and compile unsigned desktop binaries offline")
     parser.add_argument("--sdk", type=Path)
     parser.add_argument("--sdk-manifest-sha256")
+    parser.add_argument("--dev-build", type=Path, help="Compare the offline build with a Next dev-build.json receipt")
+    parser.add_argument("--dev-build-sha256", help="Independent SHA-256 of dev-build.json")
     parser.add_argument("--target", choices=RUST_TARGETS)
     args = parser.parse_args(argv)
     if not args.build:
@@ -439,14 +509,19 @@ def main(argv=None):
             parser.error("--sdk and --sdk-manifest-sha256 must be supplied together")
     elif args.sdk is None or args.sdk_manifest_sha256 is None:
         parser.error("--build requires --sdk, --sdk-manifest-sha256 and --target together")
+    dev = None
+    if args.dev_build is not None or args.dev_build_sha256 is not None:
+        if not args.build or not args.dev_build or not args.dev_build_sha256:
+            parser.error("--dev-build and --dev-build-sha256 require --build and each other")
+        dev = _dev_receipt(args)
     output = args.output.parent.resolve() / args.output.name
-    lock = restore_sources(args.iris_source, args.iris_sha256, args.rust_source, args.rust_sha256, output)
+    lock = restore_sources(args.iris_source, args.iris_sha256, args.rust_source, args.rust_sha256, output, dev=dev)
     if args.metadata or args.build:
         env = _build_environment(output)
         verify_metadata(output / "source", lock, env)
         if args.build:
             sdk = args.sdk.resolve() if args.sdk is not None else None
-            build_unsigned(output / "source", lock, env, args.target, sdk, args.sdk_manifest_sha256)
+            build_unsigned(output / "source", lock, env, args.target, sdk, args.sdk_manifest_sha256, dev=dev)
 
 
 if __name__ == "__main__":

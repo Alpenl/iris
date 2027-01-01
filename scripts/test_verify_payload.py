@@ -177,7 +177,10 @@ class RebuildTests(unittest.TestCase):
                          "scripts/release/community_plugins.py", "scripts/release/plugin_rollback.py",
                          "scripts/release/sign-latest-manifest.py", "Resources/PluginRollback.json",
                          "apps/desktop/native/thumbnails/decode.hpp", "Resources/dmg/template.dmg",
-                         "Resources/NextInstall/windows.iss.in"):
+                         "Resources/NextInstall/windows.iss.in", "Resources/NextInstall/type2-runtime.LICENSE",
+                         "scripts/official_packages.py", "scripts/build-example-plugins.py", "tools/cli/tests/legacy_packages.py",
+                         "tests/fixtures/learning/document-viewer/src/lib.rs", "tests/fixtures/learning/culling/plugin.json",
+                         "tests/fixtures/learning/highlights/Cargo.lock", "tests/fixtures/learning/notebook/Cargo.toml"):
                 path = self.tree / name
                 self.assertTrue(path.is_file(), name)
                 data = path.read_bytes()
@@ -375,6 +378,57 @@ class RebuildTests(unittest.TestCase):
             if windows:
                 runtime.unlink()
 
+    def test_next_dev_receipt_binds_cold_source_and_compilation_without_release_authority(self):
+        import package
+
+        receipt = self.root / "dev-build.json"
+        args = ["--build", "--target", "linux-x86_64", "--dev-build", str(receipt), "--dev-build-sha256"]
+        encoded = json.dumps(package.tree_hashes(self.tree), sort_keys=True, separators=(",", ":")).encode()
+        binaries = {"iris": b"dev player", "iris-pdf-worker": b"dev worker"}
+        expected = dict(schema=1, stage="offline-unsigned", channel="dev", release_eligible=False,
+                        target="linux-x86_64", build=3, commit="c" * 40, version="0.0.67",
+                        sdk_manifest_sha256=None, toolchain="1.100.0", rust_host="x86_64-unknown-linux-gnu",
+                        source_tree_sha256=hashlib.sha256(encoded).hexdigest(),
+                        unsigned={k: hashlib.sha256(v).hexdigest() for k, v in binaries.items()})
+
+        def write(**updates):
+            receipt.write_text(json.dumps(dict(expected, **updates)))
+            return self.arguments() + args + [payload.sha256(receipt)]
+
+        with patch.object(rebuild.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                rebuild.main(write()[:-1] + ["0" * 64])
+            for changes in (dict(build=True), dict(version="0.0.69"), dict(channel="stable"), dict(target="macos-arm64"),
+                            dict(unsigned={}), dict(release_eligible=True), dict(commit="0" * 40),
+                            dict(sdk_manifest_sha256="1" * 64), dict(source_tree_sha256="1" * 64),
+                            dict(toolchain="1.99.0"), dict(rust_host="aarch64-apple-darwin")):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    rebuild.main(write(**changes))
+                self.assertFalse(self.out.exists())
+            run.assert_not_called()
+
+        def cargo(command, **kwargs):
+            if command == ["rustc", "-vV"]:
+                return subprocess.CompletedProcess(command, 0, stdout=f"host: {expected['rust_host']}\n")
+            if command[:2] != ["cargo", "build"]:
+                return self.fake_cargo(command, **kwargs)
+            for flag in ("--locked", "--release", "--offline"):
+                self.assertIn(flag, command)
+            self.assertNotIn("--target", command)
+            self.assertEqual(kwargs["env"]["IRIS_NEXT_DEV_PACKAGE"], "3:" + "c" * 40)
+            folder = self.out / "target/release"
+            folder.mkdir()
+            for name, data in binaries.items():
+                (folder / name).write_bytes(data)
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(sys, "platform", "linux"), patch.object(rebuild.subprocess, "run", side_effect=cargo):
+            rebuild.main(write())
+            self.out = self.root / "cold-2"
+            binaries["iris-pdf-worker"] = b"changed worker"
+            with self.assertRaisesRegex(ValueError, "unsigned binary mismatch"):
+                rebuild.main(write())
+
     def test_linux_build_omits_macos_linker_flag_and_supports_system_or_verified_sdk(self):
         import package
 
@@ -536,15 +590,16 @@ class VerifyPayload(unittest.TestCase):
         paths = {path.relative_to(package.ROOT).as_posix(): path for path in package._application_input_paths()}
         env = {k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR"}}
         env["PATH"] = ""
-        for name in payload.required_inputs({"workspace": {"members": []}}):
-            if name.startswith("Resources/") or (name.startswith("scripts/") and name.endswith((".py", ".iss", ".json"))):
+        for name in payload.required_inputs({"workspace": {"members": ["apps/desktop"]}}):
+            if (name in {"Cargo.toml", "rust-toolchain.toml", "LICENSE-MIT", "tools/cli/tests/legacy_packages.py"}
+                    or name.startswith("Resources/") or (name.startswith("scripts/") and name.endswith((".py", ".iss", ".json")))):
                 path = self.root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(paths[name].read_bytes())
         for entry in ("release/rebuild.py", "release/verify_payload.py", "release/package.py", "release/redelivery.py",
                       "release/community_plugins.py", "release/plugin_rollback.py", "release/sign-latest-manifest.py",
                       "release/verify_upgrade.py",
-                      "check-windows-installer.py", "release/next_install.py"):
+                      "check-windows-installer.py", "release/next_install.py", "official_packages.py"):
             with self.subTest(entry):
                 subprocess.run([sys.executable, "-E", "-S", "-B", f"scripts/{entry}", "--help"],
                                cwd=self.root, check=True, env=env,
@@ -624,6 +679,8 @@ class VerifyPayload(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         expected = payload.source_manifest(root)
         payload.require_same("source", expected, package.application_inputs())
+        encoded = json.dumps(expected, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        self.assertEqual(package._next_sources(), hashlib.sha256(encoded).hexdigest())
         for missing in ("Cargo.lock", "tests/probes/media/timeline.mkv", "scripts/iris-plugin.py",
                         "apps/desktop/Cargo.toml", "third_party/gpui_renderer_d3d11/Cargo.toml"):
             index = b"".join(name.encode() + b"\0" for name in expected if name != missing)
@@ -654,13 +711,19 @@ class VerifyPayload(unittest.TestCase):
         inputs = {
             "Cargo.toml", "Cargo.lock", "deny.toml", "rust-toolchain.toml", "CHANGELOG.md",
             "LICENSE-MIT", "examples/registry.json", "scripts/build-official-plugins.py",
-            "scripts/official_source.py",
+            "scripts/official_source.py", "scripts/official_packages.py", "scripts/build-example-plugins.py",
+            "tools/cli/tests/legacy_packages.py",
             "scripts/check-windows-installer.py", "scripts/test_next_install.py", "scripts/release/next_install.py",
             "scripts/release/redelivery.py", "scripts/release/publish_release.py",
             "scripts/release/next_install_layout.py", "Resources/AppIcon.icns", "Resources/AppIcon.svg",
             "scripts/release/community_plugins.py", "scripts/release/plugin_rollback.py",
             "scripts/release/sign-latest-manifest.py", "scripts/release/verify_upgrade.py", "Resources/PluginRollback.json",
             "Resources/NextInstall/AppRun.in", "Resources/NextInstall/desktop.in", "Resources/NextInstall/windows.iss.in",
+            "Resources/NextInstall/type2-runtime.LICENSE",
+            *(f"tests/fixtures/learning/{guest}/{name}"
+              for guest in ("document-viewer", "highlights", "culling", "notebook")
+              for name in ("Cargo.toml", "Cargo.lock", "plugin.json", "src/lib.rs")),
+            *(f"tests/fixtures/learning/{guest}/src/tests.rs" for guest in ("document-viewer", "highlights", "culling")),
             *("scripts/release/" + f for f in (
                 "REBUILD.md", "rebuild.py", "verify_payload.py", "package.py", "package_manifest.py",
                 "macos_identity.py", "thumbnails.py", "plugin_runtime.py", "windows-installer.iss",

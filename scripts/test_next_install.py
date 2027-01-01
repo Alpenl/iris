@@ -8,11 +8,14 @@ import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import plistlib
 import shlex
+import shutil
 import stat
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
+import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -20,8 +23,10 @@ import zipfile
 
 if __package__:
     from .release import next_install as install
+    from .release import package
 else:
     from release import next_install as install
+    from release import package
 
 
 def header(target):
@@ -586,6 +591,17 @@ class NextInstallTests(_Fixture):
                 self.assertTrue(entry.stat().st_mode & 0o111)
             self.assertTrue((root / "usr/bin/iris").is_file())
             self.assertTrue((root / "usr/share/iris/compliance/next-install.json").is_file())
+            archives = list(self.out.glob("*.AppDir.tar.gz"))
+            self.assertEqual(bool(archives), form == "linux-extracted")
+            if archives:
+                with tarfile.open(archives[0], "r:gz") as tar:
+                    self.assertEqual(set(tar.getnames()), {
+                        p.relative_to(root.parent).as_posix() for p in root.rglob("*") if p.is_file()
+                    })
+                    for member in tar:
+                        self.assertTrue(member.isfile())
+                        self.assertEqual(tar.extractfile(member).read(), (root.parent / member.name).read_bytes())
+                        self.assertEqual(member.mode, 0o755 if member.name.endswith(("/iris", "/iris-pdf-worker", "/AppRun")) else 0o644)
             app_id = result["identity"]["app_id"]
             self.assertTrue((root / (app_id + ".svg")).is_file())
             desktop = (root / (app_id + ".desktop")).read_text()
@@ -829,6 +845,269 @@ class NextInstallTests(_Fixture):
             (base / "AppRun").chmod(0o644)
             with self.assertRaisesRegex(ValueError, "executable"):
                 install.verify(self.out, digest)
+
+
+class DevPackageTests(_Fixture):
+    """Exercise the real assembly/export paths, substituting only platform tools and Cargo."""
+
+    def setUp(self):
+        super().setUp()
+        self.commit = "be" * 20
+        self.version = tomllib.loads((package.ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+        self.toolchain = tomllib.loads((package.ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        self.target = "linux-x86_64"
+        self.commands = []
+        self.startup = []
+        self.artifacts = self.out / "artifacts"
+        self.cargo = self.root / "build-cache"
+        env = {"CARGO_TARGET_DIR": str(self.cargo), "SYSTEMROOT": str(self.root / "Windows"),
+               "DYLD_LIBRARY_PATH": "unrelated", "IRIS_SETTINGS": "never use"}
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        self.revision = self.enterContext(patch.object(package, "source_state", return_value=(self.commit, False)))
+        self.enterContext(patch.object(package, "_next_sources", return_value="c" * 64))
+        self.enterContext(patch.object(package, "run", side_effect=self.tool))
+        self.enterContext(patch.object(package.subprocess, "run", side_effect=self.check_launch))
+        self.missing_policy_code = 1
+        self.host = None
+
+    def invoke(self, *extra):
+        argv = ["package.py", "--next-dev", "--version", self.version, "--commit", self.commit,
+                "--build", "7", "--target", self.target, "--output", str(self.out), *map(str, extra)]
+        platform = {"windows": "win32", "macos": "darwin", "linux": "linux"}[self.target.split("-")[0]]
+        with (patch.object(sys, "argv", argv), patch.object(package.sys, "platform", platform),
+              redirect_stdout(io.StringIO()) as stdout):
+            package.main()
+        receipt = json.loads(stdout.getvalue())
+        self.assertNotIn(self.root.name, stdout.getvalue())
+        self.assertEqual(receipt, json.loads((self.out / "dev-build.json").read_bytes()))
+        self.assertEqual(receipt["stage"], "offline-unsigned")
+        self.assertFalse(receipt["release_eligible"])
+        self.assertEqual(receipt["channel"], "dev")
+        self.assertEqual(receipt["commit"], self.commit)
+        self.assertEqual(receipt["target"], self.target)
+        self.assertEqual(receipt["source_tree_sha256"], "c" * 64)
+        self.assertEqual(receipt["rust_host"], package.RUST_TARGETS[self.host or self.target])
+        self.assertEqual(set(receipt["artifacts"]), {file.name for file in self.artifacts.iterdir()})
+        for name, row in receipt["artifacts"].items():
+            self.assertEqual(row, install.record((self.artifacts / name).read_bytes(), name.endswith(".AppImage")))
+        for form, row in receipt["assemblies"].items():
+            assembly = install.verify(self.out / form, row["build_sha256"])
+            self.assertEqual(assembly["program_tree_sha256"], row["program_tree_sha256"])
+            self.assertEqual(row["startup_checked"], self.host in (None, self.target))
+            self.assertFalse(any("unrelated.dll" in name for name in assembly["files"]))
+        return receipt
+
+    def check_launch(self, command, *, cwd, env, **kwargs):
+        executable, option = command
+        self.assertTrue(executable.is_file())
+        self.assertEqual(env["HOME"], str(cwd))
+        self.assertNotIn("DYLD_LIBRARY_PATH", env)
+        self.assertNotIn("IRIS_SETTINGS", env)
+        self.assertNotIn("IRIS_NEXT_DEV_PACKAGE", env)
+        self.assertNotIn("build-cache", str(executable))
+        self.assertTrue(cwd.is_relative_to(self.root))
+        self.startup.append(option)
+        if not (bindings := list(cwd.parent.rglob("next-install.json"))):
+            self.assertEqual(option, "--check-startup")
+            return subprocess.CompletedProcess(command, self.missing_policy_code, stdout="")
+        self.assertEqual(len(bindings), 1)
+        item = json.loads(bindings[0].read_bytes())["identity"]
+        self.assertEqual(item["channel"], "dev")
+        self.assertFalse(item["auto_update"])
+        self.assertFalse(item["legacy_notice"])
+        form = item["install_type"]
+        if form.startswith("linux-"):
+            self.assertEqual(executable.name, "AppRun")
+            form = "linux-extracted"
+        text = {"--check-startup": "iris-next-dev: startup ok, idle, closed\n",
+                "--update-status": f"scope=local-policy-only channel=dev install-type={form} version={self.version} "
+                                   "build=7 package-policy=disabled signature=unsigned install=blocked\n"}[option]
+        return subprocess.CompletedProcess(command, 0, stdout=text)
+
+    def tool(self, command, cwd=None, env=None):
+        self.commands.append([str(arg) for arg in command])
+        if command == ["rustc", "-vV"]:
+            return f"host: {package.RUST_TARGETS[self.host or self.target]}\nrelease: {self.toolchain}\n"
+        if command == ["cargo", "--version"]:
+            return f"cargo {self.toolchain} (fixture)"
+        if command[:2] == ["cargo", "build"]:
+            self.assertEqual(env["IRIS_NEXT_DEV_PACKAGE"], f"7:{self.commit}")
+            self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
+            self.assertIn("--locked", command)
+            self.assertIn("--offline", command)
+            self.assertIn("--release", command)
+            cross = self.host is not None and self.host != self.target
+            self.assertEqual("--target" in command, cross)
+            self.assertNotIn("--features", command)
+            self.assertNotIn("iris-updater", command)
+            self.assertIn("iris-pdf-worker", command)
+            self.assertIn("iris", command)
+            folder = (self.cargo / package.RUST_TARGETS[self.target] if cross else self.cargo) / "release"
+            folder.mkdir(parents=True, exist_ok=True)
+            suffix = ".exe" if self.target.startswith("windows-") else ""
+            (folder / ("iris" + suffix)).write_bytes(header(self.target))
+            worker = windows_image("USER32.dll") if suffix else header(self.target) + b" worker"
+            (folder / ("iris-pdf-worker" + suffix)).write_bytes(worker)
+            (folder / "unrelated.dll").write_bytes(b"debug input")
+            return ""
+        if command[0] == "mksquashfs":
+            self.appdir = command[1]
+            command[2].write_bytes(b"hsqs" + bytes(256))
+            return ""
+        if command[0] == "unsquashfs":
+            offset = int(command[command.index("-offset") + 1])
+            self.assertEqual(command[-1].read_bytes()[offset:offset + 4], b"hsqs")
+            shutil.copytree(self.appdir, command[command.index("-d") + 1])
+            return ""
+        if command[0] == "ISCC":
+            self.assertEqual(command[2].name, "windows.iss")
+            script = command[2].read_text(encoding="utf-8-sig")
+            filename, = [line.partition("=")[2] for line in script.splitlines() if line.startswith("OutputBaseFilename=")]
+            (Path(command[1][2:]) / (filename + ".exe")).write_bytes(windows_image())
+            return ""
+        if command[0] == "/usr/bin/codesign":
+            if command[1] == "--force":
+                self.assertEqual(command[2:5], ["--sign", "-", "--timestamp=none"])
+                with command[-1].open("ab") as binary:
+                    binary.write(b"local directory")
+            else:
+                self.assertEqual(command[1:3], ["--verify", "--strict"])
+            return ""
+        if command[0] == "/usr/bin/hdiutil":
+            if command[1] == "create":
+                root = command[command.index("-srcfolder") + 1]
+                self.assertEqual([p.name for p in root.iterdir()], ["Iris Next Dev.app"])
+                command[-1].write_bytes(b"fixture image")
+            else:
+                self.assertEqual(command[1], "verify")
+                self.assertEqual(command[-1].read_bytes(), b"fixture image")
+            return ""
+        raise AssertionError(command)
+
+    def sdk_args(self):
+        sdk = self.root / "sdk"
+        for name in ("NOTICES.txt", "sources.lock.json", "licenses/mpv/LICENSE", "corresponding-source.tar.gz"):
+            path = sdk / "compliance" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture notice")
+        dll = sdk / "prefix/bin/libmpv-2.dll"
+        dll.parent.mkdir(parents=True)
+        dll.write_bytes(windows_image("USER32.dll", dll=True))
+        manifest = dict(sources={"mpv": {}}, files={"bin/libmpv-2.dll": package.sha(dll)})
+        self.enterContext(patch.object(package, "checked_sdk", return_value=manifest))
+        return ["--sdk", sdk, "--sdk-manifest-sha256", "a" * 64]
+
+    def test_dev_checkout_and_signing_boundaries_precede_all_tools(self):
+        for dirty in (("ab" * 20, False), (self.commit, True), (None, None)):
+            self.revision.return_value = dirty
+            with self.subTest(dirty=dirty), self.assertRaisesRegex(RuntimeError, "clean"):
+                self.invoke()
+            self.assertFalse(self.out.exists())
+        self.revision.return_value = (self.commit, False)
+        with patch.dict(os.environ, {"IRIS_WINDOWS_PFX": "fixture"}), self.assertRaisesRegex(RuntimeError, "signing"):
+            self.invoke()
+        self.assertFalse(self.commands)
+        self.assertFalse(self.out.exists())
+
+    def test_build_outputs_cannot_overlap_the_checkout_or_sdk(self):
+        self.target = "windows-x86_64"
+        options = self.sdk_args()
+        checkout = self.root / "source"
+        checkout.mkdir()
+        shutil.copyfile(package.ROOT / "Cargo.toml", checkout / "Cargo.toml")
+        for parent in (checkout, self.root / "sdk"):
+            self.out = parent / "new-package"
+            with patch.object(package, "ROOT", checkout), self.assertRaisesRegex(ValueError, "fresh output"):
+                self.invoke(*options)
+            self.assertFalse(self.out.exists())
+        self.assertFalse(self.commands)
+
+    def test_linux_manual_archive_without_fuse_or_an_external_runtime(self):
+        receipt = self.invoke()
+        self.assertEqual(set(receipt["assemblies"]), {"linux-extracted"})
+        self.assertEqual(set(receipt["artifacts"]), {f"Iris-Next-dev-{self.version}-b7-linux-x86_64.AppDir.tar.gz"})
+        self.assertEqual(self.startup, ["--check-startup", "--update-status", "--check-startup"])
+        self.assertNotIn("mksquashfs", [c[0] for c in self.commands])
+        with self.assertRaises(ValueError):
+            self.invoke()
+
+    def test_linux_type2_requires_exact_runtime_and_rechecks_the_extracted_image(self):
+        runtime = self.root / "runtime"
+        data = bytearray(header(self.target))
+        data[8:11] = b"AI\x02"
+        struct.pack_into("<Q10xHH", data, 40, len(data) - 64, 64, 1)
+        options = ["--appimage-runtime", runtime, "--appimage-runtime-sha256"]
+        for malformed, pin in ((data, "f" * 64), (data + b"old image", None), (header(self.target), None)):
+            runtime.write_bytes(malformed)
+            with self.assertRaises(ValueError):
+                self.invoke(*options, pin or package.sha(runtime))
+            self.assertFalse(self.out.exists())
+            self.assertFalse(self.commands)
+        runtime.write_bytes(data)
+        receipt = self.invoke(*options, package.sha(runtime))
+        self.assertEqual(set(receipt["assemblies"]), {"linux-extracted", "linux-appimage"})
+        self.assertEqual(set(receipt["artifacts"]), {
+            f"Iris-Next-dev-{self.version}-b7-linux-x86_64{ext}" for ext in (".AppImage", ".AppDir.tar.gz")
+        })
+        license_file, = (self.out / "linux-appimage").rglob("type2-runtime.LICENSE")
+        self.assertEqual(package.sha(license_file), "aa154fc9070614bbe7921f89db11efd1dba7a1f3a41685958110e2230f9c0ca1")
+        self.assertEqual(self.startup, ["--check-startup", "--update-status", "--check-startup"] * 2)
+
+    def test_unbound_program_or_changed_checkout_never_produces_an_output(self):
+        self.missing_policy_code = 0
+        with self.assertRaisesRegex(RuntimeError, "missing-policy"):
+            self.invoke()
+        self.assertFalse(self.out.exists())
+        self.missing_policy_code = 1
+        self.revision.side_effect = [(self.commit, False), (self.commit, False), (self.commit, True)]
+        with self.assertRaisesRegex(RuntimeError, "Checkout changed"):
+            self.invoke()
+        self.assertFalse(self.out.exists())
+
+    def test_windows_setup_is_explicit_and_each_copy_has_its_own_installation_policy(self):
+        self.target = "windows-x86_64"
+        with patch.object(package, "_inno_compiler", return_value="ISCC"):
+            receipt = self.invoke(*self.sdk_args(), "--windows-setup", "--open-with", "mp4")
+        self.assertEqual(set(receipt["assemblies"]), {"windows-zip", "windows-setup"})
+        self.assertEqual(set(receipt["artifacts"]), {
+            f"Iris-Next-dev-{self.version}-b7-windows-x86_64{ext}" for ext in (".zip", "-setup.exe")
+        })
+        self.assertIn("openwithmp4", (self.out / "windows-setup/windows.iss").read_text(encoding="utf-8-sig"))
+        with zipfile.ZipFile(next(self.artifacts.glob("*.zip"))) as archive:
+            self.assertNotIn("iris-updater.exe", str(archive.namelist()))
+            self.assertIn("Iris Next Dev/libmpv-2.dll", archive.namelist())
+            self.assertNotIn("open_with", json.loads(archive.read("Iris Next Dev/compliance/next-install.json"))["identity"])
+
+    def test_mac_uses_the_post_relocation_worker_and_never_invokes_developer_id(self):
+        self.target = "macos-arm64"
+        def relocate(player, prefix, manifest, frameworks, arch, **kwargs):
+            (frameworks / "libmpv.2.dylib").write_bytes(b"fixture")
+        with patch.object(package, "mac_dependencies", side_effect=relocate):
+            receipt = self.invoke(*self.sdk_args())
+            self.assertEqual(set(receipt["artifacts"]), {
+                f"Iris-Next-dev-{self.version}-b7-macos-arm64{ext}" for ext in (".zip", ".dmg")
+            })
+            with zipfile.ZipFile(next(self.artifacts.glob("*.zip"))) as archive:
+                worker = archive.read("Iris Next Dev.app/Contents/MacOS/iris-pdf-worker")
+                self.assertNotEqual(receipt["unsigned"]["iris-pdf-worker"], sha256(worker).hexdigest())
+                self.assertEqual(archive.read("Iris Next Dev.app/Contents/Resources/iris-pdf-worker.sha256"),
+                                 sha256(worker).hexdigest().encode() + b"\n")
+            self.out = self.root / "intel"
+            self.artifacts = self.out / "artifacts"
+            self.host, self.target = self.target, "macos-x86_64"
+            self.startup.clear()
+            receipt = self.invoke("--sdk", self.root / "sdk", "--sdk-manifest-sha256", "a" * 64)
+            self.assertFalse(receipt["assemblies"]["macos-app"]["startup_checked"])
+            self.assertEqual(self.startup, [])
+
+    def test_dev_options_cannot_enter_the_original_packaging_or_signing_path(self):
+        for extra in (["--mode", "release"], ["--mode", "local"], ["--resume"], ["--windows-setup"],
+                      ["--build", 0], ["--build", 65536], ["--appimage-runtime", "missing"],
+                      ["--appimage-runtime-sha256", "a" * 64], ["--target", "macos-arm64"]):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.invoke(*extra)
+            self.assertFalse(self.out.exists())
+            self.assertFalse(self.commands)
 
 
 class NextRehearsalTests(_Fixture):

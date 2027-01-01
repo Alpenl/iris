@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Build Iris against the verified media SDK and package without system media fallbacks.
+"""Build Iris against the verified media SDK, or package a local Next Dev test build.
+
+--next-dev --commit SHA --build N --target TARGET builds offline without release
+credentials. Windows and macOS require --sdk and --sdk-manifest-sha256. Windows
+always produces a ZIP and optionally an Inno installer (--windows-setup).
+Linux uses system libmpv and exports a manual AppDir archive. Only a separately
+pinned Type 2 runtime enables AppImage creation. These files cannot be released.
 
 Use --mode local for distributions without Developer ID or Authenticode.
 Only macOS --resume --package-only may use a local Keychain continuity identity.
@@ -29,6 +35,7 @@ import plistlib
 import posixpath
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -42,6 +49,7 @@ sys.dont_write_bytecode = True
 os.environ.setdefault("NoDefaultCurrentDirectoryInExePath", "1")
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(ROOT / "scripts")]
 import macos_identity
+import next_install as install
 import thumbnails
 from next_install_layout import windows_imports, windows_system_library
 from package_manifest import (
@@ -52,7 +60,9 @@ from package_manifest import (
     RUST_TARGETS,
 )
 from plugin_runtime import verify_runtime_receipt
-from rebuild import VENDOR_CONFIG, WASMTIME_LICENSE_SHA256, verify_notices, verify_vendor_archive
+from rebuild import (
+    VENDOR_CONFIG, WASMTIME_LICENSE_SHA256, checked_sdk, source_tree_sha256, verify_notices, verify_vendor_archive,
+)
 from run_evidence import COMMIT, source_state
 from importlib.util import spec_from_file_location, module_from_spec
 _spec = spec_from_file_location("media_recipe", Path(__file__).with_name("build-media.py"))
@@ -302,6 +312,11 @@ def _application_input_paths():
             "tests/fixtures/preview/plain.jxl",
             "tests/fixtures/preview/alpha.jxl",
             "tests/fixtures/preview/right.dng",
+            *(f"tests/fixtures/learning/{guest}/{name}"
+              for guest in ("document-viewer", "highlights", "culling", "notebook")
+              for name in ("Cargo.toml", "Cargo.lock", "plugin.json", "src/lib.rs")),
+            *(f"tests/fixtures/learning/{guest}/src/tests.rs"
+              for guest in ("document-viewer", "highlights", "culling")),
             "tests/fixtures/sdk/replay.rs",
             "tests/fixtures/sdk/reviewed.sha256",
             "tests/fixtures/sdk/0.0.3/plugin.json",
@@ -325,6 +340,8 @@ def _application_input_paths():
             "tests/probes/plugin_ui/panel.jsx",
             "tests/probes/plugin_ui/plugin.json",
             "scripts/build-official-plugins.py",
+            "scripts/build-example-plugins.py",
+            "scripts/official_packages.py",
             "scripts/official_source.py",
             "scripts/check-windows-installer.py",
             "scripts/test_next_install.py",
@@ -1237,13 +1254,18 @@ def notarize_payload(payload, record, windows, release, output):
         record["notarization"] = "accepted-and-stapled"
 
 
-def build_installer(payload, output, artifact, version, release):
+def _inno_compiler():
     iscc = _which_trusted("ISCC")
     if not iscc:
         installed = Path(os.environ["LOCALAPPDATA"]) / "Programs/Inno Setup 6/ISCC.exe"
         if not installed.is_file():
             raise RuntimeError("Inno Setup compiler required; run scripts/release/install-inno.ps1")
         iscc = installed
+    return iscc
+
+
+def build_installer(payload, output, artifact, version, release):
+    iscc = _inno_compiler()
     app_icon = ROOT / "apps/desktop/app.ico"
     if not app_icon.is_file():
         raise RuntimeError(f"Windows application icon missing: {app_icon}")
@@ -1323,7 +1345,7 @@ def verify_sdk_inputs(prefix, manifest):
             raise RuntimeError("mpv manifest license gate rejected")
 
 
-def release_build_command(target, prefix, env):
+def release_build_command(target, prefix, env, *, native=False, next_dev=None):
     """Use identical compiler and linker settings for preparation and offline comparison."""
     if prefix is not None:
         env["MPV_LIB_DIR"] = str(prefix / "lib")
@@ -1331,13 +1353,20 @@ def release_build_command(target, prefix, env):
     else:
         env.pop("MPV_LIB_DIR", None)
         env.pop("PKG_CONFIG_PATH", None)
-    cmd = ["cargo", "build", "--locked", "--release", "--target", target, "-p", "iris", "-p", "iris-pdf-worker"]
+    env.pop("IRIS_NEXT_DEV_PACKAGE", None)
+    if next_dev is not None:
+        env["IRIS_NEXT_DEV_PACKAGE"] = next_dev
+    cmd = ["cargo", "build", "--locked", "--release"]
+    if not native:
+        cmd += ["--target", target]
+    cmd += ["-p", "iris", "-p", "iris-pdf-worker"]
     if target == RUST_TARGETS["windows-x86_64"]:
         if prefix is None:
             raise ValueError("Windows release builds require a verified media SDK prefix")
         # Avoid shipping an untracked VCRUNTIME DLL and strip the host PDB path.
         env["RUSTFLAGS"] = "-C target-feature=+crt-static -C link-arg=/PDBALTPATH:%_PDB%"
-        cmd += ["-p", "iris-updater", "--bins"]
+        if next_dev is None:
+            cmd += ["-p", "iris-updater", "--bins"]
     elif target in MACOS_RUST_TARGETS.values():
         if prefix is None:
             raise ValueError("macOS release builds require a verified media SDK prefix")
@@ -1351,15 +1380,320 @@ def release_build_command(target, prefix, env):
     return cmd
 
 
+def _next_sources():
+    from verify_payload import require_same, source_manifest
+
+    expected = source_manifest(ROOT)
+    require_same("Next Dev source inputs", expected, application_inputs())
+    return source_tree_sha256(expected)
+
+
+def _next_dev(args, parser):
+    """No hand-off to the original app, signing, updater or publication paths."""
+    if not (args.target and args.build and 1 <= args.build <= 65535
+            and re.fullmatch("[0-9a-f]{40}", args.commit or "") and args.commit != "0" * 40):
+        parser.error("--next-dev requires --target, --build 1..65535 and the full --commit")
+    if (args.mode or args.resume or args.reuse_rust or args.defer_media_verify or args.defer_rust_source
+            or args.defer_official_plugins or args.warm_cache_only):
+        parser.error("--next-dev cannot use original release options or credentials")
+    windows = args.target == "windows-x86_64"
+    linux = args.target in LINUX_RUST_TARGETS
+    if sys.platform != ("win32" if windows else "linux" if linux else "darwin"):
+        parser.error("Package on the target operating system")
+    if args.windows_setup and not windows:
+        parser.error("--windows-setup requires the Windows target")
+    if len(set(args.open_with)) != len(args.open_with) or (windows and args.open_with and not args.windows_setup):
+        parser.error("Open With requires distinct extensions and an installable target")
+    if linux:
+        if args.sdk is not None or args.sdk_manifest_sha256 is not None:
+            parser.error("Next Dev Linux test builds require system libmpv")
+    elif not args.sdk or not install.DIGEST.fullmatch(args.sdk_manifest_sha256 or ""):
+        parser.error("Next Dev requires --sdk and --sdk-manifest-sha256 for this target")
+    runtime = args.appimage_runtime
+    if runtime is not None or args.appimage_runtime_sha256 is not None:
+        if not (linux and runtime and install.DIGEST.fullmatch(args.appimage_runtime_sha256 or "")):
+            parser.error("Linux AppImage requires both --appimage-runtime and --appimage-runtime-sha256")
+    if any(os.environ.get(key) for key in SIGNING_ENV):
+        raise RuntimeError("Next Dev must not receive signing credentials")
+    if source_state(ROOT) != (args.commit, False):
+        raise RuntimeError("Expected a clean checkout at the requested commit")
+    sdk = install._directory(args.sdk) if args.sdk else None
+    output = install._fresh(args.output, ROOT)
+    if sdk is not None:
+        install._fresh(output, sdk)
+    manifest = checked_sdk(ROOT, args.target, sdk, args.sdk_manifest_sha256) if sdk else None
+    if runtime:
+        _check_appimage_runtime(runtime, args.appimage_runtime_sha256)
+    sources = _next_sources()
+    env = os.environ.copy()
+    for key in ("CARGO_BUILD_TARGET", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
+        env.pop(key, None)
+    cargo_dir = Path(env.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+    toolchain = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+    env.update(CARGO_TARGET_DIR=str(cargo_dir), CARGO_INCREMENTAL="0", CARGO_NET_OFFLINE="true",
+               RUSTUP_TOOLCHAIN=toolchain, RUSTUP_AUTO_INSTALL="0")
+    rustc = dict(line.split(": ", 1) for line in run(["rustc", "-vV"], ROOT, env).splitlines() if ": " in line)
+    if rustc.get("release") != toolchain or run(["cargo", "--version"], ROOT, env).split()[:2] != ["cargo", toolchain]:
+        raise RuntimeError("Next Dev requires the pinned Cargo and Rust toolchain")
+    triple = RUST_TARGETS[args.target]
+    native = rustc.get("host") == triple
+    if not native and not (triple in MACOS_RUST_TARGETS.values() and rustc.get("host") in MACOS_RUST_TARGETS.values()):
+        raise RuntimeError("Unexpected host toolchain architecture")
+    command = release_build_command(triple, sdk / "prefix" if sdk else None, env,
+                                    native=native, next_dev=f"{args.build}:{args.commit}")
+    run([*command, "--offline"], ROOT, env)
+    binaries = (cargo_dir if native else cargo_dir / triple) / "release"
+    if source_state(ROOT) != (args.commit, False):
+        raise RuntimeError("Checkout changed while compiling Next Dev")
+    if windows:
+        forms = ["windows-zip", "windows-setup"] if args.windows_setup else ["windows-zip"]
+    elif linux:
+        forms = ["linux-extracted", "linux-appimage"] if runtime else ["linux-extracted"]
+    else:
+        forms = ["macos-app"]
+    receipt = dict(schema=1, stage="offline-unsigned", release_eligible=False, channel="dev",
+                   version=args.version, commit=args.commit, build=args.build, target=args.target,
+                   toolchain=toolchain, rust_host=rustc["host"], source_tree_sha256=sources,
+                   sdk_manifest_sha256=args.sdk_manifest_sha256,
+                   appimage_runtime_sha256=args.appimage_runtime_sha256, assemblies={}, artifacts={})
+    with install._prepare(output, "dev-build.json") as work:
+        artifacts = work / "artifacts"
+        artifacts.mkdir()
+        with tempfile.TemporaryDirectory(prefix="", dir=work) as tmp:
+            inputs = Path(tmp)
+            base = install.identity(args.target, forms[0], "dev")
+            receipt["unsigned"] = _next_inputs(inputs, base, binaries, sdk, manifest)
+            for form in forms:
+                offers = args.open_with if form != "windows-zip" else ()
+                item = install.identity(args.target, form, "dev", open_with=offers)
+                if form == "linux-appimage":
+                    license_data = install._small(ROOT / "Resources/NextInstall/type2-runtime.LICENSE")
+                    install._write(inputs / item["compliance"] / "type2-runtime.LICENSE", license_data)
+                records = {}
+                worker, _ = install.pdf_paths(item)
+                for path in sorted(inputs.rglob("*")):
+                    if path.is_file():
+                        name = path.relative_to(inputs).as_posix()
+                        executable = name in (item["executable"], worker) or name.endswith(".dylib")
+                        records[name] = _next_record(path, executable)
+                inventory = install.encode(dict(schema=1, identity=item, build=args.build, commit=args.commit,
+                                                version=args.version, files=records))
+                pin = hashlib.sha256(inventory).hexdigest()
+                build_file = work / "inventory.json"
+                install._write(build_file, inventory)
+                staging = work / form
+                index = install.stage(inputs, build_file, pin, staging)
+                build_file.unlink()
+                receipt["assemblies"][form] = dict(build_sha256=pin, program_tree_sha256=index["program_tree_sha256"],
+                                                    startup_checked=native)
+                receipt["artifacts"].update(_next_export(staging, index, args, artifacts, native))
+                if install.verify(staging, pin) != index:
+                    raise RuntimeError("Next Dev assembly changed during packaging")
+        if source_state(ROOT) != (args.commit, False) or _next_sources() != sources:
+            raise RuntimeError("Checkout changed during Next Dev packaging")
+        install._inventory(artifacts, receipt["artifacts"])
+        install._write(work / "dev-build.json", install.encode(receipt))
+    print(install.encode(receipt).decode(), end="")
+
+
+def _next_record(path, executable=False):
+    with install._open(path, install.MAX_PACKAGE) as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if not size:
+            raise RuntimeError("Empty Next Dev package file")
+        return dict(size=size, sha256=hashlib.file_digest(stream, "sha256").hexdigest(), executable=executable)
+
+
+def _next_inputs(inputs, item, binaries, sdk, manifest):
+    """Only the two ordinary Cargo products and their verified runtime closure enter staging."""
+    executable = inputs / item["executable"]
+    worker, digest = (inputs / name for name in install.pdf_paths(item))
+    executable.parent.mkdir(parents=True, exist_ok=True)
+    unsigned = {}
+    for destination in (executable, worker):
+        binary = binaries / destination.name
+        if binary.is_symlink() or not binary.is_file():
+            raise RuntimeError("Missing ordinary Next Dev build product")
+        # Cargo may hard-link its own build cache. Only modify a private copy.
+        unsigned[binary.name] = sha(binary)
+        shutil.copyfile(binary, destination)
+        if sha(destination) != unsigned[binary.name]:
+            raise RuntimeError("Build product changed during Next Dev packaging")
+        destination.chmod(0o755)
+    if item["platform"] == "windows":
+        windows_dependencies(executable, sdk / "prefix", manifest, inputs, standalone_executables=[worker])
+    elif item["platform"] == "macos":
+        frameworks = inputs / "Contents/Frameworks"
+        frameworks.mkdir()
+        mac_dependencies(executable, sdk / "prefix", manifest, frameworks, item["arch"], standalone_executables=[worker])
+        if not list(frameworks.glob("libmpv*.dylib")):
+            raise RuntimeError("No packaged media runtime in Next Dev application")
+        # install_name_tool and strip invalidate the linker-generated code
+        # directories required by Apple Silicon. No keychain or identity is used.
+        for binary in [*sorted(frameworks.iterdir()), worker, executable]:
+            run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", binary])
+            run(["/usr/bin/codesign", "--verify", "--strict", binary])
+    install._write(digest, (sha(worker) + "\n").encode())
+    compliance = inputs / item["compliance"]
+    install._write(compliance / "LICENSE-MIT", install._small(ROOT / "LICENSE-MIT"))
+    for font in ("IBMPlexMono", "SpaceGrotesk"):
+        name = font + "-OFL.txt"
+        install._write(compliance / "font-licenses" / name, install._small(ROOT / "Resources/Fonts" / name))
+    if sdk:
+        materials = sdk / "compliance"
+        for name in ("NOTICES.txt", "sources.lock.json"):
+            install._write(compliance / name, install._small(materials / name))
+        # Preserve all notice bytes and their relative names. Flatten each
+        # source into a document to stay within Win32 installation path limits.
+        for name in sorted(manifest["sources"]):
+            base = install._directory(materials / "licenses" / name)
+            notices = []
+            for path in sorted(base.rglob("*")):
+                if path.is_symlink():
+                    raise RuntimeError("Unexpected link in SDK licenses")
+                if path.is_file():
+                    notices.extend([path.relative_to(base).as_posix().encode(), install._small(path)])
+            if not notices:
+                raise RuntimeError("Missing media SDK license")
+            install._write(compliance / "licenses" / (name + ".txt"), b"\n".join(notices))
+        archive = _next_record(materials / "corresponding-source.tar.gz")
+        target = item["platform"] + "-" + item["arch"]
+        lock = json.loads((ROOT / "scripts/release/media-sdk-prebuilt.lock.json").read_bytes())
+        source = dict(archive=lock["targets"][target], member="media-sdk/compliance/corresponding-source.tar.gz",
+                      sha256=archive["sha256"], size=archive["size"])
+        install._write(compliance / "media-source.json", install.encode(source))
+    return unsigned
+
+
+def _check_appimage_runtime(path, digest):
+    with install._open(path, 16 << 20) as source:
+        header = source.read(64)
+        source.seek(0)
+        if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+            raise ValueError("AppImage runtime digest mismatch")
+        install._native(header, {"platform": "linux"})
+        offset, width, count = struct.unpack_from("<Q10xHH", header, 40)
+        if (header[8:11] != b"AI\x02" or width != 64 or not count
+                or offset + width * count != os.fstat(source.fileno()).st_size):
+            raise ValueError("Expected a standalone x86_64 Type 2 AppImage runtime")
+
+
+def _next_appimage(appdir, path, args, scratch):
+    """Append the filesystem at the exact ELF boundary, then read it back without executing the runtime."""
+    fs = scratch / "filesystem"
+    epoch = str(json.loads(_media.LOCK.read_bytes())["source_date_epoch"])
+    # squashfs-tools rejects -mkfs-time/-all-time if SOURCE_DATE_EPOCH is also set.
+    env = {k: v for k, v in os.environ.items() if k != "SOURCE_DATE_EPOCH"}
+    run(["mksquashfs", appdir, fs, "-noappend", "-all-root", "-no-xattrs", "-no-progress",
+         "-mkfs-time", epoch, "-all-time", epoch], env=env)
+    with path.open("xb") as target:
+        with install._open(args.appimage_runtime, 16 << 20) as runtime:
+            offset = os.fstat(runtime.fileno()).st_size
+            install._stream(runtime, dict(size=offset, sha256=args.appimage_runtime_sha256), target)
+        with install._open(fs, install.MAX_PACKAGE) as source:
+            if source.read(4) != b"hsqs":
+                raise ValueError("Missing AppImage SquashFS filesystem")
+            source.seek(0)
+            shutil.copyfileobj(source, target)
+    path.chmod(0o755)
+    root = scratch / "squashfs-root"
+    run(["unsquashfs", "-no-progress", "-offset", str(offset), "-d", root, path])
+    return root
+
+
+def _next_startup(root, index, scratch):
+    """Run the fresh, locally built copy only. Never launch an externally supplied archive."""
+    item = index["identity"]
+    executable = root / ("AppRun" if item["platform"] == "linux" else item["executable"])
+    private = scratch / "home"
+    private.mkdir(mode=0o700)
+    env = {k: str(private) for k in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                                    "XDG_DATA_HOME", "XDG_CACHE_HOME", "TMPDIR", "TEMP", "TMP")}
+    env.update({k: v for k, v in os.environ.items() if k.upper() in ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE")})
+    if os.name == "nt":
+        env["PATH"] = str(Path(env["SYSTEMROOT"]) / "System32")
+    else:
+        env["PATH"] = "/usr/bin:/bin"
+
+    def query(option):
+        return subprocess.run([executable, option], cwd=private, env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=60, text=True, encoding="utf-8", errors="replace")
+
+    startup = query("--check-startup")
+    status = query("--update-status")
+    # Extracted AppImages report manual installation, even with a packaged image policy.
+    form = "linux-extracted" if item["platform"] == "linux" else item["install_type"]
+    required = {"channel=dev", f"install-type={form}", f"version={index['version']}", f"build={index['build']}",
+                "scope=local-policy-only", "signature=unsigned", "package-policy=disabled", "install=blocked"}
+    if (startup.returncode or startup.stdout.strip() != "iris-next-dev: startup ok, idle, closed"
+            or status.returncode or not required.issubset(status.stdout.split())):
+        raise RuntimeError("Next Dev startup or offline policy check failed")
+    # Losing the policy must stop even a startup-only launch. This also detects
+    # accidental reuse of an ordinary cargo binary without the compiled pin.
+    (root / item["compliance"] / "next-install.json").rename(scratch / "removed-policy")
+    if query("--check-startup").returncode != 1:
+        raise RuntimeError("Next Dev missing-policy launch was not blocked")
+
+
+def _next_export(staging, index, args, artifacts, native):
+    item = index["identity"]
+    form = item["install_type"]
+    stem = install.artifact_stem(index)
+    appdir = install._payload(staging, index)
+    records = {}
+    prefix = "payload/" + item["root"] + "/"
+    files = {key.removeprefix(prefix): row for key, row in index["files"].items() if key.startswith(prefix)}
+    with tempfile.TemporaryDirectory(prefix="", dir=artifacts.parent) as temp:
+        scratch = Path(temp)
+        if form == "linux-appimage":
+            path = artifacts / (stem + ".AppImage")
+            check = _next_appimage(appdir, path, args, scratch)
+            records[path.name] = _next_record(path, True)
+        else:
+            check = scratch / item["root"]
+            install._materialize(staging, index, check, files)
+        install._inventory(check, files)
+        if native:
+            _next_startup(check, index, scratch)
+        if form == "windows-setup":
+            path = artifacts / (stem + "-setup.exe")
+            run([_inno_compiler(), "/O" + str(artifacts), staging / "windows.iss"])
+            with install._open(path, install.MAX_PACKAGE) as stream:
+                if stream.read(2) != b"MZ":
+                    raise ValueError("Expected a Next Dev Inno installer")
+            records[path.name] = _next_record(path)
+        if form == "macos-app":
+            path = artifacts / (stem + ".dmg")
+            run(["/usr/bin/hdiutil", "create", "-format", "UDZO", "-fs", "HFS+", "-volname", item["name"],
+                 "-srcfolder", appdir.parent, path])
+            run(["/usr/bin/hdiutil", "verify", path])
+            path.chmod(0o644)
+            records[path.name] = _next_record(path)
+        if form in install.ZIP_FORMS or form == "linux-extracted":
+            name = stem + (".AppDir.tar.gz" if form == "linux-extracted" else ".zip")
+            records[name] = index["files"][name]
+            install._copy_files(staging, artifacts, {name: records[name]})
+    return records
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--sdk", type=Path, help="Path to verified media SDK (required for distribution phases)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--version", required=True, help="Must match the authorized 0.0.x workspace version")
     parser.add_argument("--mode", choices=["local", "release"], help="Distribution signing mode (required for distribution phases)")
-    parser.add_argument("--commit", help="Full trusted commit for --prepare-iris-only")
+    parser.add_argument("--commit", help="Full trusted commit for --prepare-iris-only or --next-dev")
+    parser.add_argument("--target", choices=RUST_TARGETS, help="Next Dev build target")
+    parser.add_argument("--build", type=int, help="Next Dev build number, 1 through 65535")
+    parser.add_argument("--sdk-manifest-sha256", help="Independent pin of the Next Dev media SDK manifest")
+    parser.add_argument("--windows-setup", action="store_true", help="Also compile the Next Dev Inno installer")
+    parser.add_argument("--appimage-runtime", type=Path, help="Offline Linux x86_64 Type 2 runtime file")
+    parser.add_argument("--appimage-runtime-sha256", help="Independent SHA-256 of the Type 2 runtime")
+    parser.add_argument("--open-with", action="append", default=[], choices=sorted(install.OPEN_WITH),
+                        help="Offer one media type in the Next Dev package. Repeat for additional types.")
     parser.add_argument("--resume", action="store_true", help="Resume only when application and SDK inputs are unchanged")
     phases = parser.add_mutually_exclusive_group()
+    phases.add_argument("--next-dev", action="store_true", help="Build only isolated, unsigned Next Dev test files")
     phases.add_argument("--prepare-iris-only", action="store_true", help="Verify and archive the clean application source only")
     phases.add_argument("--prepare-rust-only", action="store_true", help="Run cargo-deny and collect deterministic Rust notices/source archive without an SDK")
     phases.add_argument("--prepare-only", action="store_true", help="Compile and collect unsigned release inputs without signing credentials")
@@ -1376,6 +1710,17 @@ def main():
     continuity = macos_identity.take_identity(
         allowed=sys.platform == "darwin" and args.mode == "local" and args.resume and args.package_only
     )
+    with (ROOT / "Cargo.toml").open("rb") as file:
+        workspace_version = tomllib.load(file)["workspace"]["package"]["version"]
+    if not re.fullmatch(r"0\.0\.(0|[1-9][0-9]*)", args.version) or args.version != workspace_version:
+        parser.error(f"only the current 0.0.x workspace version ({workspace_version}) is authorized")
+    if args.next_dev:
+        _next_dev(args, parser)
+        return
+    if (args.target is not None or args.build is not None or args.sdk_manifest_sha256 is not None
+            or args.windows_setup or args.appimage_runtime is not None or args.appimage_runtime_sha256 is not None
+            or args.open_with):
+        parser.error("Next Dev build options require --next-dev")
     if args.defer_media_verify and not args.prepare_only:
         parser.error("--defer-media-verify is only allowed with --prepare-only")
     if args.defer_rust_source and not args.prepare_only:
@@ -1415,10 +1760,6 @@ def main():
         or args.verify_media_only or args.finalize_unsigned
     ):
         parser.error("Release requires --prepare-only followed by --resume --package-only")
-    with (ROOT / "Cargo.toml").open("rb") as file:
-        workspace_version = tomllib.load(file)["workspace"]["package"]["version"]
-    if not re.fullmatch(r"0\.0\.(0|[1-9][0-9]*)", args.version) or args.version != workspace_version:
-        parser.error(f"only the current 0.0.x workspace version ({workspace_version}) is authorized")
     if args.prepare_iris_only:
         prepare_iris_only(args.output, args.commit)
         return
