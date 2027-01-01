@@ -279,6 +279,7 @@ pub(in crate::ui) enum SettingsCommand {
     ClearRecent,
     ClearProgress,
     OpenFileAssociationsHelp,
+    OpenOutputChannels,
     PresetSelect(String),
     PresetSaveCurrent,
     PresetDelete(String),

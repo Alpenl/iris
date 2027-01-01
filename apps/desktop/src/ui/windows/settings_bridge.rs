@@ -810,9 +810,12 @@ impl Windows {
         command: SettingsCommand,
         cx: &mut App,
     ) {
-        if !allowed(mode, &command) || settings_target(settings, mode, &owner, cx).is_none() {
+        if !allowed(mode, &command) {
             return;
         }
+        let Some(target) = settings_target(settings, mode, &owner, cx) else {
+            return;
+        };
         match command {
             SettingsCommand::ReviewPluginTheme(registration) => {
                 raise_target(mode, &owner, cx, |view, window, cx| {
@@ -830,6 +833,14 @@ impl Windows {
                 Self::save_changes(mode, Some(owner), vec![change], cx)
             }
             SettingsCommand::OpenHelp => raise_target(mode, &owner, cx, Desktop::begin_help),
+            SettingsCommand::OpenOutputChannels => {
+                if let Ok(Err(message)) = target.update(cx, |view, window, cx| {
+                    view.show_output_channels(window, cx)
+                        .inspect(|_| raise_window(window))
+                }) {
+                    Self::sync_settings_for(mode, Some(owner), Some(message.into()), cx);
+                }
+            }
             SettingsCommand::OpenFeedback => {
                 raise_target(mode, &owner, cx, Desktop::begin_feedback)
             }
@@ -1555,6 +1566,7 @@ mod tests {
             }
             assert!(allowed(mode, &SettingsCommand::OpenHelp));
             assert!(allowed(mode, &SettingsCommand::OpenFeedback));
+            assert!(allowed(mode, &SettingsCommand::OpenOutputChannels));
         }
         assert_eq!(bridge.metadata(Mode::Normal), normal);
     }

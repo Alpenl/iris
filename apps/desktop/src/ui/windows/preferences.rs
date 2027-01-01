@@ -14,7 +14,7 @@ use crate::{
 use gpui::{App, Context, WeakEntity, Window};
 use iris_app::{
     PlaybackMode,
-    audio_output::{AudioEffects, Downmix, Equalizer, MixLevel, OutputPolicy, Passthrough},
+    audio_output::{AudioEffects, Downmix, Equalizer, MixLevel, OutputPolicy},
     locale::{AppLocale, detect_env_locale_tag},
 };
 use iris_data::config::{Change, Preferences, Revision};
@@ -75,27 +75,14 @@ pub(in crate::ui) fn subtitle_style_from_preferences(prefs: &Preferences) -> Sub
     }
 }
 
-pub(in crate::ui) fn passthrough_from_str(value: &str) -> Passthrough {
-    match value {
-        "ac3_dts" => Passthrough::Ac3Dts,
-        "all" => Passthrough::All,
-        _ => Passthrough::Off,
-    }
-}
-
+/// A portable profile may configure mixing. Only the live device panel
+/// owns the format policy for a specific receiver.
 pub(in crate::ui) fn output_policy_from_preferences(
     prefs: &Preferences,
     mut current: OutputPolicy,
     previous: Option<&Preferences>,
-    receiver_edit: bool,
 ) -> OutputPolicy {
-    // A profile value has no device identity. Only a direct edit for the
-    // current receiver may enable bitstream. Replaying preferences on load,
-    // another window, or after a failed save cannot grant that permission.
     if let Some(before) = previous {
-        if before.audio_passthrough != prefs.audio_passthrough && receiver_edit {
-            current.passthrough = passthrough_from_str(&prefs.audio_passthrough);
-        }
         if before.downmix_normalize != prefs.downmix_normalize {
             current.downmix.normalize = prefs.downmix_normalize;
         }
@@ -162,7 +149,7 @@ pub(in crate::ui) fn apply_change(prefs: &mut Preferences, change: &Change) {
             OsdPosition => osd_position, FullscreenClock => fullscreen_clock,
             ScreenshotDir => screenshot_dir, PhotoDefaultView => photo_default_view,
             PhotoDblclick => photo_dblclick, SubLang => sub_lang, SubFont => sub_font,
-            AssOverride => ass_override, AudioPassthrough => audio_passthrough,
+            AssOverride => ass_override,
         ]
     }
 }
@@ -433,7 +420,7 @@ impl Windows {
                     |view: &mut Desktop, win: Option<&mut Window>, cx: &mut Context<Desktop>| {
                         let mut prefs = view.local_preferences.clone();
                         apply_changes(&mut prefs, &changes);
-                        view.apply_preferences(&prefs, true, win, cx);
+                        view.apply_preferences(&prefs, win, cx);
                         view.local_preferences = prefs;
                         cx.notify();
                     };
@@ -466,7 +453,7 @@ impl Windows {
         };
 
         cx.global_mut::<super::LayoutState>().policy = policy;
-        Self::broadcast_normal_preferences(&snapshot, policy, None, origin.as_ref(), cx);
+        Self::broadcast_normal_preferences(&snapshot, policy, None, cx);
         Self::sync_settings_for(Mode::Normal, None, None, cx);
 
         if !should_persist {
@@ -502,7 +489,7 @@ impl Windows {
             let persisted = windows.preferences.clone();
             let policy = Policy::from(&persisted);
             cx.global_mut::<super::LayoutState>().policy = policy;
-            Self::broadcast_normal_preferences(&persisted, policy, None, None, cx);
+            Self::broadcast_normal_preferences(&persisted, policy, None, cx);
             Self::sync_settings_for(Mode::Normal, None, None, cx);
         }
         Ok(next)
@@ -559,7 +546,7 @@ impl Windows {
         let policy = Policy::from(&persisted);
         cx.global_mut::<super::LayoutState>().policy = policy;
         let notice = error_notice(resolved_english(&persisted.language), kind);
-        Self::broadcast_normal_preferences(&persisted, policy, Some(notice), None, cx);
+        Self::broadcast_normal_preferences(&persisted, policy, Some(notice), cx);
         Self::sync_settings_for(Mode::Normal, None, Some(notice.into()), cx);
     }
 
@@ -567,7 +554,6 @@ impl Windows {
         prefs: &Preferences,
         policy: Policy,
         notice: Option<&'static str>,
-        origin: Option<&WeakEntity<Desktop>>,
         cx: &mut App,
     ) {
         let targets: Vec<_> = cx
@@ -581,8 +567,7 @@ impl Windows {
                 if view.mode != Mode::Normal {
                     return;
                 }
-                let receiver_edit = origin.is_some_and(|owner| owner.entity_id() == cx.entity_id());
-                view.apply_preferences(prefs, receiver_edit, Some(window), cx);
+                view.apply_preferences(prefs, Some(window), cx);
                 view.apply_policy(policy, window, cx);
                 if let Some(notice) = notice {
                     view.message = Some(notice);
@@ -671,7 +656,7 @@ impl Desktop {
         if self.mode != Mode::Normal {
             let mut prefs = self.local_preferences.clone();
             prefs.ui_size = value;
-            self.apply_preferences(&prefs, false, Some(window), cx);
+            self.apply_preferences(&prefs, Some(window), cx);
             self.local_preferences = prefs;
             cx.notify();
             return;
@@ -721,15 +706,12 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_setting_cannot_turn_on_bitstream_at_restart_or_replace_a_named_route() {
-        use iris_app::audio_output::Channels;
-        let preferences = Preferences {
-            audio_passthrough: "all".into(),
-            ..Preferences::default()
-        };
+    fn profile_loads_edits_and_rollbacks_preserve_each_receivers_format() {
+        use iris_app::audio_output::{Channels, Passthrough};
+        let preferences = Preferences::default();
         let automatic = iris_media::AudioRoute::default().for_next_load().policy;
         assert_eq!(
-            output_policy_from_preferences(&preferences, automatic, None, false),
+            output_policy_from_preferences(&preferences, automatic, None),
             automatic
         );
         let named = OutputPolicy {
@@ -741,21 +723,21 @@ mod tests {
             },
         };
         assert_eq!(
-            output_policy_from_preferences(&Preferences::default(), named, None, false),
+            output_policy_from_preferences(&preferences, named, None),
             named
         );
-        let defaults = Preferences::default();
-        for (origin, expected) in [(false, Passthrough::Off), (true, Passthrough::All)] {
-            let edited =
-                output_policy_from_preferences(&preferences, automatic, Some(&defaults), origin);
-            assert_eq!(edited.passthrough, expected);
-        }
         let mut mixing = preferences.clone();
         mixing.downmix_lfe = true;
-        let adjusted = output_policy_from_preferences(&mixing, named, Some(&preferences), true);
-        assert_eq!(adjusted.passthrough, named.passthrough);
-        assert_eq!(adjusted.downmix.center, named.downmix.center);
-        assert!(adjusted.downmix.lfe);
+        for receiver in [automatic, named] {
+            let adjusted = output_policy_from_preferences(&mixing, receiver, Some(&preferences));
+            assert_eq!(adjusted.passthrough, receiver.passthrough);
+            assert_eq!(adjusted.downmix.center, receiver.downmix.center);
+            assert!(adjusted.downmix.lfe);
+            assert_eq!(
+                output_policy_from_preferences(&preferences, adjusted, Some(&mixing)),
+                receiver
+            );
+        }
     }
 
     #[test]

@@ -198,6 +198,35 @@ fn merged_disconnect_outranks_success_and_failed_enqueue_does_not_lock_the_dialo
 }
 
 #[test]
+fn passthrough_follows_the_confirmed_device_in_each_window() {
+    let mut a = snapshot(1);
+    a.selected = Some(a.devices[1].choice);
+    a.policy.passthrough = Passthrough::All;
+    let (_, _, first) = started(&a);
+    let mut b = snapshot(2);
+    let (player, id, mut second) = started(&b);
+    let all = Item::Pass(Passthrough::All);
+    let selected = |model: &Model| model.selected(Page::Channels, all);
+    assert_eq!(selected(&first), Some(true));
+    assert_eq!(selected(&second), Some(false));
+    let command = send(&player, &mut second, all);
+    let Action::AudioOutput(request) = command.action() else {
+        panic!("expected an output request")
+    };
+    assert_eq!(Some(request.device), b.selected);
+    assert_eq!(request.policy.passthrough, Passthrough::All);
+    assert_eq!(selected(&second), Some(false));
+    b.policy = request.policy;
+    assert!(second.observe(id, &b, &[Receipt::Applied(command)]));
+    assert_eq!(selected(&second), Some(true));
+    assert_eq!(
+        second.confirmed_route().unwrap().policy.passthrough,
+        Passthrough::Off
+    );
+    assert_eq!(selected(&first), Some(true));
+}
+
+#[test]
 fn passthrough_and_pcm_filter_controls_exclude_each_other() {
     let mut snap = snapshot(1);
     snap.effects.gain = MixLevel::new(1.0);

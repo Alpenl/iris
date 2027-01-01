@@ -256,7 +256,7 @@ impl Desktop {
             .unwrap_or_default();
         if route.device.is_none() {
             route.policy =
-                windows::output_policy_from_preferences(&preferences, route.policy, None, false);
+                windows::output_policy_from_preferences(&preferences, route.policy, None);
         }
         if mode == startup::Mode::Normal {
             windows::apply_saved_keymap(&mut keymap, cx);
@@ -490,7 +490,6 @@ impl Desktop {
     pub(super) fn apply_preferences(
         &mut self,
         prefs: &iris_data::config::Preferences,
-        receiver_edit: bool,
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
@@ -557,7 +556,6 @@ impl Desktop {
                 prefs,
                 current,
                 Some(&self.local_preferences),
-                receiver_edit,
             );
             if current != policy {
                 self.perform_from(
@@ -584,7 +582,6 @@ impl Desktop {
                 prefs,
                 self.route.policy,
                 Some(&self.local_preferences),
-                false,
             );
         }
         if prefs.hardware_decoding != self.local_preferences.hardware_decoding

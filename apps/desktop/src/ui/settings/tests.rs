@@ -240,6 +240,32 @@ fn search_matches_all_7_categories_aliases_themes_subpages_and_empty() {
 }
 
 #[test]
+fn passthrough_search_never_edits_a_shared_profile_value() {
+    let state = sample_state();
+    for (query, english) in [
+        ("Dolby", true),
+        ("透传", false),
+        ("直通", false),
+        ("passthrough", true),
+    ] {
+        let hit = search(&state, query, english).remove(0);
+        let SearchTarget::Setting {
+            id,
+            category: Category::Tracks,
+            advanced: false,
+        } = hit.target
+        else {
+            panic!("missing receiver controls");
+        };
+        assert_eq!(id, SettingId::OutputChannels);
+        assert!(
+            change_for_segment(id, 2).is_none(),
+            "a window cannot set another receiver's policy"
+        );
+    }
+}
+
+#[test]
 fn every_control_can_return_to_the_default_value() {
     let defaults = Preferences::default();
     let with = |changes: Vec<Change>| {
@@ -292,6 +318,11 @@ fn every_control_can_return_to_the_default_value() {
             }
             ControlKind::FontOnly { .. } => assert!(defaults.sub_font.is_empty()),
             ControlKind::FolderPicker => assert!(defaults.screenshot_dir.is_empty()),
+            ControlKind::OutputChannels => {
+                assert_eq!(id, SettingId::OutputChannels);
+                assert!(change_for_toggle(id, true).is_none());
+                assert!(change_for_stepper(id, 1.0).is_none());
+            }
         }
     }
     assert_eq!(SETTINGS.len() + 1, 47);
@@ -586,7 +617,7 @@ fn apply_change(prefs: &mut Preferences, change: Change) {
         PhotoDefaultView => photo_default_view, PhotoDblclick => photo_dblclick,
         PhotoFilmstrip => photo_filmstrip, SubLang => sub_lang, SubFont => sub_font,
         SubBorder => sub_border, SubShadow => sub_shadow, SubBgOpacity => sub_bg_opacity,
-        AssOverride => ass_override, AudioPitch => audio_pitch, AudioPassthrough => audio_passthrough,
+        AssOverride => ass_override, AudioPitch => audio_pitch,
         AudioGain => audio_gain, DownmixNormalize => downmix_normalize, DownmixLfe => downmix_lfe,
         DownmixCenter => downmix_center, DownmixSurround => downmix_surround,
         SecondarySubPos => secondary_sub_pos,

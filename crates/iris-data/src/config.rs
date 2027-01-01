@@ -296,7 +296,6 @@ preferences! {
     sub_bg_opacity, SubBgOpacity: u16 = 0u16;
     ass_override, AssOverride: String = "scale";
     audio_pitch, AudioPitch: bool = true;
-    audio_passthrough, AudioPassthrough: String = "off";
     audio_gain, AudioGain: f64 = 0.0;
     downmix_normalize, DownmixNormalize: bool = false;
     downmix_lfe, DownmixLfe: bool = false;
@@ -346,7 +345,6 @@ impl Preferences {
             && ok(&self.photo_dblclick, "actual|follow")
             && ok(&self.sub_lang, "auto|zh-Hans|zh-Hant|en")
             && ok(&self.ass_override, "no|scale|force|strip")
-            && ok(&self.audio_passthrough, "off|ac3_dts|all")
             && valid_font_name(&self.ui_font, false)
             && valid_font_name(&self.mono_font, false)
             && valid_font_name(&self.sub_font, true)

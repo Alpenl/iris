@@ -597,7 +597,7 @@ class Maintenance(restart.Player):
                       photo_dblclick="actual", photo_filmstrip=True,
                       sub_lang="auto", sub_font="", sub_border=3.0,
                       sub_shadow=0.0, sub_bg_opacity=0, ass_override="scale",
-                      audio_pitch=True, audio_passthrough="off", audio_gain=0.0,
+                      audio_pitch=True, audio_gain=0.0,
                       downmix_normalize=False, downmix_lfe=False,
                       downmix_center=0.0, downmix_surround=0.0,
                       secondary_sub_pos=0)

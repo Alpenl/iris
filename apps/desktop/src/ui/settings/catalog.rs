@@ -1,4 +1,4 @@
-//! Declarative catalog for all 49 persisted [`Preferences`] fields, subpage
+//! Declarative catalog for [`Preferences`] fields, output controls, subpage
 //! navigation rows, and unified bilingual cross-page search.
 
 use super::types::{Category, SettingsCommand, SettingsState, ShortcutRow, Subpage};
@@ -55,6 +55,7 @@ pub(crate) enum ControlKind {
         placeholder: LocalizedText,
     },
     FolderPicker,
+    OutputChannels,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -160,7 +161,6 @@ define_opts! {
     OPT_PHOTO_DBL = [opt("切换 1:1", "Toggle 1:1"), opt("跟随视频", "Follow video")];
     OPT_SUB_LANG = [opt("简中", "zh-Hans"), opt("繁中", "zh-Hant"), opt("英文", "English"), opt("自动", "Auto")];
     OPT_ASS_OVERRIDE = [opt("保持原样", "Preserve"), opt("仅缩放", "Scale only"), opt("覆盖样式", "Override"), opt("去除特效", "Strip FX")];
-    OPT_PASSTHROUGH = [opt("关闭", "Off"), same("AC-3 / DTS"), opt("全部", "All")];
 }
 
 const STEPPER_BORDER: ControlKind = stepper_kind(0.0, 10.0, 0.5, "", 1);
@@ -198,7 +198,7 @@ macro_rules! define_settings {
         $(desc ($dzh:literal, $den:literal))?
         | $kw:literal => $kind:expr
     );+ $(;)?) => {
-        /// Every persisted setting surfaced in the Settings window (49 rows + Theme hero).
+        /// Searchable controls surfaced in the Settings window.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub(crate) enum SettingId {
             Theme,
@@ -282,9 +282,9 @@ define_settings! {
     SubShadow ("sub_shadow") in Tracks [SECTION_SUBTITLES] : ("阴影偏移", "Shadow offset") | "subtitle shadow 字幕 阴影" => STEPPER_BORDER;
     SubBgOpacity ("sub_bg_opacity") in Tracks [SECTION_SUBTITLES] : ("背景不透明度", "Background opacity") | "subtitle background opacity 字幕 背景" => STEPPER_BG_OPACITY;
     AudioPitch ("audio_pitch") in Tracks [SECTION_AUDIO] : ("变速时保持音调", "Preserve pitch when changing speed") | "audio pitch speed 音调 变速" => Toggle;
-    AudioPassthrough ("audio_passthrough") in Tracks [SECTION_AUDIO] : ("杜比 / DTS 透传", "Dolby / DTS passthrough")
-        desc ("仅为当前窗口的兼容接收器开启。自动设备下次播放会关闭直通。", "Enable only for a compatible receiver in this window. Automatic output disables passthrough on the next load.")
-        | "audio passthrough spdif dolby dts ac3 透传 杜比" => Segmented(OPT_PASSTHROUGH);
+    OutputChannels ("output_channels") in Tracks [SECTION_AUDIO] : ("杜比 / DTS 直通", "Dolby / DTS passthrough")
+        desc ("播放音频或视频时，在当前窗口的「输出与音效」中为兼容设备开启直通。", "While playing audio or video, enable passthrough for a compatible receiver under Output and effects.")
+        | "audio passthrough spdif dolby dts ac3 channels output 直通 透传 杜比 声道 输出 音效" => OutputChannels;
     AssOverride ("ass_override") in Tracks @adv [SECTION_SUBTITLES] : ("ASS 样式覆盖", "ASS style override")
         desc ("上面的字体和描边是否盖过 ASS 自带样式", "Whether font and outline settings override embedded ASS styles")
         | "subtitle ass ssa override 字幕 覆盖" => Segmented(OPT_ASS_OVERRIDE);
@@ -398,7 +398,6 @@ define_string_segments! {
     PhotoDblclick => (photo_dblclick, 0, ["actual", "follow"]),
     SubLang => (sub_lang, 3, ["zh-Hans", "zh-Hant", "en", "auto"]),
     AssOverride => (ass_override, 1, ["no", "scale", "force", "strip"]),
-    AudioPassthrough => (audio_passthrough, 0, ["off", "ac3_dts", "all"]),
 }
 
 macro_rules! define_toggles {

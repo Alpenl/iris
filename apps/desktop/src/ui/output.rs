@@ -273,11 +273,43 @@ impl Desktop {
     }
 
     pub(super) fn show_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(owner) = self.output_owner() else {
-            return;
+        let _ = self.show_output_page(Page::Devices, window, cx);
+    }
+
+    pub(super) fn show_output_channels(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        self.show_output_page(Page::Channels, window, cx)
+    }
+
+    fn show_output_page(
+        &mut self,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        let owner = self.output_owner().ok_or_else(|| {
+            self.appearance.label(
+                "请先在打开设置的窗口中播放音频或视频。",
+                "First play audio or video in the window that opened Settings.",
+            )
+        })?;
+        let page = if self.output_lost() {
+            Page::Devices
+        } else {
+            page
         };
+        if self.audio_output.is_open() {
+            self.output_item(Item::Page(page), window, cx);
+            return Ok(());
+        }
         if self.modal_open() || self.choosing {
-            return;
+            return Err(self.appearance.label(
+                "请先关闭播放窗口中的菜单或对话框。",
+                "Close the menu or dialog in the playback window first.",
+            ));
         }
         self.prepare_dock_overlay(cx);
         #[cfg(feature = "devtools")]
@@ -294,7 +326,7 @@ impl Desktop {
         let mut dialog = Dialog {
             owner,
             prior: window.focused(cx).unwrap_or_else(|| self.focus.clone()),
-            page: Page::Devices,
+            page,
             controls: Vec::new(),
             rows: Vec::new(),
             scroll: ScrollHandle::new(),
@@ -304,6 +336,7 @@ impl Desktop {
         dialog.refresh(&self.audio_output.model, self.appearance, None, window, cx);
         self.audio_output.dialog = Some(dialog);
         cx.notify();
+        Ok(())
     }
 
     pub(super) fn output_overlay(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {

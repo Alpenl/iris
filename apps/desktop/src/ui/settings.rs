@@ -298,6 +298,11 @@ impl SettingsWindow {
             state.preferences.mono_font != self.state.preferences.mono_font,
             state.preferences.sub_font != self.state.preferences.sub_font,
         ];
+        // The result of an action far down the page is displayed in row 0.
+        // Preserve focus and avoid scrolling on repeated snapshot refreshes.
+        if state.notice.is_some() && state.notice != self.state.notice {
+            self.scroll.scroll_to_item(0);
+        }
         self.state = state;
         self.appearance = appearance;
         sync_window_appearance(window, self.appearance, cx);
@@ -911,6 +916,16 @@ impl SettingsWindow {
         let title = spec.title.get(english);
         let desc = spec.desc.map(|d| d.get(english));
         let control: AnyElement = match spec.kind {
+            ControlKind::OutputChannels => cmd_button(
+                "settings-output-channels",
+                tr(english, "打开声道设置", "Open channels"),
+                kit::ButtonVariant::Secondary,
+                false,
+                SettingsCommand::OpenOutputChannels,
+                t,
+                cx,
+            )
+            .into_any_element(),
             ControlKind::Toggle => {
                 let checked = catalog::toggle_value(spec.id, prefs);
                 let entity = cx.entity().downgrade();
