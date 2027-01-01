@@ -282,6 +282,19 @@ fn a_matching_player_and_build_still_have_no_update_authority() {
 }
 
 #[test]
+fn assembly_rejects_an_adjacent_channel_or_extra_file_in_payload() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = Assembly::create(temp.path());
+    let sibling = a.path.join("payload/Iris Next Preview");
+    fs::create_dir(&sibling).unwrap();
+    assert_eq!(a.read(), Err(Failure::DamagedPackage));
+    fs::remove_dir(&sibling).unwrap();
+    fs::write(&sibling, b"foreign").unwrap();
+    assert_eq!(a.read(), Err(Failure::DamagedPackage));
+    assert_eq!(fs::read(sibling).unwrap(), b"foreign");
+}
+
+#[test]
 fn assembly_rejects_unlisted_or_missing_input_files() {
     let temp = tempfile::tempdir().unwrap();
     let a = Assembly::create(temp.path());

@@ -351,6 +351,10 @@ class Preference(maintenance.Maintenance):
             self.check(*args, error="assembly")
             file.write_bytes(original)
         self.check(*args, expected=expected)
+        adjacent = folder / "payload" / "Iris Next Preview"
+        adjacent.mkdir(mode=0o700)
+        self.check(*args, error="assembly")
+        adjacent.rmdir()
         create(inputs[0].with_name("unlisted-runtime"), b"extra")
         self.check(*args, error="assembly")
 

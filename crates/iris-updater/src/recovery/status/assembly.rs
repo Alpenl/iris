@@ -115,6 +115,18 @@ fn entries<'a>(build: &'a Value, layout: &Layout, channel: &str) -> Result<Entri
 // Walk only actual children of verified directories. No input string ever
 // becomes a path to open. The second walk catches a late addition or swap.
 fn inventory(root: &Path, expected: &Entries<'_>) -> Result<Seen> {
+    // The payload boundary holds exactly one channel. Do not verify a
+    // selected subdirectory while ignoring a second program next to it.
+    let payload = root.parent().ok_or(Failure::DamagedPackage)?;
+    checked_root(payload)?;
+    let mut children = fs::read_dir(payload)?;
+    let child = children
+        .next()
+        .transpose()?
+        .ok_or(Failure::DamagedPackage)?;
+    if child.path() != root || children.next().transpose()?.is_some() {
+        return Err(Failure::DamagedPackage);
+    }
     let mut directories = BTreeSet::new();
     for name in expected.keys() {
         for (n, _) in name.match_indices('/') {

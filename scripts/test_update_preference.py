@@ -108,9 +108,9 @@ class PreferenceTests(unittest.TestCase):
         self.assertEqual(probe.restart.parse_evidence_json(policy.read_bytes())["input_sha256"], pin)
         with patch.object(self.player, "check") as checked:
             self.player.check_assembly()
-        self.assertEqual(len(checked.call_args_list), 6)
+        self.assertEqual(len(checked.call_args_list), 7)
         self.assertEqual([call.kwargs.get("error") for call in checked.call_args_list],
-                         [None, "assembly", "assembly", "assembly", None, "assembly"])
+                         [None, "assembly", "assembly", "assembly", None, "assembly", "assembly"])
 
     def test_recovery_copy_has_the_selected_generation_and_no_other_files(self):
         case = self.player.case
