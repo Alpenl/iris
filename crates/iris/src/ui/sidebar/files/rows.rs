@@ -171,11 +171,15 @@ fn entry_action_buttons(
             let aid = action.id.clone();
             let row_uri = uri.clone();
             let comment_button = action.icon.as_deref() == Some("message-circle");
-            let svg_path = action
-                .icon
-                .as_deref()
-                .and_then(custom_icon_path)
-                .unwrap_or_else(|| icon_path(Icon::Command));
+            let svg_path = if comment_button {
+                icon_path(Icon::MessageCircle)
+            } else {
+                action
+                    .icon
+                    .as_deref()
+                    .and_then(custom_icon_path)
+                    .unwrap_or_else(|| icon_path(Icon::Command))
+            };
             div()
                 .id(directory_action_id(id_prefix, uri, &action.id))
                 .size(px(ENTRY_ACTION_BTN_SIZE))
