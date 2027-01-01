@@ -197,8 +197,22 @@ fn page(doc: Document<'_>, width: u32, height: u32) -> Option<String> {
                 return None;
             }
             let text = one(sp, P, "txBody")?;
+            let body = one(text, A, "bodyPr")?;
+            let style = one(text, A, "lstStyle")?;
             let paragraph = one(text, A, "p")?;
-            if !only(text, A, &["bodyPr", "lstStyle", "p"]) || !only(paragraph, A, &["r"]) {
+            // This test renderer places one horizontal line at the shape
+            // origin. Reject inset, rotation, auto-fit and inherited styles
+            // instead of publishing a visually incorrect static page.
+            if !only(text, A, &["bodyPr", "lstStyle", "p"])
+                || body.attributes().len() != 4
+                || ["lIns", "tIns", "rIns", "bIns"]
+                    .iter()
+                    .any(|&k| body.attribute(k) != Some("0"))
+                || body.children().any(|n| n.is_element())
+                || style.attributes().len() != 0
+                || style.children().any(|n| n.is_element())
+                || !only(paragraph, A, &["r"])
+            {
                 return None;
             }
             let mut label = String::new();
