@@ -555,7 +555,7 @@ fn media_item_row(
         progress: store
             .progress_ratio(&item.uri)
             .or_else(|| entry.and_then(|e| e.watched_ratio)),
-        trailing: Some(trailing),
+        trailing,
         density: ctx.density,
     };
     let on_menu = context_menu_listener(
