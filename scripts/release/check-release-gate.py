@@ -228,6 +228,20 @@ def next_jobs_verdict(data, attempt, *, run_id, sha):
     return not reasons, "; ".join(reasons)
 
 
+def next_snapshot(runs_snapshot: dict, jobs_snapshot: dict, run_id: int, commit: str) -> dict:
+    attempt = next_attempt(runs_snapshot, run_id, commit)
+    passed, reason = next_jobs_verdict(jobs_snapshot, attempt, run_id=run_id, sha=commit)
+    if not passed:
+        raise ValueError("Next qualification gate failed: " + reason)
+    return {
+        "job_ids": {row["name"]: row["id"] for row in jobs_snapshot["jobs"]},
+        "run_id": run_id,
+        "run_attempt": attempt,
+        "head_sha": commit,
+        "snapshot_consistent": True,
+    }
+
+
 def next_checks(repo, sha, fetch):
     """Qualify a Next candidate push run without authorizing legacy publication."""
     if repo != REPOSITORY:

@@ -16,11 +16,13 @@ from unittest.mock import patch
 import zipfile
 
 if __package__:
+    from . import iris_evidence as evidence
     from . import iris_tasks as tasks
     from .test_package import _openssl_with_ed25519_rawin
     from .release import publish_release
     from .release import redelivery as tool
 else:
+    import iris_evidence as evidence
     import iris_tasks as tasks
     from test_package import _openssl_with_ed25519_rawin
     from release import publish_release
@@ -231,6 +233,118 @@ class Redelivery(unittest.TestCase):
         tasks.check_receipt("M5-2b", dict(scope="发行", required_checks=["local", "ci", *tasks.CHECKS["发行"]]),
                             self.receipt)
         self.reject("changed or unreadable")
+
+    def _staged(self, channel="stable"):
+        if __package__:
+            from .test_next_candidate import _desktop_zip, _snapshots
+            from .test_next_install import native_container
+        else:
+            from test_next_candidate import _desktop_zip, _snapshots
+            from test_next_install import native_container
+
+        (self.root / "Cargo.toml").write_bytes(b'[workspace.package]\nversion = "0.0.68"\n')
+        root = self.root / "staged"
+        root.mkdir()
+        runs, jobs = _snapshots()
+        run = runs["workflow_runs"][0]
+        run["head_sha"] = self.revision
+        for job in jobs["jobs"]:
+            job["head_sha"] = self.revision
+        self.controls["next_checks"] = dict(head_sha=self.revision, run_id=run["id"], run_attempt=run["run_attempt"],
+                                            job_ids={j["name"]: j["id"] for j in jobs["jobs"]},
+                                            snapshot_consistent=True)
+        (self.root / "runs").write_bytes(encode(runs))
+        (self.root / "jobs").write_bytes(encode(jobs))
+        for asset in self.feed["assets"]:
+            name = asset["name"]
+            role = self.files[name]["role"]
+            if role.endswith("-zip"):
+                raw, _ = _desktop_zip(role.removesuffix("-zip").replace("x64", "x86_64"),
+                                      version="0.0.68", build=23, commit=self.revision, channel=channel)
+            else:
+                raw = native_container(role)
+            self.receipt["packages"][role] = digest(raw)
+            self.files[name].update(size=len(raw), sha256=digest(raw))
+            asset.update(size=len(raw), sha256=digest(raw))
+            for lang in self.snapshots:
+                (self.readback / lang / name).write_bytes(raw)
+        self.resign(self.feed)
+        for name, row in self.files.items():
+            lang = "zh-Hans" if row["role"].endswith("-zh-Hans") else "en"
+            (root / name).write_bytes((self.readback / lang / name).read_bytes())
+        return dict(build=23, support="support", next_keys="keys", next_keys_sha256=digest(self.keys),
+                    files="staged", runs="runs", jobs="jobs")
+
+    def test_private_draft_checks_every_staged_file_across_phases_and_uses_registered_readback(self):
+        inputs = self._staged()
+        record = encode(self.receipt)
+        path = self.root / "docs/records/M5-2b" / (digest(record) + ".json")
+        path.parent.mkdir(parents=True)
+        path.write_bytes(record)
+        rows = {"M5-2b": dict(evidence_links=[path.relative_to(self.root / "docs").as_posix()])}
+
+        def check(stage, data):
+            evidence.check_delivery(self.root, rows, self.root, self.root / "inventory",
+                                    dict(self.receipt, task=stage), data)
+
+        for stage in ("M5-1e", "M5-2a"):
+            check(stage, inputs)
+            for name in (self.zip, "next-feed.sig", "documents.irisplugin", "media.tar.gz", "en.html", "zh.html"):
+                original = self.root / "staged" / name
+                previous = original.read_bytes()
+                original.write_bytes(b"x" * len(previous))
+                with self.subTest(stage=stage, name=name), self.assertRaisesRegex(ValueError, "comparison stopped"):
+                    check(stage, inputs)
+                original.write_bytes(previous)
+
+        qualification = dict(stage="candidate-qualification", candidate_sha256=self.receipt["artifact_sha256"],
+                             approval_id="test-qualification", commit=self.revision, performed_by="fixture-build",
+                             reviewed_by="fixture-review", reviewed_on="2026-01-01")
+        publication = dict(qualification, stage="release-publication", approval_id="test-publication")
+        (self.root / "qualification").write_bytes(encode(qualification))
+        for missing in (inputs, dict(inputs, qualification="qualification")):
+            with self.assertRaisesRegex(ValueError, "delivery controls"):
+                check("M5-2b", missing)
+        delivery = dict(inputs, qualification="qualification", publication="publication")
+        for wrong in (dict(approval_id="test-qualification"), dict(candidate_sha256="7" * 64),
+                      dict(reviewed_on="2026-01-02"), dict(commit="f" * 40)):
+            (self.root / "publication").write_bytes(encode(publication | wrong))
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "comparison stopped"):
+                check("M5-2b", delivery)
+        (self.root / "publication").write_bytes(encode(publication))
+        check("M5-2b", delivery)
+
+        readback = {k: v for k, v in inputs.items() if k not in {"files", "runs", "jobs"}} | {"captures": "readback"}
+        check("M5-2c", readback)
+        with self.assertRaisesRegex(ValueError, "delivery controls"):
+            check("M5-2c", dict(readback, receipt="self-reported"))
+        path.write_bytes(record + b" ")
+        with self.assertRaisesRegex(ValueError, "comparison stopped"):
+            check("M5-2c", readback)
+        path.write_bytes(record)
+        (self.readback / "zh-Hans" / "iris.tar.gz").unlink()
+        with self.assertRaisesRegex(ValueError, "comparison stopped"):
+            check("M5-2c", readback)
+
+    def test_draft_rejects_relabelled_dev_zip_rerun_and_inventory_change(self):
+        controls = self._staged("dev")
+        record = dict(self.receipt, task="M5-1e")
+        paths = {name: self.root / controls[name] for name in ("files", "support", "next_keys", "runs", "jobs")}
+        args = dict(paths, artifact=self.root / "inventory", record=record, version="0.0.68",
+                    build=23, next_keys_sha256=digest(self.keys))
+        with self.assertRaisesRegex(ValueError, "staged programs"):
+            tool.verify_staged(**args)
+        original = json.loads(paths["jobs"].read_bytes())
+        for key in ("id", "run_attempt", "run_id"):
+            changed = deepcopy(original)
+            changed["jobs"][0][key] += 100
+            paths["jobs"].write_bytes(encode(changed))
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Checks|qualification"):
+                tool.verify_staged(**args)
+        paths["jobs"].write_bytes(encode(original))
+        args["artifact"].write_bytes(encode(self.controls) + b" ")
+        with self.assertRaisesRegex(ValueError, "digest"):
+            tool.verify_staged(**args)
 
     def invoke(self, args=None):
         out, err = io.StringIO(), io.StringIO()

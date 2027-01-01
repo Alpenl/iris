@@ -41,6 +41,7 @@ The capture is evidence to inspect, not an authority for any digest or key.
 
 import argparse
 from collections import Counter
+from datetime import date
 from hashlib import sha256
 import hashlib
 import io
@@ -72,6 +73,7 @@ import official_source
 from run_evidence import parse_evidence_json
 
 
+APPROVAL_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}")
 LANGUAGES = ("en", "zh-Hans")
 PAGES = {f"{kind}-{locale}" for kind in ("entry", "recovery") for locale in LANGUAGES}
 OFFICIAL = {"official-documents", "official-highlights", "official-culling", "official-notes"}
@@ -530,14 +532,39 @@ def _snapshot(root, names, records):
     return files
 
 
-def _compare(folder, locale, identity, delivery, official, keys, openssl):
-    records = delivery["files"]
-    files = {name: row for name, row in records.items()
-             if row["role"] not in PAGES or row["role"].endswith("-" + locale)}
-    before = _snapshot(folder, files.keys() | {"capture.json"}, files)
-    raw = install._small(folder / "capture.json")
-    expected = dict(identity, locale=locale, files={n: row["url"] for n, row in files.items()})
-    require(install.encode(_json(raw)) == install.encode(expected), "capture identity or public addresses differ")
+def compare_approvals(revision, digest, candidate_approval, publish_approval):
+    """Compare the two private records. Authenticating the people and obtaining approval remain external."""
+    def check_record(record: dict, expected_stage: str) -> None:
+        require(isinstance(record, dict)
+                 and set(record.keys()) == {
+                     "stage", "approval_id", "commit", "candidate_sha256",
+                     "performed_by", "reviewed_by", "reviewed_on",
+                 }, f"malformed {expected_stage} approval record")
+        require(record["stage"] == expected_stage, f"wrong approval stage: expected {expected_stage}")
+        require(record["commit"] == revision, f"{expected_stage} commit mismatch")
+        require(record["candidate_sha256"] == digest, f"{expected_stage} candidate digest mismatch")
+        for field in ("approval_id", "performed_by", "reviewed_by"):
+            value = record[field]
+            require(isinstance(value, str) and APPROVAL_ID_RE.fullmatch(value) is not None,
+                     f"invalid {field} in {expected_stage} approval")
+        require(record["performed_by"].casefold() != record["reviewed_by"].casefold(),
+                 f"self-approval forbidden in {expected_stage}")
+        reviewed_on = record["reviewed_on"]
+        require(isinstance(reviewed_on, str) and date.fromisoformat(reviewed_on).isoformat() == reviewed_on,
+                 f"invalid review date in {expected_stage} approval")
+
+    check_record(candidate_approval, "candidate-qualification")
+    if publish_approval is not None:
+        check_record(publish_approval, "release-publication")
+        require(publish_approval["approval_id"].casefold() != candidate_approval["approval_id"].casefold(),
+                "publish approval must not reuse candidate qualification approval ID")
+        require(publish_approval["reviewed_on"] >= candidate_approval["reviewed_on"],
+                "publication predates candidate qualification")
+    return dict(qualification_record_matches=True, publication_record_matches=publish_approval is not None,
+                release_authorized=False)
+
+
+def _verify_files(folder, files, delivery, official, keys, openssl, locale):
     signed = {}
     for name, row in files.items():
         sink = io.BytesIO() if row["role"] in PAIR else None
@@ -548,7 +575,7 @@ def _compare(folder, locale, identity, delivery, official, keys, openssl):
         if sink is not None:
             signed[row["role"]] = sink.getvalue()
         if row["role"] in official:
-            _official_package(folder / name, row["size"], official[row["role"]], identity["version"])
+            _official_package(folder / name, row["size"], official[row["role"]], delivery["version"])
     # The signed bytes are pinned to the reviewed artifact. The host owns feed decoding.
     require(release.sign.verify_manifest_signature(signed["manifest"], signed["signature"], keys, openssl),
             "Next manifest signature mismatch")
@@ -556,14 +583,22 @@ def _compare(folder, locale, identity, delivery, official, keys, openssl):
         check_update_fields(signed["manifest"], delivery, folder)
     except (ValueError, KeyError, TypeError, RecursionError) as error:
         raise Mismatch("signed update fields disagree with verified downloads") from error
+
+
+def _compare(folder, locale, identity, delivery, official, keys, openssl):
+    records = delivery["files"]
+    files = {name: row for name, row in records.items()
+             if row["role"] not in PAGES or row["role"].endswith("-" + locale)}
+    before = _snapshot(folder, files.keys() | {"capture.json"}, files)
+    raw = install._small(folder / "capture.json")
+    expected = dict(identity, locale=locale, files={n: row["url"] for n, row in files.items()})
+    require(install.encode(_json(raw)) == install.encode(expected), "capture identity or public addresses differ")
+    _verify_files(folder, files, delivery, official, keys, openssl, locale)
     return before, sha256(raw).hexdigest()
 
 
-def compare(*, receipt, receipt_sha256, artifact, support, captures, next_keys, next_keys_sha256,
-            revision, version, build, publishers=None, publishers_sha256=None):
-    """Read-only comparison. No inferred credentials, candidate generation or receipt writing."""
-    root = install._directory(captures)
-    paths = [p.absolute() for p in (receipt, artifact, support, next_keys)]
+def _control_stamps(root, inputs, publishers, publishers_sha256):
+    paths = [p.absolute() for p in inputs]
     require((publishers is None) == (publishers_sha256 is None), "missing publisher input or its independent digest")
     if publishers is not None:
         paths.append(publishers.absolute())
@@ -573,8 +608,16 @@ def compare(*, receipt, receipt_sha256, artifact, support, captures, next_keys, 
         install._local(path)
         install._directory(path.parent)
     stamps = {p: install._stamp(p.lstat()) for p in paths}
-    approved = _json(_pinned(receipt, receipt_sha256))
-    tasks.check_receipt("M5-2b", dict(scope="发行", required_checks=["local", "ci", *tasks.CHECKS["发行"]]), approved)
+    return stamps
+
+
+def _unchanged(stamps):
+    require(all(install._stamp(p.lstat()) == stamp for p, stamp in stamps.items()),
+            "control input changed during comparison")
+
+
+def _controls(root, stamps, approved, artifact, support, next_keys, next_keys_sha256,
+              revision, version, build, publishers, publishers_sha256):
     _, frozen = legacy_snapshot.inputs()
     require(re.fullmatch("[0-9a-f]{40}", revision) and revision not in {"0" * 40, frozen["player"]["commit"]}
             and approved["revision"] == revision
@@ -582,7 +625,7 @@ def compare(*, receipt, receipt_sha256, artifact, support, captures, next_keys, 
             and type(build) is int and 1 <= build <= 65535, "wrong candidate revision, version or build")
     identity = dict(schema=1, revision=revision, version=version, build=build, channel="stable", legacy_notice=False)
     inventory = _json(_pinned(artifact, approved["artifact_sha256"]))
-    files = _inventory(inventory.get("redelivery"), approved, identity)
+    _inventory(inventory.get("redelivery"), approved, identity)
     raw = _pinned(support, approved["support_sha256"])
     openssl = shutil.which("openssl")
     require(openssl and not Path(openssl).resolve().is_relative_to(root), "trusted OpenSSL required")
@@ -597,15 +640,100 @@ def compare(*, receipt, receipt_sha256, artifact, support, captures, next_keys, 
     legacy = release.sign.parse_public_keys(install._small(release.sign.DEFAULT_PUBLIC_KEYS).decode("utf-8"))
     require(legacy and 0 < len(keys) <= 32 and len(set(keys)) == len(keys) and not set(keys).intersection(legacy),
             "missing, repeated or legacy Next key")
+    return identity, inventory, supported["official"], scope, keys, openssl
+
+
+def _staged_programs(root, delivery):
+    """Check signed-stage identities without assuming unsigned program bytes survived signing."""
+    for role, name in _packages(delivery["version"], delivery["build"]).items():
+        system, arch, kind = role.split("-")
+        target = system + "-" + ("x86_64" if arch == "x64" else arch)
+        with install._open(root / name, install.MAX_PACKAGE) as stream:
+            if kind != "zip":
+                install.inspect_container(stream, target, kind)
+                continue
+            form = "windows-zip" if system == "windows" else "macos-app"
+            base = install.identity(target, form, "stable")
+            prefix = base["root"] + "/"
+            binding = base["compliance"] + "/next-install.json"
+            with zipfile.ZipFile(stream) as archive:
+                files = program_files(archive, prefix)
+                require(binding in files and files[binding]["size"] <= install.MAX_INPUT,
+                        "missing staged installation policy")
+                policy = _json(archive.read(prefix + binding))
+                require(isinstance(policy.get("identity"), dict) and tasks.digest(policy.get("input_sha256"))
+                        and policy["input_sha256"] != "0" * 64, "invalid staged installation identity")
+                item = install.identity(target, form, "stable", open_with=policy["identity"].get("open_with", ()))
+                metadata = dict(schema=1, identity=item, version=delivery["version"],
+                                build=delivery["build"], commit=delivery["revision"])
+                generated, _ = install.generated(metadata, policy["input_sha256"], install._small)
+                require(files[binding] == install.record(*generated[binding]), "staged ZIP has a different identity")
+                player = item["executable"]
+                require(player in files and files[player]["executable"], "missing staged player")
+                with archive.open(prefix + player) as binary:
+                    install._native(binary.read(65536), item)
+
+
+def verify_staged(*, record, artifact, support, files, runs, jobs, next_keys, next_keys_sha256, version, build,
+                  publishers=None, publishers_sha256=None, qualification=None, publication=None):
+    """Verify private inputs before drafting M5-1e, M5-2a or M5-2b. No signatures or receipts are created."""
+    stage = record["task"]
+    require(stage in tasks.CANDIDATE[:-1], "expected a staged delivery phase")
+    tasks.check_receipt(stage, dict(scope="发行", required_checks=["local", "ci", *tasks.CHECKS["发行"]]), record)
+    revision = record["revision"]
+    root = install._directory(files)
+    inputs = [artifact, support, next_keys, runs, jobs]
+    if stage == "M5-2b":
+        require(qualification and publication, "missing independent qualification or publication record")
+        inputs.extend((qualification, publication))
+    else:
+        require(qualification is None and publication is None, "only the delivery phase compares publication records")
+    stamps = _control_stamps(root, inputs, publishers, publishers_sha256)
+    _, inventory, official, _, keys, openssl = _controls(
+        root, stamps, record, artifact, support, next_keys, next_keys_sha256,
+        revision, version, build, publishers, publishers_sha256)
+    checks = inventory.get("next_checks")
+    require(isinstance(checks, dict), "missing push Checks identity in the private artifact inventory")
+    gate = runpy.run_path(str(Path(__file__).with_name("check-release-gate.py")))
+    expected = gate["next_snapshot"](_json(install._small(runs)), _json(install._small(jobs)),
+                                     checks.get("run_id"), revision)
+    require(install.encode(expected) == install.encode(checks), "push Checks differ from the candidate")
+    if stage == "M5-2b":
+        publish = _json(install._small(publication))
+        compare_approvals(revision, record["artifact_sha256"], _json(install._small(qualification)), publish)
+        require(publish["reviewed_on"] <= record["reviewed_on"], "delivery receipt predates publication")
+    delivery = inventory["redelivery"]
+    records = delivery["files"]
+    before = _snapshot(root, records.keys(), records)
+    _verify_files(root, records, delivery, official, keys, openssl, "staged")
+    try:
+        _staged_programs(root, delivery)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, EOFError, RuntimeError,
+            zipfile.BadZipFile, zlib.error) as error:
+        raise Mismatch("staged programs differ from the reviewed identity") from error
+    require(_snapshot(root, records.keys(), records) == before, "delivery files changed during comparison")
+    _unchanged(stamps)
+
+
+def compare(*, receipt, receipt_sha256, artifact, support, captures, next_keys, next_keys_sha256,
+            revision, version, build, publishers=None, publishers_sha256=None):
+    """Read-only comparison. No inferred credentials, candidate generation or receipt writing."""
+    root = install._directory(captures)
+    stamps = _control_stamps(root, [receipt, artifact, support, next_keys], publishers, publishers_sha256)
+    approved = _json(_pinned(receipt, receipt_sha256))
+    tasks.check_receipt("M5-2b", dict(scope="发行", required_checks=["local", "ci", *tasks.CHECKS["发行"]]), approved)
+    identity, inventory, official, scope, keys, openssl = _controls(
+        root, stamps, approved, artifact, support, next_keys, next_keys_sha256,
+        revision, version, build, publishers, publishers_sha256)
+    files = inventory["redelivery"]["files"]
     observed = {}
     for locale in LANGUAGES:
         observed[locale] = _compare(root / locale, locale, identity, inventory["redelivery"],
-                                    supported["official"], keys, openssl)
+                                    official, keys, openssl)
     require(all(p.name in LANGUAGES for p in root.iterdir()), "unexpected capture directories")
     for locale, (before, _) in observed.items():
         require(_snapshot(root / locale, before.keys(), files) == before, "capture changed during comparison")
-    require(all(install._stamp(p.lstat()) == stamp for p, stamp in stamps.items()),
-            "control input changed during comparison")
+    _unchanged(stamps)
     return dict(mode="offline-comparison", revision=revision, version=version, build=build, channel="stable",
                 receipt_sha256=receipt_sha256, packages=len(tasks.RELEASE_FILES),
                 inventory_sha256=approved["artifact_sha256"], support_sha256=approved["support_sha256"],

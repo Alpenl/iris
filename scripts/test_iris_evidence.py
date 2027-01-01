@@ -203,6 +203,14 @@ class EvidenceTests(unittest.TestCase):
                 self.assertFalse(output.exists())
         self.assertEqual(self.git("status", "--porcelain"), "")
 
+    def test_release_summary_cannot_substitute_for_private_delivery_materials(self):
+        for key in tasks.CANDIDATE:
+            output = self.work / key
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Missing private delivery controls"):
+                self.prepare(key, out=output, enabled=[], support_sha256="a" * 64)
+            self.assertFalse(output.exists())
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
     def test_audit_rechecks_after_history_and_ignores_an_inherited_checkout(self):
         revision = self.head
         with patch.dict(os.environ, {"GIT_DIR": str(self.root / ".git"), "GIT_WORK_TREE": str(self.root)}):

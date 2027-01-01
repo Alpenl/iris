@@ -11,7 +11,6 @@ Keep the returned manifest digest independently for subsequent verification.
 from __future__ import annotations
 
 import argparse
-from datetime import date
 import hashlib
 import json
 from pathlib import Path
@@ -49,7 +48,6 @@ FORBIDDEN_LEGACY_NAMES = frozenset({"latest.json", "latest.json.sig"})
 REQUIRED_DESKTOP_ROLES = frozenset(iris_tasks.RELEASE_FILES)
 REQUIRED_SOURCE_ROLES = frozenset({"iris-source", "rust-source", "media-source"})
 VERSION_RE = re.compile(r"0\.0\.(0|[1-9][0-9]{0,4})")
-APPROVAL_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}")
 
 
 def _require(condition: bool, message: str) -> None:
@@ -83,19 +81,6 @@ def _validate_identity(version: str, build: int, commit: str, repository: str, t
              and commit not in {"0" * 40, frozen["player"]["commit"]},
              f"invalid commit SHA: {commit!r}")
     return redelivery.stable_origin(repository, tag, version)
-
-
-def _verify_next_checks(runs_snapshot: dict, jobs_snapshot: dict, run_id: int, commit: str) -> dict:
-    attempt = GATE["next_attempt"](runs_snapshot, run_id, commit)
-    passed, reason = GATE["next_jobs_verdict"](jobs_snapshot, attempt, run_id=run_id, sha=commit)
-    _require(passed, "Next qualification gate failed: " + reason)
-    return {
-        "job_ids": {row["name"]: row["id"] for row in jobs_snapshot["jobs"]},
-        "run_id": run_id,
-        "run_attempt": attempt,
-        "head_sha": commit,
-        "snapshot_consistent": True,
-    }
 
 
 def _scan_directory(directory: Path) -> dict:
@@ -155,7 +140,7 @@ def _assemble(directory, entries, *, version, build, commit, repository, tag, ru
               run_id, coverage_sha256, source_files, deltas):
     prefix = _validate_identity(version, build, commit, repository, tag)
     _require(iris_tasks.digest(coverage_sha256) and coverage_sha256 != "0" * 64, "invalid coverage_sha256")
-    checks = _verify_next_checks(runs_snapshot, jobs_snapshot, run_id, commit)
+    checks = GATE["next_snapshot"](runs_snapshot, jobs_snapshot, run_id, commit)
     desktop = redelivery._packages(version, build)
     _require(desktop.keys() == REQUIRED_DESKTOP_ROLES, "desktop package matrix mismatch")
     _require(isinstance(source_files, dict) and source_files.keys() == REQUIRED_SOURCE_ROLES,
@@ -281,42 +266,7 @@ def verify_approval_separation(
              and manifest_digest == hashlib.sha256(_manifest_bytes(manifest_doc)).hexdigest(),
              "invalid manifest digest")
 
-    def check_record(record: dict, expected_stage: str) -> None:
-        _require(isinstance(record, dict)
-                 and set(record.keys()) == {
-                     "stage", "approval_id", "commit", "candidate_sha256",
-                     "performed_by", "reviewed_by", "reviewed_on",
-                 }, f"malformed {expected_stage} approval record")
-        _require(record["stage"] == expected_stage, f"wrong approval stage: expected {expected_stage}")
-        _require(record["commit"] == manifest_doc["commit"], f"{expected_stage} commit mismatch")
-        _require(record["candidate_sha256"] == manifest_digest, f"{expected_stage} candidate digest mismatch")
-        for field in ("approval_id", "performed_by", "reviewed_by"):
-            value = record[field]
-            _require(isinstance(value, str) and APPROVAL_ID_RE.fullmatch(value) is not None,
-                     f"invalid {field} in {expected_stage} approval")
-        _require(record["performed_by"].casefold() != record["reviewed_by"].casefold(),
-                 f"self-approval forbidden in {expected_stage}")
-        reviewed_on = record["reviewed_on"]
-        _require(isinstance(reviewed_on, str) and date.fromisoformat(reviewed_on).isoformat() == reviewed_on,
-                 f"invalid review date in {expected_stage} approval")
-
-    check_record(candidate_approval, "candidate-qualification")
-    if publish_approval is None:
-        return {
-            "candidate_approved": True,
-            "publish_approved": False,
-            "release_authorized": False,
-        }
-    check_record(publish_approval, "release-publication")
-    _require(publish_approval["approval_id"].casefold() != candidate_approval["approval_id"].casefold(),
-             "publish approval must not reuse candidate qualification approval ID")
-    _require(publish_approval["reviewed_on"] >= candidate_approval["reviewed_on"],
-             "publication predates candidate qualification")
-    return {
-        "candidate_approved": True,
-        "publish_approved": True,
-        "release_authorized": False,  # Pipeline rehearsal never mints keys or triggers live publish.
-    }
+    return redelivery.compare_approvals(manifest_doc["commit"], manifest_digest, candidate_approval, publish_approval)
 
 
 def to_redelivery_inventory(manifest_doc: dict) -> dict:

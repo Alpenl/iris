@@ -45,11 +45,11 @@ REPO = "alpenl-next/iris-next"
 TAG = "next-v0.0.67-rc1"
 
 
-def _desktop_zip(target, *, channel="stable", commit=COMMIT, build=BUILD):
+def _desktop_zip(target, *, channel="stable", commit=COMMIT, version=VERSION, build=BUILD):
     """Inert native headers, real Next metadata and ZIP layout. Never launch any member."""
     windows = target.startswith("windows")
     item = install.identity(target, "windows-zip" if windows else "macos-app", channel)
-    metadata = dict(schema=1, identity=item, version=VERSION, build=build, commit=commit)
+    metadata = dict(schema=1, identity=item, version=version, build=build, commit=commit)
     worker = windows_image("KERNEL32.dll") if windows else header(target) + b"worker"
     files = {item["executable"]: (header(target), True)}
     if windows:
@@ -573,7 +573,8 @@ class NextCandidateGateTests(unittest.TestCase):
         }
         # Candidate qualification alone NEVER authorizes publication.
         only_cand = candidate.verify_approval_separation(doc, manifest_digest, cand_approval, None)
-        self.assertEqual(only_cand, {"candidate_approved": True, "publish_approved": False, "release_authorized": False})
+        self.assertEqual(only_cand, dict(qualification_record_matches=True, publication_record_matches=False,
+                                         release_authorized=False))
 
         pub_approval = {
             "stage": "release-publication",
@@ -585,8 +586,8 @@ class NextCandidateGateTests(unittest.TestCase):
             "reviewed_on": "2026-12-30",
         }
         both = candidate.verify_approval_separation(doc, manifest_digest, cand_approval, pub_approval)
-        self.assertTrue(both["candidate_approved"])
-        self.assertTrue(both["publish_approved"])
+        self.assertTrue(both["qualification_record_matches"])
+        self.assertTrue(both["publication_record_matches"])
         self.assertIs(both["release_authorized"], False)
         fake = "c" * 64
         with self.assertRaisesRegex(ValueError, "invalid manifest digest"):
