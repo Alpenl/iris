@@ -73,26 +73,26 @@ impl Model {
         true
     }
 
-    crate::getters! {
-        pub fn commit(&mut self) -> bool {
-            self.sealed = true;
-            !std::mem::take(&mut self.marks).is_empty()
+    pub fn commit(&mut self) -> bool {
+        self.sealed = true;
+        !std::mem::take(&mut self.marks).is_empty()
+    }
+    fn targets(&self) -> Vec<Range<usize>> {
+        if self.marks.is_empty() {
+            self.selections.iter().map(Selection::range).collect()
+        } else {
+            self.marks.clone()
         }
-        fn targets(&self) -> Vec<Range<usize>> {
-            if self.marks.is_empty() {
-                self.selections.iter().map(Selection::range).collect()
-            } else {
-                self.marks.clone()
-            }
-        }
-        pub fn delete_selected(&mut self) -> bool {
-            let r: Vec<_> = self.selections.iter().map(Selection::range).collect();
-            self.replace_ranges(&r, self.primary, |_| String::new(), Kind::Delete)
-        }
-        pub fn delete(&mut self, motion: Motion) -> bool {
-            self.delete_to(|m, at| m.target(at, motion))
-        }
-        pub fn select_all(&mut self) { self.select_one(Selection::new(0, self.text.len())); }
+    }
+    pub fn delete_selected(&mut self) -> bool {
+        let r: Vec<_> = self.selections.iter().map(Selection::range).collect();
+        self.replace_ranges(&r, self.primary, |_| String::new(), Kind::Delete)
+    }
+    pub fn delete(&mut self, motion: Motion) -> bool {
+        self.delete_to(|m, at| m.target(at, motion))
+    }
+    pub fn select_all(&mut self) {
+        self.select_one(Selection::new(0, self.text.len()));
     }
 
     pub fn retarget(&mut self, range: Range<usize>) {
@@ -463,11 +463,12 @@ fn build_edits(ranges: &[Range<usize>], text: impl Fn(usize) -> String) -> (Vec<
     (edits, ends)
 }
 
-crate::getters! {
-    fn shift_by(shifts: &[(Range<usize>, isize)], at: usize) -> isize {
-        shifts.iter().find(|(r, _)| r.start <= at && at <= r.end).map_or(0, |(_, by)| *by)
-    }
-    fn shift_in(shifts: &[(Range<usize>, isize)], at: usize) -> usize {
-        at.saturating_add_signed(shift_by(shifts, at))
-    }
+fn shift_by(shifts: &[(Range<usize>, isize)], at: usize) -> isize {
+    shifts
+        .iter()
+        .find(|(r, _)| r.start <= at && at <= r.end)
+        .map_or(0, |(_, by)| *by)
+}
+fn shift_in(shifts: &[(Range<usize>, isize)], at: usize) -> usize {
+    at.saturating_add_signed(shift_by(shifts, at))
 }

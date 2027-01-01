@@ -38,9 +38,9 @@ pub struct Revision {
 }
 
 impl Revision {
-    crate::getters! {
-        /// Order notifications within this profile session only.
-        pub fn generation(self) -> u64 { self.generation }
+    /// Order notifications within this profile session only.
+    pub fn generation(self) -> u64 {
+        self.generation
     }
 }
 
@@ -50,9 +50,11 @@ pub struct Draft {
 }
 
 impl Draft {
-    crate::getters! {
-        pub fn text(&self) -> Option<&str> { self.author.as_deref() }
-        pub fn revision(&self) -> Revision { self.revision }
+    pub fn text(&self) -> Option<&str> {
+        self.author.as_deref()
+    }
+    pub fn revision(&self) -> Revision {
+        self.revision
     }
 }
 

@@ -45,34 +45,38 @@ fn open_directory(path: &Path) -> Result<Option<fs::File>> {
         })
 }
 
-crate::getters! {
-    fn same_directory(root: &Path, pinned: Option<&fs::File>) -> Result<()> {
-        let same = match (pinned, open_directory(root)?) {
-            (None, None) => true,
-            (Some(a), Some(b)) => fs_util::same_directory(a, &b)?,
-            _ => false,
-        };
-        same.then_some(()).ok_or(DbError::Stale)
+fn same_directory(root: &Path, pinned: Option<&fs::File>) -> Result<()> {
+    let same = match (pinned, open_directory(root)?) {
+        (None, None) => true,
+        (Some(a), Some(b)) => fs_util::same_directory(a, &b)?,
+        _ => false,
+    };
+    if same { Ok(()) } else { Err(DbError::Stale) }
+}
+
+fn stamp(path: &Path) -> Result<Option<FileStamp>> {
+    let present = single_file(path)?.is_some();
+    let stamp = FileStamp::read(path)?;
+    if present != stamp.is_some() {
+        return Err(DbError::Stale);
     }
-    fn stamp(path: &Path) -> Result<Option<FileStamp>> {
-        let (present, s) = (single_file(path)?.is_some(), FileStamp::read(path)?);
-        (present == s.is_some()).then_some(s).ok_or(DbError::Stale)
-    }
+    Ok(stamp)
 }
 
 fn digest_and_limit(name: &str) -> Option<(&str, usize)> {
     let (owner, leaf) = name.split_once('-')?;
-    let (digest, ext) = leaf.split_once('.')?;
-    let hex_id = owner.len() == 32
-        && owner
+    let (digest, extension) = leaf.split_once('.')?;
+    if owner.len() != 32
+        || !owner
             .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
-    if !hex_id || !valid_digest(digest) {
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        || !valid_digest(digest)
+    {
         return None;
     }
     Some((
         digest,
-        match ext {
+        match extension {
             "md" => NOTE_BYTES,
             "jpg" => IMAGE_LIMIT,
             _ => return None,
@@ -80,15 +84,9 @@ fn digest_and_limit(name: &str) -> Option<(&str, usize)> {
     ))
 }
 
-fn read_checked(
-    root: &Path,
-    name: &str,
-    expected: FileStamp,
-    check_root: bool,
-    decode_jpeg: bool,
-) -> Result<Vec<u8>> {
+fn read(root: &Path, name: &str, expected: FileStamp) -> Result<Vec<u8>> {
     let (digest, limit) = digest_and_limit(name).ok_or(DbError::Invalid)?;
-    if check_root && !directory(root)? {
+    if !directory(root)? {
         return Err(DbError::Stale);
     }
     let path = root.join(name);
@@ -98,37 +96,25 @@ fn read_checked(
         return Err(DbError::Stale);
     }
     if name.ends_with(".jpg") {
-        if decode_jpeg {
-            annotations::verify_jpeg(digest, &bytes)?;
-        } else if !annotations::sha_eq(&bytes, digest) {
-            return Err(DbError::Corrupt);
-        }
-    } else if std::str::from_utf8(&bytes).is_err() || !annotations::sha_eq(&bytes, digest) {
+        annotations::verify_jpeg(digest, &bytes)?;
+    } else if std::str::from_utf8(&bytes).is_err() || annotations::sha(&bytes) != digest {
         return Err(DbError::Corrupt);
     }
     Ok(bytes)
 }
 
+#[derive(Eq, PartialEq)]
 pub(super) struct Originals {
     root: PathBuf,
     pub files: BTreeMap<String, FileStamp>,
-    texts: BTreeMap<String, String>,
     ignored: usize,
 }
-
-impl PartialEq for Originals {
-    fn eq(&self, other: &Self) -> bool {
-        self.root == other.root && self.files == other.files && self.ignored == other.ignored
-    }
-}
-impl Eq for Originals {}
 
 impl Originals {
     fn scan(root: &Path) -> Result<Self> {
         let mut found = Self {
             root: root.to_owned(),
             files: BTreeMap::new(),
-            texts: BTreeMap::new(),
             ignored: 0,
         };
         if !directory(root)? {
@@ -141,16 +127,19 @@ impl Originals {
             }
             let entry = entry?;
             let leaf = entry.file_name();
-            let Some(name) = leaf.to_str().filter(|n| digest_and_limit(n).is_some()) else {
+            let Some(name) = leaf
+                .to_str()
+                .filter(|name| digest_and_limit(name).is_some())
+            else {
                 found.ignored += 1;
                 continue;
             };
             let stamp = stamp(&root.join(name))?.ok_or(DbError::Stale)?;
             if name.ends_with(".jpg") {
-                let b = budgets
+                let budget = budgets
                     .entry(name[..32].to_owned())
                     .or_insert(FRAME_BUDGET as u64);
-                *b = b.checked_sub(stamp.len()).ok_or(DbError::Limit)?;
+                *budget = budget.checked_sub(stamp.len()).ok_or(DbError::Limit)?;
             }
             found.files.insert(name.to_owned(), stamp);
         }
@@ -158,35 +147,24 @@ impl Originals {
     }
 
     pub fn open(root: &Path, report: &mut Report) -> Result<Self> {
-        let mut found = Self::scan(root)?;
+        let found = Self::scan(root)?;
         for (name, &stamp) in &found.files {
-            let bytes = read_checked(root, name, stamp, false, true)?;
-            if name.ends_with(".md") {
-                let text = String::from_utf8(bytes).map_err(|_| DbError::Corrupt)?;
-                found.texts.insert(name.clone(), text);
-            }
+            read(root, name, stamp)?;
         }
         report.unrecognized = found.ignored;
         Ok(found)
     }
 
-    crate::getters! {
-        pub fn text(&self, name: &str) -> Result<String> {
-            if let Some(t) = self.texts.get(name) {
-                return Ok(t.clone());
-            }
-            let s = self.files.get(name).ok_or(DbError::Corrupt)?;
-            String::from_utf8(read_checked(&self.root, name, *s, true, true)?).map_err(|_| DbError::Corrupt)
+    pub fn text(&self, name: &str) -> Result<String> {
+        let stamp = self.files.get(name).ok_or(DbError::Corrupt)?;
+        String::from_utf8(read(&self.root, name, *stamp)?).map_err(|_| DbError::Corrupt)
+    }
+
+    pub fn verify(&self) -> Result<()> {
+        if &Self::scan(&self.root)? != self {
+            return Err(DbError::Stale);
         }
-        pub fn verify(&self) -> Result<()> {
-            (&Self::scan(&self.root)? == self).then_some(()).ok_or(DbError::Stale)
-        }
-        pub fn check_backup_destination(&self, root: &Path) -> Result<()> {
-            let p = Self::scan(root)?;
-            (p.ignored == 0 && p.files.keys().all(|k| self.files.contains_key(k)))
-                .then_some(())
-                .ok_or(DbError::Conflict)
-        }
+        Ok(())
     }
 
     // A retry may reuse identical copies left by an interrupted attempt.
@@ -209,16 +187,10 @@ impl Originals {
                 .transpose()?
                 .flatten();
             if let Some(existing) = prior {
-                if existing.len() != original.len() {
-                    return Err(DbError::Conflict);
-                }
-                let dst = read_checked(&root, name, existing, false, false)
-                    .map_err(|_| DbError::Conflict)?;
-                let matches = match self.texts.get(name) {
-                    Some(t) => dst == t.as_bytes(),
-                    None => dst == read_checked(&self.root, name, original, false, false)?,
-                };
-                if !matches {
+                if existing.len() != original.len()
+                    || read(&root, name, existing).map_err(|_| DbError::Conflict)?
+                        != read(&self.root, name, original)?
+                {
                     return Err(DbError::Conflict);
                 }
                 report.already_present += 1;
@@ -233,6 +205,19 @@ impl Originals {
             pinned,
             baseline,
         })
+    }
+
+    pub fn check_backup_destination(&self, root: &Path) -> Result<()> {
+        let present = Self::scan(root)?;
+        if present.ignored != 0
+            || present
+                .files
+                .keys()
+                .any(|name| !self.files.contains_key(name))
+        {
+            return Err(DbError::Conflict);
+        }
+        Ok(())
     }
 }
 
@@ -284,7 +269,7 @@ impl Transfer {
             }
             validate()?;
             let expected = source.files.get(name).ok_or(DbError::Stale)?;
-            let bytes = read_checked(&source.root, name, *expected, false, false)?;
+            let bytes = read(&source.root, name, *expected)?;
             let destination = self.root.join(name);
             let selected = NewFile::selected(&destination)?;
             same_directory(&self.root, self.pinned.as_ref())?;
@@ -307,7 +292,7 @@ impl Transfer {
                     })
                 })?;
             let published = stamp(&destination)?.ok_or(DbError::Stale)?;
-            if read_checked(&self.root, name, published, false, false)? != bytes {
+            if read(&self.root, name, published)? != bytes {
                 return Err(DbError::Stale);
             }
             *existing = Some(published);

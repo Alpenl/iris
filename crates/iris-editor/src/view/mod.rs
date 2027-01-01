@@ -65,31 +65,47 @@ pub struct Editor {
 impl EventEmitter<EditorEvent> for Editor {}
 
 impl Focusable for Editor {
-    crate::getters! {
-        fn focus_handle(&self, _: &gpui::App) -> FocusHandle { self.focus.clone() }
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus.clone()
     }
 }
 
 impl Editor {
-    crate::getters! {
-        pub fn new(style: Style, labels: Labels, cx: &mut Context<Self>) -> Self { Self::with(true, style, labels, cx) }
-        /// A field without line breaks. Enter emits [`EditorEvent::Submit`].
-        pub fn single_line(style: Style, labels: Labels, cx: &mut Context<Self>) -> Self { Self::with(false, style, labels, cx) }
-        pub fn text(&self) -> &str { &self.model.text }
-        pub fn revision(&self) -> u64 { self.model.revision }
-        pub fn selections(&self) -> &[Selection] { &self.model.selections }
-        pub fn caret(&self) -> usize { self.model.primary().head }
-        pub fn line(&self) -> usize { self.model.line_of(self.caret()) + 1 }
-        pub(super) fn clear_cache(&self) { *self.cache.borrow_mut() = LineCache::default(); }
-        pub fn set_limit(&mut self, bytes: usize) { self.model.limit = bytes; }
-        /// Insert at every caret, for example a time from the player.
-        pub fn insert(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
-            self.edit(w, cx, |m| m.insert(text, Kind::Other));
-        }
-        /// Select a byte range and scroll to it.
-        pub fn select(&mut self, sel: Selection, w: &mut Window, cx: &mut Context<Self>) {
-            self.step(w, cx, |m| m.select_one(sel));
-        }
+    pub fn new(style: Style, labels: Labels, cx: &mut Context<Self>) -> Self {
+        Self::with(true, style, labels, cx)
+    }
+    /// A field without line breaks. Enter emits [`EditorEvent::Submit`].
+    pub fn single_line(style: Style, labels: Labels, cx: &mut Context<Self>) -> Self {
+        Self::with(false, style, labels, cx)
+    }
+    pub fn text(&self) -> &str {
+        &self.model.text
+    }
+    pub fn revision(&self) -> u64 {
+        self.model.revision
+    }
+    pub fn selections(&self) -> &[Selection] {
+        &self.model.selections
+    }
+    pub fn caret(&self) -> usize {
+        self.model.primary().head
+    }
+    pub fn line(&self) -> usize {
+        self.model.line_of(self.caret()) + 1
+    }
+    pub(super) fn clear_cache(&self) {
+        *self.cache.borrow_mut() = LineCache::default();
+    }
+    pub fn set_limit(&mut self, bytes: usize) {
+        self.model.limit = bytes;
+    }
+    /// Insert at every caret, for example a time from the player.
+    pub fn insert(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
+        self.edit(w, cx, |m| m.insert(text, Kind::Other));
+    }
+    /// Select a byte range and scroll to it.
+    pub fn select(&mut self, sel: Selection, w: &mut Window, cx: &mut Context<Self>) {
+        self.step(w, cx, |m| m.select_one(sel));
     }
 
     fn with(multiline: bool, style: Style, labels: Labels, cx: &mut Context<Self>) -> Self {

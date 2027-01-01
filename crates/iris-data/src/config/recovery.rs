@@ -33,9 +33,10 @@ impl DeviceFile<'_> {
 }
 
 impl DamagedFile {
-    crate::getters! {
-        pub fn name(&self) -> &'static str { self.name }
+    pub fn name(&self) -> &'static str {
+        self.name
     }
+
     pub fn settings(profile: &Profile) -> io::Result<Option<Self>> {
         let file = Slot::open(profile, SETTINGS)?;
         match Config::open(profile) {

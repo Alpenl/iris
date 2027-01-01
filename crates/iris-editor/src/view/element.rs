@@ -52,9 +52,11 @@ impl Element for EditorElement {
     type RequestLayoutState = ();
     type PrepaintState = Painted;
 
-    crate::getters! {
-        fn id(&self) -> Option<ElementId> { None }
-        fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
     }
 
     fn request_layout(

@@ -28,9 +28,11 @@ const PRESETS: &str = "presets.json";
 pub const KEYMAP_MAX_BYTES: usize = 64 * 1024;
 pub const PRESETS_MAX_BYTES: usize = 64 * 1024;
 
-crate::getters! {
-    fn invalid() -> io::Error { ErrorKind::InvalidData.into() }
-    fn conflict() -> io::Error { ErrorKind::AlreadyExists.into() }
+fn invalid() -> io::Error {
+    ErrorKind::InvalidData.into()
+}
+fn conflict() -> io::Error {
+    ErrorKind::AlreadyExists.into()
 }
 
 struct Slot<'a> {
@@ -40,11 +42,11 @@ struct Slot<'a> {
 }
 
 impl<'a> Slot<'a> {
-    crate::getters! {
-        fn open(profile: &'a Profile, name: &'static str) -> io::Result<Self> {
-            Self::open_bounded(profile, name, LIMIT)
-        }
-        fn bytes(&self) -> Option<&[u8]> { self.baseline.as_ref().map(|(b, _)| b.as_slice()) }
+    fn open(profile: &'a Profile, name: &'static str) -> io::Result<Self> {
+        Self::open_bounded(profile, name, LIMIT)
+    }
+    fn bytes(&self) -> Option<&[u8]> {
+        self.baseline.as_ref().map(|(b, _)| b.as_slice())
     }
 
     fn open_bounded(profile: &'a Profile, name: &'static str, limit: usize) -> io::Result<Self> {
@@ -119,11 +121,11 @@ pub struct UpdatePolicyFile<'a>(Slot<'a>);
 
 impl<'a> UpdatePolicyFile<'a> {
     const LIMIT: usize = 32;
-    crate::getters! {
-        pub fn open(profile: &'a Profile) -> io::Result<Self> {
-            Slot::open_bounded(profile, "update-policy", Self::LIMIT).map(Self)
-        }
-        pub fn bytes(&self) -> Option<&[u8]> { self.0.bytes() }
+    pub fn open(profile: &'a Profile) -> io::Result<Self> {
+        Slot::open_bounded(profile, "update-policy", Self::LIMIT).map(Self)
+    }
+    pub fn bytes(&self) -> Option<&[u8]> {
+        self.0.bytes()
     }
 
     /// Consume the reviewed snapshot. Publication rechecks the identity,
@@ -146,11 +148,14 @@ pub struct StartupFile {
 impl StartupFile {
     const NAME: &str = "startup-attempts";
 
-    crate::getters! {
-        pub fn bytes(&self) -> Option<&[u8]> { self.baseline.as_ref().map(|(b, _)| b.as_slice()) }
-        pub fn open(profile: &Profile) -> io::Result<Self> {
-            Ok(Self { session: profile.session_id(), baseline: Slot::open_bounded(profile, Self::NAME, 32)?.baseline })
-        }
+    pub fn bytes(&self) -> Option<&[u8]> {
+        self.baseline.as_ref().map(|(b, _)| b.as_slice())
+    }
+    pub fn open(profile: &Profile) -> io::Result<Self> {
+        Ok(Self {
+            session: profile.session_id(),
+            baseline: Slot::open_bounded(profile, Self::NAME, 32)?.baseline,
+        })
     }
 
     pub fn publish(&mut self, profile: &Profile, bytes: &[u8]) -> io::Result<()> {
@@ -427,19 +432,21 @@ impl<'a> Config<'a> {
         })
     }
 
-    crate::getters! {
-        pub fn preferences(&self) -> &Preferences { &self.preferences }
-        pub fn revision(&self) -> Revision { self.revision }
-        pub(crate) fn stamp(&self) -> Option<FileStamp> {
-            self.file.baseline.as_ref().map(|(_, stamp)| *stamp)
-        }
-        /// Rebase an older window's edits only if every targeted field is untouched.
-        pub fn commit(&mut self, base: Revision, changes: &[Change]) -> io::Result<Revision> {
-            self.apply(base, changes, || Ok(()))
-        }
-        pub(crate) fn preview_bytes(&self, changes: &[Change]) -> io::Result<usize> {
-            Ok(self.prepare(self.revision, changes)?.bytes.len())
-        }
+    pub fn preferences(&self) -> &Preferences {
+        &self.preferences
+    }
+    pub fn revision(&self) -> Revision {
+        self.revision
+    }
+    pub(crate) fn stamp(&self) -> Option<FileStamp> {
+        self.file.baseline.as_ref().map(|(_, stamp)| *stamp)
+    }
+    /// Rebase an older window's edits only if every targeted field is untouched.
+    pub fn commit(&mut self, base: Revision, changes: &[Change]) -> io::Result<Revision> {
+        self.apply(base, changes, || Ok(()))
+    }
+    pub(crate) fn preview_bytes(&self, changes: &[Change]) -> io::Result<usize> {
+        Ok(self.prepare(self.revision, changes)?.bytes.len())
     }
 
     fn prepare(&self, base: Revision, changes: &[Change]) -> io::Result<Edit> {
@@ -623,8 +630,8 @@ pub struct Restore<'a> {
 }
 
 impl Restore<'_> {
-    crate::getters! {
-        pub fn preferences(&self) -> &Preferences { &self.preferences }
+    pub fn preferences(&self) -> &Preferences {
+        &self.preferences
     }
 }
 
@@ -671,20 +678,26 @@ pub struct SavedPresets {
 }
 
 impl SavedPresets {
-    crate::getters! {
-        pub fn validate(&self) -> io::Result<()> { valid_payload(&self.payload, PRESETS_MAX_BYTES) }
+    pub fn validate(&self) -> io::Result<()> {
+        valid_payload(&self.payload, PRESETS_MAX_BYTES)
     }
 }
 
 impl<'a> DeviceFile<'a> {
-    crate::getters! {
-        pub fn layout(profile: &'a Profile) -> io::Result<Self> { Self::open(profile, LAYOUT) }
-        pub fn controls(profile: &'a Profile) -> io::Result<Self> { Self::open(profile, "playback-controls.json") }
-        pub fn keymap(profile: &'a Profile) -> io::Result<Self> { Self::open(profile, KEYMAP) }
-        pub fn presets(profile: &'a Profile) -> io::Result<Self> { Self::open(profile, PRESETS) }
-        fn open(profile: &'a Profile, name: &'static str) -> io::Result<Self> {
-            Slot::open(profile, name).map(|file| Self { file, loaded: None })
-        }
+    pub fn layout(profile: &'a Profile) -> io::Result<Self> {
+        Self::open(profile, LAYOUT)
+    }
+    pub fn controls(profile: &'a Profile) -> io::Result<Self> {
+        Self::open(profile, "playback-controls.json")
+    }
+    pub fn keymap(profile: &'a Profile) -> io::Result<Self> {
+        Self::open(profile, KEYMAP)
+    }
+    pub fn presets(profile: &'a Profile) -> io::Result<Self> {
+        Self::open(profile, PRESETS)
+    }
+    fn open(profile: &'a Profile, name: &'static str) -> io::Result<Self> {
+        Slot::open(profile, name).map(|file| Self { file, loaded: None })
     }
 
     pub fn read<T: DeserializeOwned + Serialize + 'static>(&mut self) -> io::Result<Option<T>> {

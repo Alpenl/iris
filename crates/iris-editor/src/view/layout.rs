@@ -29,8 +29,8 @@ pub(super) struct Top {
 }
 
 impl Top {
-    crate::getters! {
-        pub fn new(line: usize, offset: Pixels) -> Self { Self { line, offset } }
+    pub fn new(line: usize, offset: Pixels) -> Self {
+        Self { line, offset }
     }
 }
 
@@ -103,18 +103,30 @@ pub(super) struct Frame {
 }
 
 impl Line {
-    crate::getters! {
-        pub fn len(&self) -> usize { self.text.len() }
-        fn row_end(&self, row: usize) -> usize { self.rows.get(row + 1).copied().unwrap_or(self.len()) }
-        fn shown(&self, col: usize) -> usize { visible(0..col, &self.hidden) }
-        pub fn row_of(&self, col: usize) -> usize { self.rows.partition_point(|s| *s <= col) - 1 }
-        pub fn height(&self, lh: Pixels) -> Pixels { self.row_height(lh) * self.rows.len() }
-        pub fn row_height(&self, lh: Pixels) -> Pixels {
-            self.picture.as_ref().map_or(lh, |(_, s)| lh.max(s.height + PICTURE_GAP * 2.))
-        }
-        pub fn picture_bounds(&self, origin: Point<Pixels>) -> Option<Bounds<Pixels>> {
-            self.picture.as_ref().map(|(_, s)| Bounds::new(point(origin.x, origin.y + PICTURE_GAP), *s))
-        }
+    pub fn len(&self) -> usize {
+        self.text.len()
+    }
+    fn row_end(&self, row: usize) -> usize {
+        self.rows.get(row + 1).copied().unwrap_or(self.len())
+    }
+    fn shown(&self, col: usize) -> usize {
+        visible(0..col, &self.hidden)
+    }
+    pub fn row_of(&self, col: usize) -> usize {
+        self.rows.partition_point(|s| *s <= col) - 1
+    }
+    pub fn height(&self, lh: Pixels) -> Pixels {
+        self.row_height(lh) * self.rows.len()
+    }
+    pub fn row_height(&self, lh: Pixels) -> Pixels {
+        self.picture
+            .as_ref()
+            .map_or(lh, |(_, s)| lh.max(s.height + PICTURE_GAP * 2.))
+    }
+    pub fn picture_bounds(&self, origin: Point<Pixels>) -> Option<Bounds<Pixels>> {
+        self.picture
+            .as_ref()
+            .map(|(_, s)| Bounds::new(point(origin.x, origin.y + PICTURE_GAP), *s))
     }
 
     pub fn x(&self, row: usize, col: usize) -> Pixels {

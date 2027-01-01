@@ -27,13 +27,26 @@ pub struct Selection {
 }
 
 impl Selection {
-    crate::getters! {
-        pub fn new(anchor: usize, head: usize) -> Self { Self { anchor, head, goal: None } }
-        pub fn caret(at: usize) -> Self { Self::new(at, at) }
-        pub(crate) fn from_range(r: Range<usize>) -> Self { Self::new(r.start, r.end) }
-        pub fn range(&self) -> Range<usize> { self.anchor.min(self.head)..self.anchor.max(self.head) }
-        pub fn is_empty(&self) -> bool { self.anchor == self.head }
+    pub fn new(anchor: usize, head: usize) -> Self {
+        Self {
+            anchor,
+            head,
+            goal: None,
+        }
     }
+    pub fn caret(at: usize) -> Self {
+        Self::new(at, at)
+    }
+    pub(crate) fn from_range(r: Range<usize>) -> Self {
+        Self::new(r.start, r.end)
+    }
+    pub fn range(&self) -> Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.head
+    }
+
     pub(crate) fn shift(&self, d: isize) -> Self {
         Self::new(
             self.anchor.saturating_add_signed(d),
@@ -127,25 +140,47 @@ impl Model {
         }
     }
 
-    crate::getters! {
-        pub fn line_count(&self) -> usize { self.starts.len() }
-        pub fn total_utf16(&self) -> usize { self.utf16[self.starts.len()] }
-        pub fn primary(&self) -> Selection { self.selections[self.primary] }
-        pub fn line_of(&self, at: usize) -> usize { self.starts.partition_point(|s| *s <= at) - 1 }
-        pub fn line_range(&self, line: usize) -> Range<usize> {
-            self.starts[line]..self.starts.get(line + 1).map_or(self.text.len(), |n| n - 1)
-        }
-        pub fn line_span(&self, lines: Range<usize>) -> Range<usize> {
-            self.starts[lines.start]..self.line_range(lines.end - 1).end
-        }
-        pub fn line(&self, line: usize) -> &str { &self.text[self.line_range(line)] }
-        pub fn is_folded(&self, line: usize) -> bool { self.folds.binary_search(&self.starts[line]).is_ok() }
-        pub fn is_hidden(&self, line: usize) -> bool { self.hidden_at(line).is_some() }
-        pub fn last_line(&self) -> usize { self.previous_line(self.line_count()).unwrap_or(0) }
-        pub fn undo(&mut self) -> bool { self.time_travel(true) }
-        pub fn redo(&mut self) -> bool { self.time_travel(false) }
-        pub fn clean(&self, text: &str) -> String { self.clean_with_utf16(text, None).0 }
-        pub fn select_one(&mut self, s: Selection) { self.select(vec![s], 0); }
+    pub fn line_count(&self) -> usize {
+        self.starts.len()
+    }
+    pub fn total_utf16(&self) -> usize {
+        self.utf16[self.starts.len()]
+    }
+    pub fn primary(&self) -> Selection {
+        self.selections[self.primary]
+    }
+    pub fn line_of(&self, at: usize) -> usize {
+        self.starts.partition_point(|s| *s <= at) - 1
+    }
+    pub fn line_range(&self, line: usize) -> Range<usize> {
+        self.starts[line]..self.starts.get(line + 1).map_or(self.text.len(), |n| n - 1)
+    }
+    pub fn line_span(&self, lines: Range<usize>) -> Range<usize> {
+        self.starts[lines.start]..self.line_range(lines.end - 1).end
+    }
+    pub fn line(&self, line: usize) -> &str {
+        &self.text[self.line_range(line)]
+    }
+    pub fn is_folded(&self, line: usize) -> bool {
+        self.folds.binary_search(&self.starts[line]).is_ok()
+    }
+    pub fn is_hidden(&self, line: usize) -> bool {
+        self.hidden_at(line).is_some()
+    }
+    pub fn last_line(&self) -> usize {
+        self.previous_line(self.line_count()).unwrap_or(0)
+    }
+    pub fn undo(&mut self) -> bool {
+        self.time_travel(true)
+    }
+    pub fn redo(&mut self) -> bool {
+        self.time_travel(false)
+    }
+    pub fn clean(&self, text: &str) -> String {
+        self.clean_with_utf16(text, None).0
+    }
+    pub fn select_one(&mut self, s: Selection) {
+        self.select(vec![s], 0);
     }
 
     pub fn load(&mut self, text: &str) {
@@ -539,8 +574,7 @@ impl Model {
             self.splice_text(edits);
             return self.reindex();
         }
-        let (mut stack, mut sn, mut heap, mut had_fh) =
-            ([(0usize, 0isize, 0isize); 4], 0usize, Vec::new(), false);
+        let (mut touched, mut had_fh) = (Vec::<(usize, isize, isize)>::new(), false);
         let (mut cur, n_lines) = (self.line_of(edits[0].0.start), self.starts.len());
         for (r, ins) in edits {
             if cur + 1 < n_lines && self.starts[cur + 1] <= r.start {
@@ -548,36 +582,18 @@ impl Model {
             }
             let bd = ins.len() as isize - r.len() as isize;
             let ud = utf16_len(ins) as isize - utf16_len(&self.text[r.clone()]) as isize;
-            let last = if heap.is_empty() {
-                sn.checked_sub(1).map(|i| &mut stack[i])
-            } else {
-                heap.last_mut()
-            };
-            match last {
+            match touched.last_mut() {
                 Some((l, lb, lu)) if *l == cur => (*lb, *lu) = (*lb + bd, *lu + ud),
                 _ => {
                     had_fh |= matches!(self.kinds[cur], LineKind::Fence | LineKind::Heading(_))
                         || matches!(self.kinds.get(cur + 1), Some(LineKind::Heading(_)));
-                    if heap.is_empty() && sn < stack.len() {
-                        stack[sn] = (cur, bd, ud);
-                        sn += 1;
-                    } else {
-                        if heap.is_empty() {
-                            heap.extend_from_slice(&stack);
-                        }
-                        heap.push((cur, bd, ud));
-                    }
+                    touched.push((cur, bd, ud));
                 }
             }
         }
-        let touched = if heap.is_empty() {
-            &stack[..sn]
-        } else {
-            &heap[..]
-        };
         self.splice_text(edits);
         let (mut prev_l, mut cum_b, mut cum_u) = (touched[0].0, 0isize, 0isize);
-        for &(line, bd, ud) in touched {
+        for &(line, bd, ud) in &touched {
             shift_offsets(&mut self.starts[prev_l + 1..=line], cum_b);
             shift_offsets(&mut self.utf16[prev_l + 1..=line], cum_u);
             (prev_l, cum_b, cum_u) = (line, cum_b + bd, cum_u + ud);
@@ -585,7 +601,7 @@ impl Model {
         shift_offsets(&mut self.starts[prev_l + 1..], cum_b);
         shift_offsets(&mut self.utf16[prev_l + 1..], cum_u);
         let (mut fence_changed, mut heading_changed) = (false, had_fh);
-        for &(l, _, _) in touched {
+        for &(l, _, _) in &touched {
             let s = self.line(l);
             if self.kinds[l] == LineKind::Fence || markdown::is_fence_like(s) {
                 fence_changed = true;
@@ -605,7 +621,7 @@ impl Model {
             {
                 self.search();
             } else {
-                for &(l, bd, _) in touched {
+                for &(l, bd, _) in &touched {
                     self.search_region(l, l, bd);
                 }
             }

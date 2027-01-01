@@ -168,10 +168,12 @@ fn an_old_profile_redirected_inside_the_next_location_is_not_adopted() {
 
 #[test]
 fn legacy_locks_and_unfinished_transactions_alone_block_a_new_profile() {
-    for m in
-        ".iris-instance.lock|.iris-profile-restore.lock|.iris-profile-restore|.iris-portable-import"
-            .split('|')
-    {
+    for m in [
+        ".iris-instance.lock",
+        ".iris-profile-restore.lock",
+        ".iris-profile-restore",
+        ".iris-portable-import",
+    ] {
         let scratch = tempfile::tempdir().unwrap();
         let path = scratch.path().join(m);
         fs::write(&path, b"").unwrap();

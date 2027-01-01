@@ -53,15 +53,19 @@ fn check_journals(root: &Path) -> Result<(), ImportError> {
     Ok(())
 }
 
-crate::getters! {
-    fn open(path: &Path) -> Result<(File, FileStamp), ImportError> {
-        single_file(path).map_err(|_| Unavailable)?.ok_or(Unavailable)?;
-        fs_util::open_stamped_file(path).map_err(|_| Unavailable)?.ok_or(Unavailable)
-    }
-    fn verify_lock(path: &Path, stamp: &FileStamp) -> Result<(), ImportError> {
-        single_file(path).map_err(|_| SourceChanged)?.ok_or(SourceChanged)?;
-        FileStamp::verify(path, Some(stamp)).map_err(|_| SourceChanged)
-    }
+fn open(path: &Path) -> Result<(File, FileStamp), ImportError> {
+    single_file(path)
+        .map_err(|_| Unavailable)?
+        .ok_or(Unavailable)?;
+    fs_util::open_stamped_file(path)
+        .map_err(|_| Unavailable)?
+        .ok_or(Unavailable)
+}
+fn verify_lock(path: &Path, stamp: &FileStamp) -> Result<(), ImportError> {
+    single_file(path)
+        .map_err(|_| SourceChanged)?
+        .ok_or(SourceChanged)?;
+    FileStamp::verify(path, Some(stamp)).map_err(|_| SourceChanged)
 }
 
 pub(super) fn share(path: &Path) -> Result<(ProfileLock, FileStamp), ImportError> {
@@ -105,10 +109,8 @@ impl Identity {
 }
 
 impl Snapshot {
-    crate::getters! {
-        pub fn read(selected: &Path, target: &Path) -> Result<Self, ImportError> {
-            Self::read_file(selected, target, LEGACY_SETTINGS, None, MAX_BYTES)
-        }
+    pub fn read(selected: &Path, target: &Path) -> Result<Self, ImportError> {
+        Self::read_file(selected, target, LEGACY_SETTINGS, None, MAX_BYTES)
     }
 
     pub(super) fn read_file(

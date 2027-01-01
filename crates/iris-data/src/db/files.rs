@@ -42,15 +42,13 @@ impl<'p> Lease<'p> {
         Ok(file)
     }
 
-    crate::getters! {
-        pub(super) fn current_stamp(&self) -> Result<FileStamp, DbError> {
-            FileStamp::read(&self.path()?)?.ok_or(DbError::Stale)
-        }
-        pub(super) fn check_identity(&self, expected: &FileStamp) -> Result<(), DbError> {
-            (self.current_stamp()?.object_id() == expected.object_id())
-                .then_some(())
-                .ok_or(DbError::Stale)
-        }
+    pub(super) fn current_stamp(&self) -> Result<FileStamp, DbError> {
+        FileStamp::read(&self.path()?)?.ok_or(DbError::Stale)
+    }
+    pub(super) fn check_identity(&self, expected: &FileStamp) -> Result<(), DbError> {
+        (self.current_stamp()?.object_id() == expected.object_id())
+            .then_some(())
+            .ok_or(DbError::Stale)
     }
 
     pub(super) fn check(&self, expected: &FileStamp) -> Result<(), DbError> {
@@ -117,16 +115,21 @@ pub(super) fn read_only(path: &Path) -> Result<(Connection, FileStamp), DbError>
     Ok((conn, stamp))
 }
 
-crate::getters! {
-    fn absolute(path: &Path) -> Result<PathBuf, DbError> {
-        if !path.is_absolute() {
-            return Err(DbError::Invalid);
-        }
-        Ok(path.parent().ok_or(DbError::Invalid)?.canonicalize()?.join(path.file_name().ok_or(DbError::Invalid)?))
+fn absolute(path: &Path) -> Result<PathBuf, DbError> {
+    if !path.is_absolute() {
+        return Err(DbError::Invalid);
     }
-    fn staged(parent: &Path, prefix: &str) -> Result<NamedTempFile, DbError> {
-        Ok(Builder::new().prefix(prefix).suffix(".sqlite3").tempfile_in(parent)?)
-    }
+    Ok(path
+        .parent()
+        .ok_or(DbError::Invalid)?
+        .canonicalize()?
+        .join(path.file_name().ok_or(DbError::Invalid)?))
+}
+fn staged(parent: &Path, prefix: &str) -> Result<NamedTempFile, DbError> {
+    Ok(Builder::new()
+        .prefix(prefix)
+        .suffix(".sqlite3")
+        .tempfile_in(parent)?)
 }
 
 fn verify(temp: &NamedTempFile, profile: u64, expected: (i64, u64)) -> Result<(), DbError> {

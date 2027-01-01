@@ -37,10 +37,8 @@ impl Default for BackupSections {
 }
 
 impl BackupSections {
-    crate::getters! {
-        pub fn any(self) -> bool {
-            self.settings || self.shortcuts || self.presets || self.bookmarks
-        }
+    pub fn any(self) -> bool {
+        self.settings || self.shortcuts || self.presets || self.bookmarks
     }
 }
 
@@ -144,11 +142,9 @@ fn prepare_device_file<T: serde::de::DeserializeOwned + Serialize + 'static>(
     Ok(file)
 }
 
-crate::getters! {
-    /// Inspect which sections are stored in a verified selective backup file.
-    pub fn preview_selective_sections(source: &Path) -> Result<BackupSections, DbError> {
-        Ok(read_archive(source)?.0.sections())
-    }
+/// Inspect which sections are stored in a verified selective backup file.
+pub fn preview_selective_sections(source: &Path) -> Result<BackupSections, DbError> {
+    Ok(read_archive(source)?.0.sections())
 }
 
 /// Export only the requested real sections into a brand-new external file.

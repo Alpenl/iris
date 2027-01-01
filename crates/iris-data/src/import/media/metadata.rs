@@ -2,7 +2,7 @@
 //! previously indexed paths. Never stat a location supplied by old data.
 use super::{
     Collection, Database, ImportError::InvalidSource, LibraryIndex, Location, Plan, Report, Result,
-    Status, Unmatched, UnmatchedReason, Write, frozen, index_wanted_uris,
+    Status, Unmatched, UnmatchedReason, Write, frozen, index_wanted_uris, unresolved_reason,
 };
 use crate::{
     annotations::{decode_marks_row, encode_marks, mark_key},
@@ -57,6 +57,27 @@ fn prepare_lookup<'a>(db: &'a Database<'_>) -> Result<rusqlite::CachedStatement<
         .conn_for_read()
         .prepare_cached(sql)
         .map_err(DbError::from)?)
+}
+
+fn query_row<T>(
+    stmt: &mut rusqlite::CachedStatement<'_>,
+    col: Collection,
+    key: &str,
+    map: impl FnOnce(u64, &[u8]) -> Result<T>,
+) -> Result<Option<T>> {
+    let mut rows = stmt
+        .query(params![col as i64, key])
+        .map_err(DbError::from)?;
+    let Some(r) = rows.next().map_err(DbError::from)? else {
+        return Ok(None);
+    };
+    let rev = from_sql_int(r.get(0).map_err(|_| DbError::Corrupt)?)?;
+    let blob = r
+        .get_ref(1)
+        .map_err(DbError::from)?
+        .as_blob()
+        .map_err(|_| DbError::Corrupt)?;
+    map(rev, blob).map(Some)
 }
 
 impl Marks {
@@ -125,24 +146,22 @@ impl Plan {
         key: String,
         value: Vec<u8>,
     ) -> Result<()> {
-        let mut rows = stmt
-            .query(params![collection as i64, &key])
-            .map_err(DbError::from)?;
-        if let Some(row) = rows.next().map_err(DbError::from)? {
-            let blob = row.get_ref(1).map_err(DbError::from)?;
-            if blob.as_blob().map_err(|_| DbError::Corrupt)? != value.as_slice() {
-                self.summary.status = Status::Conflict;
+        match query_row(stmt, collection, &key, |_, blob| {
+            Ok(blob == value.as_slice())
+        })? {
+            Some(false) => self.summary.status = Status::Conflict,
+            Some(true) => {}
+            None => {
+                if self.summary.status == Status::AlreadyMatches {
+                    self.summary.status = Status::Ready;
+                }
+                self.writes.push(Write {
+                    collection,
+                    key,
+                    value,
+                    expected: None,
+                });
             }
-        } else {
-            if self.summary.status == Status::AlreadyMatches {
-                self.summary.status = Status::Ready;
-            }
-            self.writes.push(Write {
-                collection,
-                key,
-                value,
-                expected: None,
-            });
         }
         Ok(())
     }
@@ -157,7 +176,6 @@ pub(super) fn annotations(db: &Database<'_>, library: &LibraryIndex, bytes: &[u8
     db.check_live()?;
     let wanted: HashSet<&str> = records.keys().map(String::as_str).collect();
     let indexed = index_wanted_uris(library, &wanted);
-    drop(wanted);
     let mut stmt = prepare_lookup(db)?;
     let mut plan = Plan::metadata(bytes.len(), records.len());
     for (row, (uri, marks)) in records.into_iter().enumerate() {
@@ -166,36 +184,16 @@ pub(super) fn annotations(db: &Database<'_>, library: &LibraryIndex, bytes: &[u8
         }
         let (marks, points) = marks.validated()?;
         let Some(Some((entry, digest))) = indexed.get(&uri) else {
-            let ambig = indexed.contains_key(&uri);
-            plan.unmatched(
-                row,
-                if ambig {
-                    UnmatchedReason::Ambiguous
-                } else {
-                    frozen::absent(&uri)
-                },
-            );
+            plan.unmatched(row, unresolved_reason(&indexed, &uri));
             continue;
         };
         plan.summary.offline += usize::from(!entry.available);
         if marks != PhotoMarks::default() {
             let mkey = mark_key(entry.key);
-            let mut rows = stmt
-                .query(params![Collection::PhotoMarks as i64, &mkey])
-                .map_err(DbError::from)?;
-            let existing = match rows.next().map_err(DbError::from)? {
-                None => PhotoMarks::default(),
-                Some(r) => {
-                    let rev = from_sql_int(r.get(0).map_err(|_| DbError::Corrupt)?)?;
-                    let blob = r
-                        .get_ref(1)
-                        .map_err(DbError::from)?
-                        .as_blob()
-                        .map_err(|_| DbError::Corrupt)?;
-                    decode_marks_row(rev, blob)?.0
-                }
-            };
-            drop(rows);
+            let existing = query_row(&mut stmt, Collection::PhotoMarks, &mkey, |rev, blob| {
+                Ok(decode_marks_row(rev, blob)?.0)
+            })?
+            .unwrap_or_default();
             if existing != marks {
                 let raw = encode_marks(marks, [0; 3])?;
                 plan.stage(&mut stmt, Collection::PhotoMarks, mkey, raw)?;
@@ -203,8 +201,12 @@ pub(super) fn annotations(db: &Database<'_>, library: &LibraryIndex, bytes: &[u8
         }
         if !points.is_empty() {
             let val = TimeMarker::encode(&hex_encode(digest), &points).ok_or(InvalidSource)?;
-            let tkey = TimeMarker::key(entry.key);
-            plan.stage(&mut stmt, Collection::TimeMarkers, tkey, val)?;
+            plan.stage(
+                &mut stmt,
+                Collection::TimeMarkers,
+                TimeMarker::key(entry.key),
+                val,
+            )?;
         }
     }
     drop(stmt);

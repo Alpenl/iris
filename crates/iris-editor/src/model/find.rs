@@ -9,9 +9,11 @@ pub struct Find {
 }
 
 impl Find {
-    crate::getters! {
-        pub fn query(&self) -> &str { &self.query }
-        pub fn matches(&self) -> &[Range<usize>] { &self.matches }
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+    pub fn matches(&self) -> &[Range<usize>] {
+        &self.matches
     }
 }
 

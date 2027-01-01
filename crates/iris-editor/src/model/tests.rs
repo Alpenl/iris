@@ -512,6 +512,15 @@ fn replacing_never_touches_what_is_not_shown() {
 }
 
 #[test]
+fn concealed_atoms_match_links_around_wiki_links_holding_a_link_marker() {
+    let m = concealed("[[a](#t=1)]]\n[[a](b]] [00:12](#t=1)");
+    assert!(m.atoms(0).is_empty());
+    let a = m.atoms(1);
+    assert_eq!(a.len(), 1);
+    assert_eq!((a[0].range.clone(), a[0].target.as_str()), (22..35, "#t=1"));
+}
+
+#[test]
 fn mid_utf8_and_oob_offsets_never_panic_in_motion_or_utf16() {
     use Motion::*;
     let m = concealed("山e\u{301}👩‍💻 [00:12](#t=1)\n·°©\r\n尾");
@@ -638,12 +647,10 @@ fn bench_hot_paths() {
     m = concealed(&doc);
     m.set_query("section");
     let caret_at = |m: &Model, p| Selection::caret(m.boundary(p));
-    m.select(
-        (1..=4)
-            .map(|k| caret_at(&m, m.text.len() * k / 5))
-            .collect(),
-        0,
-    );
+    let sparse: Vec<_> = (1..=4)
+        .map(|k| caret_at(&m, m.text.len() * k / 5))
+        .collect();
+    m.select(sparse, 0);
     let type_n = |m: &mut Model, n, s| (0..n).for_each(|_| assert!(m.insert(s, Kind::Type)));
     run("sparse_4cursor_type10_with_find", 1, || {
         type_n(&mut m, 10, "x")
@@ -653,12 +660,10 @@ fn bench_hot_paths() {
     });
 
     m = concealed(&doc);
-    m.select(
-        (0..200)
-            .map(|k| caret_at(&m, (k + 1) * (m.text.len() / 205)))
-            .collect(),
-        0,
-    );
+    let dense: Vec<_> = (0..200)
+        .map(|k| caret_at(&m, (k + 1) * (m.text.len() / 205)))
+        .collect();
+    m.select(dense, 0);
     run("dense_200cursor_type5", 1, || type_n(&mut m, 5, "X"));
     run("dense_200cursor_undo_redo", 1, || {
         assert!(m.undo() && m.redo())

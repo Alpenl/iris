@@ -227,19 +227,21 @@ fn preview(profile: &Profile, source: &Path, repair: Option<&Database<'_>>) -> R
     Ok(plan)
 }
 
-crate::getters! {
-    /// Restore an absent SQLite database to the original profile only.
-    pub fn preview_restore(profile: &Profile, source: &Path) -> Result<Preview> { preview(profile, source, None) }
-    /// Repair missing originals still referenced by byte-identical local rows.
-    /// No detached original, changed record or SQLite page is merged.
-    pub fn preview_repair(db: &Database<'_>, source: &Path) -> Result<Preview> { preview(db.profile(), source, Some(db)) }
+/// Restore an absent SQLite database to the original profile only.
+pub fn preview_restore(profile: &Profile, source: &Path) -> Result<Preview> {
+    preview(profile, source, None)
+}
+/// Repair missing originals still referenced by byte-identical local rows.
+/// No detached original, changed record or SQLite page is merged.
+pub fn preview_repair(db: &Database<'_>, source: &Path) -> Result<Preview> {
+    preview(db.profile(), source, Some(db))
 }
 
 impl Preview {
-    crate::getters! {
-        pub fn report(&self) -> &Report { &self.report }
-        pub fn cancel(self) {}
+    pub fn report(&self) -> &Report {
+        &self.report
     }
+    pub fn cancel(self) {}
 
     fn verify(&self, p: &Profile) -> Result<()> {
         validate(p, self.session, self.current, &self.folder, self.database)?;

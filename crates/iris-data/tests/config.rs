@@ -58,12 +58,18 @@ fn editing_keeps_unknown_keys_comments_and_line_endings_byte_for_byte() {
 #[test]
 fn malformed_truncated_and_unrepresentable_input_is_preserved() {
     let (_scratch, profile, path) = setup();
-    let bad_texts = "|bad = [|seek_step = 2\nseek_step = 3\n|seek_step = nan|seek_step = 61|fullscreen_hide_ms = 900|resume_playback = 0|always_on_top_mode = 'invalid'|unknown = { a = 1, a = 2 }";
-    for bad in bad_texts
-        .split('|')
-        .map(str::as_bytes)
-        .chain([&b"\xff"[..]])
-    {
+    for bad in [
+        b"".as_slice(),
+        b"\xff",
+        b"bad = [",
+        b"seek_step = 2\nseek_step = 3\n",
+        b"seek_step = nan",
+        b"seek_step = 61",
+        b"fullscreen_hide_ms = 900",
+        b"resume_playback = 0",
+        b"always_on_top_mode = 'invalid'",
+        b"unknown = { a = 1, a = 2 }",
+    ] {
         fs::write(&path, bad).unwrap();
         assert!(Config::open(&profile).is_err());
         assert_eq!(fs::read(&path).unwrap(), bad);
@@ -277,7 +283,7 @@ fn extended_preferences_validate_bounds_fonts_and_paths_and_roundtrip_backup() {
         DownmixCenter(13.0),
         DownmixSurround(-13.0),
     ];
-    for s in "|irf-internal|IRF-Bold| Inter|Bad\nFont".split('|') {
+    for s in ["", "irf-internal", "IRF-Bold", " Inter", "Bad\nFont"] {
         bad.push(UiFont(s.into()));
     }
     bad.push(UiFont(long_font.clone()));

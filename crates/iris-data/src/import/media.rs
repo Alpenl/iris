@@ -43,19 +43,12 @@ pub enum Selection {
 
 impl Selection {
     fn read(self, source: &Path, db: &Database<'_>) -> Result<Snapshot> {
+        use metadata::{ANNOTATION_BYTES, FOLDER_BYTES};
         let (name, lock, limit) = match self {
             Self::Favorites => ("records.tsv", "records.lock", 16 << 20),
             Self::Queue => ("queue.json", "queue.lock", QUEUE_BYTES),
-            Self::Annotations => (
-                "annotations.json",
-                "annotations.lock",
-                metadata::ANNOTATION_BYTES,
-            ),
-            Self::FolderSkips => (
-                "folder-skips.json",
-                "folder-skips.lock",
-                metadata::FOLDER_BYTES,
-            ),
+            Self::Annotations => ("annotations.json", "annotations.lock", ANNOTATION_BYTES),
+            Self::FolderSkips => ("folder-skips.json", "folder-skips.lock", FOLDER_BYTES),
         };
         Snapshot::read_file(source, db.profile().root()?, name, Some(lock), limit)
     }
@@ -190,6 +183,17 @@ fn index_wanted_uris<'a>(
     indexed
 }
 
+pub(super) fn unresolved_reason<V>(
+    indexed: &HashMap<String, Option<V>>,
+    uri: &str,
+) -> UnmatchedReason {
+    if indexed.contains_key(uri) {
+        UnmatchedReason::Ambiguous
+    } else {
+        frozen::absent(uri)
+    }
+}
+
 fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
     let library = LibraryIndex::open(db).map_err(|error| match error {
         IndexError::Database(err) => ImportError::from(err),
@@ -216,12 +220,10 @@ fn plan(db: &Database<'_>, selection: Selection, bytes: &[u8]) -> Result<Plan> {
     let (mut tracks, mut all_fav, mut bind) = (Vec::new(), true, digest::Context::new(&SHA256));
     for SourceRow { row, uri, title } in rows {
         let Some(Some((entry, _))) = indexed.get(&uri) else {
-            let reason = if indexed.contains_key(&uri) {
-                UnmatchedReason::Ambiguous
-            } else {
-                frozen::absent(&uri)
-            };
-            summary.unmatched.push(Unmatched { row, reason });
+            summary.unmatched.push(Unmatched {
+                row,
+                reason: unresolved_reason(&indexed, &uri),
+            });
             continue;
         };
         summary.offline += usize::from(!entry.available);
@@ -344,17 +346,34 @@ pub fn preview(source: &Path, db: &Database<'_>, selection: Selection) -> Result
 }
 
 impl Preview {
-    crate::getters! {
-        pub fn source(&self) -> &Path { &self.source.identity.root }
-        pub fn source_bytes(&self) -> u64 { self.summary.source_bytes }
-        pub fn transaction_id(&self) -> u64 { self.transaction }
-        pub fn status(&self) -> Status { self.summary.status }
-        pub fn items(&self) -> usize { self.summary.items }
-        pub fn offline(&self) -> usize { self.summary.offline }
-        pub fn unmatched(&self) -> usize { self.summary.unmatched.len() }
-        pub fn report(&self) -> &Report { &self.summary }
-        pub fn duplicates(&self) -> usize { self.summary.duplicates }
+    pub fn source(&self) -> &Path {
+        &self.source.identity.root
     }
+    pub fn source_bytes(&self) -> u64 {
+        self.summary.source_bytes
+    }
+    pub fn transaction_id(&self) -> u64 {
+        self.transaction
+    }
+    pub fn status(&self) -> Status {
+        self.summary.status
+    }
+    pub fn items(&self) -> usize {
+        self.summary.items
+    }
+    pub fn offline(&self) -> usize {
+        self.summary.offline
+    }
+    pub fn unmatched(&self) -> usize {
+        self.summary.unmatched.len()
+    }
+    pub fn report(&self) -> &Report {
+        &self.summary
+    }
+    pub fn duplicates(&self) -> usize {
+        self.summary.duplicates
+    }
+
     pub fn cancel(self) {}
 
     pub fn confirm(&mut self, db: &mut Database<'_>) -> Result<Outcome> {

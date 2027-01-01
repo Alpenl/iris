@@ -128,9 +128,11 @@ impl PreferenceBackup {
         })
     }
 
-    crate::getters! {
-        pub fn write_bytes(&self) -> u64 { self.write_bytes }
-        pub fn omitted(&self) -> usize { self.omitted }
+    pub fn write_bytes(&self) -> u64 {
+        self.write_bytes
+    }
+    pub fn omitted(&self) -> usize {
+        self.omitted
     }
 
     /// Only the original live session can complete the reviewed backup.
@@ -241,13 +243,21 @@ impl<'p> PreferenceCopy<'p> {
         })
     }
 
-    crate::getters! {
-        pub fn transaction_id(&self) -> u64 { self.config.revision.opening }
-        pub fn source_bytes(&self) -> u64 { self.source_bytes }
-        pub fn write_bytes(&self) -> u64 { self.write_bytes }
-        /// Unknown top-level keys or tables never leave the source document.
-        pub fn omitted(&self) -> usize { self.omitted }
-        pub fn already_matches(&self) -> bool { matches!(self.step, Step::AlreadyMatches) }
+    pub fn transaction_id(&self) -> u64 {
+        self.config.revision.opening
+    }
+    pub fn source_bytes(&self) -> u64 {
+        self.source_bytes
+    }
+    pub fn write_bytes(&self) -> u64 {
+        self.write_bytes
+    }
+    /// Unknown top-level keys or tables never leave the source document.
+    pub fn omitted(&self) -> usize {
+        self.omitted
+    }
+    pub fn already_matches(&self) -> bool {
+        matches!(self.step, Step::AlreadyMatches)
     }
 
     pub fn confirm(self) -> Result<()> {

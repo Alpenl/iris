@@ -39,13 +39,19 @@ impl std::fmt::Display for IndexError {
 impl std::error::Error for IndexError {}
 
 impl From<DbError> for IndexError {
-    crate::getters! { fn from(e: DbError) -> Self { Self::Database(e) } }
+    fn from(e: DbError) -> Self {
+        Self::Database(e)
+    }
 }
 impl From<LibraryError> for IndexError {
-    crate::getters! { fn from(e: LibraryError) -> Self { Self::Library(e) } }
+    fn from(e: LibraryError) -> Self {
+        Self::Library(e)
+    }
 }
 impl From<io::Error> for IndexError {
-    crate::getters! { fn from(e: io::Error) -> Self { Self::File(e.kind()) } }
+    fn from(e: io::Error) -> Self {
+        Self::File(e.kind())
+    }
 }
 
 /// The profile session is ephemeral. Only the SQLite collection revision
@@ -112,13 +118,11 @@ impl VerifiedFile {
     /// Read on a background thread, never on the profile writer.
     pub fn read(path: PathBuf, cancel: &CancelToken) -> Result<Self, IndexError> {
         check_directory(path.parent().ok_or(LibraryError::Invalid)?)?;
-        Ok(Self(inspect(
-            AuthorizedFile {
-                path,
-                captured: None,
-            },
-            Some(cancel),
-        )?))
+        let auth = AuthorizedFile {
+            path,
+            captured: None,
+        };
+        Ok(Self(inspect(auth, Some(cancel))?))
     }
 }
 
@@ -133,12 +137,12 @@ pub struct Relink {
 pub struct VerifiedRelink(Relink);
 
 impl Relink {
-    crate::getters! {
-        pub fn target(&self) -> (MediaKey, &Path) { (self.key, &self.candidate.file.path) }
-        /// Check the origin before re-opening a picker grant on a reader thread.
-        pub fn belongs_to(&self, profile: u64, session: u64) -> bool {
-            self.base.profile.0 == profile && self.base.session == session
-        }
+    pub fn target(&self) -> (MediaKey, &Path) {
+        (self.key, &self.candidate.file.path)
+    }
+    /// Check the origin before re-opening a picker grant on a reader thread.
+    pub fn belongs_to(&self, profile: u64, session: u64) -> bool {
+        self.base.profile.0 == profile && self.base.session == session
     }
 
     /// Re-read the approved candidate on a background reader, never while
@@ -575,66 +579,16 @@ fn raw_entry_may_match_digest(value: &[u8], wanted: &HashSet<[u8; 32]>, mask: &[
     value.contains(&b'\\') && value.windows(2).any(|w| w == b"\\u")
 }
 
-fn fast_decode_local_entry(profile: ProfileId, content: ContentId, value: &[u8]) -> Option<Entry> {
-    use crate::db::{json_bool, json_plain_str, json_u8_array, json_u64};
-    let (revision, rest) = json_u64(value.strip_prefix(b"{\"revision\":")?)?;
-    let (path_str, rest) =
-        json_plain_str(rest.strip_prefix(b",\"location\":{\"Local\":{\"path\":")?)?;
-    #[cfg(unix)]
-    let abs = path_str.starts_with('/');
-    #[cfg(not(unix))]
-    let abs = Path::new(path_str).is_absolute();
-    if !abs {
-        return None;
+fn lib_change<'a>(key: &'a str, value: &'a [u8], expected: Option<u64>) -> Change<'a> {
+    Change {
+        collection: Collection::Library,
+        key,
+        value,
+        expected,
     }
-    let rest = rest.strip_prefix(b",\"object\":")?;
-    let (object, rest) = if let Some(r) = rest.strip_prefix(b"null") {
-        (None, r)
-    } else {
-        let (a, r) = json_u64(rest.strip_prefix(b"[")?)?;
-        let (b, r) = json_u64(r.strip_prefix(b",")?)?;
-        (Some((a, b)), r.strip_prefix(b"]")?)
-    };
-    let (digest, rest) = json_u8_array::<32>(rest.strip_prefix(b",\"digest\":")?)?;
-    let (title, rest) = json_plain_str(rest.strip_prefix(b",\"captured\":null}},\"title\":")?)?;
-    let (available, rest) = json_bool(rest.strip_prefix(b",\"available\":")?)?;
-    let (favorite, rest) = json_bool(rest.strip_prefix(b",\"favorite\":")?)?;
-    let (bookmarked, rest) = json_bool(rest.strip_prefix(b",\"bookmarked\":")?)?;
-    let rest = rest.strip_prefix(b",\"last_opened\":")?;
-    let (last_opened, rest) = if let Some(r) = rest.strip_prefix(b"null") {
-        (None, r)
-    } else {
-        let (v, r) = json_u64(rest)?;
-        (Some(v), r)
-    };
-    (rest == b"}").then(|| Entry {
-        key: MediaKey {
-            profile,
-            content,
-            revision: ContentRevision(revision),
-        },
-        location: Location::Local(LocalFile {
-            path: PathBuf::from(path_str),
-            object,
-            digest,
-            captured: None,
-        }),
-        title: title.to_owned(),
-        available,
-        favorite,
-        bookmarked,
-        last_opened,
-    })
 }
 
-fn decode_stored_entry(
-    profile: ProfileId,
-    content: ContentId,
-    value: &[u8],
-) -> Result<Entry, DbError> {
-    if let Some(entry) = fast_decode_local_entry(profile, content, value) {
-        return Ok(entry);
-    }
+fn decode_entry(profile: ProfileId, content: ContentId, value: &[u8]) -> Result<Entry, DbError> {
     serde_json::from_slice::<StoredEntry>(value)
         .map_err(|_| DbError::Corrupt)?
         .into_entry(profile, content)
@@ -651,7 +605,7 @@ fn read_entry_bytes(
         .contains(&revision)
         .then_some(())
         .ok_or(DbError::Corrupt)?;
-    let entry = decode_stored_entry(profile, content, value)?;
+    let entry = decode_entry(profile, content, value)?;
     Library::is_valid_entry(profile, &entry)
         .then_some(entry)
         .ok_or(DbError::Corrupt)
@@ -728,7 +682,7 @@ impl LibraryIndex {
             {
                 return Err(DbError::Corrupt);
             }
-            rows.push(decode_stored_entry(profile, content, value)?);
+            rows.push(decode_entry(profile, content, value)?);
             Ok(())
         })?;
         if rows.len() != count {
@@ -742,32 +696,55 @@ impl LibraryIndex {
         })
     }
 
-    crate::getters! {
-        pub fn view(&self) -> &Library { &self.library }
-        pub fn revision(&self) -> LibraryRevision { self.base }
-        pub fn file(db: &Database<'_>, key: MediaKey) -> Result<LibraryFile, IndexError> {
-            Ok(LibraryFile::new(Self::entry(db, key)?))
-        }
-        pub fn publish(&mut self, db: &mut Database<'_>, scan: Scan) -> Result<(), IndexError> {
-            self.publish_scans(db, vec![scan])
-        }
-        pub fn publish_scans(&mut self, db: &mut Database<'_>, s: Vec<Scan>) -> Result<(), IndexError> {
-            self.publish_cancellable(db, s, &CancelToken::new())
-        }
-        /// Only an explicit offline notification can disconnect an inaccessible
-        /// directory. A failed iterator never generates this transition.
-        pub fn disconnect(&mut self, db: &mut Database<'_>, b: LibraryRevision, dir: &Path) -> Result<(), IndexError> {
-            self.disconnect_cancellable(db, b, dir, &CancelToken::new())
-        }
-        pub fn preview_relink(&self, key: MediaKey, file: AuthorizedFile) -> Result<Relink, IndexError> {
-            self.preview_relink_cancellable(key, file, &CancelToken::new())
-        }
-        pub fn mark(&mut self, db: &mut Database<'_>, b: LibraryRevision, k: MediaKey, m: Mark) -> Result<(), IndexError> {
-            self.mark_cancellable(db, b, k, m, &CancelToken::new())
-        }
-        pub fn observe_remote(&mut self, db: &mut Database<'_>, b: LibraryRevision, id: ResourceId, title: String) -> Result<MediaKey, IndexError> {
-            self.update(db, b, None, None, |lib| Ok(lib.observe_remote(id, title)?))
-        }
+    pub fn view(&self) -> &Library {
+        &self.library
+    }
+    pub fn revision(&self) -> LibraryRevision {
+        self.base
+    }
+    pub fn file(db: &Database<'_>, key: MediaKey) -> Result<LibraryFile, IndexError> {
+        Ok(LibraryFile::new(Self::entry(db, key)?))
+    }
+    pub fn publish(&mut self, db: &mut Database<'_>, scan: Scan) -> Result<(), IndexError> {
+        self.publish_scans(db, vec![scan])
+    }
+    pub fn publish_scans(&mut self, db: &mut Database<'_>, s: Vec<Scan>) -> Result<(), IndexError> {
+        self.publish_cancellable(db, s, &CancelToken::new())
+    }
+    /// Only an explicit offline notification can disconnect an inaccessible
+    /// directory. A failed iterator never generates this transition.
+    pub fn disconnect(
+        &mut self,
+        db: &mut Database<'_>,
+        b: LibraryRevision,
+        dir: &Path,
+    ) -> Result<(), IndexError> {
+        self.disconnect_cancellable(db, b, dir, &CancelToken::new())
+    }
+    pub fn preview_relink(
+        &self,
+        key: MediaKey,
+        file: AuthorizedFile,
+    ) -> Result<Relink, IndexError> {
+        self.preview_relink_cancellable(key, file, &CancelToken::new())
+    }
+    pub fn mark(
+        &mut self,
+        db: &mut Database<'_>,
+        b: LibraryRevision,
+        k: MediaKey,
+        m: Mark,
+    ) -> Result<(), IndexError> {
+        self.mark_cancellable(db, b, k, m, &CancelToken::new())
+    }
+    pub fn observe_remote(
+        &mut self,
+        db: &mut Database<'_>,
+        b: LibraryRevision,
+        id: ResourceId,
+        title: String,
+    ) -> Result<MediaKey, IndexError> {
+        self.update(db, b, None, None, |lib| Ok(lib.observe_remote(id, title)?))
     }
 
     /// For joining a committed scan to the caller's selected rows. Registered
@@ -802,21 +779,20 @@ impl LibraryIndex {
             return Ok(None);
         };
         check_directory(path.parent().ok_or(LibraryError::Invalid)?)?;
-        let v = inspect(
-            AuthorizedFile {
-                path: path.into(),
-                captured: None,
-            },
-            Some(cancel),
-        )?;
-        Ok(
-            (v.file.object == reg.object && v.file.digest == reg.digest).then_some(LocalMatch {
-                base: self.base,
-                key,
-                path: v.file.path,
-                stamp: v.stamp,
-            }),
-        )
+        let auth = AuthorizedFile {
+            path: path.into(),
+            captured: None,
+        };
+        let v = inspect(auth, Some(cancel))?;
+        if v.file.object != reg.object || v.file.digest != reg.digest {
+            return Ok(None);
+        }
+        Ok(Some(LocalMatch {
+            base: self.base,
+            key,
+            path: v.file.path,
+            stamp: v.stamp,
+        }))
     }
 
     // Publish the complete scan in one transaction. The header also
@@ -854,18 +830,12 @@ impl LibraryIndex {
             };
             let header = serde_json::to_vec(&hdr).map_err(|_| DbError::Invalid)?;
             let mut changes = Vec::with_capacity(1 + pending.len());
-            changes.push(Change {
-                collection: Collection::Library,
-                key: HEADER,
-                value: &header,
-                expected: base.version,
-            });
-            changes.extend(pending.iter().map(|(id, key, value)| Change {
-                collection: Collection::Library,
-                key,
-                value,
-                expected: versions.get(*id),
-            }));
+            changes.push(lib_change(HEADER, &header, base.version));
+            changes.extend(
+                pending
+                    .iter()
+                    .map(|(id, key, val)| lib_change(key, val, versions.get(*id))),
+            );
             if let Some((path, stamp)) = approved {
                 active(cancel)?;
                 check_directory(path.parent().ok_or(LibraryError::Invalid)?)?;
@@ -1061,17 +1031,8 @@ impl LibraryIndex {
 
 #[cfg(test)]
 mod entry_tests {
-    use super::*;
+    use super::{lib_change as ch, *};
     use crate::{Profile, ProfileMode};
-
-    fn ch<'a>(key: &'a str, value: &'a [u8], expected: Option<u64>) -> Change<'a> {
-        Change {
-            collection: Collection::Library,
-            key,
-            value,
-            expected,
-        }
-    }
 
     fn stored_local(path: PathBuf, digest: [u8; 32]) -> StoredEntry<'static> {
         let location = StoredLocation::Local {

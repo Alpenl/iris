@@ -10,8 +10,8 @@ pub(crate) enum LineKind {
 }
 
 impl LineKind {
-    crate::getters! {
-        pub fn is_code(self) -> bool { matches!(self, Self::Fence | Self::Code) }
+    pub fn is_code(self) -> bool {
+        matches!(self, Self::Fence | Self::Code)
     }
 }
 
@@ -22,22 +22,30 @@ pub struct Link {
     pub target: String,
 }
 
-crate::getters! {
-    pub(crate) fn is_fence_like(line: &str) -> bool {
-        let b = line.trim_start().as_bytes();
-        b.starts_with(b"```") || b.starts_with(b"~~~")
+pub(crate) fn is_fence_like(line: &str) -> bool {
+    let b = line.trim_start().as_bytes();
+    b.starts_with(b"```") || b.starts_with(b"~~~")
+}
+pub(crate) fn line_kinds(text: &str) -> Vec<LineKind> {
+    let mut fence = None;
+    text.split('\n')
+        .map(|l| classify_line(l, &mut fence))
+        .collect()
+}
+/// Links written in Markdown itself: `[[note]]`, `[text](target)` and images.
+pub fn links(line: &str) -> Vec<Link> {
+    let mut found = Vec::new();
+    scan_links(line, |range, t, _| {
+        let target = t.to_owned();
+        found.push(Link { range, target });
+    });
+    found
+}
+fn tone(tone: Tone) -> Class {
+    Class {
+        tone,
+        ..Class::default()
     }
-    pub(crate) fn line_kinds(text: &str) -> Vec<LineKind> {
-        let mut fence = None;
-        text.split('\n').map(|l| classify_line(l, &mut fence)).collect()
-    }
-    /// Links written in Markdown itself: `[[note]]`, `[text](target)` and images.
-    pub fn links(line: &str) -> Vec<Link> {
-        let mut found = Vec::new();
-        scan_links(line, |range, t, _| found.push(Link { range, target: t.to_owned() }));
-        found
-    }
-    fn tone(tone: Tone) -> Class { Class { tone, ..Class::default() } }
 }
 
 pub(crate) fn classify_line(line: &str, fence: &mut Option<(u8, usize)>) -> LineKind {
@@ -143,7 +151,6 @@ pub(crate) struct Class {
 
 /// Scans every Markdown link in `line` in strictly O(L) time.
 fn scan_links<'a>(line: &'a str, mut emit: impl FnMut(Range<usize>, &'a str, bool)) {
-    let bytes = line.as_bytes();
     let (mut at, mut wiki, mut mid, mut close) = (0, Some(0), Some(0), Some(0));
     let next = |slot: &mut Option<usize>, from: usize, pat: &str| {
         if (*slot)? < from {
@@ -152,10 +159,10 @@ fn scan_links<'a>(line: &'a str, mut emit: impl FnMut(Range<usize>, &'a str, boo
         *slot
     };
     while (wiki.is_some() || mid.is_some())
-        && let Some(open) = bytes[at..].iter().position(|&b| b == b'[').map(|i| at + i)
+        && let Some(open) = line[at..].find('[').map(|i| at + i)
     {
         at = open + 1;
-        if bytes[open..].starts_with(b"[[") {
+        if line[open..].starts_with("[[") {
             if let Some(end) = next(&mut wiki, open + 2, "]]")
                 && end > open + 2
             {
@@ -167,9 +174,7 @@ fn scan_links<'a>(line: &'a str, mut emit: impl FnMut(Range<usize>, &'a str, boo
                 mid = None;
                 continue;
             };
-            if let Some(inner_open) = bytes[open + 1..m].iter().rposition(|&b| b == b'[') {
-                at = open + 1 + inner_open;
-            } else if end > m + 2 {
+            if end > m + 2 && !line[open + 1..m].contains('[') {
                 emit(open..end + 1, &line[m + 2..end], false);
                 at = end + 1;
             }
@@ -191,42 +196,12 @@ pub(crate) fn scan_concealed<'a>(
     conceal: &dyn Fn(&str) -> bool,
     mut emit: impl FnMut(Range<usize>, Range<usize>, &'a str),
 ) {
-    let bytes = line.as_bytes();
-    let mut at = 0usize;
-    while let Some(rel_m) = line[at..].find("](") {
-        let m = at + rel_m;
-        let Some(open) = bytes[at..m]
-            .iter()
-            .rposition(|&b| b == b'[')
-            .map(|i| at + i)
-        else {
-            at = m + 2;
-            continue;
-        };
-        if open > at
-            && bytes[open - 1] == b'['
-            && let Some(w_end) = line[open + 1..].find("]]").map(|i| open + 1 + i)
-            && (open + 2..m).contains(&w_end)
-        {
-            at = w_end + 2;
-            continue;
-        }
-        let Some(end) = bytes[m + 2..]
-            .iter()
-            .position(|&b| b == b')')
-            .map(|i| m + 2 + i)
-        else {
-            break;
-        };
-        if end > m + 2 {
-            let t = &line[m + 2..end];
-            if conceal(t) {
-                emit(open..end + 1, m + 1..end + 1, t);
+    if line.contains("](") {
+        scan_links(line, |r, t, wiki| {
+            if !wiki && conceal(t) {
+                emit(r.clone(), r.end - t.len() - 2..r.end, t);
             }
-            at = end + 1;
-        } else {
-            at = m + 3;
-        }
+        });
     }
 }
 

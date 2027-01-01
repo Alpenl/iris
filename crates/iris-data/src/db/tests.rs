@@ -700,12 +700,13 @@ fn bench_50k_hot_paths() {
     let (dir, p) = setup();
     let mut db = Database::open(&p).unwrap();
     let (session, pid, n) = (db.session_id(), ProfileId(db.profile_id()), 50_000usize);
-    let mk = |i| MediaKey {
-        profile: pid,
-        content: ContentId(i),
-        revision: ContentRevision(1),
-    };
-    let candidates: Vec<_> = (1..=n as u64).map(mk).collect();
+    let candidates: Vec<_> = (1..=n as u64)
+        .map(|i| MediaKey {
+            profile: pid,
+            content: ContentId(i),
+            revision: ContentRevision(1),
+        })
+        .collect();
     let filter = PhotoFilter {
         rating: PhotoRatingFilter::AtLeast(4),
         color: PhotoColorFilter::Label(ColorLabel::Green),
@@ -730,10 +731,9 @@ fn bench_50k_hot_paths() {
         db.commit(session, &ch).unwrap()
     });
     let matched = run("filter_marks_50k_x5", || {
-        (0..5)
-            .map(|_| db.filter_marks(&candidates, filter).unwrap().len())
-            .last()
-            .unwrap()
+        (0..5).fold(0, |_, _| {
+            db.filter_marks(&candidates, filter).unwrap().len()
+        })
     });
     assert!(matched > 0);
 
@@ -777,8 +777,12 @@ fn bench_50k_hot_paths() {
     });
     let legacy = base_root.join("legacy_src");
     fs::create_dir(&legacy).unwrap();
-    let locks = ".iris-instance.lock|.iris-profile-restore.lock|folder-skips.lock|annotations.lock";
-    for l in locks.split('|') {
+    for l in [
+        ".iris-instance.lock",
+        ".iris-profile-restore.lock",
+        "folder-skips.lock",
+        "annotations.lock",
+    ] {
         fs::write(legacy.join(l), []).unwrap();
     }
     let skip_val = serde_json::json!({"intro_seconds": 15, "outro_seconds": 30});
@@ -786,12 +790,9 @@ fn bench_50k_hot_paths() {
         .iter()
         .map(|f| (f.to_str().unwrap().into(), skip_val.clone()))
         .collect();
-    let skip_doc = serde_json::json!({"version": 1, "folders": skip_map});
-    fs::write(
-        legacy.join("folder-skips.json"),
-        serde_json::to_vec(&skip_doc).unwrap(),
-    )
-    .unwrap();
+    let skip_bytes =
+        serde_json::to_vec(&serde_json::json!({"version": 1, "folders": skip_map})).unwrap();
+    fs::write(legacy.join("folder-skips.json"), skip_bytes).unwrap();
     let res = run("import_folder_skips_50k_library", || {
         media::inspect(&legacy, &db, Selection::FolderSkips).unwrap()
     });
@@ -805,8 +806,11 @@ fn bench_50k_hot_paths() {
             (format!("file://{}", p.to_str().unwrap()), ann_val.clone())
         })
         .collect();
-    let ann_bytes = serde_json::to_vec(&ann_map).unwrap();
-    fs::write(legacy.join("annotations.json"), ann_bytes).unwrap();
+    fs::write(
+        legacy.join("annotations.json"),
+        serde_json::to_vec(&ann_map).unwrap(),
+    )
+    .unwrap();
     let res = run("import_annotations_1k_on_50k_library", || {
         media::inspect(&legacy, &db, Selection::Annotations).unwrap()
     });

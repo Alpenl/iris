@@ -16,18 +16,21 @@ use std::collections::HashMap;
 const PREFIX: &str = "playlist/";
 const FORMAT: u8 = 1;
 
-crate::getters! {
-    fn key(id: PlaylistId) -> String { format!("{PREFIX}{:020}", id.0) }
-    fn safe_labels(list: &Playlist) -> bool {
-        !has_control_or_bidi(list.name())
-            && !list.rows().iter().any(|r| r.track.title.as_deref().is_some_and(has_control_or_bidi))
-    }
-    fn domain(error: PlaylistError) -> DbError {
-        match error {
-            PlaylistError::Limit => DbError::Limit,
-            PlaylistError::Stale => DbError::Stale,
-            _ => DbError::Invalid,
-        }
+fn key(id: PlaylistId) -> String {
+    format!("{PREFIX}{:020}", id.0)
+}
+fn safe_labels(list: &Playlist) -> bool {
+    !has_control_or_bidi(list.name())
+        && !list
+            .rows()
+            .iter()
+            .any(|r| r.track.title.as_deref().is_some_and(has_control_or_bidi))
+}
+fn domain(error: PlaylistError) -> DbError {
+    match error {
+        PlaylistError::Limit => DbError::Limit,
+        PlaylistError::Stale => DbError::Stale,
+        _ => DbError::Invalid,
     }
 }
 
@@ -261,19 +264,16 @@ impl PlaylistStore {
         };
         let rows = rows
             .into_iter()
-            .map(|r| {
-                let media = MediaKey {
-                    profile,
-                    content: ContentId(r.content),
-                    revision: ContentRevision(r.revision),
-                };
-                PlaylistRow {
-                    id: RowId(r.row),
-                    track: Track {
-                        media,
-                        title: r.title,
+            .map(|r| PlaylistRow {
+                id: RowId(r.row),
+                track: Track {
+                    media: MediaKey {
+                        profile,
+                        content: ContentId(r.content),
+                        revision: ContentRevision(r.revision),
                     },
-                }
+                    title: r.title,
+                },
             })
             .collect();
         let list =
@@ -281,12 +281,11 @@ impl PlaylistStore {
         safe_labels(&list).then_some(()).ok_or(DbError::Corrupt)?;
         let checkpoint = checkpoint
             .map(|s| {
-                let selected = Selection {
-                    version,
-                    row: RowId(s.row),
-                };
                 let cp = PlaylistCheckpoint {
-                    selected,
+                    selected: Selection {
+                        version,
+                        row: RowId(s.row),
+                    },
                     order: s.order.mode(),
                     looping: s.looping,
                 };
@@ -318,12 +317,16 @@ impl PlaylistStore {
         Ok(result)
     }
 
-    crate::getters! {
-        pub fn list(&self) -> &Playlist { &self.list }
-        pub fn checkpoint(&self) -> Option<PlaylistCheckpoint> { self.checkpoint }
-        /// SQLite revision also advances on checkpoint changes. This is distinct
-        /// from the logical list version used for edits and row selection.
-        pub fn revision(&self) -> u64 { self.revision }
+    pub fn list(&self) -> &Playlist {
+        &self.list
+    }
+    pub fn checkpoint(&self) -> Option<PlaylistCheckpoint> {
+        self.checkpoint
+    }
+    /// SQLite revision also advances on checkpoint changes. This is distinct
+    /// from the logical list version used for edits and row selection.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn edit(
@@ -401,14 +404,8 @@ impl PlaylistStore {
 
     /// Retire only the named document. Source media and the library survive.
     pub fn delete(self, db: &mut Database<'_>) -> Result<(), DbError> {
-        commit(
-            db,
-            self.session,
-            self.list.version(),
-            Some(self.revision),
-            Document::Deleted,
-        )
-        .map(drop)
+        let v = self.list.version();
+        commit(db, self.session, v, Some(self.revision), Document::Deleted).map(drop)
     }
 }
 

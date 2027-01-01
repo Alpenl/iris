@@ -161,26 +161,28 @@ fn read_id(path: &Path) -> io::Result<(u64, FileStamp)> {
 }
 
 impl Profile {
-    crate::getters! {
-        pub fn open(parent: &Path, mode: ProfileMode) -> io::Result<Self> {
-            Self::open_in(parent, mode, false, OpenMode::CreateOrOpen)
-        }
-        /// Explicit portable selection. No discovery or fallback if this volume fails.
-        pub fn open_portable(parent: &Path, mode: ProfileMode) -> io::Result<Self> {
-            Self::open_in(parent, mode, true, OpenMode::CreateOrOpen)
-        }
-        /// Only initialize a fresh root. A partial or existing profile must
-        /// never be repaired, reset or adopted by a repeated initialization.
-        pub fn create(parent: &Path, mode: ProfileMode, portable: bool) -> io::Result<Self> {
-            Self::open_in(parent, mode, portable, OpenMode::Create)
-        }
-        /// Opening a selected profile cannot create a new root, identity or
-        /// lock. Missing data and interrupted initialization require recovery.
-        pub fn reopen(parent: &Path, mode: ProfileMode, portable: bool) -> io::Result<Self> {
-            Self::open_in(parent, mode, portable, OpenMode::Existing)
-        }
-        pub fn id(&self) -> u64 { self.id }
-        pub fn session_id(&self) -> u64 { self.session }
+    pub fn open(parent: &Path, mode: ProfileMode) -> io::Result<Self> {
+        Self::open_in(parent, mode, false, OpenMode::CreateOrOpen)
+    }
+    /// Explicit portable selection. No discovery or fallback if this volume fails.
+    pub fn open_portable(parent: &Path, mode: ProfileMode) -> io::Result<Self> {
+        Self::open_in(parent, mode, true, OpenMode::CreateOrOpen)
+    }
+    /// Only initialize a fresh root. A partial or existing profile must
+    /// never be repaired, reset or adopted by a repeated initialization.
+    pub fn create(parent: &Path, mode: ProfileMode, portable: bool) -> io::Result<Self> {
+        Self::open_in(parent, mode, portable, OpenMode::Create)
+    }
+    /// Opening a selected profile cannot create a new root, identity or
+    /// lock. Missing data and interrupted initialization require recovery.
+    pub fn reopen(parent: &Path, mode: ProfileMode, portable: bool) -> io::Result<Self> {
+        Self::open_in(parent, mode, portable, OpenMode::Existing)
+    }
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    pub fn session_id(&self) -> u64 {
+        self.session
     }
 
     fn selected_root(parent: &Path, portable: bool) -> io::Result<PathBuf> {

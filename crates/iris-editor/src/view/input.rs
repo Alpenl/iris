@@ -7,42 +7,43 @@ use gpui::{
 use std::ops::Range;
 
 impl Editor {
-    crate::getters! {
-        fn units(&self, r: Range<usize>) -> Range<usize> {
-            self.model.utf16_at(r.start)..self.model.utf16_at(r.end)
-        }
-        fn bytes(&self, r: Range<usize>) -> Range<usize> {
-            let s = self.model.byte_at_utf16(r.start);
-            s..self.model.byte_at_utf16(r.end).max(s)
-        }
-        fn aim(&mut self, range: Option<Range<usize>>) {
-            if let Some(r) = range {
-                self.model.retarget(self.bytes(r));
-            }
+    fn units(&self, r: Range<usize>) -> Range<usize> {
+        self.model.utf16_at(r.start)..self.model.utf16_at(r.end)
+    }
+    fn bytes(&self, r: Range<usize>) -> Range<usize> {
+        let s = self.model.byte_at_utf16(r.start);
+        s..self.model.byte_at_utf16(r.end).max(s)
+    }
+    fn aim(&mut self, range: Option<Range<usize>>) {
+        if let Some(r) = range {
+            self.model.retarget(self.bytes(r));
         }
     }
 }
 
 impl EntityInputHandler for Editor {
-    crate::getters! {
-        /// On macOS, let the app check Option shortcuts before CJK IMEs consume them.
-        fn accepts_text_input(&self, w: &mut Window, _: &mut Context<Self>) -> bool {
-            !(cfg!(target_os = "macos") && w.modifiers().alt)
+    /// On macOS, let the app check Option shortcuts before CJK IMEs consume them.
+    fn accepts_text_input(&self, w: &mut Window, _: &mut Context<Self>) -> bool {
+        !(cfg!(target_os = "macos") && w.modifiers().alt)
+    }
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(self.model.total_utf16())
+    }
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.model.primary_mark().map(|m| self.units(m))
+    }
+    fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.model.commit() {
+            self.moved(w, cx);
         }
-        fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-            Some(self.model.total_utf16())
-        }
-        fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-            self.model.primary_mark().map(|m| self.units(m))
-        }
-        fn unmark_text(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-            if self.model.commit() {
-                self.moved(w, cx);
-            }
-        }
-        fn character_index_for_point(&mut self, pt: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-            self.offset_at(pt, false).map(|at| self.model.utf16_at(at))
-        }
+    }
+    fn character_index_for_point(
+        &mut self,
+        pt: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.offset_at(pt, false).map(|at| self.model.utf16_at(at))
     }
 
     fn text_for_range(

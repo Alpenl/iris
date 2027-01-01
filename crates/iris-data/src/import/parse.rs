@@ -9,11 +9,14 @@ pub(super) struct Mapping {
     pub omitted: usize,
 }
 
-crate::getters! {
-    fn boolean(value: &str) -> Result<bool, ImportError> { value.parse().map_err(|_| InvalidSource) }
-    fn choice(v: &str, opts: &str) -> Result<String, ImportError> {
-        opts.split('|').any(|o| o == v).then(|| v.into()).ok_or(InvalidSource)
-    }
+fn boolean(value: &str) -> Result<bool, ImportError> {
+    value.parse().map_err(|_| InvalidSource)
+}
+fn choice(v: &str, opts: &str) -> Result<String, ImportError> {
+    opts.split('|')
+        .any(|o| o == v)
+        .then(|| v.into())
+        .ok_or(InvalidSource)
 }
 
 fn flag(v: &str, t: &str, f: &str) -> Result<bool, ImportError> {

@@ -35,40 +35,40 @@ const JSON_LIMIT: usize = 2 << 20; // 256 KiB Markdown, including worst-case JSO
 pub(crate) const IMAGE_LIMIT: usize = 4 << 20;
 pub(crate) const FRAME_BUDGET: usize = 128 << 20;
 
-crate::getters! {
-    fn has_frame_ref(markdown: &str, digest: &str) -> bool {
-        References::read(markdown).frames().any(|n| n == digest)
+fn has_frame_ref(markdown: &str, digest: &str) -> bool {
+    References::read(markdown).frames().any(|n| n == digest)
+}
+fn change<'a>(
+    collection: Collection,
+    key: &'a str,
+    expected: Option<u64>,
+    value: &'a [u8],
+) -> Change<'a> {
+    Change {
+        collection,
+        key,
+        expected,
+        value,
     }
-    fn change<'a>(collection: Collection, key: &'a str, expected: Option<u64>, value: &'a [u8]) -> Change<'a> {
-        Change { collection, key, expected, value }
-    }
-    fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
-        bounded_json::encode(value, JSON_LIMIT).map_err(|_| DbError::Limit)
-    }
-    pub(crate) fn mark_key(media: MediaKey) -> String {
-        format!("{}.{}", media.content.0, media.revision.0)
-    }
-    pub(crate) fn sha(bytes: &[u8]) -> String {
-        hex_encode(digest::digest(&digest::SHA256, bytes).as_ref())
-    }
-    pub(crate) fn verify_jpeg(expected: &str, bytes: &[u8]) -> Result<()> {
-        decode_frame(expected, bytes).map(drop)
-    }
-    fn valid_caret(body: &str, pos: usize) -> bool {
-        body.is_char_boundary(pos) && !(body[..pos].ends_with('\r') && body[pos..].starts_with('\n'))
-    }
+}
+fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+    bounded_json::encode(value, JSON_LIMIT).map_err(|_| DbError::Limit)
+}
+pub(crate) fn mark_key(media: MediaKey) -> String {
+    format!("{}.{}", media.content.0, media.revision.0)
+}
+pub(crate) fn sha(bytes: &[u8]) -> String {
+    hex_encode(digest::digest(&digest::SHA256, bytes).as_ref())
+}
+pub(crate) fn verify_jpeg(expected: &str, bytes: &[u8]) -> Result<()> {
+    decode_frame(expected, bytes).map(drop)
+}
+fn valid_caret(body: &str, pos: usize) -> bool {
+    body.is_char_boundary(pos) && !(body[..pos].ends_with('\r') && body[pos..].starts_with('\n'))
 }
 
 fn decode_bytes<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
     bounded_json::decode_exact(bytes, JSON_LIMIT).map_err(|_| DbError::Corrupt)
-}
-
-fn write_hex_bytes(src: &[u8], out: &mut [u8]) {
-    const LUT: &[u8; 16] = b"0123456789abcdef";
-    for (i, &b) in src.iter().enumerate() {
-        out[2 * i] = LUT[(b >> 4) as usize];
-        out[2 * i + 1] = LUT[(b & 0x0f) as usize];
-    }
 }
 
 fn publish_doc(db: &Database<'_>, card: Card, markdown: &str) -> Result<(Document, Vec<u8>)> {
@@ -200,9 +200,11 @@ pub struct MarkSnapshot {
 }
 
 impl MarkSnapshot {
-    crate::getters! {
-        pub fn value(self) -> PhotoMarks { self.marks }
-        pub fn media(self) -> MediaKey { self.media }
+    pub fn value(self) -> PhotoMarks {
+        self.marks
+    }
+    pub fn media(self) -> MediaKey {
+        self.media
     }
 
     fn commit(self, db: &mut Database<'_>, change: MarkChange) -> Result<Self> {
@@ -470,13 +472,15 @@ impl MarkHistory {
         Ok(saved)
     }
 
-    crate::getters! {
-        pub fn undo(&mut self, db: &mut Database<'_>) -> Result<MarkSnapshot> {
-            self.replay(db, self.cursor.checked_sub(1).ok_or(DbError::Invalid)?, true)
-        }
-        pub fn redo(&mut self, db: &mut Database<'_>) -> Result<MarkSnapshot> {
-            self.replay(db, self.cursor, false)
-        }
+    pub fn undo(&mut self, db: &mut Database<'_>) -> Result<MarkSnapshot> {
+        self.replay(
+            db,
+            self.cursor.checked_sub(1).ok_or(DbError::Invalid)?,
+            true,
+        )
+    }
+    pub fn redo(&mut self, db: &mut Database<'_>) -> Result<MarkSnapshot> {
+        self.replay(db, self.cursor, false)
     }
 }
 
@@ -492,25 +496,8 @@ impl NoteId {
         Ok(Self(bytes))
     }
 
-    crate::getters! {
-        fn key(self) -> String { hex_encode(&self.0) }
-        fn write_hex(self, out: &mut [u8; 32]) { write_hex_bytes(&self.0, out); }
-    }
-
-    fn eq_hex(self, key: &str) -> bool {
-        let mut buf = [0u8; 32];
-        key.len() == 32 && {
-            self.write_hex(&mut buf);
-            buf == key.as_bytes()
-        }
-    }
-}
-
-pub(crate) fn sha_eq(bytes: &[u8], expected_hex: &str) -> bool {
-    let mut hex = [0u8; 64];
-    expected_hex.len() == 64 && {
-        write_hex_bytes(digest::digest(&digest::SHA256, bytes).as_ref(), &mut hex);
-        hex == expected_hex.as_bytes()
+    fn key(self) -> String {
+        hex_encode(&self.0)
     }
 }
 
@@ -573,8 +560,8 @@ impl Card {
         }
     }
 
-    crate::getters! {
-        fn frame_name(&self, digest: &str) -> String { format!("{}-{digest}.jpg", self.assets.key()) }
+    fn frame_name(&self, digest: &str) -> String {
+        format!("{}-{digest}.jpg", self.assets.key())
     }
 }
 
@@ -585,93 +572,36 @@ struct Document {
     digest: String,
 }
 
-fn fast_decode_doc(profile: u64, key: &str, bytes: &[u8]) -> Option<Document> {
-    use crate::db::{json_u8_array, json_u64};
-    let (p, rest) = json_u64(bytes.strip_prefix(b"{\"card\":{\"profile\":")?)?;
-    let (id, rest) = json_u8_array::<16>(rest.strip_prefix(b",\"id\":")?)?;
-    if p != profile || !NoteId(id).eq_hex(key) {
-        return None;
-    }
-    let (assets, rest) = json_u8_array::<16>(rest.strip_prefix(b",\"assets\":")?)?;
-    let rest = rest.strip_prefix(b",\"conflict_of\":")?;
-    let (conflict_of, rest) = if let Some(r) = rest.strip_prefix(b"null") {
-        (None, r)
-    } else {
-        let (cid, r) = json_u8_array::<16>(rest)?;
-        (Some(NoteId(cid)), r)
-    };
-    let rest = rest.strip_prefix(b",\"media\":")?;
-    let (media, rest) = if let Some(r) = rest.strip_prefix(b"null") {
-        (None, r)
-    } else {
-        let (c, r) = json_u64(rest.strip_prefix(b"[")?)?;
-        let (v, r) = json_u64(r.strip_prefix(b",")?)?;
-        (Some((c, v)), r.strip_prefix(b"]")?)
-    };
-    let rest = rest.strip_prefix(b",\"legacy_digest\":null},\"digest\":\"")?;
-    let digest = (rest.len() == 66 && &rest[64..] == b"\"}")
-        .then(|| std::str::from_utf8(&rest[..64]).ok())
-        .flatten()
-        .filter(|d| valid_digest(d))?;
-    let card = Card {
-        profile: p,
-        id: NoteId(id),
-        assets: NoteId(assets),
-        conflict_of,
-        media,
-        legacy_digest: None,
-    };
-    card.validate(profile).ok().map(|()| Document {
-        card,
-        digest: digest.to_owned(),
-    })
-}
-
 impl Document {
-    crate::getters! {
-        fn file_name(&self) -> String {
-            let mut buf = [0u8; 100];
-            self.file_name_stack(&mut buf).to_owned()
-        }
-        fn contents(&self, db: &Database<'_>) -> Result<String> {
-            self.contents_in(&existing_works_for_read(db)?)
-        }
-    }
-
     fn checked_bytes(profile: u64, key: &str, bytes: &[u8]) -> Result<Self> {
-        if let Some(doc) = fast_decode_doc(profile, key, bytes) {
-            return Ok(doc);
-        }
         let doc: Self = decode_bytes(bytes)?;
         doc.card.validate(profile)?;
-        (doc.card.id.eq_hex(key) && valid_digest(&doc.digest))
-            .then_some(doc)
-            .ok_or(DbError::Corrupt)
+        if key != doc.card.id.key() || !valid_digest(&doc.digest) {
+            return Err(DbError::Corrupt);
+        }
+        Ok(doc)
     }
 
-    fn file_name_stack<'a>(&self, buf: &'a mut [u8; 100]) -> &'a str {
-        self.card.id.write_hex((&mut buf[..32]).try_into().unwrap());
-        buf[32] = b'-';
-        buf[33..97].copy_from_slice(self.digest.as_bytes());
-        buf[97..100].copy_from_slice(b".md");
-        std::str::from_utf8(buf).expect("ASCII filename")
+    fn file_name(&self) -> String {
+        format!("{}-{}.md", self.card.id.key(), self.digest)
+    }
+
+    fn contents(&self, db: &Database<'_>) -> Result<String> {
+        self.contents_in(&existing_works_for_read(db)?)
     }
 
     fn contents_in(&self, works_root: &Path) -> Result<String> {
-        let mut name_buf = [0u8; 100];
-        let path = works_root.join(self.file_name_stack(&mut name_buf));
-        let file = fs_util::open_regular_file(&path)
-            .ok()
-            .flatten()
+        let path = works_root.join(self.file_name());
+        crate::profile::single_file(&path)
+            .map_err(|_| DbError::Corrupt)?
             .ok_or(DbError::Corrupt)?;
-        if !fs_util::has_single_link(&file).unwrap_or(false) {
+        let text = fs_util::read_regular_utf8_bounded(&path, NOTE_BYTES)
+            .map_err(|_| DbError::Corrupt)?
+            .ok_or(DbError::Corrupt)?;
+        if sha(text.as_bytes()) != self.digest {
             return Err(DbError::Corrupt);
         }
-        let bytes = fs_util::read_file_bounded(&file, NOTE_BYTES).map_err(|_| DbError::Corrupt)?;
-        String::from_utf8(bytes)
-            .ok()
-            .filter(|t| sha_eq(t.as_bytes(), &self.digest))
-            .ok_or(DbError::Corrupt)
+        Ok(text)
     }
 }
 
@@ -735,7 +665,7 @@ pub(crate) fn work_files(
             let doc = Document::checked_bytes(profile, key, &record.value)?;
             let name = doc.file_name();
             let text = read_text(&name)?;
-            if text.len() > NOTE_BYTES || !sha_eq(text.as_bytes(), &doc.digest) {
+            if text.len() > NOTE_BYTES || sha(text.as_bytes()) != doc.digest {
                 return Err(DbError::Corrupt);
             }
             (doc.card, Some(name), text)
@@ -766,18 +696,26 @@ pub struct Note {
 }
 
 impl Note {
-    crate::getters! {
-        pub fn id(&self) -> NoteId { self.doc.card.id }
-        pub fn revision(&self) -> u64 { self.revision }
-        pub fn target(&self) -> NoteTarget { self.doc.card.target() }
-        pub fn conflict_of(&self) -> Option<NoteId> { self.doc.card.conflict_of }
-        pub fn markdown(&self) -> &str { &self.markdown }
-        pub fn append_target(&self) -> Option<AppendTarget> {
-            self.doc.card.selection(self.session, self.revision, None)
-        }
-        pub fn export(&self, db: &Database<'_>, path: &Path) -> Result<Vec<FrameIssue>> {
-            self.export_checked(db, path, || true)
-        }
+    pub fn id(&self) -> NoteId {
+        self.doc.card.id
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn target(&self) -> NoteTarget {
+        self.doc.card.target()
+    }
+    pub fn conflict_of(&self) -> Option<NoteId> {
+        self.doc.card.conflict_of
+    }
+    pub fn markdown(&self) -> &str {
+        &self.markdown
+    }
+    pub fn append_target(&self) -> Option<AppendTarget> {
+        self.doc.card.selection(self.session, self.revision, None)
+    }
+    pub fn export(&self, db: &Database<'_>, path: &Path) -> Result<Vec<FrameIssue>> {
+        self.export_checked(db, path, || true)
     }
 
     /// A read-only preview can request only an image referenced in this
@@ -869,12 +807,18 @@ impl Draft {
         Ok(draft)
     }
 
-    crate::getters! {
-        pub fn target(&self) -> NoteTarget { self.card.target() }
-        pub fn id(&self) -> NoteId { self.card.id }
-        pub fn conflict_of(&self) -> Option<NoteId> { self.card.conflict_of }
-        /// Identifies the stored checkpoint. `None` before the first one.
-        pub fn revision(&self) -> Option<u64> { self.checkpoint_revision }
+    pub fn target(&self) -> NoteTarget {
+        self.card.target()
+    }
+    pub fn id(&self) -> NoteId {
+        self.card.id
+    }
+    pub fn conflict_of(&self) -> Option<NoteId> {
+        self.card.conflict_of
+    }
+    /// Identifies the stored checkpoint. `None` before the first one.
+    pub fn revision(&self) -> Option<u64> {
+        self.checkpoint_revision
     }
 
     // The frozen client has exactly one document per stem. Reuse that
@@ -1394,7 +1338,7 @@ fn decode_frame(expected: &str, bytes: &[u8]) -> Result<image::DynamicImage> {
     if bytes.len() > IMAGE_LIMIT {
         return Err(DbError::Limit);
     }
-    if !sha_eq(bytes, expected) {
+    if sha(bytes) != expected {
         return Err(DbError::Corrupt);
     }
     // Do not accept a plausible header in place of a decodable image.

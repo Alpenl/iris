@@ -263,9 +263,15 @@ mod tests {
             windows_drive(r"\\?\c:\a\b"),
             Some(("file:///C:/".into(), r"a\b"))
         );
-        let bad =
-            r"\\server\share|C:\name:alternate|D:\AUX.txt|D:\COM².mp4|\\?\C:\old.\a|E:\..\x|C:/a/b";
-        for raw in bad.split('|') {
+        for raw in [
+            r"\\server\share",
+            r"C:\name:alternate",
+            r"D:\AUX.txt",
+            r"D:\COM².mp4",
+            r"\\?\C:\old.\a",
+            r"E:\..\x",
+            "C:/a/b",
+        ] {
             assert!(windows_drive(raw).is_none());
         }
     }
@@ -280,14 +286,41 @@ mod tests {
         for part in ["a", "dir/clip%20%231.mp4", "%E7%8C%AB/A%20+%20100%25.mp4"] {
             assert_eq!(absent(&format!("{p}{part}")), NotIndexed);
         }
-        let bad = "|a/|../x|./x|one//two|clip#1.mp4|x?query|%61|%2F|%5C|%00|%7F|%C2%80|%FF|%E7%8c%AB|has space|a\\b|a%";
-        for part in bad.split('|') {
+        for part in [
+            "",
+            "a/",
+            "../x",
+            "./x",
+            "one//two",
+            "clip#1.mp4",
+            "x?query",
+            "%61",
+            "%2F",
+            "%5C",
+            "%00",
+            "%7F",
+            "%C2%80",
+            "%FF",
+            "%E7%8c%AB",
+            "has space",
+            "a\\b",
+            "a%",
+        ] {
             assert_eq!(absent(&format!("{p}{part}")), Unsupported, "{part}");
         }
-        for r in "https://example.invalid/one|file://server/share|smb://host/path".split('|') {
+        for r in [
+            "https://example.invalid/one",
+            "file://server/share",
+            "smb://host/path",
+        ] {
             assert_eq!(absent(r), NonLocal);
         }
-        for o in "not-an-address|file:relative|file:////host/share|http://".split('|') {
+        for o in [
+            "not-an-address",
+            "file:relative",
+            "file:////host/share",
+            "http://",
+        ] {
             assert_eq!(absent(o), Unsupported);
         }
     }
