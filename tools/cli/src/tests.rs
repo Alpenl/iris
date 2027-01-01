@@ -376,17 +376,41 @@ fn hardening_regressions_cover_optional_headers_viewer_outputs_media_keys_and_ic
 
 #[test]
 fn cli_comment_permission_inference_toast_parity_and_utf8_diff_columns() {
-    // 1. infer_permissions ignores commented-out calls and detects backtick command literals.
-    let src = r#"
-// iris.ui.toast("commented out");
-/* iris.commands.run("bookmark.add"); iris.state.media.get("x"); */
-export function run(iris) {
-  iris.commands.run(`playback.toggle`);
-}
-"#;
-    let module = samples::compile_static("plugin.js", src).unwrap();
-    let inferred = samples::infer_permissions(None, src, &module);
-    assert_eq!(inferred, vec![iris_api::v2::Capability::ControlPlayback]);
+    // 1. AST-backed infer_permissions handles comments, regex literals, and `${...}` templates.
+    use iris_api::v2::Capability;
+    for (src, expected) in [
+        (
+            r#"// iris.ui.toast("commented out");
+            /* iris.commands.run("bookmark.add"); iris.state.media.get("x"); */
+            export function run(iris) { iris.commands.run(`playback.toggle`); }"#,
+            vec![Capability::ControlPlayback],
+        ),
+        (
+            r#"export function run(iris) {
+              const u = "https://example.com";
+              if (/https?:\/\//.test(u)) iris.ui.toast("ok");
+            }"#,
+            vec![Capability::Notifications],
+        ),
+        (
+            r#"export function run(iris) {
+              const r = /foo"bar/; // iris.commands.run('bookmark.add')
+              if (!r.test("x")) iris.ui.toast("ok");
+            }"#,
+            vec![Capability::Notifications],
+        ),
+        (
+            r#"export function run() {
+              const a = `${ /* iris.commands.run("bookmark.add") */ "clean" }`;
+              const b = `${"a`b"}`; // iris.ui.toast("commented")
+              return a + b;
+            }"#,
+            vec![],
+        ),
+    ] {
+        let module = samples::compile_static("plugin.js", src).unwrap();
+        assert_eq!(samples::infer_permissions(None, &module), expected, "{src}");
+    }
 
     // 2. CliHostBridge::toast rejects empty/whitespace and control/BiDi characters matching host.
     let toast_manifest = json!({

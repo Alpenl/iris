@@ -97,6 +97,10 @@ impl JsStr {
     pub(crate) fn ptr_id(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
     }
+    #[inline(always)]
+    pub(crate) fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
 
     pub(crate) fn try_append_in_place(&mut self, piece: &str) -> bool {
         let Some(inner) = Arc::get_mut(&mut self.0) else {

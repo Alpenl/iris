@@ -440,99 +440,29 @@ pub(super) fn javascript(bytes: &[u8]) -> Result<&'static str, Diagnostic> {
     Ok("script_declaration")
 }
 
-/// Strip `//` and `/* ... */` JS comments while preserving `'...'`, `"..."`, and `` `...` `` literals.
-fn strip_js_comments(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            q @ (b'\'' | b'"' | b'`') => {
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i = (i + 2).min(bytes.len());
-                    } else if bytes[i] == q {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-                out.push_str(&src[start..i]);
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                out.push(' ');
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-                out.push(' ');
-            }
-            _ => {
-                let ch = src[i..].chars().next().unwrap_or(' ');
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    out
-}
-
-/// Statically determine the minimal V2 capabilities for a script source without executing it.
+/// Statically determine the minimal V2 capabilities from the parsed AST without executing it.
 pub(crate) fn infer_permissions(
     header: Option<&ScriptHeader>,
-    js_source: &str,
     module: &CompiledModule,
 ) -> Vec<Capability> {
     if let Some(explicit) = header.and_then(|h| h.permissions.as_ref()) {
         return explicit.clone();
     }
-    let clean = strip_js_comments(js_source);
-    let mut caps = BTreeSet::new();
-    let has_str = |s: &str| {
-        clean.contains(&format!("\"{s}\""))
-            || clean.contains(&format!("'{s}'"))
-            || clean.contains(&format!("`{s}`"))
-    };
-    if has_str("bookmark.add") {
-        caps.insert(Capability::Annotations);
-    }
-    if [
-        "playback.toggle",
-        "playback.play",
-        "playback.pause",
-        "playback.seek",
+    let u = module.static_host_usage();
+    let is_viewer = header.is_some_and(|h| matches!(h.contributes, Some(Contribution::Viewers(_))));
+    [
+        (u.annotations_cmd, Capability::Annotations),
+        (u.playback_cmd, Capability::ControlPlayback),
+        (u.notifications, Capability::Notifications),
+        (u.read_state, Capability::ReadState),
+        (module.has_entry(EntryExport::Panel), Capability::UiSidebar),
+        (is_viewer, Capability::ReadSelectedResource),
     ]
     .into_iter()
-    .any(has_str)
-    {
-        caps.insert(Capability::ControlPlayback);
-    }
-    if clean.contains(".toast(") {
-        caps.insert(Capability::Notifications);
-    }
-    if [".media.get(", ".media.set(", ".media.update("]
-        .into_iter()
-        .any(|p| clean.contains(p))
-    {
-        caps.insert(Capability::ReadState);
-    }
-    if module.has_entry(EntryExport::Panel) {
-        caps.insert(Capability::UiSidebar);
-    }
-    if header.is_some_and(|h| matches!(h.contributes, Some(Contribution::Viewers(_)))) {
-        caps.insert(Capability::ReadSelectedResource);
-    }
-    caps.into_iter().collect()
+    .filter_map(|(used, cap)| used.then_some(cap))
+    .collect::<BTreeSet<_>>()
+    .into_iter()
+    .collect()
 }
 
 pub(crate) fn validate_extended_script(manifest: &Manifest) -> Result<(), &'static str> {
@@ -552,7 +482,6 @@ pub(crate) fn synthesize_manifest(
     header: Option<&ScriptHeader>,
     default_id: &str,
     default_name: &str,
-    js_source: &str,
     module: &CompiledModule,
 ) -> Result<Value, Diagnostic> {
     let id = header.map_or(default_id, |h| h.id.as_str());
@@ -560,7 +489,7 @@ pub(crate) fn synthesize_manifest(
         .and_then(|h| h.name.as_deref())
         .unwrap_or_else(|| if header.is_some() { id } else { default_name });
     let version = header.and_then(|h| h.version.as_deref()).unwrap_or("0.0.1");
-    let permissions = infer_permissions(header, js_source, module);
+    let permissions = infer_permissions(header, module);
 
     let mut commands = Vec::new();
     let mut viewer_value = None;

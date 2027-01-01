@@ -39,6 +39,11 @@ impl TestHost {
     }
 }
 
+fn run_with(src: &str, limits: Limits, host: &mut TestHost) -> Result<(), ScriptError> {
+    let m = CompiledModule::compile(src, &limits)?;
+    ScriptInstance::new(&m, limits, host)?.run(host)
+}
+
 impl HostBridge for TestHost {
     fn run_command(&mut self, id: &str) -> Result<(), HostError> {
         self.total_host_calls.fetch_add(1, Ordering::SeqCst);
@@ -851,56 +856,31 @@ fn traps_exponential_shared_dag_in_ui_children_and_panel_output() {
         ..Limits::default()
     };
 
-    // 1. 31-deep shared-ref array DAG passed into createElement children
-    let dag_create = r#"
-export function panel(ui) {
-  let a = [null, null];
-  for (let i = 0; i < 31; i++) a = [a, a];
-  return createElement(ui.Section, null, a);
-}
-"#;
-    let m1 = CompiledModule::compile(dag_create, &limits).unwrap();
     let mut host = TestHost::new();
-    let mut inst1 = ScriptInstance::new(&m1, limits, &mut host).unwrap();
-    let err1 = inst1.render_panel(&mut host).unwrap_err();
-    assert!(
-        matches!(
-            err1,
-            ScriptError::CollectionLimitExceeded { .. } | ScriptError::StepLimitExceeded { .. }
-        ),
-        "expected bounded trap on createElement DAG, got {err1:?}"
-    );
+    for dag_panel in [
+        r#"export function panel(ui) { let a = [null, null]; for (let i = 0; i < 31; i++) a = [a, a]; return createElement(ui.Section, null, a); }"#,
+        r#"export function panel() { let a = [null, null]; for (let i = 0; i < 31; i++) a = [a, a]; return a; }"#,
+    ] {
+        let m = CompiledModule::compile(dag_panel, &limits).unwrap();
+        let err = ScriptInstance::new(&m, limits, &mut host)
+            .unwrap()
+            .render_panel(&mut host)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ScriptError::CollectionLimitExceeded { .. } | ScriptError::StepLimitExceeded { .. }
+            ),
+            "got {err:?}"
+        );
+    }
 
-    // 2. 31-deep shared-ref array DAG returned directly from panel()
-    let dag_panel = r#"
-export function panel() {
-  let a = [null, null];
-  for (let i = 0; i < 31; i++) a = [a, a];
-  return a;
-}
-"#;
-    let m2 = CompiledModule::compile(dag_panel, &limits).unwrap();
-    let mut inst2 = ScriptInstance::new(&m2, limits, &mut host).unwrap();
-    let err2 = inst2.render_panel(&mut host).unwrap_err();
-    assert!(
-        matches!(
-            err2,
-            ScriptError::CollectionLimitExceeded { .. } | ScriptError::StepLimitExceeded { .. }
-        ),
-        "expected bounded trap on panel() DAG, got {err2:?}"
-    );
-
-    // 3. 31-deep shared-ref array DAG returned from open() viewer
-    let dag_viewer = r#"
-export function open() {
-  let a = [null, null];
-  for (let i = 0; i < 31; i++) a = [a, a];
-  return a;
-}
-"#;
+    let dag_viewer = r#"export function open() { let a = [null, null]; for (let i = 0; i < 31; i++) a = [a, a]; return a; }"#;
     let m3 = CompiledModule::compile(dag_viewer, &limits).unwrap();
-    let mut inst3 = ScriptInstance::new(&m3, limits, &mut host).unwrap();
-    let err3 = inst3.open_viewer(&mut host).unwrap_err();
+    let err3 = ScriptInstance::new(&m3, limits, &mut host)
+        .unwrap()
+        .open_viewer(&mut host)
+        .unwrap_err();
     assert!(
         matches!(
             err3,
@@ -920,108 +900,49 @@ fn blocks_oom_bypasses_in_json_object_spread_and_regex() {
     };
     let mut host = TestHost::new();
 
-    // 1a. Shared Arc<str> DAG expansion in JSON.stringify
-    let json_dag = r#"
-export function run() {
-  const s = "a".repeat(32000);
-  let a = [s, s];
-  for (let i = 0; i < 14; i++) a = [a, a];
-  return JSON.stringify(a);
-}
-"#;
-    let m1 = CompiledModule::compile(json_dag, &limits).unwrap();
-    let mut inst1 = ScriptInstance::new(&m1, limits, &mut host).unwrap();
-    assert_eq!(
-        inst1.run(&mut host),
-        Err(ScriptError::StringLimitExceeded {
-            limit: limits.max_string_bytes
-        })
-    );
+    for str_bomb in [
+        r#"export function run() { const s = "a".repeat(32000); let a = [s, s]; for (let i = 0; i < 14; i++) a = [a, a]; return JSON.stringify(a); }"#,
+        r#"export function run() { const arr = []; for (let i = 0; i < 900; i++) arr.push([1, 2, 3, 4, 5, 6, 7, 8]); return JSON.stringify(arr, null, 10); }"#,
+    ] {
+        assert_eq!(
+            run_with(str_bomb, limits, &mut host),
+            Err(ScriptError::StringLimitExceeded {
+                limit: limits.max_string_bytes
+            })
+        );
+    }
 
-    // 1b. Shared Arc<str> DAG expansion in state.media.set
-    let media_dag = r#"
-export function run(iris) {
-  const s = "a".repeat(32000);
-  let a = [s, s];
-  for (let i = 0; i < 14; i++) a = [a, a];
-  iris.state.media.set("dag", a);
-}
-"#;
-    let m2 = CompiledModule::compile(media_dag, &limits).unwrap();
-    let mut inst2 = ScriptInstance::new(&m2, limits, &mut host).unwrap();
-    assert_eq!(
-        inst2.run(&mut host),
-        Err(ScriptError::HeapLimitExceeded {
-            limit: limits.max_heap_bytes
-        })
-    );
+    for heap_bomb in [
+        r#"export function run(iris) { const s = "a".repeat(32000); let a = [s, s]; for (let i = 0; i < 14; i++) a = [a, a]; iris.state.media.set("dag", a); }"#,
+        r#"export function run() { const k1 = "k".repeat(40000), k2 = "m".repeat(40000), base = { [k1]: 1, [k2]: 2 }, copies = []; for (let i = 0; i < 20; i++) copies.push({ ...base }); }"#,
+    ] {
+        assert_eq!(
+            run_with(heap_bomb, limits, &mut host),
+            Err(ScriptError::HeapLimitExceeded {
+                limit: limits.max_heap_bytes
+            })
+        );
+    }
 
-    // 1c. Pretty-printed JSON.stringify bounded by BoundedWriter
-    let pretty_bomb = r#"
-export function run() {
-  const arr = [];
-  for (let i = 0; i < 900; i++) arr.push([1, 2, 3, 4, 5, 6, 7, 8]);
-  return JSON.stringify(arr, null, 10);
-}
-"#;
-    let m3 = CompiledModule::compile(pretty_bomb, &limits).unwrap();
-    let mut inst3 = ScriptInstance::new(&m3, limits, &mut host).unwrap();
-    assert_eq!(
-        inst3.run(&mut host),
-        Err(ScriptError::StringLimitExceeded {
-            limit: limits.max_string_bytes
-        })
-    );
-
-    // 2. Object spread key-cloning OOM bypass
-    let spread_keys = r#"
-export function run() {
-  const k1 = "k".repeat(40000);
-  const k2 = "m".repeat(40000);
-  const base = { [k1]: 1, [k2]: 2 };
-  const copies = [];
-  for (let i = 0; i < 20; i++) copies.push({ ...base });
-}
-"#;
-    let m4 = CompiledModule::compile(spread_keys, &limits).unwrap();
-    let mut inst4 = ScriptInstance::new(&m4, limits, &mut host).unwrap();
-    assert_eq!(
-        inst4.run(&mut host),
-        Err(ScriptError::HeapLimitExceeded {
-            limit: limits.max_heap_bytes
-        })
-    );
-
-    // 3a. Regex class-item explosion
-    let regex_class_bomb = r#"
-export function run() {
-  return new RegExp("[" + "a".repeat(2000) + "]{250}");
-}
-"#;
-    let m5 = CompiledModule::compile(regex_class_bomb, &limits).unwrap();
-    let mut inst5 = ScriptInstance::new(&m5, limits, &mut host).unwrap();
     assert!(matches!(
-        inst5.run(&mut host),
+        run_with(
+            r#"export function run() { return new RegExp("[" + "a".repeat(2000) + "]{250}"); }"#,
+            limits,
+            &mut host
+        ),
         Err(ScriptError::Runtime { .. })
     ));
 
-    // 3b. Retained regex heap accounting
-    let regex_heap_bomb = r#"
-export function run() {
-  const res = [];
-  for (let i = 0; i < 200; i++) {
-    res.push(new RegExp("[a-z0-9]{20}"));
-  }
-}
-"#;
     let tight_regex = Limits {
         max_heap_bytes: 64 * 1024,
         ..limits
     };
-    let m6 = CompiledModule::compile(regex_heap_bomb, &tight_regex).unwrap();
-    let mut inst6 = ScriptInstance::new(&m6, tight_regex, &mut host).unwrap();
     assert_eq!(
-        inst6.run(&mut host),
+        run_with(
+            r#"export function run() { const res = []; for (let i = 0; i < 200; i++) res.push(new RegExp("[a-z0-9]{20}")); }"#,
+            tight_regex,
+            &mut host
+        ),
         Err(ScriptError::HeapLimitExceeded {
             limit: tight_regex.max_heap_bytes
         })
@@ -1672,75 +1593,52 @@ export function run(iris) {
         Err(ScriptError::ForbiddenProperty { .. })
     ));
 
-    // 11. replaceAll pre-checks max_string_bytes cleanly
     let tight_str = Limits {
         max_string_bytes: 32,
         ..Limits::default()
     };
-    let rep_mod = CompiledModule::compile(
+    for s in [
         r#"export function run() { return "aaaaaaaaaa".replaceAll("a", "12345"); }"#,
-        &tight_str,
-    )
-    .unwrap();
-    let mut rep_inst = ScriptInstance::new(&rep_mod, tight_str, &mut host).unwrap();
-    assert!(matches!(
-        rep_inst.run(&mut host),
-        Err(ScriptError::StringLimitExceeded { limit: 32 })
-    ));
+        r#"export function run() { return "a".padStart(1000, "x"); }"#,
+        r#"export function run() { return "a".padEnd(15, "你"); }"#,
+        r#"export function run() { return Object.fromEntries([["k".repeat(30) + "zzzz", 1]]); }"#,
+    ] {
+        assert_eq!(
+            run_with(s, tight_str, &mut host),
+            Err(ScriptError::StringLimitExceeded { limit: 32 }),
+            "{s}"
+        );
+    }
 
-    // 12. Viewer output enforces max_collection_len on combined body + blocks (limit >= 20 so host `ui` builds)
     let tight_col = Limits {
         max_collection_len: 20,
         ..Limits::default()
     };
     let viewer_mod = CompiledModule::compile(
-        r#"
-export function open(view) {
-  const blocks = [];
-  for (let i = 0; i < 20; i++) blocks.push({ kind: "text", text: String(i) });
-  return { title: "v", body: "hi", blocks };
-}
-"#,
+        r#"export function open() { const blocks = []; for (let i = 0; i < 20; i++) blocks.push({ kind: "text", text: String(i) }); return { title: "v", body: "hi", blocks }; }"#,
         &tight_col,
     )
     .unwrap();
-    let mut viewer_inst = ScriptInstance::new(&viewer_mod, tight_col, &mut host).unwrap();
     assert_eq!(
-        viewer_inst.open_viewer(&mut host),
+        ScriptInstance::new(&viewer_mod, tight_col, &mut host)
+            .unwrap()
+            .open_viewer(&mut host),
         Err(ScriptError::CollectionLimitExceeded { limit: 20 })
     );
 
-    // 13. Wave 3 adversarial pass: padStart/padEnd exact UTF-8 & oversize rejection,
-    //     split(/a/y) unsticky, Array HOF thisArg, overflow-safe Math.hypot, arrow `new` rejection,
-    //     spread string collection limit, Object.fromEntries duplicate keys & panel layout limit.
-    let w3_mod = CompiledModule::compile(
-        r#"
-export function run(iris) {
-  const ctx = { bias: 10 };
-  const mapped = [1, 2, 3].map(function (x) { return x + this.bias; }, ctx);
-  const splitSticky = "ba".split(/a/y);
-  const hypotVal = Math.hypot(1e200, 1e200);
-  const redos = /^(a+)+$/.test("a".repeat(60) + "!");
-  let arrowNewThrew = false;
-  try {
-    new (() => {})();
-  } catch (_e) {
-    arrowNewThrew = true;
-  }
-  iris.state.media.set("w3", {
-    mapped,
-    splitSticky,
-    hypotFinite: Number.isFinite(hypotVal) && hypotVal > 1.4e200,
-    redos,
-    arrowNewThrew,
-  });
-}
-"#,
-        &limits,
+    run_with(
+        r#"export function run(iris) {
+          const ctx = { bias: 10 }, mapped = [1, 2, 3].map(function (x) { return x + this.bias; }, ctx);
+          const splitSticky = "ba".split(/a/y), hypotVal = Math.hypot(1e200, 1e200);
+          const redos = /^(a+)+$/.test("a".repeat(60) + "!");
+          let arrowNewThrew = false;
+          try { new (() => {})(); } catch (_e) { arrowNewThrew = true; }
+          iris.state.media.set("w3", { mapped, splitSticky, hypotFinite: Number.isFinite(hypotVal) && hypotVal > 1.4e200, redos, arrowNewThrew });
+        }"#,
+        limits,
+        &mut host,
     )
     .unwrap();
-    let mut w3_inst = ScriptInstance::new(&w3_mod, limits, &mut host).unwrap();
-    w3_inst.run(&mut host).unwrap();
     assert_eq!(
         host.media_state.get("w3"),
         Some(&json!({
@@ -1752,65 +1650,28 @@ export function run(iris) {
         }))
     );
 
-    // Oversize ASCII padStart and 3-byte CJK padEnd both trip StringLimitExceeded cleanly
-    for pad_src in [
-        r#"export function run() { return "a".padStart(1000, "x"); }"#,
-        r#"export function run() { return "a".padEnd(15, "你"); }"#,
-    ] {
-        let pm = CompiledModule::compile(pad_src, &tight_str).unwrap();
-        let mut pi = ScriptInstance::new(&pm, tight_str, &mut host).unwrap();
-        assert_eq!(
-            pi.run(&mut host),
-            Err(ScriptError::StringLimitExceeded { limit: 32 }),
-            "expected StringLimitExceeded for `{pad_src}`"
-        );
-    }
-
-    // String spread enforces max_collection_len
-    let spread_mod = CompiledModule::compile(
-        r#"export function run() { return [..."abcdefghijklmnopqrstu"]; }"#,
-        &tight_col,
-    )
-    .unwrap();
-    let mut spread_inst = ScriptInstance::new(&spread_mod, tight_col, &mut host).unwrap();
     assert_eq!(
-        spread_inst.run(&mut host),
+        run_with(
+            r#"export function run() { return [..."abcdefghijklmnopqrstu"]; }"#,
+            tight_col,
+            &mut host
+        ),
         Err(ScriptError::CollectionLimitExceeded { limit: 20 })
     );
 
-    // Duplicate keys at exact max_collection_len capacity succeed (overwrite in place).
-    let dup_mod = CompiledModule::compile(
-        r#"
-export function run(iris) {
-  const o = {
-    k0:0, k1:1, k2:2, k3:3, k4:4, k5:5, k6:6, k7:7, k8:8, k9:9,
-    k10:10, k11:11, k12:12, k13:13, k14:14, k15:15, k16:16, k17:17, k18:18, k19:19,
-    k0:99,
-  };
-  const f = Object.fromEntries([["x", 1], ["y", 2], ["x", 7]]);
-  iris.state.media.set("dup", { k0: o.k0, len: Object.keys(o).length, fx: f.x });
-}
-"#,
-        &tight_col,
+    run_with(
+        r#"export function run(iris) {
+          const o = { k0:0, k1:1, k2:2, k3:3, k4:4, k5:5, k6:6, k7:7, k8:8, k9:9, k10:10, k11:11, k12:12, k13:13, k14:14, k15:15, k16:16, k17:17, k18:18, k19:19, k0:99 };
+          const f = Object.fromEntries([["x", 1], ["y", 2], ["x", 7]]);
+          iris.state.media.set("dup", { k0: o.k0, len: Object.keys(o).length, fx: f.x });
+        }"#,
+        tight_col,
+        &mut host,
     )
     .unwrap();
-    let mut dup_inst = ScriptInstance::new(&dup_mod, tight_col, &mut host).unwrap();
-    dup_inst.run(&mut host).unwrap();
     assert_eq!(
         host.media_state.get("dup"),
         Some(&json!({ "k0": 99, "len": 20, "fx": 7 }))
-    );
-
-    // Object.fromEntries oversized key trips StringLimitExceeded
-    let big_key_mod = CompiledModule::compile(
-        r#"export function run() { return Object.fromEntries([["k".repeat(30) + "zzzz", 1]]); }"#,
-        &tight_str,
-    )
-    .unwrap();
-    let mut big_key_inst = ScriptInstance::new(&big_key_mod, tight_str, &mut host).unwrap();
-    assert_eq!(
-        big_key_inst.run(&mut host),
-        Err(ScriptError::StringLimitExceeded { limit: 32 })
     );
 
     // 14. Wave 3 Pass 2: arrow parser backtracking DoS, Array.fill(start > end) panic,
@@ -2085,4 +1946,52 @@ fn string_plus_equals_runs_under_default_4mib_heap_without_false_oom() {
         .run(&mut host)
         .unwrap();
     assert_eq!(host.media_state.get("len"), Some(&json!(31890)));
+}
+
+#[test]
+fn failed_string_plus_equals_preserves_live_binding_across_string_and_heap_limits() {
+    let mut host = TestHost::default();
+    let str_lim = Limits {
+        max_string_bytes: 64,
+        ..Limits::default()
+    };
+    let m_str = CompiledModule::compile(
+        r#"let buf = "seed"; buf += "-ok";
+        export function run() { buf += "x".repeat(60); }
+        export function panel() { return { id: "p", label: buf }; }"#,
+        &str_lim,
+    )
+    .unwrap();
+    let mut inst_str = ScriptInstance::new(&m_str, str_lim, &mut host).unwrap();
+    assert_eq!(
+        inst_str.run(&mut host),
+        Err(ScriptError::StringLimitExceeded { limit: 64 })
+    );
+    assert_eq!(
+        inst_str.render_panel(&mut host).unwrap()[0].label,
+        "seed-ok"
+    );
+
+    let heap_lim = Limits {
+        max_heap_bytes: 64 * 1024,
+        max_string_bytes: 64 * 1024,
+        ..Limits::default()
+    };
+    for src in [
+        r#"let buf = "a".repeat(32768); const alias = buf;
+        export function run() { buf += "b".repeat(28672); }
+        export function panel() { return { id: "p", label: `${typeof buf}:${buf.length}:${buf === alias}` }; }"#,
+        r#"let buf = "a".repeat(32768); buf += "!";
+        export function run() { buf += "b".repeat(32000); }
+        export function panel() { return { id: "p", label: `${typeof buf}:${buf.length}` }; }"#,
+    ] {
+        let m = CompiledModule::compile(src, &heap_lim).unwrap();
+        let mut inst = ScriptInstance::new(&m, heap_lim, &mut host).unwrap();
+        assert_eq!(
+            inst.run(&mut host),
+            Err(ScriptError::HeapLimitExceeded { limit: 64 * 1024 })
+        );
+        let label = &inst.render_panel(&mut host).unwrap()[0].label;
+        assert!(label.starts_with("string:3276"), "got {label}");
+    }
 }

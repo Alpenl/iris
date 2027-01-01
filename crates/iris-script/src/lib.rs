@@ -30,8 +30,8 @@ pub use crate::{
     error::{CallbackId, HostError, ScriptError, SourceSpan},
     limits::Limits,
     types::{
-        ControlAction, ControlDescriptor, EntryExport, HostBridge, PanelOutput, ViewerBlock,
-        ViewerOutput,
+        ControlAction, ControlDescriptor, EntryExport, HostBridge, PanelOutput, StaticHostUsage,
+        ViewerBlock, ViewerOutput,
     },
 };
 
@@ -46,6 +46,7 @@ pub struct CompiledModule {
     program: Arc<Program>,
     entry_exports: Vec<EntryExport>,
     export_names: Vec<String>,
+    host_usage: StaticHostUsage,
 }
 
 impl CompiledModule {
@@ -63,7 +64,13 @@ impl CompiledModule {
             program: Arc::new(program),
             entry_exports: summary.entry_exports,
             export_names: summary.export_names,
+            host_usage: summary.host_usage,
         })
+    }
+
+    /// Static AST summary of host commands and bridge methods referenced in the module.
+    pub fn static_host_usage(&self) -> StaticHostUsage {
+        self.host_usage
     }
 
     /// Recognized entry exports declared by this module (`activate`, `run`, `panel`, `open`).
@@ -195,5 +202,7 @@ mod send_sync_checks {
         assert_sync::<PanelOutput>();
         assert_send::<ViewerOutput>();
         assert_sync::<ViewerOutput>();
+        assert_send::<StaticHostUsage>();
+        assert_sync::<StaticHostUsage>();
     }
 }

@@ -188,7 +188,6 @@ impl Source {
                     Some(&header),
                     "demo.script",
                     "Script",
-                    text,
                     &module,
                 )?;
                 Ok(PreparedScript {
@@ -233,7 +232,6 @@ impl Source {
                     header.as_ref(),
                     default_id,
                     default_name,
-                    &js_source,
                     &module,
                 )?;
                 Ok(PreparedScript {

@@ -440,20 +440,57 @@ impl Heap {
         self.env_with_mutable_arc(env, name, false, span, span, |b| b.value = value)
     }
 
-    pub(crate) fn env_take_matching_str(&mut self, mut env: EnvId, name: &Arc<str>, ptr: usize) {
-        loop {
-            let cur = self.envs.get_mut(env.0);
-            if let Some(binding) = cur.bindings.get_mut_arc(name) {
-                if binding.mutable
-                    && matches!(&binding.value, Value::String(s) if s.ptr_id() == ptr)
-                {
-                    binding.value = Value::Undefined;
+    pub(crate) fn env_add_assign_str(
+        &mut self,
+        mut env: EnvId,
+        name: &Arc<str>,
+        old_s: JsStr,
+        rhs: &str,
+        span: Option<SourceSpan>,
+    ) -> Result<Value, ScriptError> {
+        let target = loop {
+            let cur = self.envs.get(env.0);
+            if let Some(b) = cur.bindings.get_arc(name) {
+                if !b.mutable {
+                    return Err(ScriptError::runtime(
+                        format!("cannot assign to `const` variable `{name}`"),
+                        span,
+                    ));
                 }
-                return;
+                break env.0;
             }
-            let Some(p) = cur.parent else { return };
-            env = p;
+            env = cur.parent.ok_or_else(|| {
+                ScriptError::runtime(format!("undeclared variable `{name}`"), span)
+            })?;
+        };
+        let same = !rhs.is_empty()
+            && old_s.strong_count() == 2
+            && self.envs.get(target).bindings.get_arc(name).is_some_and(
+                |b| matches!(&b.value, Value::String(s) if s.ptr_id() == old_s.ptr_id()),
+            );
+        if same {
+            let new_len = old_s.len().saturating_add(rhs.len());
+            if new_len > self.limits.max_string_bytes {
+                return Err(ScriptError::StringLimitExceeded {
+                    limit: self.limits.max_string_bytes,
+                });
+            }
+            self.charge_bytes(rhs.len())?;
+            drop(old_s);
+            if let Some(b) = self.envs.get_mut(target).bindings.get_mut_arc(name)
+                && let Value::String(cur_s) = &mut b.value
+            {
+                let ok = cur_s.try_append_in_place(rhs);
+                debug_assert!(ok);
+                return Ok(b.value.clone());
+            }
+            unreachable!()
         }
+        let val = Value::String(self.concat_js_str(old_s, rhs)?);
+        if let Some(b) = self.envs.get_mut(target).bindings.get_mut_arc(name) {
+            b.value = val.clone();
+        }
+        Ok(val)
     }
 
     pub(crate) fn env_update_number_arc(

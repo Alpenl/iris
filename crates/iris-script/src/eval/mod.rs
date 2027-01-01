@@ -1606,16 +1606,13 @@ impl Vm {
                     {
                         let rv = self.eval_expr(value_expr, frame, host)?;
                         let rs = self.value_to_string(&rv, host)?;
-                        self.heap
-                            .env_take_matching_str(frame.env, name, old_s.ptr_id());
-                        let next_val = Value::String(self.heap.concat_js_str(old_s, &rs)?);
-                        self.heap.env_assign_arc(
+                        return self.heap.env_add_assign_str(
                             frame.env,
                             name,
-                            next_val.clone(),
+                            old_s,
+                            &rs,
                             Some(*ispan),
-                        )?;
-                        return Ok(next_val);
+                        );
                     }
                     let Some(v) =
                         self.eval_compound_rhs(op, old.clone(), value_expr, span, frame, host)?
