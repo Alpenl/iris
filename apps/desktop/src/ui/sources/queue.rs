@@ -701,6 +701,9 @@ mod tests {
         }
         let mut another = remote_key;
         another.content.0 += 1;
+        let queued = rq
+            .lookup(scope, remote_key)
+            .expect("the original grant survived playback");
         for key in [remote_key, another] {
             let mut candidate = queued.clone();
             let token = rq.source_token(scope, 43);
