@@ -5,6 +5,7 @@ import base64
 import hashlib
 import http.client
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -15,7 +16,7 @@ import tempfile
 import tomllib
 import unittest
 import zipfile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 if __package__:
     from . import probe_batch3_plugins as b3
@@ -350,6 +351,61 @@ class Batch4WebDavServerTests(unittest.TestCase):
             )
             self.assertEqual(st, 207)
 
+    def test_disable_marker_catches_requests_before_the_desktop_test_exits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "source.disabled"
+            with self.assertRaisesRegex(RuntimeError, "withdrawal marker"):
+                webdav._require_withdrawal(marker)
+            with (
+                webdav.LoopbackWebDavServer(files={"a": b"data"}, auth_mode="basic",
+                    username="scope", password="temporary", revoke_marker_path=marker) as basic,
+                webdav.LoopbackWebDavServer(files={"a": b"data"}, auth_mode="digest",
+                    username="scope", password="temporary", revoke_marker_path=marker) as digest,
+            ):
+                marker.touch(exist_ok=False)
+                webdav._require_withdrawal(marker)
+                for server in (basic, digest):
+                    self.assertEqual(_http_request(server.port, "GET", "/dav/a")[0], 401)
+                    self.assertEqual(server.snapshot_audit()["post_revoke_request_count"], 1)
+            marker.write_bytes(b"invalid")
+            with self.assertRaisesRegex(RuntimeError, "withdrawal marker"):
+                webdav._require_withdrawal(marker)
+
+    def test_protected_rust_probe_checks_both_streams_and_never_echoes_failure_output(self):
+        token = "test-password!"
+        protected = webdav._protected_output("test-user", token)
+        ok = "running 1 test\ntest probe ... ok\ntest result: ok. 1 passed; 0 failed;\n"
+        for value in protected:
+            for stdout, stderr in ((ok + value, ""), (ok, value)):
+                completed = subprocess.CompletedProcess([], 0, stdout=stdout, stderr=stderr)
+                with patch.object(b3.subprocess, "run", return_value=completed) as run:
+                    with self.assertRaisesRegex(RuntimeError, "protected probe data") as raised:
+                        b3.run_exact_rust_test(Path("test"), "probe", {}, Path(), protected_output=protected)
+                    self.assertNotIn(value, str(raised.exception))
+                    self.assertIn("--show-output", run.call_args.args[0])
+        completed = subprocess.CompletedProcess([], 1, stdout="output-data", stderr="private-detail")
+        with patch.object(b3.subprocess, "run", return_value=completed):
+            with self.assertRaisesRegex(RuntimeError, "output withheld") as raised:
+                b3.run_exact_rust_test(Path("test"), "probe", {}, Path(), protected_output=protected)
+            self.assertNotRegex(str(raised.exception), "output-data|private-detail")
+
+    def test_macos_environment_preserves_linked_decoder_unless_an_override_was_provided(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            override = root / "explicit"
+            override.mkdir()
+            with (patch.object(webdav.sys, "platform", "darwin"),
+                  patch.dict(os.environ, {"DYLD_LIBRARY_PATH": "prior"}, clear=True),
+                  patch.object(Path, "is_dir", return_value=True)):
+                default = webdav.isolated_env_with_mpv(root)
+                self.assertEqual(default["DYLD_LIBRARY_PATH"], "prior")
+                self.assertNotIn("MPV_LIB_DIR", default)
+                explicit = webdav.isolated_env_with_mpv(root, mpv_lib_dir=override)
+                self.assertEqual(explicit["MPV_LIB_DIR"], str(override))
+                self.assertEqual(explicit["DYLD_LIBRARY_PATH"], f"{override}:prior")
+                os.environ["MPV_LIB_DIR"] = str(override)
+                self.assertEqual(webdav.isolated_env_with_mpv(root), explicit)
+
     def test_verify_webdav_orchestrates_basic_digest_and_external_package_end_to_end(self):
         with tempfile.TemporaryDirectory(prefix="iris-b4-orch-") as tmp:
             root = Path(tmp).resolve()
@@ -385,9 +441,12 @@ class Batch4WebDavServerTests(unittest.TestCase):
 
             captured_spec: dict = {}
 
-            def fake_run_rust_test(binary, test_name, env, cwd):
+            def fake_run_rust_test(binary, test_name, env, cwd, *, protected_output):
                 self.assertEqual(test_name, webdav.WEBDAV_EXTERNAL_PROBE_TEST)
-                spec = json.loads(Path(env["IRIS_BATCH4_WEBDAV_SPEC"]).read_text(encoding="utf-8"))
+                spec_path = Path(env["IRIS_BATCH4_WEBDAV_SPEC"])
+                spec = json.loads(spec_path.read_text(encoding="utf-8"))
+                self.assertIn(spec["password"], protected_output)
+                self.assertIn(spec["wrong_password"], protected_output)
                 captured_spec.update(spec)
                 # Drive real loopback HTTP requests against both servers as the Rust test would.
                 basic_port = int(spec["basic_url"].split(":")[2].split("/")[0])
@@ -429,6 +488,7 @@ class Batch4WebDavServerTests(unittest.TestCase):
                     headers={"Authorization": a3, "Range": "bytes=0-9"},
                 )
                 self.assertEqual(d4, 206)
+                spec_path.with_suffix(".disabled").touch(exist_ok=False)
                 return f"running 1 test\ntest {test_name} ... ok\ntest result: ok. 1 passed; 0 failed;"
 
             with (
@@ -785,6 +845,7 @@ class Batch4V03AndV10Tests(unittest.TestCase):
             fake_iris = root / "iris.exe"
             fake_iris.write_bytes(b"MZstub")
             candidate = _source_candidate(root)
+            server = Mock(base_url="http://127.0.0.1:18080/dav/")
 
             for label, invoke in [
                 (
@@ -792,7 +853,7 @@ class Batch4V03AndV10Tests(unittest.TestCase):
                     lambda: webdav.run_webdav_windows_uia(
                         fake_iris,
                         webdav_package=candidate,
-                        webdav_url="http://127.0.0.1:18080/dav/",
+                        server=server,
                         username="alice",
                         password="S3cret-UIA-Password!",
                         unknown_filename="deck.cards",
@@ -822,6 +883,9 @@ class Batch4V03AndV10Tests(unittest.TestCase):
                         calls.append(("run", [str(c) for c in cmd]))
                         if "--init-profile" in cmd:
                             return subprocess.CompletedProcess(cmd, 0, stdout="profile initialized\n", stderr="")
+                        if label == "webdav_uia":
+                            self.assertEqual(server.revoke_marker_path, Path(kwargs["cwd"]) / "source-disconnected")
+                            server.revoke_marker_path.touch(exist_ok=False)
                         out = "webdav-auth-uia-ok\n" if label == "webdav_uia" else "v10-uia-ok\n"
                         return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
 
@@ -848,6 +912,7 @@ class Batch4V03AndV10Tests(unittest.TestCase):
                     self.assertEqual(calls[1][1][1:3], calls[0][1][1:3])
                     self.assertIn("-Mta", calls[2][1])
                     if label == "webdav_uia":
+                        server.mark_revoked.assert_called_once_with()
                         self.assertEqual(res["source_installation"], "ordinary")
                         self.assertEqual(res["installed_sha256"], b3.sha256_file(candidate))
                         self.assertEqual(Path(calls[1][1][-1]).name, candidate.name)

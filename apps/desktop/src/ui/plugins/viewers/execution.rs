@@ -1371,6 +1371,9 @@ pub(super) mod tests {
             .grant(ReadPurpose::Open, 0..last.size, last.expires)
             .unwrap();
         assert!(center.disable_plugin(ProfileMode::Normal, source_id));
+        // Both servers begin their post-withdrawal audit while this process
+        // and its stale readers are still alive. Never replace an old mark.
+        fs::File::create_new(Path::new(&spec_path).with_extension("disabled")).unwrap();
         assert_eq!(reader.read_at(0, 1), Err(ReadError::Revoked));
         assert!(
             basic_session

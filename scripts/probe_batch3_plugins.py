@@ -458,9 +458,15 @@ def isolated_env(root: Path, extra: dict[str, str] | None = None) -> dict[str, s
     return env
 
 
-def run_exact_rust_test(binary: Path, test_name: str, env: dict[str, str], cwd: Path) -> str:
+def run_exact_rust_test(
+    binary: Path, test_name: str, env: dict[str, str], cwd: Path, *, protected_output: tuple[str, ...] = (),
+) -> str:
+    command = [str(binary), "--ignored", "--exact", test_name, "--test-threads=1", "--color=never"]
+    if protected_output:
+        # Include libtest's captured output even when the test succeeds.
+        command.append("--show-output")
     result = subprocess.run(
-        [str(binary), "--ignored", "--exact", test_name, "--test-threads=1", "--color=never"],
+        command,
         cwd=cwd,
         env=env,
         capture_output=True,
@@ -469,6 +475,8 @@ def run_exact_rust_test(binary: Path, test_name: str, env: dict[str, str], cwd: 
         encoding="utf-8",
         errors="replace",
     )
+    if any(value and (value in result.stdout or value in result.stderr) for value in protected_output):
+        raise RuntimeError("protected probe data appeared in the test output")
     lines = result.stdout.splitlines()
     if (
         result.returncode != 0
@@ -476,6 +484,8 @@ def run_exact_rust_test(binary: Path, test_name: str, env: dict[str, str], cwd: 
         or f"test {test_name} ... ok" not in lines
         or not any(line.startswith("test result: ok. 1 passed; 0 failed;") for line in lines)
     ):
+        if protected_output:
+            raise RuntimeError(f"protected probe failed (exit {result.returncode}), output withheld")
         raise RuntimeError(
             f"exact test `{test_name}` failed (exit {result.returncode}):\n"
             f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"

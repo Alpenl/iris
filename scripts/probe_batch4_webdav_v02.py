@@ -333,6 +333,12 @@ def compute_digest_response(
     return _hash_digest_hex(alg, raw)
 
 
+def _protected_output(username, *passwords):
+    return tuple(value for password in passwords for value in (
+        password, quote(password, safe=""), base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
+    ))
+
+
 class LoopbackWebDavServer:
     """Real loopback HTTP WebDAV server supporting RFC 7617 Basic and RFC 7616 Digest."""
 
@@ -354,6 +360,7 @@ class LoopbackWebDavServer:
         self.auth_mode = auth_mode
         self.username = username
         self.password = password
+        self._private_values = _protected_output(username, password) if password else ()
         self.realm = realm
         self.rotate_nonce_after_gets = rotate_nonce_after_gets
         self.revoke_marker_path = revoke_marker_path
@@ -417,7 +424,7 @@ class LoopbackWebDavServer:
                     "range": range_hdr,
                     "stale_challenge": stale,
                     "nc": nc,
-                    "url_leaks_secret": bool(state.password and state.password in path),
+                    "url_leaks_secret": any(value in path for value in state._private_values),
                 }
                 with state._lock:
                     state.audit_log.append(entry)
@@ -803,11 +810,11 @@ class LoopbackWebDavServer:
         if snap["url_secret_leaks"] != 0:
             raise RuntimeError("plaintext password leaked into WebDAV request URL/path")
         serialized_log = json.dumps(snap["audit_log"], sort_keys=True)
-        if self.password and self.password in serialized_log:
-            raise RuntimeError("plaintext password leaked into WebDAV audit log")
+        if any(value in serialized_log for value in self._private_values):
+            raise RuntimeError("credential leaked into WebDAV audit log")
         for idx, text in enumerate(extra_texts):
-            if self.password and self.password in text:
-                raise RuntimeError(f"plaintext password leaked into captured output #{idx}")
+            if any(value in text for value in self._private_values):
+                raise RuntimeError(f"credential leaked into captured output #{idx}")
 
     def stop(self) -> None:
         if self._server is not None:
@@ -1346,7 +1353,16 @@ $null = Wait-Id $win 'source-session-auth-status'
 
 # Disconnect cleanly and assert marker
 Invoke-IrisButton (Wait-ButtonByPattern $win '^断开$|^Disconnect$')
-$null = Wait-Id $win 'source-address'
+$null = Wait-Iris 'source-disconnected' {
+    (Find-IrisNode 'source-address') -and !(Find-IrisNode 'source-session-auth-status')
+}
+Assert-IrisOwner $win
+if ($env:TEMP -cne $env:USERPROFILE -or [Environment]::CurrentDirectory -ine $env:TEMP -or
+    [IO.Path]::GetFileName($env:TEMP) -cnotmatch '^iris-b4-uia-[a-z0-9_]+$') { throw 'scope' }
+$mark = [IO.File]::Open([IO.Path]::Combine($env:TEMP,'source-disconnected'),'CreateNew','Write')
+$mark.Dispose()
+Start-Sleep -Milliseconds 180
+Assert-IrisOwner $win
 [Console]::WriteLine('webdav-auth-uia-ok')
 } catch {
     [Console]::Error.WriteLine(('UIA {0} line {1} {2}' -f $stage, $_.InvocationInfo.ScriptLineNumber,
@@ -1394,10 +1410,15 @@ def initialize_isolated_profile(
         )
 
 
+def _require_withdrawal(marker: Path) -> None:
+    if marker.is_symlink() or not marker.is_file() or marker.stat().st_size != 0:
+        raise RuntimeError("missing or invalid source withdrawal marker")
+
+
 def run_webdav_windows_uia(
     iris_bin: Path,
     *,
-    webdav_url: str,
+    server: LoopbackWebDavServer,
     username: str,
     password: str,
     unknown_filename: str,
@@ -1416,6 +1437,8 @@ def run_webdav_windows_uia(
     candidate = checked_webdav_candidate(webdav_package)
     with tempfile.TemporaryDirectory(prefix="iris-b4-uia-") as tmp:
         root = Path(tmp).resolve()
+        marker = root / "source-disconnected"
+        server.revoke_marker_path = marker
         env = isolated_env_with_mpv(root, mpv_lib_dir=mpv_lib_dir)
         shell = find_windows_powershell(env)
         clip = root / "clip.y4m"
@@ -1437,7 +1460,7 @@ def run_webdav_windows_uia(
                 **metadata,
                 IRIS_UIA_M2="1",
                 IRIS_UIA_PID=str(proc.pid),
-                IRIS_WEBDAV_URL=webdav_url,
+                IRIS_WEBDAV_URL=server.base_url,
                 IRIS_WEBDAV_USER=username,
                 IRIS_WEBDAV_PASS=password,
                 IRIS_WEBDAV_UNKNOWN=unknown_filename,
@@ -1446,18 +1469,21 @@ def run_webdav_windows_uia(
                 [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command",
                  install.prefix() + WINDOWS_WEBDAV_AUTH_UIA],
                 env=ps_env,
+                cwd=root,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 timeout=45,
             )
-            if password in check.stdout or password in check.stderr:
-                raise RuntimeError("plaintext password leaked in Windows UIA output")
+            if any(value in check.stdout or value in check.stderr for value in _protected_output(username, password)):
+                raise RuntimeError("credential leaked in Windows UIA output")
             if check.returncode != 0 or "webdav-auth-uia-ok" not in check.stdout.splitlines():
                 if "source-distribution-approval-missing" in check.stderr:
                     raise RuntimeError("WebDAV installation blocked: no matching distribution approval")
                 raise RuntimeError(f"Windows UIA authenticated WebDAV check failed (exit {check.returncode})")
+            _require_withdrawal(marker)
+            server.mark_revoked()
         finally:
             proc.terminate()
             try:
@@ -1483,8 +1509,8 @@ def isolated_env_with_mpv(
         candidate = Path(os.environ["MPV_LIB_DIR"])
         if candidate.is_dir():
             lib_dir = candidate
-    if lib_dir is None and sys.platform == "darwin" and Path("/opt/homebrew/lib").is_dir():
-        lib_dir = Path("/opt/homebrew/lib")
+    # On macOS a global Homebrew path also overrides unrelated libraries
+    # and can crash the decoder. Use its linked install name by default.
     if lib_dir is not None:
         lib_str = str(lib_dir.resolve())
         env["MPV_LIB_DIR"] = lib_str
@@ -1626,14 +1652,18 @@ def verify_webdav(
                 "expect_substr": external_expect,
             }
 
+        spec_path = root / "webdav_v02_spec.json"
+        marker = spec_path.with_suffix(".disabled")
         with (
             LoopbackWebDavServer(
+                revoke_marker_path=marker,
                 files=served_files,
                 auth_mode="basic",
                 username=username,
                 password=password,
             ) as basic_srv,
             LoopbackWebDavServer(
+                revoke_marker_path=marker,
                 files=served_files,
                 auth_mode="digest",
                 username=username,
@@ -1641,7 +1671,6 @@ def verify_webdav(
                 rotate_nonce_after_gets=1,
             ) as digest_srv,
         ):
-            spec_path = root / "webdav_v02_spec.json"
             probe_spec = {
                 "basic_url": basic_srv.base_url,
                 "digest_url": digest_srv.base_url,
@@ -1672,11 +1701,12 @@ def verify_webdav(
                 WEBDAV_EXTERNAL_PROBE_TEST,
                 env,
                 root,
+                protected_output=_protected_output(username, password, wrong_password),
             )
 
-            # Immediately mark servers revoked and verify ZERO trailing requests arrive.
-            basic_srv.mark_revoked()
-            digest_srv.mark_revoked()
+            # The desktop test marks withdrawal before exercising retained
+            # readers. A process exit alone cannot establish this boundary.
+            _require_withdrawal(marker)
             b3.verify_signed_spec(source_stage, source_spec)
             time.sleep(0.15)
 
@@ -1687,9 +1717,9 @@ def verify_webdav(
 
             # Validate real wire traffic hit BOTH Basic and Digest servers properly.
             if basic_audit["unauthorized_401_count"] < 1 or basic_audit["propfind_207_count"] < 1 or basic_audit["get_206_count"] < 1:
-                raise RuntimeError(f"Basic WebDAV server did not observe full auth/PROPFIND/GET flow: {basic_audit}")
+                raise RuntimeError("Basic WebDAV server did not observe full auth/PROPFIND/GET flow")
             if digest_audit["unauthorized_401_count"] < 2 or digest_audit["propfind_207_count"] < 1 or digest_audit["get_206_count"] < 1:
-                raise RuntimeError(f"Digest WebDAV server did not observe full 401/PROPFIND/GET flow: {digest_audit}")
+                raise RuntimeError("Digest WebDAV server did not observe full 401/PROPFIND/GET flow")
             if basic_audit["post_revoke_request_count"] != 0 or digest_audit["post_revoke_request_count"] != 0:
                 raise RuntimeError(
                     f"unexpected post-revoke WebDAV requests: basic={basic_audit['post_revoke_request_count']} "
@@ -1708,19 +1738,19 @@ def verify_webdav(
                         dev_source_bin or iris_bin,
                         webdav_package=webdav_package,
                         development=dev_source_bin is not None,
-                        webdav_url=uia_srv.base_url,
+                        server=uia_srv,
                         username=username,
                         password=password,
                         unknown_filename=unknown_filename,
                         mpv_lib_dir=mpv_lib_dir,
                     )
-                    uia_srv.mark_revoked()
                     time.sleep(0.15)
                     uia_audit = uia_srv.snapshot_audit()
                     uia_srv.assert_no_secret_leakage()
                     if uia_audit["propfind_207_count"] < 1 or uia_audit["post_revoke_request_count"] != 0:
-                        raise RuntimeError(f"Windows UIA WebDAV audit mismatch: {uia_audit}")
+                        raise RuntimeError("Windows UIA WebDAV audit mismatch")
                     uia_result["propfind_207_count"] = uia_audit["propfind_207_count"]
+                    uia_result["requests_after_disconnect"] = uia_audit["post_revoke_request_count"]
 
     # Confirm signed packages remained byte-identical throughout the verification.
     b3.verify_signed_spec(packages_dir, pdf_viewer_spec)
@@ -1760,6 +1790,8 @@ def verify_webdav(
         },
         "windows_uia": uia_result,
         "zero_secret_leaks": True,
+        "checked_secret_surfaces": ["loopback URL", "request audit", "test stdout", "test stderr"],
+        "post_revoke_from": "in-process source disablement",
         "passed": True,
     }
 
