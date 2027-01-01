@@ -37,17 +37,8 @@ fn staged(path: &Path) -> PathBuf {
     stage
 }
 
-fn payload() -> Vec<u8> {
-    [
-        vec![b'a'; MAX_READ_BYTES],
-        vec![b'b'; MAX_READ_BYTES],
-        b"tail".to_vec(),
-    ]
-    .concat()
-}
-
 fn assert_retained(client: &ProfileClient, paths: &[PathBuf; 2]) {
-    let expected = payload();
+    let (_, _, expected) = three_part_wires("no-cache");
     for (path, count) in paths.iter().zip([M, 2 * M]) {
         assert_eq!(
             load(client.clone(), path).saved().unwrap().confirmed(),
@@ -63,10 +54,7 @@ fn retain_pair(client: &ProfileClient, paths: &[PathBuf; 2]) -> TcpListener {
     let slots = slots(client, paths);
     let mut jobs = pair(TOTAL);
     jobs.0.request(PairAction::Pause(0));
-    let first = format!("0-{}", M - 1);
-    let next = format!("{M}-{}", 2 * M - 1);
-    let a = reply(&first, TOTAL, &"a".repeat(MAX_READ_BYTES), "no-cache");
-    let b = reply(&next, TOTAL, &"b".repeat(MAX_READ_BYTES), "no-cache");
+    let ([first, next, _], [a, b, _], _) = three_part_wires("no-cache");
     let history = exchange_series(
         &server,
         &[
@@ -146,13 +134,24 @@ fn choosing_the_longer_prefix_first_still_shares_the_matching_tail() {
     verify_reselection(true);
 }
 
-fn verify_reselection(reverse: bool) {
+fn pair_retained() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    [PathBuf; 2],
+    crate::profile::ProfileWorker,
+    TcpListener,
+) {
     let profile = tempfile::tempdir().unwrap();
     let output = tempfile::tempdir().unwrap();
-    let mut paths = paths(output.path());
-    let first = persistent(profile.path(), None);
+    let paths = paths(output.path());
+    let worker = persistent(profile.path(), None);
+    let server = retain_pair(&worker.client(), &paths);
+    (profile, output, paths, worker, server)
+}
+
+fn verify_reselection(reverse: bool) {
+    let (profile, _output, mut paths, first, server) = pair_retained();
     let client = first.client();
-    let server = retain_pair(&client, &paths);
     let stale = slots(&client, &paths);
     first.shutdown().unwrap();
 
@@ -169,10 +168,7 @@ fn verify_reselection(reverse: bool) {
     assert_retained(&current, &paths);
 
     let (_session, file) = reselect(&server, &current, "v1");
-    let middle = format!("{M}-{}", 2 * M - 1);
-    let tail = format!("{}-{}", 2 * M, TOTAL - 1);
-    let b = reply(&middle, TOTAL, &"b".repeat(MAX_READ_BYTES), "no-cache");
-    let c = reply(&tail, TOTAL, "tail", "no-cache");
+    let ([_, middle, tail], [_, b, c], expected) = three_part_wires("no-cache");
     if reverse {
         paths.swap(0, 1);
     }
@@ -195,18 +191,13 @@ fn verify_reselection(reverse: bool) {
     assert_eq!(history.len(), 2);
     assert_eq!(history[0].map(|p| p.confirmed), [2 * M; 2]);
     assert_eq!(history[1].map(|p| p.status), [Status::Finished(Ok(())); 2]);
-    let expected = payload();
     assert_outputs(&paths, [Some(&expected), Some(&expected)]);
     next.shutdown().unwrap();
 }
 
 #[test]
 fn wrong_second_picker_changed_version_and_withdrawal_do_not_claim_either_stage() {
-    let profile = tempfile::tempdir().unwrap();
-    let output = tempfile::tempdir().unwrap();
-    let paths = paths(output.path());
-    let first = persistent(profile.path(), None);
-    let server = retain_pair(&first.client(), &paths);
+    let (profile, _output, paths, first, server) = pair_retained();
     let id = first.client().profile_id();
     first.shutdown().unwrap();
     let next = persistent(profile.path(), Some(id));
@@ -251,8 +242,7 @@ fn wrong_second_picker_changed_version_and_withdrawal_do_not_claim_either_stage(
 
     // The original single-file route can take only the selected right receipt.
     let (_session, file) = reselect(&server, &current, "v1");
-    let tail = format!("{}-{}", 2 * M, TOTAL - 1);
-    let c = reply(&tail, TOTAL, "tail", "no-cache");
+    let ([_, _, tail], [_, _, c], expected) = three_part_wires("no-cache");
     let slot = load(current.clone(), &paths[1]);
     assert_eq!(
         exchange(&server, &tail, &c, || run(
@@ -263,7 +253,7 @@ fn wrong_second_picker_changed_version_and_withdrawal_do_not_claim_either_stage(
         )),
         Ok(Outcome::Saved)
     );
-    assert_eq!(fs::read(&paths[1]).unwrap(), payload());
+    assert_eq!(fs::read(&paths[1]).unwrap(), expected);
     assert_eq!(
         fs::read(staged(&paths[0])).unwrap(),
         vec![b'a'; MAX_READ_BYTES]
@@ -274,12 +264,8 @@ fn wrong_second_picker_changed_version_and_withdrawal_do_not_claim_either_stage(
 
 #[test]
 fn a_cancelled_second_owner_rolls_back_both_receipt_revisions() {
-    let profile = tempfile::tempdir().unwrap();
-    let output = tempfile::tempdir().unwrap();
-    let paths = paths(output.path());
-    let writer = persistent(profile.path(), None);
+    let (_profile, _output, paths, writer, server) = pair_retained();
     let client = writer.client();
-    let server = retain_pair(&client, &paths);
     let owners = [CancelToken::new(), CancelToken::new()];
     owners[1].cancel();
     let [mut left, mut right] = paths.each_ref().map(|path| load(client.clone(), path));

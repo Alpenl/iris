@@ -4,7 +4,7 @@ pub(in crate::ui::sources) mod save;
 use super::*;
 use iris_app::{
     document::{DocumentError, DocumentView, PageTarget},
-    resources::{ReadError, ReadPurpose},
+    resources::{ReadError, ReadHandle, ReadPurpose},
 };
 use std::{
     io::{BufRead, BufReader, ErrorKind, Read, Write},
@@ -124,6 +124,58 @@ pub(in crate::ui::sources) fn exchange_series<T: Send>(
     result
 }
 
+pub(in crate::ui::sources) fn multistatus_xml<'a>(
+    items: impl IntoIterator<Item = (&'a str, u64, &'a str)>,
+) -> String {
+    let mut rows = String::new();
+    for (name, size, tag) in items {
+        rows.push_str(&format!(
+            "<response><href>/dav/{name}</href><propstat><prop>\
+             <getcontentlength>{size}</getcontentlength><getetag>{tag}</getetag>\
+             </prop><status>HTTP/1.1 200 OK</status></propstat></response>"
+        ));
+    }
+    format!(r#"<multistatus xmlns="DAV:">{rows}</multistatus>"#)
+}
+
+pub(in crate::ui::sources) fn seed_propfind(
+    server: &TcpListener,
+    session: &mut Session,
+    items: &[(&str, u64, &str)],
+) {
+    let xml = multistatus_xml(items.iter().copied());
+    let reply = format!(
+        "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
+        xml.len()
+    );
+    let req = session.request(session.folder.clone()).unwrap();
+    let listing = exchange(server, "", &reply, || req.run()).unwrap();
+    session.receive(listing).unwrap();
+}
+
+pub(in crate::ui::sources) fn partial_wire(body: &[u8], total: usize) -> (String, Vec<u8>) {
+    let range = format!("0-{}", body.len() - 1);
+    let mut wire = format!(
+        "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {range}/{total}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    wire.extend_from_slice(body);
+    (range, wire)
+}
+
+pub(in crate::ui::sources) fn open_full_grant(
+    session: &mut Session,
+    index: usize,
+) -> (Selection, ReadHandle) {
+    let file = session.open(index).unwrap();
+    let grant = file
+        .source
+        .grant(ReadPurpose::Open, 0..file.size, file.expires)
+        .unwrap();
+    (file, grant)
+}
+
 #[test]
 fn a_public_playlist_is_not_offered_even_with_a_misleading_media_label() {
     let mut session = Review::new("https://example.invalid/dav/")
@@ -146,31 +198,16 @@ fn a_public_playlist_is_not_offered_even_with_a_misleading_media_label() {
 fn anonymous_directory_approval_is_distinct_from_reading_the_selected_file() {
     let (server, review) = listener();
     let mut session = review.approve(7).unwrap();
-    let xml = r#"<multistatus xmlns="DAV:">
-        <response><href>/dav/opaque</href><propstat><prop>
-        <getcontentlength>8</getcontentlength><getetag>"v1"</getetag>
-        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
-        <response><href>/dav/neighbor.PDF</href><propstat><prop>
-        <getcontentlength>8</getcontentlength><getetag>W/"v1"</getetag>
-        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
-        </multistatus>"#;
-    let reply = format!(
-        "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
-        xml.len()
+    seed_propfind(
+        &server,
+        &mut session,
+        &[("opaque", 8, "\"v1\""), ("neighbor.PDF", 8, "W/\"v1\"")],
     );
-    let request = session.request(session.folder.clone()).unwrap();
-    let listing = exchange(&server, "", &reply, || request.run()).unwrap();
-    session.receive(listing).unwrap();
     assert_eq!(session.rows().len(), 2);
-    assert!(session.open(1).is_err());
-    assert!(session.open(2).is_err());
+    assert!(session.open(1).is_err() && session.open(2).is_err());
 
-    let file = session.open(0).unwrap();
+    let (file, reader) = open_full_grant(&mut session, 0);
     assert_eq!(file.title, "opaque");
-    let reader = file
-        .source
-        .grant(ReadPurpose::Open, 0..file.size, file.expires)
-        .unwrap();
     assert_eq!(reader.identity().profile, 7);
     assert!(!reader.cacheable());
     assert_eq!(reader.read_at(0, 9), Err(ReadError::InvalidRange));
@@ -186,11 +223,7 @@ fn anonymous_directory_approval_is_distinct_from_reading_the_selected_file() {
         request.check(),
         Err(DocumentError::Read(ReadError::Revoked))
     );
-    let other = session.open(0).unwrap();
-    let fresh = other
-        .source
-        .grant(ReadPurpose::Open, 0..8, other.expires)
-        .unwrap();
+    let (_, fresh) = open_full_grant(&mut session, 0);
     drop(session);
     assert_eq!(fresh.read_at(0, 1), Err(ReadError::Revoked));
     assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
@@ -254,27 +287,15 @@ fn related_resource_authorization_and_short_link_renewal_over_webdav_session() {
     let mut session = review.approve(7).unwrap();
     let tex_bytes = b"TEXTURE-DATA-V1";
     let tex_digest = hex_encode(&content_sha256(tex_bytes));
-    let xml = format!(
-        r#"<multistatus xmlns="DAV:">
-        <response><href>/dav/model.gltf</href><propstat><prop>
-        <getcontentlength>16</getcontentlength><getetag>"v1"</getetag>
-        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
-        <response><href>/dav/albedo.png</href><propstat><prop>
-        <getcontentlength>{}</getcontentlength><getetag>"v1"</getetag>
-        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
-        <response><href>/dav/secret.png</href><propstat><prop>
-        <getcontentlength>10</getcontentlength><getetag>"v1"</getetag>
-        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
-        </multistatus>"#,
-        tex_bytes.len()
+    seed_propfind(
+        &server,
+        &mut session,
+        &[
+            ("model.gltf", 16, "\"v1\""),
+            ("albedo.png", tex_bytes.len() as u64, "\"v1\""),
+            ("secret.png", 10, "\"v1\""),
+        ],
     );
-    let reply = format!(
-        "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
-        xml.len()
-    );
-    let request = session.request(session.folder.clone()).unwrap();
-    let listing = exchange(&server, "", &reply, || request.run()).unwrap();
-    session.receive(listing).unwrap();
 
     // Approve root (0) + albedo (1), explicitly decline secret (None).
     let selection = session
@@ -284,15 +305,7 @@ fn related_resource_authorization_and_short_link_renewal_over_webdav_session() {
             1024,
         )
         .unwrap();
-    let mut tex_wire = format!(
-        "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\r\n",
-        tex_bytes.len() - 1,
-        tex_bytes.len(),
-        tex_bytes.len()
-    )
-    .into_bytes();
-    tex_wire.extend_from_slice(tex_bytes);
-    let range = format!("0-{}", tex_bytes.len() - 1);
+    let (range, tex_wire) = partial_wire(tex_bytes, tex_bytes.len());
     let parts = exchange_series(
         &server,
         &[("albedo.png", &range, &tex_wire)],
@@ -303,42 +316,30 @@ fn related_resource_authorization_and_short_link_renewal_over_webdav_session() {
     assert_eq!(parts, vec![Some(tex_bytes.to_vec()), None]);
 
     // Version-swapped texture fails closed with Changed.
-    let swapped_selection = session
+    let swapped = session
         .open_related(0, &[(Some(1), tex_digest)], 1024)
         .unwrap();
+    let precond = b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n";
     let err = exchange_series(
         &server,
-        &[(
-            "albedo.png",
-            &range,
-            b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\n\r\n",
-        )],
+        &[("albedo.png", &range, precond)],
         || {},
-        || swapped_selection.read_all(|| Ok(())),
+        || swapped.read_all(|| Ok(())),
     )
     .err();
     assert_eq!(err, Some(ReadError::Changed));
 
     // Dual-window RenewingReader independence over short-lived WebDAV grants.
-    let win_a = CancelToken::new();
-    let win_b = CancelToken::new();
-    let f_a = session.open(1).unwrap();
-    let f_b = session.open(1).unwrap();
+    let (win_a, win_b) = (CancelToken::new(), CancelToken::new());
+    let (f_a, f_b) = (session.open(1).unwrap(), session.open(1).unwrap());
+    let exp = Instant::now() + Duration::from_secs(2);
     let short_a = f_a
         .source
-        .grant(
-            ReadPurpose::Open,
-            0..f_a.size,
-            Instant::now() + Duration::from_secs(2),
-        )
+        .grant(ReadPurpose::Open, 0..f_a.size, exp)
         .unwrap();
     let short_b = f_b
         .source
-        .grant(
-            ReadPurpose::Open,
-            0..f_b.size,
-            Instant::now() + Duration::from_secs(2),
-        )
+        .grant(ReadPurpose::Open, 0..f_b.size, exp)
         .unwrap();
     let mut reader_a =
         RenewingReader::new(short_a, win_a.clone(), Duration::from_secs(5), 2).unwrap();
@@ -359,13 +360,10 @@ fn related_resource_authorization_and_short_link_renewal_over_webdav_session() {
     // Window B renews its short lease and reads cleanly.
     let renewed_file = session.open(1).unwrap();
     let mut b_calls = 0;
-    let chunk_wire = format!(
-        "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-3/{}\r\nContent-Length: 4\r\nCache-Control: no-store\r\n\r\nTEXT",
-        tex_bytes.len()
-    );
+    let (_, chunk_wire) = partial_wire(b"TEXT", tex_bytes.len());
     let data = exchange_series(
         &server,
-        &[("albedo.png", "0-3", chunk_wire.as_bytes())],
+        &[("albedo.png", "0-3", &chunk_wire)],
         || {},
         || {
             reader_b.read_at(0, 4, |_| {
@@ -379,9 +377,10 @@ fn related_resource_authorization_and_short_link_renewal_over_webdav_session() {
         },
     )
     .unwrap();
-    assert_eq!(b_calls, 1);
-    assert_eq!(reader_b.renewals(), 1);
-    assert_eq!(data, b"TEXT");
+    assert_eq!(
+        (b_calls, reader_b.renewals(), data.as_slice()),
+        (1, 1, b"TEXT".as_slice())
+    );
 }
 
 #[test]
@@ -397,43 +396,17 @@ fn m0_6c_webdav_authorized_pdf_opens_renders_and_revokes_cleanly() {
     let pdf_len = pdf_bytes.len();
     let (server, review) = listener();
     let mut session = review.approve(7).unwrap();
-    let xml = format!(
-        r#"<multistatus xmlns="DAV:">
-        <response><href>/dav/report.pdf</href><propstat><prop>
-        <getcontentlength>{pdf_len}</getcontentlength><getetag>"v1"</getetag>
-        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
-        </multistatus>"#
+    seed_propfind(
+        &server,
+        &mut session,
+        &[("report.pdf", pdf_len as u64, "\"v1\"")],
     );
-    let list_reply = format!(
-        "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
-        xml.len()
-    );
-    let list_req = session.request(session.folder.clone()).unwrap();
-    let listing = exchange(&server, "", &list_reply, || list_req.run()).unwrap();
-    session.receive(listing).unwrap();
-
-    let file = session.open(0).unwrap();
+    let (file, grant) = open_full_grant(&mut session, 0);
     assert_eq!(file.size, pdf_len as u64);
-    let grant = file
-        .source
-        .grant(ReadPurpose::Open, 0..file.size, file.expires)
-        .unwrap();
 
     // DocumentView::open reads up to the first 1024 bytes; engine.render reads the full range.
-    let head_len = pdf_len.min(1024);
-    let head_range = format!("0-{}", head_len - 1);
-    let mut head_wire = format!(
-        "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {head_range}/{pdf_len}\r\nContent-Length: {head_len}\r\nCache-Control: no-store\r\n\r\n"
-    )
-    .into_bytes();
-    head_wire.extend_from_slice(&pdf_bytes[..head_len]);
-    let mut full_wire = format!(
-        "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes 0-{}/{pdf_len}\r\nContent-Length: {pdf_len}\r\nCache-Control: no-store\r\n\r\n",
-        pdf_len - 1
-    )
-    .into_bytes();
-    full_wire.extend_from_slice(&pdf_bytes);
-    let full_range = format!("0-{}", pdf_len - 1);
+    let (head_range, head_wire) = partial_wire(&pdf_bytes[..pdf_len.min(1024)], pdf_len);
+    let (full_range, full_wire) = partial_wire(&pdf_bytes, pdf_len);
 
     let result = exchange_series(
         &server,
@@ -691,18 +664,12 @@ pub(in crate::ui) mod auth_loopback {
                     .into_bytes(),
                 )
             } else if method == "PROPFIND" && path == "/dav/" {
-                let mut rows = String::new();
-                for file in &guard.files {
-                    rows.push_str(&format!(
-                        "<response><href>/dav/{}</href><propstat><prop>\
-                         <getcontentlength>{}</getcontentlength><getetag>{}</getetag>\
-                         </prop><status>HTTP/1.1 200 OK</status></propstat></response>",
-                        file.name,
-                        file.bytes.len(),
-                        file.etag
-                    ));
-                }
-                let xml = format!(r#"<multistatus xmlns="DAV:">{rows}</multistatus>"#);
+                let xml = super::multistatus_xml(
+                    guard
+                        .files
+                        .iter()
+                        .map(|f| (f.name.as_str(), f.bytes.len() as u64, f.etag.as_str())),
+                );
                 (
                     207,
                     format!(
@@ -912,16 +879,16 @@ pub(in crate::ui) mod auth_loopback {
             let b2 = *chunk.get(2).unwrap_or(&0);
             out.push(TABLE[(b0 >> 2) as usize] as char);
             out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-            if chunk.len() > 1 {
-                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
             } else {
-                out.push('=');
-            }
-            if chunk.len() > 2 {
-                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(b2 & 0x3f) as usize] as char
             } else {
-                out.push('=');
-            }
+                '='
+            });
         }
         out
     }
@@ -1004,13 +971,12 @@ impl CredentialVault for TestMemoryVault {
     }
 
     fn load(&self, slot: Slot) -> Result<Option<(Id, Vec<u8>)>, VaultError> {
-        let raw = self
-            .entries
+        self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&crate::platform::credentials::slot_key(slot))
-            .cloned();
-        raw.map(|b| crate::platform::credentials::decode_envelope(&b))
+            .cloned()
+            .map(|b| crate::platform::credentials::decode_envelope(&b))
             .transpose()
     }
 
@@ -1223,13 +1189,9 @@ fn authenticated_basic_digest_auto_webdav_vault_lifecycle_unknown_formats_and_ac
         }
 
         // 5. Open unknown .cards file and verify ResourceId.account is nonzero and reads succeed.
-        let cards_file = session.open(1).unwrap();
+        let (cards_file, cards_reader) = open_full_grant(&mut session, 1);
         assert_eq!(cards_file.title, "study.cards");
         assert_eq!(cards_file.source.identity().account, session.account());
-        let cards_reader = cards_file
-            .source
-            .grant(ReadPurpose::Open, 0..cards_file.size, cards_file.expires)
-            .unwrap();
         assert_eq!(
             cards_reader.read_at(0, cards_data.len()).unwrap(),
             cards_data
@@ -1267,8 +1229,7 @@ fn authenticated_basic_digest_auto_webdav_vault_lifecycle_unknown_formats_and_ac
         //    and bob gets a distinct non-zero ResourceId.account.
         let alice_account = session.account();
         session.revoke();
-        assert!(!session.is_authenticated());
-        assert_eq!(session.account(), 0);
+        assert!(!session.is_authenticated() && session.account() == 0);
         assert_eq!(vault.load(slot).unwrap(), None);
         assert!(cards_file.source.is_revoked());
         let count_after_revoke = server.request_count();
@@ -1285,14 +1246,9 @@ fn authenticated_basic_digest_auto_webdav_vault_lifecycle_unknown_formats_and_ac
             ServerAuthMode::MultiPreferDigest => WebDavAuth::auto("bob", "bob-secret-pw").unwrap(),
         };
         let mut bob_session = listed_session(&server.dav_url(), bob_auth, 7, vault.clone());
-        assert_ne!(bob_session.account(), 0);
-        assert_ne!(bob_session.account(), alice_account);
-        let bob_extless = bob_session.open(2).unwrap();
+        assert!(bob_session.account() != 0 && bob_session.account() != alice_account);
+        let (bob_extless, bob_handle) = open_full_grant(&mut bob_session, 2);
         assert_eq!(bob_extless.source.identity().account, bob_session.account());
-        let bob_handle = bob_extless
-            .source
-            .grant(ReadPurpose::Open, 0..bob_extless.size, bob_extless.expires)
-            .unwrap();
         assert_eq!(
             bob_handle.read_at(0, extensionless.len()).unwrap(),
             extensionless
@@ -1327,24 +1283,12 @@ fn authenticated_webdav_dual_window_pdf_pages_3_and_80_isolated_and_revoked_on_d
     let slot = session.vault_slot().unwrap();
 
     // Open two independent window handles to the same authenticated WebDAV PDF.
-    let win1_file = session.open(0).unwrap();
-    let win2_file = session.open(0).unwrap();
+    let (win1_file, win1_grant) = open_full_grant(&mut session, 0);
+    let (win2_file, win2_grant) = open_full_grant(&mut session, 0);
     assert_eq!(win1_file.source.identity().account, session.account());
     assert_eq!(win2_file.source.identity().account, session.account());
-    let mut win1 = DocumentView::open(
-        win1_file
-            .source
-            .grant(ReadPurpose::Open, 0..win1_file.size, win1_file.expires)
-            .unwrap(),
-    )
-    .unwrap();
-    let mut win2 = DocumentView::open(
-        win2_file
-            .source
-            .grant(ReadPurpose::Open, 0..win2_file.size, win2_file.expires)
-            .unwrap(),
-    )
-    .unwrap();
+    let mut win1 = DocumentView::open(win1_grant).unwrap();
+    let mut win2 = DocumentView::open(win2_grant).unwrap();
 
     let render_page = |view: &mut DocumentView, page_num: u32| {
         let req = view.request(PageTarget::Number(page_num))?;

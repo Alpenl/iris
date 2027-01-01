@@ -211,8 +211,9 @@ impl Desktop {
                 let next = (index + if key.modifiers.shift { 2 } else { 1 }) % chain.len();
                 window.focus(chain[next], cx);
             }
-            "escape" if !event.is_held => self.finish_feed_draft(&editor.keep.clone(), window, cx),
-            "enter" if !event.is_held && editor.focus.is_focused(window) => {
+            "escape" | "enter"
+                if !event.is_held && (key.key == "escape" || editor.focus.is_focused(window)) =>
+            {
                 self.finish_feed_draft(&editor.keep.clone(), window, cx)
             }
             _ => return,

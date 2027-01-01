@@ -71,6 +71,35 @@ const HEAD_TAB: isize = 16;
 const LIST_TAB: isize = 18;
 const LIBRARY_TAB: isize = LIST_TAB + 2;
 
+/// Zero-allocation title match for clean UTF-8 filenames, falling back to
+/// `startup::file_title` only when lossy decoding or bidi replacement is needed.
+fn slot_matches_query(
+    album: Option<&super::sources::Album>,
+    batch: &LocalBatch,
+    slot: usize,
+    query_lower: &str,
+    lower_buf: &mut String,
+) -> bool {
+    if let Some(album) = album {
+        return album
+            .title(slot)
+            .is_some_and(|t| state::contains_case_insensitive(t, query_lower, lower_buf));
+    }
+    let Some(path) = batch.items().get(slot).and_then(|item| item.path()) else {
+        return false;
+    };
+    if let Some(clean) = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !iris_base::text::has_control_or_bidi(s))
+    {
+        state::contains_case_insensitive(clean, query_lower, lower_buf)
+    } else {
+        let title = crate::startup::file_title(path);
+        state::contains_case_insensitive(&title, query_lower, lower_buf)
+    }
+}
+
 /// The header buttons that run a command. Mode and More open a menu.
 const CONTROLS: [Command; 3] = [Command::Lists, Command::Files, Command::Cancel];
 
@@ -238,6 +267,15 @@ impl Gallery {
             window,
             cx,
         );
+        if !self.invalid && !self.search_query.is_empty() {
+            let query = self.search_query.clone();
+            let top = self.top();
+            let mut lower_buf = String::new();
+            let y = self.rows.filter_query_by(top, |row| {
+                slot_matches_query(None, batch, row.slot, &query, &mut lower_buf)
+            });
+            self.restore(y);
+        }
     }
 
     fn bind(
@@ -248,12 +286,18 @@ impl Gallery {
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) {
+        let same = self
+            .source
+            .zip(source)
+            .is_some_and(|(a, b)| a.same_source(b));
         self.album = None;
         self.lists.view = None;
         self.collection = None;
         self.marks = marks::State::default();
-        self.search_query.clear();
-        self.reset_search_input(window, cx);
+        if !same {
+            self.search_query.clear();
+            self.reset_search_input(window, cx);
+        }
         self.slides.reset_span();
         self.previews.clear(window);
         if let Some(strip) = self.strip.as_mut() {
@@ -264,10 +308,6 @@ impl Gallery {
             .scroll_drag
             .take()
             .map_or_else(|| self.top(), |drag| drag.original);
-        let same = self
-            .source
-            .zip(source)
-            .is_some_and(|(a, b)| a.same_source(b));
         self.source = source;
         self.partial = snapshot.as_ref().is_some_and(|s| s.partial);
         self.scroll = UniformListScrollHandle::new();
@@ -814,40 +854,31 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let query = field.read(cx).draft.text.trim().to_ascii_lowercase();
+        let query = state::lowercase_query(&field.read(cx).draft.text);
         if query == self.gallery.search_query {
             return;
         }
+        self.stop_slideshow(window, cx);
         self.gallery.search_query = query.clone();
         if !query.is_empty()
             && let Some(panel) = &mut self.gallery.panel
         {
             panel.preview = false;
         }
+        self.gallery.slides.reset_span();
+        self.gallery.refresh_slideshow_buttons(window, cx);
         self.gallery.previews.suspend(window);
         let top = self.gallery.top();
-        let batch = self.inputs.gallery_batch();
-        let matching = (!query.is_empty()).then(|| {
-            self.gallery
-                .rows
-                .source_rows()
-                .iter()
-                .filter(|row| {
-                    let title = if let Some(album) = &self.gallery.album {
-                        album.title(row.slot).map(str::to_owned)
-                    } else {
-                        batch
-                            .items()
-                            .get(row.slot)
-                            .and_then(|item| item.path())
-                            .map(crate::startup::file_title)
-                    };
-                    title.is_some_and(|t| t.to_ascii_lowercase().contains(&query))
-                })
-                .map(|row| row.id)
-                .collect::<std::collections::HashSet<_>>()
-        });
-        let y = self.gallery.rows.filter_query(matching.as_ref(), top);
+        let y = if query.is_empty() {
+            self.gallery.rows.clear_query(top)
+        } else {
+            let batch = self.inputs.gallery_batch();
+            let album = self.gallery.album.as_ref();
+            let mut lower_buf = String::new();
+            self.gallery.rows.filter_query_by(top, |row| {
+                slot_matches_query(album, batch, row.slot, &query, &mut lower_buf)
+            })
+        };
         self.gallery.restore(y);
         cx.notify();
     }
@@ -1052,6 +1083,42 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(super) fn gallery_slot_title(&self, slot: usize) -> Option<String> {
+        if let Some(album) = &self.gallery.album {
+            album.title(slot).map(str::to_owned)
+        } else {
+            let path = self.inputs.gallery_batch().items().get(slot)?.path()?;
+            Some(crate::startup::file_title(path))
+        }
+    }
+
+    pub(super) fn resolve_gallery_selection(
+        &self,
+        row: Row,
+    ) -> Option<Option<iris_app::playlist::SourceRow>> {
+        match (self.gallery.source, self.inputs.gallery_source()) {
+            (None, None) => Some(None),
+            (Some(stamp), Some(browser)) => stamp.selected(browser, row).map(Some),
+            _ => None,
+        }
+    }
+
+    pub(super) fn open_resolved_gallery_slot(
+        &mut self,
+        slot: usize,
+        selection: Option<iris_app::playlist::SourceRow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.gallery.album.is_some() {
+            self.open_album_photo(slot, window, cx);
+        } else if let Some(selected) = selection {
+            self.open_source_row(slot, selected, window, cx);
+        } else {
+            self.open_gallery_row(slot, window, cx);
+        }
+    }
+
     pub(in crate::ui) fn gallery_row_info(&self, index: usize) -> Option<(usize, bool)> {
         let row = self.gallery.rows.at(index)?;
         Some((row.slot, row.photo))
@@ -1088,15 +1155,8 @@ impl Desktop {
         {
             return;
         }
-        let selection = match (self.gallery.source, self.inputs.gallery_source()) {
-            (None, None) => None,
-            (Some(stamp), Some(browser)) => {
-                let Some(selected) = stamp.selected(browser, row) else {
-                    return;
-                };
-                Some(selected)
-            }
-            _ => return,
+        let Some(selection) = self.resolve_gallery_selection(row) else {
+            return;
         };
         if self.gallery.panel.is_none()
             && (self.gallery.strip.is_none()
@@ -1116,13 +1176,7 @@ impl Desktop {
         if !pick.opens() || self.pick_slide(row, window, cx) {
             return;
         }
-        if self.gallery.album.is_some() {
-            self.open_album_photo(row.slot, window, cx);
-        } else if let Some(selected) = selection {
-            self.open_source_row(row.slot, selected, window, cx);
-        } else {
-            self.open_gallery_row(row.slot, window, cx);
-        }
+        self.open_resolved_gallery_slot(row.slot, selection, window, cx);
     }
 
     fn gallery_move(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1197,23 +1251,19 @@ impl Desktop {
         let strip = self.gallery.strip.as_ref();
         if key == "escape" && self.gallery.dragging() {
             self.gallery.cancel_drag(cx);
-        } else if key == "f6"
-            && let Some(strip) = strip
-        {
+        } else if key == "f6" && (strip.is_some() || self.gallery.panel.is_some()) {
             if !event.is_held {
                 if self.gallery.focused(window) {
-                    self.restore_gallery_focus(strip.previous.as_ref(), window, cx);
-                } else {
+                    let prev = strip.and_then(|s| s.previous.as_ref()).or_else(|| {
+                        self.gallery
+                            .panel
+                            .as_ref()
+                            .and_then(|p| p.previous.as_ref())
+                    });
+                    self.restore_gallery_focus(prev, window, cx);
+                } else if let Some(strip) = strip {
                     window.focus(&strip.focus, cx);
                     cx.notify();
-                }
-            }
-        } else if key == "f6"
-            && let Some(panel) = &self.gallery.panel
-        {
-            if !event.is_held {
-                if self.gallery.focused(window) {
-                    self.restore_gallery_focus(panel.previous.as_ref(), window, cx);
                 } else if let Some(panel) = &mut self.gallery.panel {
                     panel.preview = false;
                     window.focus(&panel.list, cx);

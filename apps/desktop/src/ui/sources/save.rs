@@ -6,7 +6,7 @@ mod pair;
 pub(super) use pair::PairAction;
 #[cfg(test)]
 mod recovery;
-mod target;
+pub(in crate::ui) mod target;
 mod worker;
 
 use super::{Action, Desktop, Mode, Panel, Phase, Session, Target, message};
@@ -135,152 +135,136 @@ impl Save {
     }
 
     pub fn description(&self, total: u64, en: bool) -> String {
-        if en {
-            let label = match self.stage {
-                Stage::Picking => "Choose a file name and save destination",
-                Stage::Adding if self.restore_matches => {
-                    return "Select the original file name of the second checkpoint in another folder. Cancelling returns to the first checkpoint."
-                        .into();
-                }
-                Stage::Adding => {
-                    return "Choose a second new file in another folder. Cancelling returns to the first target."
-                        .into();
-                }
-                Stage::PairReady(ref review) if review.restoring() => {
-                    let [first, second] = review.confirmed(self.slot.as_ref());
-                    return format!(
-                        "{total} bytes each. Target 1 kept {first} bytes; Target 2 kept {second} bytes. Confirming verifies both temp files and downloads only missing ranges."
-                    );
-                }
-                Stage::PairReady(_) => {
-                    return format!(
-                        "Save the same file to both targets ({total} bytes each). New files only; no overwrite."
-                    );
-                }
-                Stage::Pair(ref jobs, _) => return jobs.description(total, en),
-                Stage::Ready { discard: true, .. } => {
-                    let retained = self
-                        .slot
-                        .as_ref()
-                        .and_then(Slot::saved)
-                        .map_or(0, |receipt| receipt.confirmed());
-                    let scope = if self.restore_matches {
-                        "This checkpoint belongs to the current file."
-                    } else {
-                        "This checkpoint belongs to another source or revision."
-                    };
-                    return format!(
-                        "{scope} Confirming deletes the {retained} bytes of retained temp data and local checkpoint record. Saved files are unaffected."
-                    );
-                }
-                Stage::Ready { .. } => {
-                    if let Some(receipt) = self.slot.as_ref().and_then(Slot::saved) {
-                        if !self.restore_matches {
-                            return "This destination has a checkpoint from another source or revision. Choose the original file or discard the checkpoint.".to_owned();
-                        }
-                        return format!(
-                            "{} bytes previously kept here (file is {total} bytes). You may resume alone or add a second matching checkpoint.",
-                            receipt.confirmed()
-                        );
-                    }
-                    if self.slot.is_none() {
-                        "New file only; never overwrites existing files. Current profile supports pause/resume within this session only."
-                    } else {
-                        "Confirm to download to this location. New file only; never overwrites existing files."
-                    }
-                }
-                Stage::Writing { can_pause: true } => {
-                    "Saving; you may pause after the current segment"
-                }
-                Stage::Writing { can_pause: false } => {
-                    "Saving; pause unavailable on the final segment (cancel remains available)"
-                }
-                Stage::Pausing => "Pausing after the current segment finishes",
-                Stage::Paused { can_retain: true } => {
-                    "Paused. Keeping the checkpoint retains the temp file and verification record for a future re-authorized resume"
-                }
-                Stage::Paused { can_retain: false } => {
-                    "Paused. Resuming re-verifies the local file and source revision"
-                }
-                Stage::Keeping => "Verifying and keeping checkpoint",
-                Stage::Discarding => "Verifying and discarding previous checkpoint",
-                Stage::Cancelling => "Stopping and cleaning up temporary file",
-            };
-            return if matches!(self.stage, Stage::Picking | Stage::Ready { .. }) {
-                format!("{label} ({total} bytes).")
-            } else {
-                format!("{label}. Confirmed {} / {total} bytes.", self.confirmed)
-            };
-        }
-        let label = match self.stage {
-            Stage::Picking => "请选择文件名和保存位置",
+        let pick = |zh: &'static str, english: &'static str| if en { english } else { zh };
+        let label = match &self.stage {
+            Stage::Picking => pick(
+                "请选择文件名和保存位置",
+                "Choose a file name and save destination",
+            ),
             Stage::Adding if self.restore_matches => {
-                return "在另一个文件夹重新选择第二个断点的原文件名。取消选择将返回首个断点。"
-                    .into();
+                return pick(
+                    "在另一个文件夹重新选择第二个断点的原文件名。取消选择将返回首个断点。",
+                    "Select the original file name of the second checkpoint in another folder. Cancelling returns to the first checkpoint.",
+                )
+                .into();
             }
             Stage::Adding => {
-                return "请在另一个文件夹选择第二个新文件。取消选择可返回原目标。".into();
+                return pick(
+                    "请在另一个文件夹选择第二个新文件。取消选择可返回原目标。",
+                    "Choose a second new file in another folder. Cancelling returns to the first target.",
+                )
+                .into();
             }
-            Stage::PairReady(ref review) if review.restoring() => {
-                let [first, second] = review.confirmed(self.slot.as_ref());
-                return format!(
-                    "每份 {total} 字节。目标 1 已保留 {first} 字节，目标 2 已保留 {second} 字节。确认后将核对两份临时文件与来源版本，只下载各自缺少的部分。核对失败不会接管断点。"
-                );
+            Stage::PairReady(review) if review.restoring() => {
+                let [a, b] = review.confirmed(self.slot.as_ref());
+                return if en {
+                    format!(
+                        "{total} bytes each. Target 1 kept {a} bytes; Target 2 kept {b} bytes. Confirming verifies both temp files and downloads only missing ranges."
+                    )
+                } else {
+                    format!(
+                        "每份 {total} 字节。目标 1 已保留 {a} 字节，目标 2 已保留 {b} 字节。确认后将核对两份临时文件与来源版本，只下载各自缺少的部分。核对失败不会接管断点。"
+                    )
+                };
             }
             Stage::PairReady(_) => {
-                return format!(
-                    "将同一文件分别另存到以上位置，每份 {total} 字节。只新建，不覆盖。仅在允许时共用读取，否则分别下载。"
-                );
+                return if en {
+                    format!(
+                        "Save the same file to both targets ({total} bytes each). New files only; no overwrite."
+                    )
+                } else {
+                    format!(
+                        "将同一文件分别另存到以上位置，每份 {total} 字节。只新建，不覆盖。仅在允许时共用读取，否则分别下载。"
+                    )
+                };
             }
-            Stage::Pair(ref jobs, _) => return jobs.description(total, en),
+            Stage::Pair(jobs, _) => return jobs.description(total, en),
             Stage::Ready { discard: true, .. } => {
                 let retained = self
                     .slot
                     .as_ref()
                     .and_then(Slot::saved)
-                    .map_or(0, |receipt| receipt.confirmed());
-                let scope = if self.restore_matches {
-                    "上次断点属于当前文件。"
-                } else {
-                    "上次断点属于其他来源或版本。"
+                    .map_or(0, |r| r.confirmed());
+                let scope = match (en, self.restore_matches) {
+                    (true, true) => "This checkpoint belongs to the current file.",
+                    (true, false) => "This checkpoint belongs to another source or revision.",
+                    (false, true) => "上次断点属于当前文件。",
+                    (false, false) => "上次断点属于其他来源或版本。",
                 };
-                return format!(
-                    "{scope}确认后将删除此位置已保留的 {retained} 字节临时数据和本机断点记录，无法撤销。不会下载新文件或删除已有的另存文件。"
-                );
-            }
-            Stage::Ready { .. } => {
-                if let Some(receipt) = self.slot.as_ref().and_then(Slot::saved) {
-                    if !self.restore_matches {
-                        return "此位置有其他来源或版本的断点，无法恢复。请选择原文件，或丢弃断点后重新下载。".to_owned();
-                    }
-                    return format!(
-                        "此位置有上次保留的 {} 字节，当前文件共 {total} 字节。可以单独恢复，也可以再选同一版本的第二个断点。确认后核对来源、版本和临时文件。丢弃只清除此断点。",
-                        receipt.confirmed()
-                    );
-                }
-                if self.slot.is_none() {
-                    "只新建文件，不覆盖已有文件。当前资料仅能在本次会话中暂停和继续，无法保留跨重启断点。"
+                return if en {
+                    format!(
+                        "{scope} Confirming deletes the {retained} bytes of retained temp data and local checkpoint record. Saved files are unaffected."
+                    )
                 } else {
-                    "确认后下载到此位置。只新建文件，不覆盖已有文件。"
+                    format!(
+                        "{scope}确认后将删除此位置已保留的 {retained} 字节临时数据和本机断点记录，无法撤销。不会下载新文件或删除已有的另存文件。"
+                    )
+                };
+            }
+            Stage::Ready { .. } => match self.slot.as_ref().and_then(Slot::saved) {
+                Some(_) if !self.restore_matches => {
+                    return pick(
+                        "此位置有其他来源或版本的断点，无法恢复。请选择原文件，或丢弃断点后重新下载。",
+                        "This destination has a checkpoint from another source or revision. Choose the original file or discard the checkpoint.",
+                    )
+                    .into();
                 }
-            }
-            Stage::Writing { can_pause: true } => {
-                "正在另存，可申请在本段结束后暂停。来源拒绝保留时将停止下载"
-            }
-            Stage::Writing { can_pause: false } => "正在另存，当前不能暂停，可取消",
-            Stage::Pausing => "当前分段完成后暂停",
-            Stage::Paused { can_retain: true } => {
-                "已暂停。保留断点会将临时文件留在此位置，并在本机资料中保存核对记录。下次需重新授权并选择相同文件与位置"
-            }
-            Stage::Paused { can_retain: false } => "已暂停，继续时会重新核对本地文件和来源版本",
-            Stage::Keeping => "正在核对并保留断点",
-            Stage::Discarding => "正在核对并清理上次保留的断点",
-            Stage::Cancelling => "正在停止并清理临时文件",
+                Some(receipt) => {
+                    let kept = receipt.confirmed();
+                    return if en {
+                        format!(
+                            "{kept} bytes previously kept here (file is {total} bytes). You may resume alone or add a second matching checkpoint."
+                        )
+                    } else {
+                        format!(
+                            "此位置有上次保留的 {kept} 字节，当前文件共 {total} 字节。可以单独恢复，也可以再选同一版本的第二个断点。确认后核对来源、版本和临时文件。丢弃只清除此断点。"
+                        )
+                    };
+                }
+                None if self.slot.is_none() => pick(
+                    "只新建文件，不覆盖已有文件。当前资料仅能在本次会话中暂停和继续，无法保留跨重启断点。",
+                    "New file only; never overwrites existing files. Current profile supports pause/resume within this session only.",
+                ),
+                None => pick(
+                    "确认后下载到此位置。只新建文件，不覆盖已有文件。",
+                    "Confirm to download to this location. New file only; never overwrites existing files.",
+                ),
+            },
+            Stage::Writing { can_pause: true } => pick(
+                "正在另存，可申请在本段结束后暂停。来源拒绝保留时将停止下载",
+                "Saving; you may pause after the current segment",
+            ),
+            Stage::Writing { can_pause: false } => pick(
+                "正在另存，当前不能暂停，可取消",
+                "Saving; pause unavailable on the final segment (cancel remains available)",
+            ),
+            Stage::Pausing => pick(
+                "当前分段完成后暂停",
+                "Pausing after the current segment finishes",
+            ),
+            Stage::Paused { can_retain: true } => pick(
+                "已暂停。保留断点会将临时文件留在此位置，并在本机资料中保存核对记录。下次需重新授权并选择相同文件与位置",
+                "Paused. Keeping the checkpoint retains the temp file and verification record for a future re-authorized resume",
+            ),
+            Stage::Paused { can_retain: false } => pick(
+                "已暂停，继续时会重新核对本地文件和来源版本",
+                "Paused. Resuming re-verifies the local file and source revision",
+            ),
+            Stage::Keeping => pick("正在核对并保留断点", "Verifying and keeping checkpoint"),
+            Stage::Discarding => pick(
+                "正在核对并清理上次保留的断点",
+                "Verifying and discarding previous checkpoint",
+            ),
+            Stage::Cancelling => pick(
+                "正在停止并清理临时文件",
+                "Stopping and cleaning up temporary file",
+            ),
         };
-        if matches!(self.stage, Stage::Picking | Stage::Ready { .. }) {
-            format!("{label} 共 {total} 字节。")
-        } else {
-            format!("{label}。已确认 {} / {total} 字节。", self.confirmed)
+        match (&self.stage, en) {
+            (Stage::Picking | Stage::Ready { .. }, true) => format!("{label} ({total} bytes)."),
+            (Stage::Picking | Stage::Ready { .. }, false) => format!("{label} 共 {total} 字节。"),
+            (_, true) => format!("{label}. Confirmed {} / {total} bytes.", self.confirmed),
+            (_, false) => format!("{label}。已确认 {} / {total} 字节。", self.confirmed),
         }
     }
 

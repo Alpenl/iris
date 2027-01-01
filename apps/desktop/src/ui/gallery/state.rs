@@ -24,6 +24,10 @@ impl Mount {
         Rc::ptr_eq(&self.0, &other.0)
     }
 
+    pub fn ptr_id(&self) -> usize {
+        Rc::as_ptr(&self.0) as usize
+    }
+
     /// AccessKit resolves even an old action against the *current* tree by
     /// node id. Keep a node across redraws, never across a gap in visibility.
     /// The stable occurrence id remains the public automation id.
@@ -152,6 +156,73 @@ struct Anchor {
     inset: f32,
 }
 
+#[inline]
+fn bit_set(bits: &mut [u64], index: usize) {
+    bits[index >> 6] |= 1u64 << (index & 63);
+}
+
+pub fn lowercase_query(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_ascii() {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.chars().flat_map(char::to_lowercase).collect()
+    }
+}
+
+/// Zero-allocation case-insensitive substring check using a two-endpoint raw
+/// byte scan for ASCII queries and a reusable scratch buffer for Unicode.
+pub fn contains_case_insensitive(
+    haystack: &str,
+    needle_lower: &str,
+    lower_buf: &mut String,
+) -> bool {
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    if needle_lower.is_ascii() {
+        if n.len() == 1 {
+            let lo = n[0];
+            let hi = lo.to_ascii_uppercase();
+            if h.contains(&lo) || (hi != lo && h.contains(&hi)) {
+                return true;
+            }
+        } else {
+            let (first_lo, first_hi) = (n[0], n[0].to_ascii_uppercase());
+            let last_idx = n.len() - 1;
+            let (last_lo, last_hi) = (n[last_idx], n[last_idx].to_ascii_uppercase());
+            let mid = &n[1..last_idx];
+            let end = h.len() - n.len();
+            let mut i = 0;
+            while i <= end {
+                let b = h[i];
+                if b == first_lo || b == first_hi {
+                    let e = h[i + last_idx];
+                    if (e == last_lo || e == last_hi)
+                        && h[i + 1..i + last_idx].eq_ignore_ascii_case(mid)
+                    {
+                        return true;
+                    }
+                }
+                i += 1;
+            }
+        }
+        // Across all of Unicode, only U+0130 (C4 B0) and U+212A (E2 84 AA)
+        // lowercase from non-ASCII bytes into ASCII bytes.
+        if haystack.is_ascii() || (!h.contains(&0xC4) && !h.contains(&0xE2)) {
+            return false;
+        }
+    }
+    lower_buf.clear();
+    lower_buf.extend(haystack.chars().flat_map(char::to_lowercase));
+    lower_buf.contains(needle_lower)
+}
+
 #[derive(Default)]
 pub struct Rows {
     source: Vec<Row>,
@@ -170,8 +241,8 @@ pub struct Rows {
     pub cursor: Option<usize>,
     target: Option<usize>,
     target_row: Option<usize>,
-    mark_ids: Option<HashSet<u64>>,
-    query_ids: Option<HashSet<u64>>,
+    mark_bits: Option<Vec<u64>>,
+    query_bits: Option<Vec<u64>>,
     anchors: [Option<Anchor>; 3],
     pub moved: bool,
 }
@@ -348,50 +419,94 @@ impl Rows {
         self.source.iter().copied().filter(|row| row.photo)
     }
 
+    pub fn has_active_filter(&self) -> bool {
+        self.filter != Filter::All || self.mark_bits.is_some() || self.query_bits.is_some()
+    }
+
+    fn ids_to_bits(&self, ids: &HashSet<u64>) -> Vec<u64> {
+        let mut bits = vec![0u64; self.source.len().div_ceil(64)];
+        for id in ids {
+            if let Some(&idx) = self.id_index.get(id) {
+                bit_set(&mut bits, idx);
+            }
+        }
+        bits
+    }
+
     /// Preserve shuffle and queue order without expanding the visible selection.
     pub fn retain_visible_photos(&self, order: &mut Vec<usize>) {
-        let slots: HashSet<_> = self
-            .visible
-            .iter()
-            .map(|&i| self.source[i])
-            .filter(|row| row.photo)
-            .map(|row| row.slot)
-            .collect();
-        order.retain(|slot| slots.contains(slot));
+        if self.photo_count == 0 || order.is_empty() {
+            order.clear();
+            return;
+        }
+        let mut max_slot = 0usize;
+        for &i in &self.visible {
+            let row = self.source[i];
+            if row.photo && row.slot > max_slot {
+                max_slot = row.slot;
+            }
+        }
+        if max_slot <= self.source.len().saturating_mul(4).max(4096) {
+            let mut bits = vec![0u64; (max_slot + 1).div_ceil(64)];
+            for &i in &self.visible {
+                let row = self.source[i];
+                if row.photo {
+                    bits[row.slot >> 6] |= 1u64 << (row.slot & 63);
+                }
+            }
+            order.retain(|&slot| slot <= max_slot && (bits[slot >> 6] >> (slot & 63)) & 1 != 0);
+        } else {
+            let mut slots = HashSet::with_capacity(self.photo_count);
+            for &i in &self.visible {
+                let row = self.source[i];
+                if row.photo {
+                    slots.insert(row.slot);
+                }
+            }
+            order.retain(|slot| slots.contains(slot));
+        }
     }
 
     fn project(&mut self) {
         self.visible.clear();
-        let mut photo_count = 0usize;
-        let mut has_covers = false;
-        let mut target_row = None;
-        for (i, row) in self.source.iter().enumerate() {
-            let kind_ok = match self.filter {
+        let (mut photo_count, mut has_covers, mut target_row) = (0usize, false, None);
+        let (filter, target) = (self.filter, self.target);
+        let mut emit = |i: usize, row: Row, visible: &mut Vec<usize>| {
+            let ok = match filter {
                 Filter::All => true,
                 Filter::Media => !row.photo,
-                Filter::Photos => {
-                    row.photo
-                        && self
-                            .mark_ids
-                            .as_ref()
-                            .is_none_or(|ids| ids.contains(&row.id))
-                }
+                Filter::Photos => row.photo,
             };
-            if kind_ok
-                && self
-                    .query_ids
-                    .as_ref()
-                    .is_none_or(|ids| ids.contains(&row.id))
-            {
-                let vis_idx = self.visible.len();
-                self.visible.push(i);
-                if row.photo {
-                    photo_count += 1;
-                }
+            if ok {
+                let vis_idx = visible.len();
+                visible.push(i);
+                photo_count += usize::from(row.photo);
                 has_covers |= row.pictured();
-                if target_row.is_none() && Some(row.slot) == self.target {
+                if target_row.is_none() && Some(row.slot) == target {
                     target_row = Some(vis_idx);
                 }
+            }
+        };
+        let active_marks = (filter == Filter::Photos)
+            .then_some(self.mark_bits.as_deref())
+            .flatten();
+        if active_marks.is_some() || self.query_bits.is_some() {
+            let n = self.source.len();
+            for w in 0..n.div_ceil(64) {
+                let m = active_marks.map_or(!0u64, |b| b[w]);
+                let q = self.query_bits.as_deref().map_or(!0u64, |b| b[w]);
+                let (mut word, base) = (m & q, w << 6);
+                while word != 0 {
+                    let i = base + word.trailing_zeros() as usize;
+                    word &= word - 1;
+                    if i < n {
+                        emit(i, self.source[i], &mut self.visible);
+                    }
+                }
+            }
+        } else {
+            for (i, &row) in self.source.iter().enumerate() {
+                emit(i, row, &mut self.visible);
             }
         }
         self.photo_count = photo_count;
@@ -405,23 +520,40 @@ impl Rows {
     }
 
     pub fn filter_to(&mut self, next: Filter, top: f32) -> f32 {
-        self.mark_ids = None;
+        self.mark_bits = None;
         self.refine(next, top)
     }
 
-    pub fn filter_query(&mut self, matching: Option<&HashSet<u64>>, top: f32) -> f32 {
+    pub fn clear_query(&mut self, top: f32) -> f32 {
         let anchor = self.anchor(top);
-        self.query_ids = matching.cloned();
+        self.query_bits = None;
         self.project();
         self.position(anchor)
     }
 
-    pub fn source_rows(&self) -> &[Row] {
-        &self.source
+    #[cfg(test)]
+    pub fn filter_query(&mut self, matching: Option<&HashSet<u64>>, top: f32) -> f32 {
+        let anchor = self.anchor(top);
+        self.query_bits = matching.map(|ids| self.ids_to_bits(ids));
+        self.project();
+        self.position(anchor)
+    }
+
+    pub fn filter_query_by(&mut self, top: f32, mut matches: impl FnMut(Row) -> bool) -> f32 {
+        let anchor = self.anchor(top);
+        let mut bits = vec![0u64; self.source.len().div_ceil(64)];
+        for (i, &row) in self.source.iter().enumerate() {
+            if matches(row) {
+                bit_set(&mut bits, i);
+            }
+        }
+        self.query_bits = Some(bits);
+        self.project();
+        self.position(anchor)
     }
 
     pub fn filter_marked(&mut self, matching: &HashSet<u64>, top: f32) -> f32 {
-        self.mark_ids = Some(matching.clone());
+        self.mark_bits = Some(self.ids_to_bits(matching));
         self.refine(Filter::Photos, top)
     }
 
@@ -508,8 +640,8 @@ impl Rows {
         self.slots_sorted = slots_sorted;
         self.source = next;
         self.id_index = id_index;
-        self.mark_ids = None;
-        self.query_ids = None;
+        self.mark_bits = None;
+        self.query_bits = None;
         self.project();
         Some(self.position(self.anchors[self.filter as usize]))
     }

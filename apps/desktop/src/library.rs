@@ -31,20 +31,23 @@ pub(crate) enum ReadError {
 
 impl ReadError {
     pub(crate) fn message(self, english: bool) -> &'static str {
-        match (self, english) {
-            (Self::Busy, false) => "资料库暂不可用，请稍后重试",
-            (Self::Busy, true) => "Library unavailable. Try again later.",
-            (Self::Changed, false) => "文件或资料库已更改，请重新选择",
-            (Self::Changed, true) => "File or library changed. Select it again.",
-            (Self::Interrupted, false) => "已取消读取",
-            (Self::Interrupted, true) => "Reading cancelled.",
-            (Self::Folder, false) => "请重新选择可读取的本地文件夹",
-            (Self::Folder, true) => "Choose a readable local folder.",
-            (Self::Limit, false) => "目录项目过多，单次最多检查 65,535 项",
-            (Self::Limit, true) => "Too many items. Choose a folder with up to 65,535 items.",
-            (Self::Incomplete, false) => "未能完整读取目录，请检查文件后重试",
-            (Self::Incomplete, true) => {
-                "Could not read the entire folder. Check the files and retry."
+        if english {
+            match self {
+                Self::Busy => "Library unavailable. Try again later.",
+                Self::Changed => "File or library changed. Select it again.",
+                Self::Interrupted => "Reading cancelled.",
+                Self::Folder => "Choose a readable local folder.",
+                Self::Limit => "Too many items. Choose a folder with up to 65,535 items.",
+                Self::Incomplete => "Could not read the entire folder. Check the files and retry.",
+            }
+        } else {
+            match self {
+                Self::Busy => "资料库暂不可用，请稍后重试",
+                Self::Changed => "文件或资料库已更改，请重新选择",
+                Self::Interrupted => "已取消读取",
+                Self::Folder => "请重新选择可读取的本地文件夹",
+                Self::Limit => "目录项目过多，单次最多检查 65,535 项",
+                Self::Incomplete => "未能完整读取目录，请检查文件后重试",
             }
         }
     }
@@ -313,7 +316,8 @@ impl Prepared {
             return Err(ReadError::Interrupted);
         }
         let path = directory.path().to_owned();
-        let mut keys = vec![None];
+        let mut keys = Vec::with_capacity(committed.view().len() + 1);
+        keys.push(None);
         let order = committed.local_files(&path).map(|(key, path)| {
             keys.push(Some(key));
             path

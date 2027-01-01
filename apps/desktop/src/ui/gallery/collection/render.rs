@@ -1,9 +1,10 @@
 use super::*;
 use crate::ui::gallery::panel::{
     ListOptionSpec, bind_page_scroll, empty_list_view, listbox_frame, listbox_option,
-    subview_footer_bar, subview_status_bar,
+    subview_action_button, subview_footer_bar, subview_header_bar, subview_review_frame,
+    subview_status_bar,
 };
-use crate::ui::kit::{self, ButtonSize, ButtonStyle, ButtonVariant, Glyph, IconSize};
+use crate::ui::kit::{self, ButtonVariant, Glyph, IconSize};
 use gpui::FontWeight;
 use std::ops::Range;
 
@@ -19,8 +20,7 @@ fn display(path: &Path) -> String {
     label
 }
 
-fn offline_review(group: &Path, count: usize, a: Appearance) -> String {
-    let title = a.label("将以下目录标记为失联", "Mark this folder offline");
+fn offline_impact(count: usize, a: Appearance) -> String {
     let suffix = a.label(
         "个可用项目将标为失联。原文件、收藏和播放记录会保留。",
         if count == 1 {
@@ -29,7 +29,12 @@ fn offline_review(group: &Path, count: usize, a: Appearance) -> String {
             "items will go offline. Files, favorites and progress stay intact."
         },
     );
-    format!("{title}\n{}\n{count} {suffix}", display(group))
+    format!("{count} {suffix}")
+}
+
+fn offline_review(group: &Path, count: usize, a: Appearance) -> String {
+    let title = a.label("将以下目录标记为失联", "Mark this folder offline");
+    format!("{title}\n{}\n{}", display(group), offline_impact(count, a))
 }
 
 impl Collection {
@@ -39,115 +44,60 @@ impl Collection {
         a: Appearance,
     ) -> (&'static str, &'static str, &'static str) {
         use LibraryAction::*;
-        let (id, zh, en, spoken, description) = match action {
-            Back if self.pending.is_some() || self.decision.is_some() => (
-                "cancel",
-                "取消",
-                "Cancel",
-                "取消并返回资料库",
-                "Cancel and return to library",
-            ),
-            Back => ("back", "返回", "Back", "返回图库", "Back to Gallery"),
-            Refresh => (
-                "refresh",
-                "刷新",
-                "Refresh",
+        let canceling = self.pending.is_some() || self.decision.is_some();
+        let offline = matches!(self.decision, Some(Decision::Offline { .. }));
+        let next_scope = self.scope.next().label(a);
+        let (id, caption) = match action {
+            Back if canceling => ("cancel", a.label("取消", "Cancel")),
+            Back => ("back", a.label("返回", "Back")),
+            Refresh => ("refresh", a.label("刷新", "Refresh")),
+            Filter => ("filter", next_scope),
+            BookmarksFilter if self.bookmarks_only => ("bookmarks", a.label("全部", "All")),
+            BookmarksFilter => ("bookmarks", a.label("书签", "Bookmarks")),
+            Favorite => ("favorite", a.label("收藏", "Favorite")),
+            Unfavorite => ("unfavorite", a.label("取消收藏", "Unstar")),
+            Bookmark => ("bookmark", a.label("书签", "Bookmark")),
+            Unbookmark => ("unbookmark", a.label("取消书签", "Unbookmark")),
+            Open => ("open", a.label("播放", "Play")),
+            Offline => ("offline", a.label("断开目录", "Offline")),
+            File => ("file", a.label("选文件", "File")),
+            Folder => ("folder", a.label("选目录", "Folder")),
+            Confirm if offline => ("confirm-offline", a.label("确认断开", "Mark offline")),
+            Confirm => ("confirm-relink", a.label("确认重联", "Relink")),
+        };
+        let desc = match action {
+            Back if canceling => a.label("取消并返回资料库", "Cancel and return to library"),
+            Back => a.label("返回图库", "Back to Gallery"),
+            Refresh => a.label(
                 "刷新资料记录，不扫描目录",
                 "Refresh records without scanning folders",
             ),
-            Filter => (
-                "filter",
-                self.scope.next().label(a),
-                self.scope.next().label(a),
-                "切换资料库筛选",
-                "Switch library filter",
-            ),
-            BookmarksFilter if self.bookmarks_only => (
-                "bookmarks",
-                "全部",
-                "All",
-                "显示全部而非仅书签",
-                "Show all instead of bookmarks only",
-            ),
-            BookmarksFilter => (
-                "bookmarks",
-                "书签",
-                "Bookmarks",
-                "仅显示书签项目",
-                "Show bookmarked items only",
-            ),
-            Favorite => (
-                "favorite",
-                "收藏",
-                "Favorite",
-                "加入收藏",
-                "Favorite this item",
-            ),
-            Unfavorite => (
-                "unfavorite",
-                "取消收藏",
-                "Unstar",
-                "取消收藏",
-                "Unstar this item",
-            ),
-            Bookmark => (
-                "bookmark",
-                "书签",
-                "Bookmark",
-                "加入书签",
-                "Bookmark this item",
-            ),
-            Unbookmark => (
-                "unbookmark",
-                "取消书签",
-                "Unbookmark",
-                "取消书签",
-                "Remove bookmark",
-            ),
-            Open => (
-                "open",
-                "播放",
-                "Play",
-                "播放当前已授权项目",
-                "Play from authorized folder",
-            ),
-            Offline => (
-                "offline",
-                "断开目录",
-                "Offline",
+            Filter => a.label("切换资料库筛选", "Switch library filter"),
+            BookmarksFilter if self.bookmarks_only => {
+                a.label("显示全部而非仅书签", "Show all instead of bookmarks only")
+            }
+            BookmarksFilter => a.label("仅显示书签项目", "Show bookmarked items only"),
+            Favorite => a.label("加入收藏", "Favorite this item"),
+            Unfavorite => a.label("取消收藏", "Unstar this item"),
+            Bookmark => a.label("加入书签", "Bookmark this item"),
+            Unbookmark => a.label("取消书签", "Remove bookmark"),
+            Open => a.label("播放当前已授权项目", "Play from authorized folder"),
+            Offline => a.label(
                 "查看标记此目录失联的影响",
                 "Review marking this folder offline",
             ),
-            File => (
-                "file",
-                "选文件",
-                "File",
-                "为失联项目选择新文件",
-                "Choose a new file for this item",
-            ),
-            Folder => (
-                "folder",
-                "选目录",
-                "Folder",
+            File => a.label("为失联项目选择新文件", "Choose a new file for this item"),
+            Folder => a.label(
                 "在所选目录仅核对此项的同名文件",
                 "Choose a folder to check only this filename",
             ),
-            Confirm if matches!(self.decision, Some(Decision::Offline { .. })) => (
-                "confirm-offline",
-                "确认断开",
-                "Mark offline",
+            Confirm if offline => a.label(
                 "确认将目录标记为失联",
                 "Mark offline for all items in this folder",
             ),
-            Confirm => (
-                "confirm-relink",
-                "确认重联",
-                "Relink",
-                "确认所选文件重新关联",
-                "Confirm relink to this file",
-            ),
+            Confirm => a.label("确认所选文件重新关联", "Confirm relink to this file"),
         };
-        (id, a.label(zh, en), a.label(spoken, description))
+        (id, caption, desc)
     }
 
     fn option(
@@ -159,90 +109,74 @@ impl Collection {
     ) -> Option<Stateful<Div>> {
         let t = a.tokens();
         let row = self.records.get(*self.visible.get(index)?)?;
-        let offline = if row.available {
-            ""
-        } else {
-            a.label("失联 · ", "Offline · ")
-        };
-        let favorite = if row.favorite {
-            a.label("收藏 · ", "Favorite · ")
-        } else {
-            ""
-        };
-        let bookmarked = if row.bookmarked {
-            a.label("书签 · ", "Bookmarked · ")
-        } else {
-            ""
-        };
         let file_name = crate::startup::file_title(&row.path);
-        let aria_title = format!("{offline}{favorite}{bookmarked}{file_name}");
+        let mut aria_title = String::new();
+        for (shown, zh, en) in [
+            (!row.available, "失联 · ", "Offline · "),
+            (row.favorite, "收藏 · ", "Favorite · "),
+            (row.bookmarked, "书签 · ", "Bookmarked · "),
+        ] {
+            if shown {
+                aria_title.push_str(a.label(zh, en));
+            }
+        }
+        aria_title.push_str(&file_name);
         let dir = display(row.path.parent()?);
         let selected = index == self.cursor;
-        let list_focused = self.focus.is_focused(window);
         let node = self.mount.option_node(index);
         let click = self.mount.clone();
-        Some(
-            listbox_option(
-                ListOptionSpec {
-                    id: ("library-record", node),
-                    a11y_id: format!("library-item-{}", row.target.key.content.0),
-                    aria_label: format!("{aria_title} · {dir}"),
-                    index,
-                    size: self.visible.len(),
-                    selected,
-                    list_focused,
-                    height: ROW_HEIGHT,
-                    unselected_color: if row.available {
-                        t.text_muted
-                    } else {
-                        t.text_dim
-                    },
-                },
-                t,
-                window,
-                cx,
-                move |desktop, window, cx| {
-                    desktop.collection_select(&click, index, Some(node), window, cx)
-                },
+        let spec = ListOptionSpec {
+            id: ("library-record", node),
+            a11y_id: format!("library-item-{}", row.target.key.content.0),
+            aria_label: format!("{aria_title} · {dir}"),
+            index,
+            size: self.visible.len(),
+            selected,
+            list_focused: self.focus.is_focused(window),
+            height: ROW_HEIGHT,
+            unselected_color: if row.available {
+                t.text_muted
+            } else {
+                t.text_dim
+            },
+        };
+        let title_row = kit::hstack(5.)
+            .w_full()
+            .min_w_0()
+            .child(
+                kit::ellipsis_text(file_name)
+                    .flex_1()
+                    .text_size(t.text_sm)
+                    .when(selected, |el| el.font_weight(FontWeight::MEDIUM)),
             )
+            .when(row.favorite, |el| {
+                el.child(kit::icons::render_px(Glyph::StarFill, px(11.), t.accent))
+            })
+            .when(row.bookmarked, |el| {
+                el.child(kit::icons::render_px(Glyph::Bookmark, px(11.), t.accent))
+            })
+            .when(!row.available, |el| {
+                el.child(kit::facts(
+                    vec![(a.label("失联", "Offline").into(), true)],
+                    t,
+                ))
+            });
+        let dir_row = div()
+            .w_full()
+            .font_family(t.font_mono)
+            .text_size(t.text_xs)
+            .text_color(t.text_faint)
+            .truncate()
+            .child(dir);
+        Some(
+            listbox_option(spec, t, window, cx, move |d, w, cx| {
+                d.collection_select(&click, index, Some(node), w, cx)
+            })
             .flex_col()
             .justify_center()
             .gap(px(2.))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .child(
-                        kit::ellipsis_text(file_name)
-                            .flex_1()
-                            .text_size(t.text_sm)
-                            .when(selected, |el| el.font_weight(FontWeight::MEDIUM)),
-                    )
-                    .when(row.favorite, |el| {
-                        el.child(kit::icons::render_px(Glyph::StarFill, px(11.), t.accent))
-                    })
-                    .when(row.bookmarked, |el| {
-                        el.child(kit::icons::render_px(Glyph::Bookmark, px(11.), t.accent))
-                    })
-                    .when(!row.available, |el| {
-                        el.child(kit::facts(
-                            vec![(a.label("失联", "Offline").into(), true)],
-                            t,
-                        ))
-                    }),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .font_family(t.font_mono)
-                    .text_size(t.text_xs)
-                    .text_color(t.text_faint)
-                    .truncate()
-                    .child(dir),
-            ),
+            .child(title_row)
+            .child(dir_row),
         )
     }
 
@@ -343,11 +277,8 @@ impl Collection {
         let is_offline = matches!(decision, Decision::Offline { .. });
         let accent_col = if is_offline { t.danger } else { t.accent };
         let path_box = |label: &'static str, value: String| {
-            div()
+            kit::vstack(3.)
                 .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(3.))
                 .child(
                     div()
                         .text_size(t.text_xs)
@@ -369,187 +300,111 @@ impl Collection {
                         .child(value),
                 )
         };
-        let card = div()
-            .id("library-review")
-            .role(Role::Status)
-            .aria_label(note.clone())
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .overflow_scroll()
-            .p(px(10.))
-            .rounded(t.r_md)
-            .bg(t.bg)
-            .border_1()
-            .border_color(if is_offline { t.danger } else { t.line_strong })
-            .flex()
-            .flex_col()
-            .gap(px(8.));
-
-        let card = match decision {
-            Decision::Offline { group, count, .. } => {
-                let suffix = a.label(
-                    "个可用项目将标为失联。原文件、收藏和播放记录会保留。",
-                    if *count == 1 {
-                        "item will go offline. Files, favorites and progress stay intact."
-                    } else {
-                        "items will go offline. Files, favorites and progress stay intact."
-                    },
-                );
-                card.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(kit::icons::render(Glyph::Info, IconSize::Sm, accent_col, t))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_size(t.text_sm)
-                                .text_color(accent_col)
-                                .child(a.label("将以下目录标记为失联", "Mark this folder offline")),
-                        ),
-                )
-                .child(path_box(a.label("受影响目录", "Folder"), display(group)))
+        let head = |glyph, icon_col, text_col, title: &'static str| {
+            kit::hstack(6.)
+                .child(kit::icons::render(glyph, IconSize::Sm, icon_col, t))
                 .child(
                     div()
-                        .px(px(8.))
-                        .py(px(6.))
-                        .rounded(t.r_sm)
-                        .bg(t.danger_tint)
-                        .border_1()
-                        .border_color(t.danger)
-                        .text_size(t.text_xs)
-                        .text_color(t.text)
-                        .child(format!("{count} {suffix}")),
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(t.text_sm)
+                        .text_color(text_col)
+                        .child(title),
                 )
-            }
-            Decision::Link(choice) => {
-                let (key, path) = choice.target();
-                if let Some(original) = self.selected().filter(|r| r.target.key == key) {
-                    card.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(kit::icons::render(Glyph::Link, IconSize::Sm, accent_col, t))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_size(t.text_sm)
-                                    .text_color(t.text)
-                                    .child(a.label("核对重新关联", "Confirm relink")),
-                            ),
-                    )
-                    .child(path_box(
-                        a.label("原位置", "Previous location"),
-                        display(&original.path),
-                    ))
-                    .child(path_box(a.label("新位置", "New location"), display(path)))
-                    .child(
-                        div()
-                            .px(px(8.))
-                            .py(px(6.))
-                            .rounded(t.r_sm)
-                            .bg(t.accent_tint)
-                            .border_1()
-                            .border_color(t.accent)
-                            .text_size(t.text_xs)
-                            .text_color(t.text)
-                            .child(a.label(
-                                "文件内容相符。仅重新关联这一项。",
-                                "Content matches. Relink this item only.",
-                            )),
-                    )
-                } else {
-                    card.child(div().text_size(t.text_sm).text_color(t.danger).child(note))
-                }
-            }
         };
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .p(px(8.))
-            .flex()
-            .flex_col()
-            .child(card)
+        let callout = |bg, border, text: String| {
+            div()
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(t.r_sm)
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_size(t.text_xs)
+                .text_color(t.text)
+                .child(text)
+        };
+        subview_review_frame(
+            "library-review",
+            note.clone(),
+            is_offline,
+            t,
+            |card| match decision {
+                Decision::Offline { group, count, .. } => card
+                    .child(head(
+                        Glyph::Info,
+                        accent_col,
+                        accent_col,
+                        a.label("将以下目录标记为失联", "Mark this folder offline"),
+                    ))
+                    .child(path_box(a.label("受影响目录", "Folder"), display(group)))
+                    .child(callout(t.danger_tint, t.danger, offline_impact(*count, a))),
+                Decision::Link(choice) => {
+                    let (key, path) = choice.target();
+                    if let Some(original) = self.selected().filter(|r| r.target.key == key) {
+                        let msg = a.label(
+                            "文件内容相符。仅重新关联这一项。",
+                            "Content matches. Relink this item only.",
+                        );
+                        card.child(head(
+                            Glyph::Link,
+                            accent_col,
+                            t.text,
+                            a.label("核对重新关联", "Confirm relink"),
+                        ))
+                        .child(path_box(
+                            a.label("原位置", "Previous location"),
+                            display(&original.path),
+                        ))
+                        .child(path_box(a.label("新位置", "New location"), display(path)))
+                        .child(callout(
+                            t.accent_tint,
+                            t.accent,
+                            msg.into(),
+                        ))
+                    } else {
+                        card.child(div().text_size(t.text_sm).text_color(t.danger).child(note))
+                    }
+                }
+            },
+        )
     }
 
     pub(in crate::ui::gallery) fn render(&self, a: Appearance, cx: &Context<Desktop>) -> Div {
         let t = a.tokens();
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(t.surface)
-            .font_family(t.font_ui)
-            .text_color(t.text)
-            .child(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .min_h(px(30.))
-                    .px(px(11.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                kit::ellipsis_text(a.label("资料库", "Library"))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_size(t.text_sm)
-                                    .text_color(t.text),
-                            )
-                            .child(kit::facts(
-                                std::iter::once((self.scope.label(a).into(), false))
-                                    .chain(
-                                        self.bookmarks_only
-                                            .then(|| (a.label("书签", "Bookmarks").into(), false)),
-                                    )
-                                    .collect(),
-                                t,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(t.text_xs)
-                            .text_color(t.text_dim)
-                            .child(self.visible.len().to_string()),
-                    ),
-            );
-
-        if let Some(decision) = &self.decision {
-            body = body.child(self.review_card(decision, a));
-        } else if self.pending.is_none() {
-            body = body.child(self.listing(a, cx));
-        } else {
-            body = body.child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(kit::icons::render(
-                        Glyph::Refresh,
-                        IconSize::Lg,
-                        t.text_faint,
-                        t,
-                    )),
-            );
+        let mut tags = vec![(self.scope.label(a).into(), false)];
+        if self.bookmarks_only {
+            tags.push((a.label("书签", "Bookmarks").into(), false));
         }
-
+        let header_left = kit::hstack(6.)
+            .flex_1()
+            .min_w_0()
+            .child(
+                kit::ellipsis_text(a.label("资料库", "Library"))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(t.text_sm)
+                    .text_color(t.text),
+            )
+            .child(kit::facts(tags, t));
+        let content = if let Some(decision) = &self.decision {
+            self.review_card(decision, a).into_any_element()
+        } else if self.pending.is_none() {
+            self.listing(a, cx).into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(kit::icons::render(
+                    Glyph::Refresh,
+                    IconSize::Lg,
+                    t.text_faint,
+                    t,
+                ))
+                .into_any_element()
+        };
         let message = if let Some((zh, en)) = self.status {
             a.label(zh, en)
         } else if self.visible.is_empty() {
@@ -568,10 +423,6 @@ impl Collection {
                 "Space toggles favorite. Enter plays.",
             )
         };
-        if self.decision.is_none() {
-            body = body.child(subview_status_bar("library-status", message, t));
-        }
-
         let footer =
             subview_footer_bar(t).children(self.buttons.iter().map(|&(action, ref focus)| {
                 let (id, caption, label) = self.labels(action, a);
@@ -592,28 +443,34 @@ impl Collection {
                     _ => ButtonVariant::Secondary,
                 };
                 let selected = action == LibraryAction::BookmarksFilter && self.bookmarks_only;
-                kit::style_button(
-                    command_button(
-                        format!("library-{id}"),
-                        spoken,
-                        focus,
-                        cx,
-                        move |desktop, window, cx| {
-                            if desktop.gallery.collection.as_ref().is_some_and(|v| {
-                                v.buttons
-                                    .iter()
-                                    .any(|(cmd, handle)| *cmd == action && *handle == origin)
-                            }) {
-                                desktop.collection_action(action, window, cx);
-                            }
-                        },
-                    ),
-                    ButtonStyle::new(variant, ButtonSize::Xs).selected(selected),
+                subview_action_button(
+                    (format!("library-{id}"), spoken, caption),
+                    focus,
+                    (variant, selected),
                     t,
+                    cx,
+                    move |d, w, cx| {
+                        if d.gallery.collection.as_ref().is_some_and(|v| {
+                            v.buttons.iter().any(|(c, h)| *c == action && *h == origin)
+                        }) {
+                            d.collection_action(action, w, cx);
+                        }
+                    },
                 )
-                .child(caption)
             }));
-        body.child(footer)
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(t.surface)
+            .font_family(t.font_ui)
+            .text_color(t.text)
+            .child(subview_header_bar(header_left, Some(self.visible.len()), t))
+            .child(content)
+            .when(self.decision.is_none(), |b| {
+                b.child(subview_status_bar("library-status", message, t))
+            })
+            .child(footer)
     }
 }
 

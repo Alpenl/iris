@@ -161,6 +161,20 @@ impl Sample {
         run(self.client.clone(), self.scope, work, CancelToken::new()).await
     }
 
+    async fn confirm(&self, review: Box<Review>) -> Checked<Reply> {
+        self.submit(Transfer::Confirm(review)).await
+    }
+
+    async fn confirm_with(&self, review: Box<Review>, token: CancelToken) -> Checked<Reply> {
+        run(
+            self.client.clone(),
+            self.scope,
+            Transfer::Confirm(review),
+            token,
+        )
+        .await
+    }
+
     async fn preview(&self, path: &Path, version: Option<Version>) -> Box<Review> {
         let Reply::Preview(review) = self.submit(self.read(path, version)).await.unwrap() else {
             panic!()
@@ -170,7 +184,7 @@ impl Sample {
 
     async fn import(&self, path: &Path) -> PlaylistStore {
         let approval = self.preview(path, None).await;
-        let Reply::Created(store) = self.submit(Transfer::Confirm(approval)).await.unwrap() else {
+        let Reply::Created(store) = self.confirm(approval).await.unwrap() else {
             panic!()
         };
         store
@@ -218,13 +232,7 @@ fn confirmed_unicode_occurrences_survive_reopen_export_and_reimport_without_gran
         let cancelled = request.token();
         drop(request);
         assert!(matches!(
-            run(
-                sample.client.clone(),
-                sample.scope,
-                Transfer::Confirm(review),
-                cancelled
-            )
-            .await,
+            sample.confirm_with(review, cancelled).await,
             Err(Issue::Cancelled)
         ));
         assert_eq!(sample.count().await, 0);
@@ -249,10 +257,7 @@ fn confirmed_unicode_occurrences_survive_reopen_export_and_reimport_without_gran
         sample.client = sample.owner.client();
         sample.scope = scope(&sample.client);
         sample.folder = scan(&sample.client, sample.scope, &sample.folder.root).await;
-        assert!(matches!(
-            sample.submit(Transfer::Confirm(stale)).await,
-            Err(Issue::Changed)
-        ));
+        assert!(matches!(sample.confirm(stale).await, Err(Issue::Changed)));
         assert!(!output.exists());
         let reopened = writer(
             &sample.client,
@@ -266,10 +271,7 @@ fn confirmed_unicode_occurrences_survive_reopen_export_and_reimport_without_gran
         let review = sample.preview(&output, Some(version)).await;
         assert_eq!(review.missing.len(), 1);
         assert!(!output.exists());
-        assert!(matches!(
-            sample.submit(Transfer::Confirm(review)).await,
-            Ok(Reply::Saved)
-        ));
+        assert!(matches!(sample.confirm(review).await, Ok(Reply::Saved)));
         let written = fs::read_to_string(&output).unwrap();
         assert_eq!(
             written,
@@ -348,25 +350,16 @@ fn unapproved_rows_unknown_media_and_file_swaps_cannot_create_partial_lists() {
         let review = sample.preview(&sample.file, None).await;
         fs::rename(&sample.file, dir.join("old.m3u")).unwrap();
         fs::write(&sample.file, CONTENT).unwrap();
-        assert!(matches!(
-            sample.submit(Transfer::Confirm(review)).await,
-            Err(Issue::Changed)
-        ));
+        assert!(matches!(sample.confirm(review).await, Err(Issue::Changed)));
 
         let media = dir.join("光 影.mp4");
         let review = sample.preview(&sample.file, None).await;
         fs::write(&media, b"clip D").unwrap();
-        assert!(matches!(
-            sample.submit(Transfer::Confirm(review)).await,
-            Err(Issue::Changed)
-        ));
+        assert!(matches!(sample.confirm(review).await, Err(Issue::Changed)));
         // The replacement already precedes this preview and has the same
         // filename, size and file number. Its old library digest still fails.
         let review = sample.preview(&sample.file, None).await;
-        assert!(matches!(
-            sample.submit(Transfer::Confirm(review)).await,
-            Err(Issue::Changed)
-        ));
+        assert!(matches!(sample.confirm(review).await, Err(Issue::Changed)));
         sample.folder = scan(&sample.client, sample.scope, &dir).await;
         assert!(matches!(
             sample.submit(sample.read(&sample.file, None)).await,
@@ -406,7 +399,7 @@ fn export_requires_one_selected_new_file_and_a_current_list_revision() {
         assert!(!race.exists());
         fs::write(&race, b"original destination").unwrap();
         assert!(matches!(
-            sample.submit(Transfer::Confirm(review)).await,
+            sample.confirm(review).await,
             Err(Issue::Destination)
         ));
         assert!(matches!(
@@ -420,13 +413,7 @@ fn export_requires_one_selected_new_file_and_a_current_list_revision() {
         let cancelled = CancelToken::new();
         cancelled.cancel();
         assert!(matches!(
-            run(
-                sample.client.clone(),
-                sample.scope,
-                Transfer::Confirm(review),
-                cancelled
-            )
-            .await,
+            sample.confirm_with(review, cancelled).await,
             Err(Issue::Cancelled)
         ));
         assert!(!out.exists());
@@ -446,10 +433,7 @@ fn export_requires_one_selected_new_file_and_a_current_list_revision() {
         )
         .await
         .unwrap();
-        assert!(matches!(
-            sample.submit(Transfer::Confirm(review)).await,
-            Err(Issue::Changed)
-        ));
+        assert!(matches!(sample.confirm(review).await, Err(Issue::Changed)));
         assert!(!out.exists());
         assert_eq!(sample.count().await, 1);
         sample.owner.shutdown().unwrap();

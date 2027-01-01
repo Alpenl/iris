@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     startup::Scope,
     ui::sources::session::tests::{
-        exchange_bytes, listener,
+        exchange_bytes, listener, partial_wire,
         save::{local, select_at},
     },
 };
@@ -49,11 +49,21 @@ fn pcm() -> Vec<u8> {
 }
 
 pub(super) fn response(bytes: &[u8]) -> (String, Vec<u8>) {
-    let size = bytes.len();
-    let range = format!("0-{}", size - 1);
-    let mut wire = format!("HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {range}/{size}\r\nContent-Length: {size}\r\nCache-Control: no-store\r\n\r\n").into_bytes();
-    wire.extend_from_slice(bytes);
-    (range, wire)
+    partial_wire(bytes, bytes.len())
+}
+
+fn synthetic_source(bytes: Vec<u8>) -> ReadSource {
+    ReadSource::from_bytes(
+        ResourceId {
+            profile: 7,
+            account: 0,
+            source: 1,
+            object: 2,
+            revision: 3,
+            representation: 0,
+        },
+        bytes.into(),
+    )
 }
 
 #[test]
@@ -229,17 +239,7 @@ fn a_download_preview_partial_grant_or_cacheable_reader_is_never_a_playback_inpu
     let (scope, root) = scratch();
     let bytes = pcm();
     let size = bytes.len() as u64;
-    let source = ReadSource::from_bytes(
-        ResourceId {
-            profile: 7,
-            account: 0,
-            source: 1,
-            object: 2,
-            revision: 3,
-            representation: 0,
-        },
-        bytes.into(),
-    );
+    let source = synthetic_source(bytes);
     let deadline = Instant::now() + Duration::from_secs(30);
     let cacheable = source.grant(ReadPurpose::Open, 0..size, deadline).unwrap();
     assert_eq!(
@@ -284,20 +284,14 @@ fn bounded_reads_cover_the_last_short_chunk_without_promoting_it_to_an_offline_c
     let (scope, root) = scratch();
     let bytes = large_pcm();
     let size = bytes.len() as u64;
-    let source = ReadSource::from_bytes(
-        ResourceId {
-            profile: 7,
-            account: 0,
-            source: 1,
-            object: 2,
-            revision: 3,
-            representation: 0,
-        },
-        bytes.clone().into(),
-    )
-    .no_store();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let grant = source.grant(ReadPurpose::Open, 0..size, deadline).unwrap();
+    let source = synthetic_source(bytes.clone()).no_store();
+    let grant = source
+        .grant(
+            ReadPurpose::Open,
+            0..size,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
     assert_eq!(grant.read_at(0, bytes.len()), Err(ReadError::LimitExceeded));
     let input = prepare(root, grant).unwrap();
     let path = input.path.clone();

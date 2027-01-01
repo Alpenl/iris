@@ -118,11 +118,13 @@ fn approval_rejects_another_command_window_directory_or_selected_photo() {
             ..scoped
         },
     ] {
-        let changed = Approval {
-            folder,
-            ..approval()
-        };
-        assert!(!changed.matches(&entry, &index, &session));
+        assert!(
+            !Approval {
+                folder,
+                ..approval()
+            }
+            .matches(&entry, &index, &session)
+        );
     }
 }
 

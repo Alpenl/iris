@@ -1,111 +1,66 @@
 use super::*;
 use crate::ui::gallery::panel::{
     ListOptionSpec, bind_page_scroll, empty_list_view, listbox_frame, listbox_option,
-    subview_footer_bar, subview_status_bar,
+    subview_action_button, subview_footer_bar, subview_header_bar, subview_review_frame,
+    subview_status_bar,
 };
-use crate::ui::kit::{self, ButtonSize, ButtonStyle, ButtonVariant, Glyph};
+use crate::ui::kit::{self, ButtonVariant, Glyph};
 use gpui::FontWeight;
 use std::ops::Range;
 
 impl Button {
     fn labels(self, a: Appearance) -> (&'static str, &'static str, &'static str) {
         use Button::*;
-        let (id, zh, en, spoken, description) = match self {
-            Back => ("back", "返回", "Back", "返回上一层", "Go back"),
-            Refresh => (
-                "refresh",
-                "刷新",
-                "Refresh",
-                "刷新播放列表",
-                "Refresh playlists",
-            ),
-            Import => (
-                "import",
-                "导入",
-                "Import",
+        let (id, caption) = match self {
+            Back => ("back", a.label("返回", "Back")),
+            Refresh => ("refresh", a.label("刷新", "Refresh")),
+            Import => ("import", a.label("导入", "Import")),
+            Export => ("export", a.label("导出", "Export")),
+            Approve => ("confirm-file", a.label("确认", "Confirm")),
+            New => ("new", a.label("新建", "New")),
+            Create => ("create", a.label("创建", "Create")),
+            Open => ("open", a.label("查看", "Open")),
+            Append => ("append", a.label("追加", "Add")),
+            Next => ("next", a.label("插播", "Next")),
+            Up => ("up", a.label("上移", "Up")),
+            Down => ("down", a.label("下移", "Down")),
+            Play => ("play", a.label("播放", "Play")),
+            Save => ("save", a.label("记位置", "Save")),
+            Resume => ("resume", a.label("继续", "Resume")),
+        };
+        let desc = match self {
+            Back => a.label("返回上一层", "Go back"),
+            Refresh => a.label("刷新播放列表", "Refresh playlists"),
+            Import => a.label(
                 "预览导入本地 M3U 或 M3U8",
                 "Preview local M3U or M3U8 import",
             ),
-            Export => (
-                "export",
-                "导出",
-                "Export",
+            Export => a.label(
                 "选择新 M3U8 文件并预览",
                 "Export to a new M3U8 file after review",
             ),
-            Approve => (
-                "confirm-file",
-                "确认",
-                "Confirm",
+            Approve => a.label(
                 "确认预览中的列表操作",
                 "Confirm the reviewed playlist action",
             ),
-            New => (
-                "new",
-                "新建",
-                "New",
+            New => a.label(
                 "用图库所选项目新建列表",
                 "New playlist from the selected gallery item",
             ),
-            Create => (
-                "create",
-                "创建",
-                "Create",
-                "创建播放列表",
-                "Create playlist",
-            ),
-            Open => (
-                "open",
-                "查看",
-                "Open",
-                "查看所选列表",
-                "Open selected playlist",
-            ),
-            Append => (
-                "append",
-                "追加",
-                "Add",
-                "追加图库所选项目",
-                "Add selected gallery item to playlist",
-            ),
-            Next => (
-                "next",
-                "插播",
-                "Next",
-                "排在当前项目之后播放",
-                "Play next after the current item",
-            ),
-            Up => (
-                "up",
-                "上移",
-                "Up",
-                "将所选项目上移",
-                "Move selected item up",
-            ),
-            Down => (
-                "down",
-                "下移",
-                "Down",
-                "将所选项目下移",
-                "Move selected item down",
-            ),
-            Play => ("play", "播放", "Play", "播放所选项目", "Play selected item"),
-            Save => (
-                "save",
-                "记位置",
-                "Save",
+            Create => a.label("创建播放列表", "Create playlist"),
+            Open => a.label("查看所选列表", "Open selected playlist"),
+            Append => a.label("追加图库所选项目", "Add selected gallery item to playlist"),
+            Next => a.label("排在当前项目之后播放", "Play next after the current item"),
+            Up => a.label("将所选项目上移", "Move selected item up"),
+            Down => a.label("将所选项目下移", "Move selected item down"),
+            Play => a.label("播放所选项目", "Play selected item"),
+            Save => a.label(
                 "保存本列表已确认的播放位置",
                 "Save confirmed playlist position",
             ),
-            Resume => (
-                "resume",
-                "继续",
-                "Resume",
-                "从列表保存的位置继续",
-                "Resume saved playlist position",
-            ),
+            Resume => a.label("从列表保存的位置继续", "Resume saved playlist position"),
         };
-        (id, a.label(zh, en), a.label(spoken, description))
+        (id, caption, desc)
     }
 }
 
@@ -115,6 +70,23 @@ fn catalog_title(name: &str, count: usize, a: Appearance) -> String {
 }
 
 impl View {
+    fn list_row_state<'a>(
+        &self,
+        store: &'a iris_data::playlist::PlaylistStore,
+        index: usize,
+        a: Appearance,
+    ) -> Option<(&'a str, bool, bool)> {
+        let row = store.list().rows().get(index)?;
+        let title = row
+            .track
+            .title
+            .as_deref()
+            .unwrap_or(a.label("未命名媒体", "Untitled media"));
+        let saved = store.checkpoint().is_some_and(|p| p.selected.row == row.id);
+        let missing = self.unavailable.contains(&row.track.media);
+        Some((title, saved, missing))
+    }
+
     fn label(&self, index: usize, a: Appearance) -> Option<String> {
         Some(match &self.page {
             Page::Catalog(items) => {
@@ -122,23 +94,18 @@ impl View {
                 catalog_title(&item.name, item.rows, a)
             }
             Page::List(store) => {
-                let row = store.list().rows().get(index)?;
-                let title = row
-                    .track
-                    .title
-                    .as_deref()
-                    .unwrap_or(a.label("未命名媒体", "Untitled media"));
-                let prefix = if store.checkpoint().is_some_and(|p| p.selected.row == row.id) {
+                let (title, saved, missing) = self.list_row_state(store, index, a)?;
+                let prefix = if saved {
                     a.label("已记 · ", "Saved · ")
                 } else {
                     ""
                 };
-                let availability = if self.unavailable.contains(&row.track.media) {
+                let avail = if missing {
                     a.label("失联或未授权 · ", "Missing or no access · ")
                 } else {
                     ""
                 };
-                format!("{prefix}{availability}{}. {title}", index + 1)
+                format!("{prefix}{avail}{}. {title}", index + 1)
             }
         })
     }
@@ -159,12 +126,9 @@ impl View {
         let row_body = match &self.page {
             Page::Catalog(items) => {
                 let item = items.get(index)?;
-                div()
+                kit::hstack(6.)
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
                     .child(kit::icons::render_px(Glyph::Layers, px(12.), t.text_dim))
                     .child(
                         kit::ellipsis_text(item.name.clone())
@@ -181,21 +145,18 @@ impl View {
                     )
             }
             Page::List(store) => {
-                let row = store.list().rows().get(index)?;
-                let title = row
-                    .track
-                    .title
-                    .as_deref()
-                    .unwrap_or(a.label("未命名媒体", "Untitled media"))
-                    .to_owned();
-                let saved = store.checkpoint().is_some_and(|p| p.selected.row == row.id);
-                let missing = self.unavailable.contains(&row.track.media);
-                div()
+                let (title, saved, missing) = self.list_row_state(store, index, a)?;
+                let tags = [
+                    (saved, "已记", "Saved", false),
+                    (missing, "失联", "Missing", true),
+                ]
+                .into_iter()
+                .filter(|(on, ..)| *on)
+                .map(|(_, zh, en, prob)| (a.label(zh, en).into(), prob))
+                .collect();
+                kit::hstack(6.)
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
                     .child(
                         div()
                             .flex_none()
@@ -205,22 +166,12 @@ impl View {
                             .child(format!("{}.", index + 1)),
                     )
                     .child(
-                        kit::ellipsis_text(title)
+                        kit::ellipsis_text(title.to_owned())
                             .flex_1()
                             .text_size(t.text_sm)
                             .when(selected, |el| el.font_weight(FontWeight::MEDIUM)),
                     )
-                    .child(kit::facts(
-                        [
-                            (saved, "已记", "Saved", false),
-                            (missing, "失联", "Missing", true),
-                        ]
-                        .into_iter()
-                        .filter(|(shown, ..)| *shown)
-                        .map(|(_, zh, en, problem)| (a.label(zh, en).into(), problem))
-                        .collect(),
-                        t,
-                    ))
+                    .child(kit::facts(tags, t))
             }
         };
         let row_ctx = match &self.page {
@@ -253,7 +204,9 @@ impl View {
                 t,
                 window,
                 cx,
-                move |view, window, cx| view.select_playlist_row(&click, index, node, window, cx),
+                move |view, window, cx| {
+                    view.select_playlist_row(&click, index, Some(node), window, cx)
+                },
             )
             .items_center()
             .child(row_body)
@@ -338,96 +291,50 @@ impl View {
 
     fn review_card(&self, review: &playlist::Review, a: Appearance) -> Div {
         let t = a.tokens();
-        let message = review.message(a);
         let (total_count, missing_count) = review.counts();
         let missing_items = review.missing_items();
-        let card = div()
-            .id("playlist-file-review")
-            .role(Role::Status)
-            .aria_label(message)
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .overflow_scroll()
-            .p(px(10.))
-            .rounded(t.r_md)
-            .bg(t.bg)
-            .border_1()
-            .border_color(t.line_strong)
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(
-                div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_size(t.text_sm)
-                    .text_color(t.text)
-                    .child(review.heading(a)),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .font_family(t.font_mono)
-                    .text_size(t.text_xs)
-                    .text_color(t.text_muted)
-                    .child(review.path_display()),
-            )
-            .child(
-                kit::facts(
-                    vec![
-                        (
-                            format!("{} {total_count}", a.label("总项数", "Items")).into(),
-                            false,
-                        ),
-                        (
-                            format!("{} {missing_count}", a.label("失联项", "Missing")).into(),
-                            missing_count > 0,
-                        ),
-                    ],
-                    t,
-                ),
-            )
-            .when(!missing_items.is_empty(), |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .px(px(8.))
-                        .py(px(6.))
-                        .rounded(t.r_sm)
-                        .bg(t.danger_tint)
-                        .border_1()
-                        .border_color(t.danger)
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .children(missing_items.iter().take(8).map(|row| {
-                            div()
-                                .font_family(t.font_mono)
-                                .text_size(t.text_xs)
-                                .text_color(t.text)
-                                .truncate()
-                                .child(row.clone())
-                        }))
-                        .when(missing_items.len() > 8, |el| {
-                            el.child(div().text_size(t.text_xs).text_color(t.text_dim).child("…"))
-                        })
-                        .child(div().pt(px(2.)).text_size(t.text_xs).text_color(t.text_muted).child(
-                            a.label(
-                                "失联项保留原位置，恢复文件后请重新添加目录。",
-                                "Missing items keep their places. Restore the files and add the folder again.",
-                            ),
-                        )),
-                )
-            });
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .p(px(8.))
-            .flex()
-            .flex_col()
-            .child(card)
+        let counts = vec![
+            (
+                format!("{} {total_count}", a.label("总项数", "Items")).into(),
+                false,
+            ),
+            (
+                format!("{} {missing_count}", a.label("失联项", "Missing")).into(),
+                missing_count > 0,
+            ),
+        ];
+        subview_review_frame(
+            "playlist-file-review",
+            review.message(a),
+            false,
+            t,
+            |card| {
+                card.child(div().font_weight(FontWeight::MEDIUM).text_size(t.text_sm).text_color(t.text).child(review.heading(a)))
+                .child(div().w_full().font_family(t.font_mono).text_size(t.text_xs).text_color(t.text_muted).child(review.path_display()))
+                .child(kit::facts(counts, t))
+                .when(!missing_items.is_empty(), |el| {
+                    let note = a.label(
+                        "失联项保留原位置，恢复文件后请重新添加目录。",
+                        "Missing items keep their places. Restore the files and add the folder again.",
+                    );
+                    el.child(
+                        kit::vstack(3.)
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(t.r_sm)
+                            .bg(t.danger_tint)
+                            .border_1()
+                            .border_color(t.danger)
+                            .children(missing_items.iter().take(8).map(|row| {
+                                div().font_family(t.font_mono).text_size(t.text_xs).text_color(t.text).truncate().child(row.clone())
+                            }))
+                            .when(missing_items.len() > 8, |el| el.child(div().text_size(t.text_xs).text_color(t.text_dim).child("…")))
+                            .child(div().pt(px(2.)).text_size(t.text_xs).text_color(t.text_muted).child(note)),
+                    )
+                })
+            },
+        )
     }
 
     pub(in crate::ui::gallery) fn render(&self, a: Appearance, cx: &Context<Desktop>) -> Div {
@@ -447,31 +354,14 @@ impl View {
             .font_family(t.font_ui)
             .text_color(t.text)
             .when(named, |el| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .w_full()
-                        .min_h(px(30.))
-                        .px(px(11.))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_color(t.text_dim)
-                        .child(
-                            kit::ellipsis_text(heading.to_owned())
-                                .flex_1()
-                                .text_size(t.text_sm),
-                        )
-                        .when(self.name.is_none() && self.review.is_none(), |el| {
-                            el.child(
-                                div()
-                                    .flex_none()
-                                    .font_family(t.font_mono)
-                                    .text_size(t.text_xs)
-                                    .child(self.count().to_string()),
-                            )
-                        }),
-                )
+                let count = (self.name.is_none() && self.review.is_none()).then(|| self.count());
+                el.child(subview_header_bar(
+                    kit::ellipsis_text(heading.to_owned())
+                        .flex_1()
+                        .text_size(t.text_sm),
+                    count,
+                    t,
+                ))
             });
 
         if let Some(source) = self.offered.as_ref() {
@@ -481,7 +371,7 @@ impl View {
                 crate::startup::file_title(&source.path)
             );
             body = body.child(
-                div()
+                kit::hstack(6.)
                     .id("playlist-offered")
                     .accessibility_id("playlist-offered")
                     .role(Role::Label)
@@ -490,9 +380,6 @@ impl View {
                     .w_full()
                     .px(px(10.))
                     .py(px(5.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
                     .bg(t.surface_raised)
                     .border_b_1()
                     .border_color(t.line)
@@ -506,15 +393,12 @@ impl View {
             body.child(self.review_card(review, a))
         } else if let Some(name) = &self.name {
             body.child(
-                div()
+                kit::vstack(6.)
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .p(px(10.))
                     .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
                     .child(
                         div()
                             .text_size(t.text_xs)
@@ -557,7 +441,6 @@ impl View {
                 "Arrows select. Enter opens or plays.",
             )
         };
-        body = body.child(subview_status_bar("playlist-status", help, t));
 
         let footer =
             subview_footer_bar(t).children(self.buttons.iter().map(|&(action, ref focus)| {
@@ -575,28 +458,23 @@ impl View {
                     Button::Approve | Button::Create | Button::Play => ButtonVariant::Primary,
                     _ => ButtonVariant::Secondary,
                 };
-                kit::style_button(
-                    command_button(
-                        format!("playlist-{id}"),
-                        label,
-                        focus,
-                        cx,
-                        move |desktop, window, cx| {
-                            if desktop.gallery.lists.view.as_ref().is_some_and(|view| {
-                                view.buttons
-                                    .iter()
-                                    .any(|(button, handle)| *button == action && *handle == origin)
-                            }) {
-                                desktop.list_action(action, window, cx);
-                            }
-                        },
-                    ),
-                    ButtonStyle::new(variant, ButtonSize::Xs),
+                subview_action_button(
+                    (format!("playlist-{id}"), label, text),
+                    focus,
+                    (variant, false),
                     t,
+                    cx,
+                    move |d, w, cx| {
+                        if d.gallery.lists.view.as_ref().is_some_and(|v| {
+                            v.buttons.iter().any(|(b, h)| *b == action && *h == origin)
+                        }) {
+                            d.list_action(action, w, cx);
+                        }
+                    },
                 )
-                .child(text)
             }));
-        body.child(footer)
+        body.child(subview_status_bar("playlist-status", help, t))
+            .child(footer)
     }
 }
 

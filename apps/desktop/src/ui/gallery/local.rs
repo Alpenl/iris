@@ -42,6 +42,15 @@ impl Source {
     }
 }
 
+fn build_row(id: u64, slot: usize, path: &std::path::Path) -> Row {
+    Row {
+        id,
+        slot,
+        photo: file_intent(path) == OpenIntent::Image,
+        video: is_video(path),
+    }
+}
+
 /// The library publishes one directory marker followed by the exact ordered
 /// grants. A mismatch must not shift a slot or fall back to an unbound open.
 pub(super) fn source(batch: &LocalBatch, browser: &SourceBrowser) -> Option<Snapshot> {
@@ -56,14 +65,12 @@ pub(super) fn source(batch: &LocalBatch, browser: &SourceBrowser) -> Option<Snap
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            if !item.intent().can_play() {
-                return None;
-            }
-            Some(Row {
-                id: browser.row(index)?.id().0,
-                slot: index + 1,
-                photo: file_intent(item.path()?) == OpenIntent::Image,
-                video: is_video(item.path()?),
+            item.intent().can_play().then_some(()).and_then(|()| {
+                Some(build_row(
+                    browser.row(index)?.id().0,
+                    index + 1,
+                    item.path()?,
+                ))
             })
         })
         .collect::<Option<_>>()?;
@@ -86,14 +93,9 @@ pub(super) fn index(batch: &LocalBatch, next_id: &mut u64) -> Snapshot {
                 _ => {}
             }
             // The current item is temporarily marked Play, even if it is a photo.
-            let photo = file_intent(item.path()?) == OpenIntent::Image;
+            let path = item.path()?;
             *next_id += 1;
-            Some(Row {
-                id: *next_id,
-                slot,
-                photo,
-                video: is_video(item.path()?),
-            })
+            Some(build_row(*next_id, slot, path))
         })
         .collect();
     Snapshot { rows, partial }

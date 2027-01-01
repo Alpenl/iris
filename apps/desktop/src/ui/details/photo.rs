@@ -227,17 +227,11 @@ impl Desktop {
                     {
                         "窗口或剪贴板已更改，未复制。"
                     }
-                    Ok(data) => {
-                        if data.publish(&photo, &token, before, window, cx) {
-                            if file {
-                                "已复制照片文件"
-                            } else {
-                                "已发送预览像素到剪贴板"
-                            }
-                        } else {
-                            "系统未确认复制，请检查剪贴板或选择另存。"
-                        }
-                    }
+                    Ok(data) => match (data.publish(&photo, &token, before, window, cx), file) {
+                        (true, true) => "已复制照片文件",
+                        (true, false) => "已发送预览像素到剪贴板",
+                        (false, _) => "系统未确认复制，请检查剪贴板或选择另存。",
+                    },
                     Err(_) => FAILED,
                 };
                 cx.notify();

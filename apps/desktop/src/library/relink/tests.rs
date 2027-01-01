@@ -12,6 +12,11 @@ fn selected(res: Response) -> Record {
     rows.remove(0)
 }
 
+fn proposal(res: Response) -> Box<Relink> {
+    let Response::Review(p) = res else { panic!() };
+    p
+}
+
 #[test]
 fn approvals_are_local_single_use_and_never_retarget_names_or_current_replacements() {
     let temp = tempfile::tempdir().unwrap();
@@ -86,30 +91,24 @@ fn approvals_are_local_single_use_and_never_retarget_names_or_current_replacemen
             fs::remove_file(&moved).unwrap();
         }
         fs::write(&moved, b"take one").unwrap();
-        let Response::Review(proposal) = submit(change_folder()).await.unwrap() else {
-            panic!()
-        };
-        assert_eq!(proposal.target(), (gone.target.key, moved.as_path()));
+        let review = proposal(submit(change_folder()).await.unwrap());
+        assert_eq!(review.target(), (gone.target.key, moved.as_path()));
         assert!(!selected(submit(Work::Refresh).await.unwrap()).available);
         fs::write(&moved, b"take two").unwrap();
-        assert!(submit(Work::Confirm(proposal)).await.is_err());
+        assert!(submit(Work::Confirm(review)).await.is_err());
         let single = || Work::Preview(gone.target, Candidate::File(bystander.clone()));
-        let Response::Review(proposal) = submit(single()).await.unwrap() else {
-            panic!()
-        };
+        let review = proposal(submit(single()).await.unwrap());
         let cancelled = CancelToken::new();
         cancelled.cancel();
         assert!(
-            run(client.clone(), scope, Work::Confirm(proposal), cancelled)
+            run(client.clone(), scope, Work::Confirm(review), cancelled)
                 .await
                 .is_err()
         );
         assert!(!selected(submit(Work::Refresh).await.unwrap()).available);
 
-        let Response::Review(proposal) = submit(single()).await.unwrap() else {
-            panic!()
-        };
-        let restored = selected(submit(Work::Confirm(proposal)).await.unwrap());
+        let review = proposal(submit(single()).await.unwrap());
+        let restored = selected(submit(Work::Confirm(review)).await.unwrap());
         assert!(restored.favorite && restored.available);
         assert_eq!(restored.target.key, first.target.key);
         assert_eq!(restored.path, bystander);
@@ -117,14 +116,14 @@ fn approvals_are_local_single_use_and_never_retarget_names_or_current_replacemen
         assert_eq!(fs::read(moved).unwrap(), b"take two");
 
         let missing = selected(submit(Work::Disconnect(restored.target)).await.unwrap());
-        let Response::Review(stale) = submit(Work::Preview(
-            missing.target,
-            Candidate::File(bystander.clone()),
-        ))
-        .await
-        .unwrap() else {
-            panic!()
-        };
+        let stale = proposal(
+            submit(Work::Preview(
+                missing.target,
+                Candidate::File(bystander.clone()),
+            ))
+            .await
+            .unwrap(),
+        );
         worker.shutdown().unwrap();
         let worker = ProfileWorker::start(root, ProfileMode::Normal)
             .await
@@ -173,12 +172,11 @@ fn previous_approval_cannot_overwrite_a_rescan_and_old_marks_cannot_cross_to_new
         let original = selected(submit(Work::Refresh).await.unwrap());
         let marked = selected(submit(Work::Favorite(original.target, true)).await.unwrap());
         let missing = selected(submit(Work::Disconnect(marked.target)).await.unwrap());
-        let Response::Review(choice) = submit(Work::Preview(missing.target, Candidate::File(copy)))
-            .await
-            .unwrap()
-        else {
-            panic!()
-        };
+        let choice = proposal(
+            submit(Work::Preview(missing.target, Candidate::File(copy)))
+                .await
+                .unwrap(),
+        );
         fs::write(&media, b"episode-B").unwrap();
         scan().await.unwrap().publish(&client).await.unwrap();
         assert!(matches!(

@@ -95,11 +95,16 @@ fn planned_batch(root: &Path) -> Batch {
     }
 }
 
-#[test]
-fn conflicts_recheck_only_the_remainder_even_across_a_second_collision() {
+fn setup_batch() -> (tempfile::TempDir, std::path::PathBuf, Batch) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let mut batch = planned_batch(&root);
+    let batch = planned_batch(&root);
+    (dir, root, batch)
+}
+
+#[test]
+fn conflicts_recheck_only_the_remainder_even_across_a_second_collision() {
+    let (_dir, root, mut batch) = setup_batch();
     let folder = batch.folder.clone();
     fs::write(folder.join("b.jpg"), b"late").unwrap();
     assert_eq!(
@@ -110,8 +115,14 @@ fn conflicts_recheck_only_the_remainder_even_across_a_second_collision() {
     batch = batch.replan(|| true).unwrap();
     assert_eq!(batch.pending().len(), 2);
     assert_eq!(batch.pending()[0].name, "b (2).jpg");
-    assert_eq!((batch.bytes, batch.renamed), (6, 1));
-    assert_eq!(folder.read_dir().unwrap().count(), 2);
+    assert_eq!(
+        (
+            batch.bytes,
+            batch.renamed,
+            folder.read_dir().unwrap().count()
+        ),
+        (6, 1, 2)
+    );
 
     fs::write(folder.join("c.jpg"), b"again").unwrap();
     assert_eq!(
@@ -125,8 +136,10 @@ fn conflicts_recheck_only_the_remainder_even_across_a_second_collision() {
     assert_eq!((batch.bytes, batch.renamed), (3, 1));
     assert!(!folder.join("c (2).jpg").exists());
     batch.publish(|| true).unwrap();
-    assert_eq!(batch.completed, 3);
-    assert_eq!(folder.read_dir().unwrap().count(), 5);
+    assert_eq!(
+        (batch.completed, folder.read_dir().unwrap().count()),
+        (3, 5)
+    );
     assert!(!folder.join("a (2).jpg").exists());
     for leaf in ["a.jpg", "b (2).jpg", "c (2).jpg"] {
         assert_eq!(fs::read(folder.join(leaf)).unwrap(), b"abc");
@@ -196,9 +209,7 @@ fn retry_neither_retargets_a_replaced_source_nor_accepts_a_substituted_directory
 
 #[test]
 fn a_late_directory_keeps_the_remaining_review_and_its_own_contents() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let mut batch = planned_batch(&root);
+    let (_dir, _root, mut batch) = setup_batch();
     let folder = batch.folder.clone();
     let occupant = folder.join("b.jpg");
     fs::create_dir(&occupant).unwrap();
@@ -212,13 +223,20 @@ fn a_late_directory_keeps_the_remaining_review_and_its_own_contents() {
     }
     assert!(batch.retry_status(failure.kind(), || false).is_none());
     batch = batch.replan(|| true).unwrap();
-    assert_eq!(batch.pending()[0].name, "b (2).jpg");
-    assert_eq!(batch.pending()[1].name, "c.jpg");
+    assert_eq!(
+        (
+            batch.pending()[0].name.as_str(),
+            batch.pending()[1].name.as_str()
+        ),
+        ("b (2).jpg", "c.jpg")
+    );
     assert_eq!(folder.read_dir().unwrap().count(), 2);
     assert!(!folder.join("b (2).jpg").exists());
     batch.publish(|| true).unwrap();
-    assert_eq!(batch.completed, 3);
-    assert_eq!(folder.read_dir().unwrap().count(), 4);
+    assert_eq!(
+        (batch.completed, folder.read_dir().unwrap().count()),
+        (3, 4)
+    );
     assert_eq!(fs::read(occupant.join("prior")).unwrap(), b"keep");
     for name in ["a.jpg", "b (2).jpg", "c.jpg"] {
         assert_eq!(fs::read(folder.join(name)).unwrap(), b"abc");
@@ -229,9 +247,7 @@ fn a_late_directory_keeps_the_remaining_review_and_its_own_contents() {
 #[cfg(unix)]
 #[test]
 fn a_late_dangling_link_is_an_occupied_leaf_and_never_a_destination() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let mut batch = planned_batch(&root);
+    let (_dir, root, mut batch) = setup_batch();
     let link = batch.folder.join("b.jpg");
     let missing = root.join("missing");
     std::os::unix::fs::symlink(&missing, &link).unwrap();
@@ -247,9 +263,7 @@ fn a_late_dangling_link_is_an_occupied_leaf_and_never_a_destination() {
 
 #[test]
 fn storage_retry_does_not_revive_cancelled_changed_or_unrelated_failures() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let batch = planned_batch(&root);
+    let (_dir, root, batch) = setup_batch();
     // Query the existing space guard without reserving or writing any bytes.
     let full = batch.anchor.check_space(u64::MAX).unwrap_err().kind();
     assert_eq!(full, io::ErrorKind::StorageFull);
@@ -277,21 +291,19 @@ fn storage_retry_does_not_revive_cancelled_changed_or_unrelated_failures() {
 
 #[test]
 fn result_is_a_snapshot_of_the_verified_prefix_without_a_new_folder_read() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    let mut batch = planned_batch(&root);
+    let (_dir, root, mut batch) = setup_batch();
     fs::write(batch.folder.join("b.jpg"), b"occupied").unwrap();
     assert!(batch.publish(|| true).is_err());
     let partial = batch.receipt();
     assert_eq!(
         partial.names(false).collect::<Vec<_>>(),
-        ["已复制 · a.jpg", "在此停止 · b.jpg", "未开始 · c.jpg",]
+        ["已复制 · a.jpg", "在此停止 · b.jpg", "未开始 · c.jpg"]
     );
-    assert!(partial.summary(false).contains("1 / 3"));
     assert!(
-        partial
-            .summary(false)
-            .contains(batch.folder.to_str().unwrap())
+        partial.summary(false).contains("1 / 3")
+            && partial
+                .summary(false)
+                .contains(batch.folder.to_str().unwrap())
     );
 
     let mut retry = batch.replan(|| true).unwrap();
@@ -305,11 +317,10 @@ fn result_is_a_snapshot_of_the_verified_prefix_without_a_new_folder_read() {
         [
             "Copied · a.jpg",
             "Copied · b.jpg → b (2).jpg",
-            "Copied · c.jpg",
+            "Copied · c.jpg"
         ]
     );
     assert!(done.summary(true).contains("3 / 3"));
     assert_eq!(partial.names(true).nth(1).unwrap(), "Stopped here · b.jpg");
-    assert!(!folder.exists());
-    assert_eq!(fs::read(root.join("moved/b.jpg")).unwrap(), b"occupied");
+    assert!(!folder.exists() && fs::read(root.join("moved/b.jpg")).unwrap() == b"occupied");
 }

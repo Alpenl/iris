@@ -5,6 +5,7 @@ use iris_app::{
     resume::{ContentId, ContentRevision, ProfileId},
 };
 use iris_data::{Profile, ProfileMode};
+use std::path::PathBuf;
 
 #[test]
 fn a_reordered_duplicate_is_not_a_stale_selection_or_a_new_checkpoint() {
@@ -110,20 +111,22 @@ fn a_granted_insert_returns_to_the_next_duplicate_without_changing_the_named_lis
             .unwrap();
         let client = worker.client();
         let token = CancelToken::new();
-        let (_, keys) = library::prepare(&client, first, token.clone())
-            .await
-            .unwrap()
-            .publish(&client)
-            .await
-            .unwrap();
-        let main = keys[1].unwrap();
-        let (_, keys) = library::prepare(&client, second, token.clone())
-            .await
-            .unwrap()
-            .publish(&client)
-            .await
-            .unwrap();
-        let insert = keys[1].unwrap();
+        let scan_key = |dir: PathBuf| {
+            let client = client.clone();
+            let token = token.clone();
+            async move {
+                library::prepare(&client, dir, token)
+                    .await
+                    .unwrap()
+                    .publish(&client)
+                    .await
+                    .unwrap()
+                    .1[1]
+                    .unwrap()
+            }
+        };
+        let main = scan_key(first).await;
+        let insert = scan_key(second).await;
         let submit = |job, source| run(client.clone(), job, source, token.clone());
         let create = || Job::Create("片单".into(), Track::from(main));
         assert!(matches!(submit(create(), None).await, Err(DbError::Stale)));
@@ -157,11 +160,15 @@ fn a_granted_insert_returns_to_the_next_duplicate_without_changing_the_named_lis
             .unwrap()
             .unwrap();
         assert_eq!(verified, main);
-        let load = player
-            .resolve_playlist(request, index.view(), PlaylistGrant::Local(file.clone()))
-            .unwrap()
-            .id();
-        assert!(player.observe(load, State::default()));
+        let observe_local = |player: &mut Player, req, path: PathBuf| -> iris_app::LoadId {
+            let id = player
+                .resolve_playlist(req, index.view(), PlaylistGrant::Local(path))
+                .unwrap()
+                .id();
+            assert!(player.observe(id, State::default()));
+            id
+        };
+        let load = observe_local(&mut player, request, file.clone());
         let saved = player.playlist_checkpoint().unwrap();
         assert_eq!(saved.selected, start);
         assert!(player.play_next(load, main.profile, &[insert]).is_ok());
@@ -169,22 +176,14 @@ fn a_granted_insert_returns_to_the_next_duplicate_without_changing_the_named_lis
             panic!()
         };
         assert_eq!(request.media(), insert);
-        let inserted = player
-            .resolve_playlist(request, index.view(), PlaylistGrant::Local(extra.clone()))
-            .unwrap()
-            .id();
-        assert!(player.observe(inserted, State::default()));
+        observe_local(&mut player, request, extra.clone());
         assert_eq!(player.playlist_checkpoint(), Some(saved));
         assert!(player.play_next(load, main.profile, &[insert]).is_err());
         let Some(QueueAction::Resolve(next)) = player.step_queue(QueueStep::Next) else {
             panic!()
         };
         assert_eq!(next.media(), main);
-        let resumed = player
-            .resolve_playlist(next, index.view(), PlaylistGrant::Local(file))
-            .unwrap()
-            .id();
-        assert!(player.observe(resumed, State::default()));
+        observe_local(&mut player, next, file);
         assert_eq!(
             player.playlist_checkpoint().unwrap().selected,
             list.select(1).unwrap()

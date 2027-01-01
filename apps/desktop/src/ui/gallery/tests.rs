@@ -424,3 +424,123 @@ fn text_search_filters_all_media_and_photos_and_composes_with_marks() {
     assert_eq!(rows.len(), 398);
     assert_eq!(rows.target_row(), Some(2));
 }
+
+#[test]
+fn unicode_case_insensitive_search_active_filter_and_sparse_photo_retention() {
+    let mut b = String::new();
+    assert_eq!(lowercase_query("  Été_2026  "), "été_2026");
+    for (name, raw_query, expected) in [
+        ("Vacances_ÉTÉ_2026.JPG", "  Été_2026  ", true),
+        ("Vacances_Hiver_2026.JPG", "  Été_2026  ", false),
+        ("ωμέγα_raw.dng", "ΩΜΈΓΑ", true),
+        ("МОСКВА_01.PNG", "москва", true),
+        ("İstanbul_01.JPG", "i", true),
+        ("Temp_300K.JPG", "300k", true),
+        ("IMG_0420.JPG", "", true),
+        ("ab", "abcd", false),
+    ] {
+        assert_eq!(
+            contains_case_insensitive(name, &lowercase_query(raw_query), &mut b),
+            expected
+        );
+    }
+
+    let mut rows = directory();
+    assert!(!rows.has_active_filter());
+    rows.filter_query_by(0., |row| row.slot < 10);
+    assert!(rows.has_active_filter() && rows.len() == 10);
+    let mut dense_order = vec![12, 8, 4, 2, 0, 99];
+    rows.retain_visible_photos(&mut dense_order);
+    assert_eq!(dense_order, vec![8, 4, 2, 0]);
+    rows.clear_query(0.);
+    assert!(!rows.has_active_filter() && rows.len() == 398);
+
+    // Sparse synthetic slots exercise the HashSet fallback in retain_visible_photos.
+    let mk_row = |i, slot, photo, video| Row {
+        id: i as u64 + 1,
+        slot,
+        photo,
+        video,
+    };
+    let sparse: Vec<Row> = (0..6)
+        .map(|i| mk_row(i, 100_000 + i * 10_000, i % 2 == 0, false))
+        .collect();
+    let mut sparse_rows = Rows::default();
+    sparse_rows.replace(sparse, None, false, 0.).unwrap();
+    let mut sparse_order = vec![140_000, 110_000, 100_000, 999_999];
+    sparse_rows.retain_visible_photos(&mut sparse_order);
+    assert_eq!(sparse_order, vec![140_000, 100_000]);
+}
+
+#[test]
+fn benchmark_50k_gallery_search_projection_and_photo_retention() {
+    use std::{ffi::OsStr, path::PathBuf, time::Instant};
+    const N: usize = 50_000;
+    let paths: Vec<PathBuf> = (0..N)
+        .map(|i| {
+            let name = if i % 125 == 42 {
+                format!("Été_{i:05}_Keynote.WEBP")
+            } else if i % 2 == 0 {
+                format!("IMG_{i:05}_Sunset.JPG")
+            } else {
+                format!("Clip_{i:05}_Take.MP4")
+            };
+            PathBuf::from(format!("/Users/studio/Library/2026/{name}"))
+        })
+        .collect();
+    let source: Vec<Row> = (0..N)
+        .map(|i| Row {
+            id: i as u64 + 1,
+            slot: i,
+            photo: i % 2 == 0,
+            video: i % 2 == 1,
+        })
+        .collect();
+    let order_tpl: Vec<usize> = (0..N).step_by(2).rev().collect();
+
+    // BEFORE: per-row file_title String + to_lowercase String + HashSet<u64> + HashSet<usize>.
+    let mut rows_before = Rows::default();
+    rows_before
+        .replace(source.clone(), Some(400), false, 0.)
+        .unwrap();
+    let t0 = Instant::now();
+    let needle = "keynote".trim().to_lowercase();
+    let matching: HashSet<u64> = source
+        .iter()
+        .filter(|r| {
+            crate::startup::file_title(&paths[r.slot])
+                .to_lowercase()
+                .contains(&needle)
+        })
+        .map(|r| r.id)
+        .collect();
+    rows_before.filter_query(Some(&matching), 0.);
+    let vis: HashSet<usize> = (0..rows_before.len())
+        .filter_map(|idx| rows_before.at(idx).filter(|r| r.photo).map(|r| r.slot))
+        .collect();
+    let mut before_order = order_tpl.clone();
+    before_order.retain(|slot| vis.contains(slot));
+    let before = t0.elapsed();
+
+    // AFTER: borrowed OsStr->str two-endpoint scan + word-level [u64] bitset projection & retention.
+    let mut rows_after = Rows::default();
+    rows_after.replace(source, Some(400), false, 0.).unwrap();
+    let t1 = Instant::now();
+    let (q, mut buf) = (lowercase_query("keynote"), String::new());
+    rows_after.filter_query_by(0., |r| {
+        paths[r.slot]
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|s| contains_case_insensitive(s, &q, &mut buf))
+    });
+    let mut after_order = order_tpl;
+    rows_after.retain_visible_photos(&mut after_order);
+    let after = t1.elapsed();
+
+    assert_eq!((rows_before.len(), rows_after.len()), (400, 400));
+    assert_eq!(before_order, after_order);
+    let speedup = before.as_secs_f64() / after.as_secs_f64().max(1e-9);
+    eprintln!(
+        "[BENCH gallery 50k search+retain] BEFORE={before:?} AFTER={after:?} SPEEDUP={speedup:.1}x"
+    );
+}

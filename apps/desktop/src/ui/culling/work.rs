@@ -81,6 +81,7 @@ impl Desktop {
                 // A cancelled or revoked write must never display a previous
                 // batch as the outcome of the current confirmation.
                 panel.receipt = None;
+                panel.page = 0;
                 plan = panel.plan.take();
                 "正在复制。关闭将停止剩余操作，已完成的副本会保留。"
             }
@@ -96,6 +97,7 @@ impl Desktop {
             Action::Rate(_) | Action::Replay(_) | Action::Retry | Action::Commit
         )
         .then(|| Self::watch_culling_job(&job.stop, window, cx));
+        let session = profile.session_id();
         cx.spawn_in(window, async move |view, cx| {
             let worker = job.clone();
             let candidate = row.clone();
@@ -138,6 +140,17 @@ impl Desktop {
                 })
                 .await;
             drop(watching);
+            // Invalidate active gallery mark filters across windows whenever a
+            // rating edit or undo/redo commits, even if this panel closed first.
+            if let Some(media) = match &result {
+                Ok(Reply::Saved(snapshot, _)) => Some(snapshot.media()),
+                Ok(Reply::Replayed(record)) => Some(record.snapshot.media()),
+                _ => None,
+            } {
+                gpui::AsyncApp::update(cx, |cx| {
+                    Desktop::gallery_marks_changed(cx, session, media);
+                });
+            }
             let _ = view.update_in(cx, |view, window, cx| {
                 view.finish_culling(job, row, action, result, window, cx);
             });
@@ -275,6 +288,7 @@ impl Desktop {
                 panel.status = result.status;
                 panel.receipt = Some(result.receipt);
                 panel.retry = result.retry;
+                panel.page = 0;
             }
             Err(error) => {
                 if matches!(action, Action::Rate(_) | Action::Replay(_)) {

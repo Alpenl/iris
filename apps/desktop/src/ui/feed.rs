@@ -538,7 +538,9 @@ impl Desktop {
             let source = &p.reading.source;
             let view = &mut p.reading.views[i];
             let index = source.index(view.selected()).unwrap_or_default();
-            let end = source.rows().len() - 1;
+            let Some(end) = source.rows().len().checked_sub(1) else {
+                return;
+            };
             let choice = match name {
                 "up" => index.saturating_sub(1),
                 "down" => (index + 1).min(end),

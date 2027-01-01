@@ -200,15 +200,25 @@ impl Desktop {
                     source.revoke_all();
                     return;
                 }
-                let Ok(key) = result else {
-                    source.revoke_all();
+                let finish = |host: &mut Desktop,
+                              window: &mut Window,
+                              cx: &mut Context<Desktop>,
+                              zh: &'static str,
+                              en: &'static str| {
                     if let Some(panel) = &mut host.sources {
-                        panel.notice = Some(a.label(
-                            "无法在当前资料库登记此远端项目，未加入队列。",
-                            "Could not register this remote item in the library.",
-                        ));
+                        panel.notice = Some(a.label(zh, en));
                         panel.mount(window, cx);
                     }
+                };
+                let Ok(key) = result else {
+                    source.revoke_all();
+                    finish(
+                        host,
+                        window,
+                        cx,
+                        "无法在当前资料库登记此远端项目，未加入队列。",
+                        "Could not register this remote item in the library.",
+                    );
                     return;
                 };
                 if !host.remote_queue.insert(
@@ -228,22 +238,22 @@ impl Desktop {
                     .is_err()
                 {
                     source.revoke_all();
-                    if let Some(panel) = &mut host.sources {
-                        panel.notice = Some(a.label(
-                            "播放队列已变化或已满，未加入下一首播放。",
-                            "Playback queue changed or is full; item was not queued.",
-                        ));
-                        panel.mount(window, cx);
-                    }
+                    finish(
+                        host,
+                        window,
+                        cx,
+                        "播放队列已变化或已满，未加入下一首播放。",
+                        "Playback queue changed or is full; item was not queued.",
+                    );
                     return;
                 }
-                if let Some(panel) = &mut host.sources {
-                    panel.notice = Some(a.label(
-                        "已加入下一首播放。断开来源、切换资料或到期后将自动撤销授权。",
-                        "Added to Play Next. Disconnecting, switching profiles, or expiry revokes access.",
-                    ));
-                    panel.mount(window, cx);
-                }
+                finish(
+                    host,
+                    window,
+                    cx,
+                    "已加入下一首播放。断开来源、切换资料或到期后将自动撤销授权。",
+                    "Added to Play Next. Disconnecting, switching profiles, or expiry revokes access.",
+                );
             });
         }));
         panel.mount(window, cx);
@@ -338,39 +348,41 @@ impl Desktop {
                     view.stop_slideshow(window, cx);
                     return;
                 }
-                let (input, index) = match result {
-                    Ok(pair) => pair,
-                    Err(Err(fail)) => {
-                        view.stop_slideshow(window, cx);
-                        view.message = Some(fail.message(a.english()));
-                        cx.notify();
-                        return;
-                    }
-                    Err(Ok(())) => {
-                        view.stop_slideshow(window, cx);
-                        view.message = Some(a.label(
+                let resolved = result
+                    .map_err(|err| match err {
+                        Err(e) => e.message(a.english()),
+                        Ok(()) => a.label(
                             "远端媒体授权或资料库已更改，请重新选择。",
                             "Remote media access or library changed. Select again.",
-                        ));
+                        ),
+                    })
+                    .and_then(|(input, index)| {
+                        let open = view
+                            .player
+                            .resolve_playlist(
+                                request,
+                                index.view(),
+                                PlaylistGrant::Materialized {
+                                    identity,
+                                    path: input.path.clone(),
+                                },
+                            )
+                            .map_err(|_| {
+                                a.label(
+                                    "队列或远端版本已更改，无法播放。",
+                                    "Queue or remote revision changed.",
+                                )
+                            })?;
+                        Ok((input, open))
+                    });
+                let (input, open) = match resolved {
+                    Ok(pair) => pair,
+                    Err(msg) => {
+                        view.stop_slideshow(window, cx);
+                        view.message = Some(msg);
                         cx.notify();
                         return;
                     }
-                };
-                let Ok(open) = view.player.resolve_playlist(
-                    request,
-                    index.view(),
-                    PlaylistGrant::Materialized {
-                        identity,
-                        path: input.path.clone(),
-                    },
-                ) else {
-                    view.stop_slideshow(window, cx);
-                    view.message = Some(a.label(
-                        "队列或远端版本已更改，无法播放。",
-                        "Queue or remote revision changed.",
-                    ));
-                    cx.notify();
-                    return;
                 };
                 let Some(profile) = view.source_profile() else {
                     return;

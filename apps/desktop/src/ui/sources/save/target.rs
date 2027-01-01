@@ -14,14 +14,14 @@ pub(super) fn suggested(name: &str) -> &str {
     }
 }
 
-fn valid_leaf(name: &str) -> bool {
+pub(in crate::ui) fn is_reserved_device_name(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()
         .unwrap_or("")
         .trim_end()
         .to_ascii_uppercase();
-    let reserved = matches!(
+    matches!(
         stem.as_str(),
         "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$"
     ) || stem
@@ -29,8 +29,11 @@ fn valid_leaf(name: &str) -> bool {
         .or_else(|| stem.strip_prefix("LPT"))
         .is_some_and(|s| {
             s.len() == 1 && s.as_bytes()[0].is_ascii_digit() || matches!(s, "¹" | "²" | "³")
-        });
-    !(reserved
+        })
+}
+
+fn valid_leaf(name: &str) -> bool {
+    !(is_reserved_device_name(name)
         || name.is_empty()
         || name != name.trim()
         || name.ends_with('.')

@@ -46,19 +46,25 @@ pub(super) struct Home {
     decode: Option<CancelToken>,
 }
 
-struct Entry<'a> {
-    id: &'static str,
-    label: &'static str,
-    key: Option<SharedString>,
-    focus: &'a FocusHandle,
-}
-
-/// The extension tells nothing about the film.
+/// The extension tells nothing about the film. Sanitize bidi/control characters.
 fn title(path: &Path) -> String {
     path.file_stem()
+        .filter(|s| !s.is_empty())
+        .or_else(|| path.file_name())
         .unwrap_or_default()
         .to_string_lossy()
-        .into_owned()
+        .replace(iris_base::text::is_control_or_bidi, "")
+}
+
+fn resume_progress_share(progress: Progress) -> (bool, f32) {
+    let resumes = progress.effective();
+    let total = progress.duration.as_secs_f32();
+    let done = if resumes && total.is_finite() && total > 0. {
+        (progress.position.as_secs_f32() / total).clamp(0., 1.)
+    } else {
+        0.
+    };
+    (resumes, done)
 }
 
 impl Desktop {
@@ -188,73 +194,64 @@ impl Desktop {
     }
 
     fn home_entry<F>(
-        entry: Entry<'_>,
+        id: &'static str,
+        label: &'static str,
+        key: Option<SharedString>,
+        focus: &FocusHandle,
         a: kit::Appearance,
-        t: ThemeTokens,
         cx: &Context<Self>,
         invoke: F,
     ) -> Stateful<Div>
     where
         F: Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static,
     {
-        let button = kit::command_button(entry.id, entry.label, entry.focus, cx, invoke);
+        let t = a.tokens();
+        let button = kit::command_button(id, label, focus, cx, invoke);
         Self::home_row(button, t)
-            .child(kit::ellipsis_text(entry.label).flex_1())
-            .when_some(entry.key, |row, key| row.child(Self::home_note(key, a, t)))
+            .child(kit::ellipsis_text(label).flex_1())
+            .when_some(key, |row, key| row.child(Self::home_note(key, a, t)))
     }
 
-    fn home_entries(&self, a: kit::Appearance, t: ThemeTokens, cx: &Context<Self>) -> Div {
+    fn home_entries(&self, a: kit::Appearance, _t: ThemeTokens, cx: &Context<Self>) -> Div {
         let normal = self.mode == startup::Mode::Normal;
         div()
             .flex()
             .flex_col()
             .child(Self::home_entry(
-                Entry {
-                    id: "open",
-                    label: a.label("打开文件", "Open file"),
-                    key: self.key_hint(ShortcutCommand::OpenFile),
-                    focus: &self.open_focus,
-                },
+                "open",
+                a.label("打开文件", "Open file"),
+                self.key_hint(ShortcutCommand::OpenFile),
+                &self.open_focus,
                 a,
-                t,
                 cx,
                 |view, window, cx| view.activate_open(false, window, cx),
             ))
             .child(Self::home_entry(
-                Entry {
-                    id: "empty-open-folder",
-                    label: a.label("打开文件夹", "Open folder"),
-                    key: self.key_hint(ShortcutCommand::OpenFolder),
-                    focus: &self.empty_folder_focus,
-                },
+                "empty-open-folder",
+                a.label("打开文件夹", "Open folder"),
+                self.key_hint(ShortcutCommand::OpenFolder),
+                &self.empty_folder_focus,
                 a,
-                t,
                 cx,
                 |view, window, cx| view.activate_open(true, window, cx),
             ))
             .when(normal, |rows| {
                 rows.child(Self::home_entry(
-                    Entry {
-                        id: "empty-manage-sources",
-                        label: a.label("管理来源", "Manage sources"),
-                        key: None,
-                        focus: &self.empty_sources_focus,
-                    },
+                    "empty-manage-sources",
+                    a.label("管理来源", "Manage sources"),
+                    None,
+                    &self.empty_sources_focus,
                     a,
-                    t,
                     cx,
                     Self::begin_sources,
                 ))
             })
             .child(Self::home_entry(
-                Entry {
-                    id: "empty-palette",
-                    label: a.label("命令面板", "Command palette"),
-                    key: self.key_hint(ShortcutCommand::OpenPalette),
-                    focus: &self.empty_palette_focus,
-                },
+                "empty-palette",
+                a.label("命令面板", "Command palette"),
+                self.key_hint(ShortcutCommand::OpenPalette),
+                &self.empty_palette_focus,
                 a,
-                t,
                 cx,
                 Self::begin_palette,
             ))
@@ -278,12 +275,7 @@ impl Desktop {
         let Progress {
             position, duration, ..
         } = item.progress;
-        let resumes = item.progress.effective();
-        let done = if resumes {
-            (position.as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.)
-        } else {
-            0.
-        };
+        let (resumes, done) = resume_progress_share(item.progress);
         let action = if resumes {
             a.label("继续播放", "Resume")
         } else {
@@ -499,5 +491,26 @@ impl Desktop {
                     .child(main)
                     .child(side),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn zero_duration_progress_never_produces_nan_and_titles_strip_bidi_overrides() {
+        let mk = |pos, dur| Progress {
+            position: Duration::from_secs(pos),
+            duration: Duration::from_secs(dur),
+            watched: Default::default(),
+        };
+        let (_, share_zero) = resume_progress_share(mk(15, 0));
+        assert!(share_zero.is_finite() && share_zero == 0.);
+        let (resumes, share_half) = resume_progress_share(mk(45, 90));
+        assert!(resumes && (share_half - 0.5).abs() < 1e-5);
+        assert_eq!(title(Path::new("/movies/spoof\u{202e}4pm.mkv")), "spoof4pm");
+        assert_eq!(title(Path::new("/movies/.hidden")), ".hidden");
     }
 }

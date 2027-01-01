@@ -62,169 +62,140 @@ fn opt_count(value: Option<u64>) -> String {
     value.map_or_else(|| "-".to_owned(), |n| n.to_string())
 }
 
-fn format_stats(a: Appearance, snapshot: Snapshot) -> String {
-    let mut text = String::new();
-    if let Some((width, height)) = snapshot.pixels {
-        text.push_str(&format!("{width} × {height} px\n"));
-    }
-    if let Some(bytes) = snapshot.original_bytes {
-        if a.english() {
-            text.push_str(&format!("Original {bytes} bytes\n"));
-        } else {
-            text.push_str(&format!("原件 {bytes} 字节\n"));
-        }
-    }
-    if !snapshot.state.still_image {
-        let speed = f64::from(snapshot.state.speed_percent) / 100.;
-        let secs = snapshot.state.position.as_secs_f64();
-        if a.english() {
-            text.push_str(&format!("{secs:.2} s   {speed:.2}×\n"));
-        } else {
-            text.push_str(&format!("{secs:.2} 秒   {speed:.2}×\n"));
-        }
-    }
-    if a.english() {
-        text.push_str(&format!(
-            "Window received {} frames",
-            snapshot.received_total
-        ));
+fn audio_output_label(a: Appearance, snapshot: &Snapshot) -> &'static str {
+    if snapshot.state.audio.is_none() {
+        a.label("无音轨", "none")
+    } else if snapshot.media.audio_active {
+        a.label("活跃", "active")
     } else {
-        text.push_str(&format!("窗口接收 {} 帧", snapshot.received_total));
+        a.label("未激活", "inactive")
     }
-    if let Some(rate) = snapshot.received_rate {
+}
+
+fn format_stats(a: Appearance, s: &Snapshot) -> String {
+    let mut text = String::new();
+    if let Some((w, h)) = s.pixels {
+        text.push_str(&format!("{w} × {h} px\n"));
+    }
+    if let Some(bytes) = s.original_bytes {
+        text.push_str(&format!(
+            "{} {bytes} {}\n",
+            a.label("原件", "Original"),
+            a.label("字节", "bytes")
+        ));
+    }
+    if !s.state.still_image {
+        let (secs, speed) = (
+            s.state.position.as_secs_f64(),
+            f64::from(s.state.speed_percent) / 100.,
+        );
+        text.push_str(&format!("{secs:.2} {}   {speed:.2}×\n", a.label("秒", "s")));
+    }
+    text.push_str(&format!(
+        "{} {} {}",
+        a.label("窗口接收", "Window received"),
+        s.received_total,
+        a.label("帧", "frames")
+    ));
+    if let Some(rate) = s.received_rate {
         if a.english() {
             text.push_str(&format!("\nReceived {rate:.1} fps"));
         } else {
             text.push_str(&format!("\n每秒接收 {rate:.1} 帧"));
         }
     }
-    if !snapshot.state.still_image {
-        let vo = opt_count(snapshot.media.vo_dropped_frames);
-        let dec = opt_count(snapshot.media.decoder_dropped_frames);
-        let audio = if snapshot.state.audio.is_none() {
-            a.label("无音轨", "none")
-        } else if snapshot.media.audio_active {
-            a.label("活跃", "active")
-        } else {
-            a.label("未激活", "inactive")
-        };
-        if a.english() {
-            text.push_str(&format!(
-                "\nDropped VO {vo} / decoder {dec}\nAudio output {audio}"
-            ));
-        } else {
-            text.push_str(&format!("\n丢帧 VO {vo} / 解码 {dec}\n音频输出 {audio}"));
-        }
+    if !s.state.still_image {
+        let (vo, dec, audio) = (
+            opt_count(s.media.vo_dropped_frames),
+            opt_count(s.media.decoder_dropped_frames),
+            audio_output_label(a, s),
+        );
+        text.push_str(&format!(
+            "\n{} {vo} / {} {dec}\n{} {audio}",
+            a.label("丢帧 VO", "Dropped VO"),
+            a.label("解码", "decoder"),
+            a.label("音频输出", "Audio output")
+        ));
     }
-    let total_textures = snapshot.stage_textures + snapshot.tile_textures;
+    let total = s.stage_textures + s.tile_textures;
     if a.english() {
         text.push_str(&format!(
-            "\nPreview queue active {} / pending {}\nActive textures {} (stage {} / tiles {})",
-            snapshot.preview_active,
-            snapshot.preview_pending,
-            total_textures,
-            snapshot.stage_textures,
-            snapshot.tile_textures,
+            "\nPreview queue active {} / pending {}\nActive textures {total} (stage {} / tiles {})",
+            s.preview_active, s.preview_pending, s.stage_textures, s.tile_textures
         ));
     } else {
         text.push_str(&format!(
-            "\n预览队列 活跃 {} / 待处理 {}\n活动纹理 {}（画面 {} / 缩略图 {}）",
-            snapshot.preview_active,
-            snapshot.preview_pending,
-            total_textures,
-            snapshot.stage_textures,
-            snapshot.tile_textures,
+            "\n预览队列 活跃 {} / 待处理 {}\n活动纹理 {total}（画面 {} / 缩略图 {}）",
+            s.preview_active, s.preview_pending, s.stage_textures, s.tile_textures
         ));
     }
     text
 }
 
-fn format_stats_rows(a: Appearance, snapshot: &Snapshot) -> Vec<(&'static str, String)> {
-    let mut rows = Vec::new();
-    if let Some((width, height)) = snapshot.pixels {
-        rows.push((
-            a.label("尺寸", "Resolution"),
-            format!("{width} × {height} px"),
-        ));
+fn format_stats_rows(a: Appearance, s: &Snapshot) -> Vec<(&'static str, String)> {
+    let en = a.english();
+    let mut rows = Vec::with_capacity(7);
+    if let Some((w, h)) = s.pixels {
+        rows.push((a.label("尺寸", "Resolution"), format!("{w} × {h} px")));
     }
-    if let Some(bytes) = snapshot.original_bytes {
+    if let Some(bytes) = s.original_bytes {
         rows.push((
             a.label("原件", "Original"),
-            if a.english() {
-                format!("{bytes} bytes")
-            } else {
-                format!("{bytes} 字节")
-            },
+            format!("{bytes} {}", a.label("字节", "bytes")),
         ));
     }
-    if !snapshot.state.still_image {
-        let speed = f64::from(snapshot.state.speed_percent) / 100.;
-        let secs = snapshot.state.position.as_secs_f64();
+    if !s.state.still_image {
+        let (secs, speed) = (
+            s.state.position.as_secs_f64(),
+            f64::from(s.state.speed_percent) / 100.,
+        );
         rows.push((
             a.label("播放", "Playback"),
-            if a.english() {
-                format!("{secs:.2} s · {speed:.2}×")
-            } else {
-                format!("{secs:.2} 秒 · {speed:.2}×")
-            },
+            format!("{secs:.2} {} · {speed:.2}×", a.label("秒", "s")),
         ));
     }
-    let received = match (snapshot.received_rate, a.english()) {
-        (Some(rate), true) => format!("{} frames · {rate:.1} fps", snapshot.received_total),
-        (Some(rate), false) => format!("{} 帧 · {rate:.1} fps", snapshot.received_total),
-        (None, true) => format!("{} frames", snapshot.received_total),
-        (None, false) => format!("{} 帧", snapshot.received_total),
+    let f_unit = a.label("帧", "frames");
+    let received = match s.received_rate {
+        Some(rate) => format!("{} {f_unit} · {rate:.1} fps", s.received_total),
+        None => format!("{} {f_unit}", s.received_total),
     };
     rows.push((a.label("窗口接收", "Received"), received));
-    if !snapshot.state.still_image {
-        let vo = opt_count(snapshot.media.vo_dropped_frames);
-        let dec = opt_count(snapshot.media.decoder_dropped_frames);
+    if !s.state.still_image {
+        let (vo, dec) = (
+            opt_count(s.media.vo_dropped_frames),
+            opt_count(s.media.decoder_dropped_frames),
+        );
         rows.push((
             a.label("丢帧", "Dropped"),
-            if a.english() {
-                format!("VO {vo} / dec {dec}")
-            } else {
-                format!("VO {vo} / 解码 {dec}")
-            },
+            format!("VO {vo} / {} {dec}", a.label("解码", "dec")),
         ));
-        let audio = if snapshot.state.audio.is_none() {
-            a.label("无音轨", "none")
-        } else if snapshot.media.audio_active {
-            a.label("活跃", "active")
-        } else {
-            a.label("未激活", "inactive")
-        };
-        rows.push((a.label("音频输出", "Audio"), audio.to_owned()));
+        rows.push((
+            a.label("音频输出", "Audio"),
+            audio_output_label(a, s).to_owned(),
+        ));
     }
-    rows.push((
-        a.label("预览队列", "Preview"),
-        if a.english() {
-            format!(
-                "{} active / {} pending",
-                snapshot.preview_active, snapshot.preview_pending
-            )
-        } else {
-            format!(
-                "活跃 {} / 待处理 {}",
-                snapshot.preview_active, snapshot.preview_pending
-            )
-        },
-    ));
-    let total_textures = snapshot.stage_textures + snapshot.tile_textures;
-    rows.push((
-        a.label("活动纹理", "Textures"),
-        if a.english() {
-            format!(
-                "{total_textures} (stage {} / tiles {})",
-                snapshot.stage_textures, snapshot.tile_textures
-            )
-        } else {
-            format!(
-                "{total_textures}（画面 {} / 缩略图 {}）",
-                snapshot.stage_textures, snapshot.tile_textures
-            )
-        },
-    ));
+    let q_val = if en {
+        format!(
+            "{} active / {} pending",
+            s.preview_active, s.preview_pending
+        )
+    } else {
+        format!("活跃 {} / 待处理 {}", s.preview_active, s.preview_pending)
+    };
+    rows.push((a.label("预览队列", "Preview"), q_val));
+    let total = s.stage_textures + s.tile_textures;
+    let t_val = if en {
+        format!(
+            "{total} (stage {} / tiles {})",
+            s.stage_textures, s.tile_textures
+        )
+    } else {
+        format!(
+            "{total}（画面 {} / 缩略图 {}）",
+            s.stage_textures, s.tile_textures
+        )
+    };
+    rows.push((a.label("活动纹理", "Textures"), t_val));
     rows
 }
 
@@ -268,10 +239,9 @@ impl Desktop {
             tile_textures,
         };
         let rows = format_stats_rows(self.appearance, &snapshot);
-        let text = format_stats(self.appearance, snapshot);
+        let text = format_stats(self.appearance, &snapshot);
         let t = self.appearance.tokens();
-        let label_color = rgba(STATS_HUD_LABEL);
-        let value_color = rgba(STATS_HUD_VALUE);
+        let (label_color, value_color) = (rgba(STATS_HUD_LABEL), rgba(STATS_HUD_VALUE));
         // Intentionally omit `.occlude()`, pointer listeners, and scroll handlers so
         // clicks, drags, right-clicks, and wheel gestures pass straight through.
         Some(
@@ -327,11 +297,9 @@ mod tests {
         for step in 0..=10 {
             stats.observe(start + Duration::from_millis(step * 100));
         }
-        assert_eq!(stats.total, 11);
-        assert_eq!(stats.rate, Some(10.0));
+        assert_eq!((stats.total, stats.rate), (11, Some(10.0)));
         stats.observe(start + Duration::from_secs(5));
-        assert!(stats.rate.is_none());
-        assert_eq!(stats.total, 12);
+        assert!(stats.rate.is_none() && stats.total == 12);
     }
 
     #[test]
@@ -362,49 +330,55 @@ mod tests {
             stage_textures: 1,
             tile_textures: 14,
         };
-        let zh = format_stats(Appearance::default(), video_snapshot());
-        assert!(zh.contains("1280 × 720 px"));
-        assert!(zh.contains("窗口接收 42 帧"));
-        assert!(zh.contains("丢帧 VO 1 / 解码 0"));
-        assert!(zh.contains("音频输出 活跃"));
-        assert!(zh.contains("预览队列 活跃 2 / 待处理 5"));
-        assert!(zh.contains("活动纹理 15（画面 1 / 缩略图 14）"));
-
-        let en_appearance = Appearance::default().with_english(true);
-        let en = format_stats(en_appearance, video_snapshot());
-        assert!(en.contains("Window received 42 frames"));
-        assert!(en.contains("Received 29.8 fps"));
-        assert!(en.contains("Dropped VO 1 / decoder 0"));
-        assert!(en.contains("Audio output active"));
-        assert!(en.contains("Preview queue active 2 / pending 5"));
-        assert!(en.contains("Active textures 15 (stage 1 / tiles 14)"));
-
-        let silent_en = format_stats(
-            en_appearance,
-            Snapshot {
-                state: State::default(),
-                media: PlaybackStats::default(),
-                ..video_snapshot()
-            },
+        let zh = format_stats(Appearance::default(), &video_snapshot());
+        for needle in [
+            "1280 × 720 px",
+            "窗口接收 42 帧",
+            "丢帧 VO 1 / 解码 0",
+            "音频输出 活跃",
+            "预览队列 活跃 2 / 待处理 5",
+            "活动纹理 15（画面 1 / 缩略图 14）",
+        ] {
+            assert!(zh.contains(needle), "{needle}");
+        }
+        let en_a = Appearance::default().with_english(true);
+        let en = format_stats(en_a, &video_snapshot());
+        for needle in [
+            "Window received 42 frames",
+            "Received 29.8 fps",
+            "Dropped VO 1 / decoder 0",
+            "Audio output active",
+            "Preview queue active 2 / pending 5",
+            "Active textures 15 (stage 1 / tiles 14)",
+        ] {
+            assert!(en.contains(needle), "{needle}");
+        }
+        let silent = Snapshot {
+            state: State::default(),
+            media: PlaybackStats::default(),
+            ..video_snapshot()
+        };
+        let silent_en = format_stats(en_a, &silent);
+        assert!(
+            silent_en.contains("Dropped VO - / decoder -")
+                && silent_en.contains("Audio output none")
         );
-        assert!(silent_en.contains("Dropped VO - / decoder -"));
-        assert!(silent_en.contains("Audio output none"));
 
-        let still_en = format_stats(
-            en_appearance,
-            Snapshot {
-                original_bytes: Some(2048),
-                state: State {
-                    still_image: true,
-                    ..State::default()
-                },
-                received_rate: None,
-                ..video_snapshot()
+        let still = Snapshot {
+            original_bytes: Some(2048),
+            state: State {
+                still_image: true,
+                ..State::default()
             },
+            received_rate: None,
+            ..video_snapshot()
+        };
+        let still_en = format_stats(en_a, &still);
+        assert!(
+            still_en.contains("Original 2048 bytes")
+                && !still_en.contains("Dropped VO")
+                && !still_en.contains("Audio output")
         );
-        assert!(still_en.contains("Original 2048 bytes"));
-        assert!(!still_en.contains("Dropped VO"));
-        assert!(!still_en.contains("Audio output"));
 
         let zh_rows = format_stats_rows(Appearance::default(), &video_snapshot());
         assert!(
@@ -418,8 +392,7 @@ mod tests {
                 .any(|(k, v)| *k == "丢帧" && v == "VO 1 / 解码 0")
         );
         assert!(zh_rows.iter().any(|(k, v)| *k == "音频输出" && v == "活跃"));
-
-        let en_rows = format_stats_rows(en_appearance, &video_snapshot());
+        let en_rows = format_stats_rows(en_a, &video_snapshot());
         assert!(
             en_rows
                 .iter()

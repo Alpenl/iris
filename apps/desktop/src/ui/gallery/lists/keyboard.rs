@@ -5,7 +5,7 @@ impl Desktop {
         &mut self,
         mount: &Mount,
         index: usize,
-        node: u64,
+        node: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -19,13 +19,16 @@ impl Desktop {
             || view.name.is_some()
             || !view.mount.same(mount)
             || index >= view.count()
-            || !mount.accepts_node(index, node)
+            || node.is_some_and(|id| !mount.accepts_node(index, id))
         {
             return;
         }
         view.cursor = index;
         view.status = None;
         view.controls(cx);
+        if node.is_none() {
+            view.reveal();
+        }
         window.focus(&view.focus, cx);
         cx.notify();
     }
@@ -37,15 +40,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.gallery_enabled() {
-            return;
-        }
-        let Some(view) = self.gallery.lists.view.as_mut() else {
+        let Some(view) = self.gallery.lists.view.as_ref() else {
             return;
         };
-        if view.pending.is_some() || view.name.is_some() || !view.mount.same(mount) {
-            return;
-        }
         let height = view
             .scroll
             .0
@@ -57,12 +54,7 @@ impl Desktop {
             .into();
         if let Some(index) = state::destination(view.cursor, view.count(), height, ROW_HEIGHT, key)
         {
-            view.cursor = index;
-            view.status = None;
-            view.controls(cx);
-            view.reveal();
-            window.focus(&view.focus, cx);
-            cx.notify();
+            self.select_playlist_row(mount, index, None, window, cx);
         }
     }
 

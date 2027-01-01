@@ -27,12 +27,8 @@ fn actions(save: &Save) -> Vec<Action> {
 
 #[test]
 fn discarding_requires_a_distinct_confirmation_and_default_focus_stays_on_cancel() {
-    let profile = tempfile::tempdir().unwrap();
-    let output = tempfile::tempdir().unwrap();
-    let path = output.path().join("selected.bin");
-    let writer = persistent(profile.path(), None);
+    let (_profile, _output, path, writer, server) = retained_fixture();
     let client = writer.client();
-    let server = retain(client.clone(), &path);
 
     for matches in [false, true] {
         let mut save = prompt(&path, Some(load(client.clone(), &path)), matches);

@@ -14,6 +14,7 @@ mod queue;
 pub(super) use queue::RemoteQueue;
 mod render;
 mod save;
+pub(in crate::ui) use save::target::is_reserved_device_name;
 mod session;
 #[cfg(test)]
 pub(in crate::ui) use session::{
@@ -33,16 +34,48 @@ use crate::startup::Mode;
 use gpui::{Context, Entity, FocusHandle, KeyDownEvent, Task, WeakFocusHandle, Window, prelude::*};
 use iris_app::{
     LoadId, Phase,
-    resources::{ReadSource, related::RelatedSelection, strong_http_revision},
+    resources::{ReadSource, related::RelatedSelection},
 };
 use iris_base::rt::CancelToken;
-use iris_plugin_host::webdav::{AuthError, Error, Folder, Target, WebDavAuth};
+use iris_plugin_host::webdav::{AuthError, Entry, Error, Folder, Target, WebDavAuth};
 use render::{AuthField, AuthFieldKind};
 use session::{Review, Session};
 use std::{rc::Rc, time::Instant};
 
 const PAGE: usize = 6;
 const RELATED_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FolderNav {
+    Enter,
+    Refresh,
+    Up(String),
+}
+
+fn clamp_page_offset(offset: usize, len: usize) -> usize {
+    let max_offset = (len.saturating_sub(1) / PAGE) * PAGE;
+    (offset / PAGE * PAGE).min(max_offset)
+}
+
+fn resolve_folder_nav(
+    rows: &[Entry],
+    current_offset: usize,
+    nav: &FolderNav,
+) -> (usize, Option<usize>) {
+    match nav {
+        FolderNav::Enter => (0, None),
+        FolderNav::Refresh => (clamp_page_offset(current_offset, rows.len()), None),
+        FolderNav::Up(exited_url) => {
+            let found = rows.iter().position(|entry| {
+                matches!(&entry.target, Target::Folder(folder) if folder.url().as_str() == exited_url)
+            });
+            match found {
+                Some(idx) => ((idx / PAGE) * PAGE, Some(idx)),
+                None => (0, None),
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum AuthMode {
@@ -70,27 +103,23 @@ impl AuthMode {
     }
 
     pub(super) fn short_label(self, english: bool) -> &'static str {
-        match (self, english) {
-            (Self::Anonymous, false) => "匿名",
-            (Self::Anonymous, true) => "Anonymous",
-            (Self::Auto, false) => "自动",
-            (Self::Auto, true) => "Auto",
-            (Self::Digest, _) => "Digest",
-            (Self::Basic, _) => "Basic",
-        }
+        let (zh, en) = match self {
+            Self::Anonymous => ("匿名", "Anonymous"),
+            Self::Auto => ("自动", "Auto"),
+            Self::Digest => ("Digest", "Digest"),
+            Self::Basic => ("Basic", "Basic"),
+        };
+        if english { en } else { zh }
     }
 
     pub(super) fn label(self, english: bool) -> &'static str {
-        match (self, english) {
-            (Self::Anonymous, false) => "匿名只读",
-            (Self::Anonymous, true) => "Anonymous",
-            (Self::Auto, false) => "自动（优先 Digest）",
-            (Self::Auto, true) => "Auto (Digest preferred)",
-            (Self::Digest, false) => "HTTP Digest",
-            (Self::Digest, true) => "HTTP Digest",
-            (Self::Basic, false) => "HTTP Basic",
-            (Self::Basic, true) => "HTTP Basic",
-        }
+        let (zh, en) = match self {
+            Self::Anonymous => ("匿名只读", "Anonymous"),
+            Self::Auto => ("自动（优先 Digest）", "Auto (Digest preferred)"),
+            Self::Digest => ("HTTP Digest", "HTTP Digest"),
+            Self::Basic => ("HTTP Basic", "HTTP Basic"),
+        };
+        if english { en } else { zh }
     }
 
     pub(super) fn button_label(self, english: bool) -> String {
@@ -138,39 +167,34 @@ fn sha256_stem(name: &str) -> Option<&str> {
 }
 
 impl RelatedDraft {
+    fn has_offer(session: &Session, root: usize) -> bool {
+        !media::Split::has_offer(session, root)
+            && session.index.related_rows.iter().any(|&row| row != root)
+    }
+
     fn offer(session: &Session, root: usize) -> Option<Self> {
-        if media::Split::offer(session, root).is_some() {
+        if media::Split::has_offer(session, root) {
             return None;
         }
-        let mut candidates = Vec::new();
-        for (row, entry) in session.rows().iter().enumerate() {
-            if row == root {
-                continue;
-            }
-            let Target::File {
-                size: Some(size),
-                etag: Some(tag),
-                ..
-            } = &entry.target
-            else {
-                continue;
-            };
-            if *size == 0 || *size > RELATED_MAX_BYTES as u64 || !strong_http_revision(tag) {
-                continue;
-            }
-            let Some(digest) = sha256_stem(&entry.name) else {
-                continue;
-            };
-            candidates.push(RelatedCandidate {
-                row,
-                name: entry.name.clone(),
-                digest: digest.to_owned(),
-                approved: false,
-            });
-            if candidates.len() >= PAGE {
-                break;
-            }
-        }
+        let rows = session.rows();
+        let candidates: Vec<_> = session
+            .index
+            .related_rows
+            .iter()
+            .copied()
+            .filter(|&row| row != root)
+            .take(PAGE)
+            .filter_map(|row| {
+                let entry = rows.get(row)?;
+                let digest = sha256_stem(&entry.name)?;
+                Some(RelatedCandidate {
+                    row,
+                    name: entry.name.clone(),
+                    digest: digest.to_owned(),
+                    approved: false,
+                })
+            })
+            .collect();
         (!candidates.is_empty()).then(|| Self {
             listing: session.listing_id(),
             root,
@@ -312,36 +336,41 @@ impl Action {
 }
 
 fn message(error: Error, english: bool) -> &'static str {
-    match (error, english) {
-        (Error::Address, false) => "请填写有效的 HTTPS 目录地址。内网请填写 IP 地址和端口。",
-        (Error::Address, true) => {
-            "Enter a valid HTTPS folder URL. Use IP address and port for local networks."
+    if english {
+        match error {
+            Error::Address => {
+                "Enter a valid HTTPS folder URL. Use IP address and port for local networks."
+            }
+            Error::AuthRequired => {
+                "Authentication required or credentials rejected. Choose an authentication mode and enter username and password."
+            }
+            Error::Denied => {
+                "Source denied access or requested a redirect. Automatic redirects are not allowed."
+            }
+            Error::Cancelled => {
+                "Browsing authorization expired or was revoked. Confirm the address again."
+            }
+            Error::Transport => {
+                "Connection failed. Check the address, certificate, and network. Automatic redirects are disabled."
+            }
+            Error::Limit => {
+                "Listing capacity exceeded. Disconnect and specify a deeper starting folder."
+            }
+            Error::Response => {
+                "Invalid directory response. Confirm that this service supports WebDAV."
+            }
         }
-        (Error::AuthRequired, false) => {
-            "来源需要身份验证，或凭据无效。请选择验证方式并输入用户名和密码后重试。"
-        }
-        (Error::AuthRequired, true) => {
-            "Authentication required or credentials rejected. Choose an authentication mode and enter username and password."
-        }
-        (Error::Denied, false) => "来源拒绝访问或要求跳转。此来源不支持自动跳转。",
-        (Error::Denied, true) => {
-            "Source denied access or requested a redirect. Automatic redirects are not allowed."
-        }
-        (Error::Cancelled, false) => "浏览授权已过期或已撤销，请重新确认地址。",
-        (Error::Cancelled, true) => {
-            "Browsing authorization expired or was revoked. Confirm the address again."
-        }
-        (Error::Transport, false) => "连接失败，请检查地址、证书和网络。此来源不允许自动跳转。",
-        (Error::Transport, true) => {
-            "Connection failed. Check the address, certificate, and network. Automatic redirects are disabled."
-        }
-        (Error::Limit, false) => "超过本次浏览容量，请断开并指定更深的起始目录。",
-        (Error::Limit, true) => {
-            "Listing capacity exceeded. Disconnect and specify a deeper starting folder."
-        }
-        (Error::Response, false) => "目录响应无效，请确认此服务支持 WebDAV。",
-        (Error::Response, true) => {
-            "Invalid directory response. Confirm that this service supports WebDAV."
+    } else {
+        match error {
+            Error::Address => "请填写有效的 HTTPS 目录地址。内网请填写 IP 地址和端口。",
+            Error::AuthRequired => {
+                "来源需要身份验证，或凭据无效。请选择验证方式并输入用户名和密码后重试。"
+            }
+            Error::Denied => "来源拒绝访问或要求跳转。此来源不支持自动跳转。",
+            Error::Cancelled => "浏览授权已过期或已撤销，请重新确认地址。",
+            Error::Transport => "连接失败，请检查地址、证书和网络。此来源不允许自动跳转。",
+            Error::Limit => "超过本次浏览容量，请断开并指定更深的起始目录。",
+            Error::Response => "目录响应无效，请确认此服务支持 WebDAV。",
         }
     }
 }
@@ -420,12 +449,12 @@ impl Panel {
                 } else if let Some(index) = self.selected {
                     add(Action::Back);
                     add(Action::Viewers);
-                    if !self.manifest_selected() && RelatedDraft::offer(session, index).is_some() {
+                    if !self.manifest_selected() && RelatedDraft::has_offer(session, index) {
                         add(Action::ChooseRelated);
                     }
                     if media::offered(session, index) {
                         add(Action::Play);
-                        if media::Split::offer(session, index).is_some() {
+                        if media::Split::has_offer(session, index) {
                             add(Action::ChooseAudio);
                         }
                         if !self.manifest_selected() {
@@ -436,6 +465,7 @@ impl Panel {
                     add(Action::SaveAs);
                 } else {
                     let len = session.rows().len();
+                    self.offset = clamp_page_offset(self.offset, len);
                     for index in self.offset..(self.offset + PAGE).min(len) {
                         add(Action::Row(index));
                     }
@@ -529,30 +559,17 @@ impl Panel {
                 related.cancel();
             }
             self.notice = Some("无法确认所选版本，已停止读取。请刷新目录后重新选择。");
-            let fallback = self.rebuild(cx);
-            let target = self
-                .controls
-                .iter()
-                .find(|(action, _)| *action == Action::Refresh)
-                .map_or(&fallback, |(_, handle)| handle);
-            window.focus(target, cx);
+            self.focus_action(Action::Refresh, window, cx);
         } else {
             let _ = self.rebuild(cx);
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn return_to_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Desktop>) {
         self.selected = None;
         self.related_draft = None;
-        let fallback = self.rebuild(cx);
-        let target = self
-            .controls
-            .iter()
-            .find(|(action, _)| *action == Action::Row(index))
-            .map_or(&fallback, |(_, handle)| handle);
-        window.focus(target, cx);
-        cx.notify();
+        self.focus_action(Action::Row(index), window, cx);
     }
 }
 
@@ -647,7 +664,7 @@ impl Desktop {
         }
 
         panel.notice = None;
-        let mut load = None;
+        let mut load: Option<(Folder, FolderNav)> = None;
         match action {
             Action::Close => return,
             Action::CycleAuthMode => {
@@ -857,7 +874,7 @@ impl Desktop {
                 panel.password.update(cx, |f, cx| f.clear_and_zero(cx));
                 match review.approve(profile.map_or(0, |p| p.0)) {
                     Ok(session) => {
-                        load = Some(session.folder().clone());
+                        load = Some((session.folder().clone(), FolderNav::Enter));
                         let expires = session.expires;
                         let id = session.id();
                         let wait = cx
@@ -911,7 +928,7 @@ impl Desktop {
                     return;
                 };
                 match &item.target {
-                    Target::Folder(folder) => load = Some(folder.clone()),
+                    Target::Folder(folder) => load = Some((folder.clone(), FolderNav::Enter)),
                     Target::File {
                         size: Some(1..),
                         etag: Some(_),
@@ -972,17 +989,36 @@ impl Desktop {
             }
             Action::Previous => panel.offset = panel.offset.saturating_sub(PAGE),
             Action::Next => panel.offset += PAGE,
-            Action::Refresh => load = panel.session.as_ref().map(|s| s.folder().clone()),
-            Action::Up => load = panel.session.as_ref().and_then(|s| s.folder().parent()),
+            Action::Refresh => {
+                load = panel
+                    .session
+                    .as_ref()
+                    .map(|s| (s.folder().clone(), FolderNav::Refresh));
+            }
+            Action::Up => {
+                load = panel.session.as_ref().and_then(|s| {
+                    let current = s.folder();
+                    Some((
+                        current.parent()?,
+                        FolderNav::Up(current.url().as_str().to_owned()),
+                    ))
+                });
+            }
         }
-        if let Some(folder) = load {
-            self.read_source(folder, window, cx);
+        if let Some((folder, nav)) = load {
+            self.read_source(folder, nav, window, cx);
         } else {
             panel.mount(window, cx);
         }
     }
 
-    fn read_source(&mut self, folder: Folder, window: &mut Window, cx: &mut Context<Self>) {
+    fn read_source(
+        &mut self,
+        folder: Folder,
+        nav: FolderNav,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let english = self.appearance.english();
         let Some(panel) = &mut self.sources else {
             return;
@@ -1024,7 +1060,15 @@ impl Desktop {
                     Err(Error::Cancelled)
                 };
                 match result {
-                    Ok(()) => panel.offset = 0,
+                    Ok(()) => {
+                        let (offset, focus_row) =
+                            resolve_folder_nav(session.rows(), panel.offset, &nav);
+                        panel.offset = offset;
+                        if let Some(row) = focus_row {
+                            panel.focus_action(Action::Row(row), window, cx);
+                            return;
+                        }
+                    }
                     Err(error) => {
                         host.remote_queue.revoke_source(id);
                         panel.disconnect_with_ui(cx);
@@ -1106,5 +1150,187 @@ impl Desktop {
         }
         window.prevent_default();
         cx.stop_propagation();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_plugin_host::ProfileMode;
+    use std::time::Instant;
+    use url::Url;
+
+    #[test]
+    fn nested_folder_navigation_restores_parent_page_and_focus_and_clamps_refresh() {
+        let base = "https://127.0.0.1:18443/dav/";
+        let mk_file = |name: String| Entry {
+            target: Target::File {
+                url: Url::parse(&format!("{base}{name}")).unwrap(),
+                size: Some(4096),
+                etag: Some("\"v1\"".into()),
+            },
+            name,
+        };
+        let rows: Vec<Entry> = (0..30)
+            .map(|i| {
+                if i == 21 {
+                    let sub =
+                        Folder::review(ProfileMode::Normal, &format!("{base}sub_21/")).unwrap();
+                    Entry {
+                        name: "sub_21".into(),
+                        target: Target::Folder(sub),
+                    }
+                } else {
+                    mk_file(format!("clip_{i:02}.mp4"))
+                }
+            })
+            .collect();
+
+        assert_eq!(resolve_folder_nav(&rows, 18, &FolderNav::Enter), (0, None));
+        assert_eq!(
+            resolve_folder_nav(&rows, 0, &FolderNav::Up(format!("{base}sub_21/"))),
+            (18, Some(21))
+        );
+        assert_eq!(
+            resolve_folder_nav(&rows, 12, &FolderNav::Up(format!("{base}deleted/"))),
+            (0, None)
+        );
+        assert_eq!(
+            resolve_folder_nav(&rows, 18, &FolderNav::Refresh),
+            (18, None)
+        );
+        assert_eq!(
+            resolve_folder_nav(&rows[..14], 18, &FolderNav::Refresh),
+            (12, None)
+        );
+        assert_eq!(resolve_folder_nav(&[], 18, &FolderNav::Refresh), (0, None));
+    }
+
+    #[test]
+    fn benchmark_50k_webdav_listing_offers_and_hls_segment_lookup() {
+        use iris_app::resources::{
+            hls::{MAX_VOD_BYTES, SplitTracks},
+            strong_http_revision,
+        };
+        const N: usize = 50_000;
+        let base = "http://127.0.0.1:18443/dav/";
+        let mut session = Review::new("http://127.0.0.1:18443/dav")
+            .unwrap()
+            .approve(7)
+            .unwrap();
+        let folder = session.folder().clone();
+        let seg_names: Vec<String> = (0..32)
+            .map(|s| format!("{:064x}.ts", 0xABCD_0000usize + s))
+            .collect();
+        let (video_d, audio_d) = (format!("{:064x}.mp4", 1), format!("{:064x}.m4a", 2));
+        let entries: Vec<Entry> = (0..N)
+            .map(|i| {
+                let name = if i == 0 {
+                    video_d.clone()
+                } else if i == N - 34 {
+                    audio_d.clone()
+                } else if i == N - 33 {
+                    "cover_photo.jpg".into()
+                } else if i >= N - 32 {
+                    seg_names[i - (N - 32)].clone()
+                } else if i % 5000 == 2500 {
+                    format!("{:064x}.bin", i)
+                } else {
+                    format!("movie_{i:05}.mp4")
+                };
+                let url = Url::parse(&format!("{base}{name}")).unwrap();
+                Entry {
+                    name,
+                    target: Target::File {
+                        url,
+                        size: Some(65_536),
+                        etag: Some("\"v1\"".into()),
+                    },
+                }
+            })
+            .collect();
+        session.receive(session::Listing(folder, entries)).unwrap();
+
+        // BEFORE: naive O(N) per-row Split/Album/Related scans + O(M*N) 32-segment HLS scan.
+        let t0 = Instant::now();
+        let folder_url = session.folder().url().as_str();
+        let split_size = |entry: &Entry, audio: bool| match &entry.target {
+            Target::File {
+                url,
+                size: Some(sz),
+                etag: Some(tag),
+            } if strong_http_revision(tag)
+                && url
+                    .as_str()
+                    .strip_prefix(folder_url)
+                    .and_then(|l| SplitTracks::digest(l, audio))
+                    .is_some() =>
+            {
+                Some(*sz)
+            }
+            _ => None,
+        };
+        let mut before_splits = 0usize;
+        for row_idx in 0..120 {
+            if let Some(vb) = split_size(&session.rows()[row_idx], false) {
+                let hit = session
+                    .rows()
+                    .iter()
+                    .any(|e| split_size(e, true).is_some_and(|ab| vb + ab <= MAX_VOD_BYTES as u64));
+                before_splits += usize::from(hit);
+            }
+        }
+        let before_album = session.rows().iter().any(|e| match &e.target {
+            Target::File {
+                url,
+                size: Some(sz),
+                etag: Some(tag),
+            } => strong_http_revision(tag) && album::is_album_photo(url, *sz),
+            _ => false,
+        });
+        let before_related = session
+            .rows()
+            .iter()
+            .enumerate()
+            .any(|(idx, e)| idx != 5 && sha256_stem(&e.name).is_some());
+        let before_hls: Vec<usize> = seg_names
+            .iter()
+            .map(|seg| {
+                let mut m =
+                    session.rows().iter().enumerate().filter_map(|(idx, item)| {
+                        match &item.target {
+                            Target::File { url, .. }
+                                if url.as_str().strip_prefix(folder_url) == Some(seg.as_str()) =>
+                            {
+                                Some(idx)
+                            }
+                            _ => None,
+                        }
+                    });
+                m.next().filter(|_| m.next().is_none()).unwrap()
+            })
+            .collect();
+        let before = t0.elapsed();
+
+        // AFTER: O(1) ListingIndex checks for Split/Album/Related + O(1) per-segment HLS lookup.
+        let t1 = Instant::now();
+        let after_splits: usize = (0..120)
+            .map(|i| usize::from(media::Split::has_offer(&session, i)))
+            .sum();
+        let after_album = Album::offered(&session);
+        let after_related = RelatedDraft::has_offer(&session, 5);
+        let after_hls: Vec<usize> = seg_names
+            .iter()
+            .map(|s| session.unique_leaf_row(s).unwrap())
+            .collect();
+        let after = t1.elapsed();
+
+        assert_eq!((before_splits, after_splits), (1, 1));
+        assert!(before_album && after_album && before_related && after_related);
+        assert_eq!(before_hls, after_hls);
+        let speedup = before.as_secs_f64() / after.as_secs_f64().max(1e-9);
+        eprintln!(
+            "[BENCH sources 50k offers+32-seg HLS] BEFORE={before:?} AFTER={after:?} SPEEDUP={speedup:.1}x"
+        );
     }
 }

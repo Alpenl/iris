@@ -106,22 +106,23 @@ impl Command {
     }
 
     pub(super) fn label(self, a: Appearance) -> &'static str {
-        match self {
-            Self::Lists => a.label("播放列表", "Playlists"),
-            Self::Files => a.label("文件", "Files"),
-            Self::Cancel => a.label("取消扫描", "Cancel scan"),
-            Self::Add => a.label("添加目录到资料库", "Add folder to library"),
-            Self::Collection => a.label("资料库", "Library"),
-            Self::Filmstrip => a.label("胶片条", "Filmstrip"),
-            Self::Filter(Filter::All) => a.label("全部", "All"),
-            Self::Filter(Filter::Photos) => a.label("图片", "Photos"),
-            Self::Filter(Filter::Media) => a.label("影音", "A/V"),
-            Self::Compact(true) => a.label("列表", "List"),
-            Self::Compact(false) => a.label("封面", "Covers"),
-            Self::Right(false) => a.label("左", "Left"),
-            Self::Right(true) => a.label("右", "Right"),
-            Self::Hover => a.label("移到窗口边缘时展开", "Open at window edge"),
-        }
+        let (zh, en) = match self {
+            Self::Lists => ("播放列表", "Playlists"),
+            Self::Files => ("文件", "Files"),
+            Self::Cancel => ("取消扫描", "Cancel scan"),
+            Self::Add => ("添加目录到资料库", "Add folder to library"),
+            Self::Collection => ("资料库", "Library"),
+            Self::Filmstrip => ("胶片条", "Filmstrip"),
+            Self::Filter(Filter::All) => ("全部", "All"),
+            Self::Filter(Filter::Photos) => ("图片", "Photos"),
+            Self::Filter(Filter::Media) => ("影音", "A/V"),
+            Self::Compact(true) => ("列表", "List"),
+            Self::Compact(false) => ("封面", "Covers"),
+            Self::Right(false) => ("左", "Left"),
+            Self::Right(true) => ("右", "Right"),
+            Self::Hover => ("移到窗口边缘时展开", "Open at window edge"),
+        };
+        a.label(zh, en)
     }
 }
 
@@ -413,43 +414,32 @@ impl Desktop {
                 }
             })
             .child(
-                div()
+                kit::hbetween(4.)
                     .size_full()
                     .pl(px(8.))
                     .pr(px(6.))
-                    .flex()
-                    .items_center()
-                    .justify_between()
                     .child(
-                        div()
+                        kit::hstack(10.)
                             .h_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
                             .when(self.library_available() && !self.library_scanning(), |el| {
                                 el.child(tab(Head::Lists, gallery.lists.view.is_some()))
                             })
                             .child(tab(Head::Files, gallery.files())),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .children(mode)
-                            .child(
-                                kit::style_icon_button(
-                                    menu(Head::More, "gallery-more", more),
-                                    Glyph::More,
-                                    true,
-                                    open == Some(Head::More),
-                                    false,
-                                    t,
-                                )
-                                .when(open != Some(Head::More), |v| {
-                                    v.tooltip(kit::tooltip_view(t, more, None))
-                                }),
-                            ),
+                        kit::hstack(2.).children(mode).child(
+                            kit::style_icon_button(
+                                menu(Head::More, "gallery-more", more),
+                                Glyph::More,
+                                true,
+                                open == Some(Head::More),
+                                false,
+                                t,
+                            )
+                            .when(open != Some(Head::More), |v| {
+                                v.tooltip(kit::tooltip_view(t, more, None))
+                            }),
+                        ),
                     ),
             )
     }

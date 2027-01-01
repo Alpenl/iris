@@ -129,57 +129,31 @@ fn picker_does_not_follow_a_last_component_alias() {
     );
 }
 
-// This is the same isolated source listener used by the browser. Every
-// requested range is independently fixed by the fixture layout above.
+// Reuse session::tests::exchange_series rather than duplicating a second TCP accept loop.
 fn ranges<T: Send>(
     server: &std::net::TcpListener,
     ranges: &[(usize, usize)],
     run: impl FnOnce() -> T + Send,
 ) -> T {
-    use std::io::{BufRead, BufReader, ErrorKind, Write};
-    assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-    let result = std::thread::scope(|scope| {
-        let client = scope.spawn(run);
-        let until = Instant::now() + Duration::from_secs(5);
-        for &(start, end) in ranges {
-            let mut socket = loop {
-                match server.accept() {
-                    Ok((socket, peer)) => {
-                        assert!(peer.ip().is_loopback());
-                        break socket;
-                    }
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        assert!(!client.is_finished() && Instant::now() < until);
-                        std::thread::park_timeout(Duration::from_millis(1));
-                    }
-                    Err(error) => panic!("loopback failed: {error}"),
-                }
-            };
-            socket.set_nonblocking(false).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            socket
-                .set_write_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut reader = BufReader::new(&socket);
-            let mut headers = String::new();
-            while !headers.ends_with("\r\n\r\n") {
-                assert!(headers.len() < 4096 && reader.read_line(&mut headers).unwrap() > 0);
-            }
-            assert!(headers.starts_with("GET /dav/opaque HTTP/1.1\r\n"));
-            assert!(headers.contains(&format!("\r\nRange: bytes={start}-{end}\r\n")));
-            assert!(headers.contains("\r\nIf-Match: \"v1\"\r\n"));
-            assert!(!headers.to_lowercase().contains("authorization:"));
-            assert!(!headers.to_lowercase().contains("cookie:"));
+    let steps: Vec<(String, Vec<u8>)> = ranges
+        .iter()
+        .map(|&(start, end)| {
             let bytes = &SAMPLE[start..=end];
-            write!(socket, "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {start}-{end}/409\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\r\n", bytes.len()).unwrap();
-            socket.write_all(bytes).unwrap();
-        }
-        client.join().unwrap()
-    });
-    assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
-    result
+            let range = format!("{start}-{end}");
+            let mut wire = format!(
+                "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Range: bytes {range}/409\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\r\n",
+                bytes.len()
+            )
+            .into_bytes();
+            wire.extend_from_slice(bytes);
+            (range, wire)
+        })
+        .collect();
+    let refs: Vec<(&str, &str, &[u8])> = steps
+        .iter()
+        .map(|(range, wire)| ("opaque", range.as_str(), wire.as_slice()))
+        .collect();
+    session::tests::exchange_series(server, &refs, || {}, run)
 }
 
 #[test]
@@ -331,7 +305,7 @@ fn temporary_directory_and_member_failures_allow_only_a_manual_retry_of_the_same
 #[test]
 fn a_changed_member_retires_just_that_listing_and_never_invalidates_its_replacement() {
     use session::tests::{
-        exchange, listener,
+        listener,
         save::{local, select_at},
     };
     let (server, review) = listener();
@@ -362,17 +336,7 @@ fn a_changed_member_retires_just_that_listing_and_never_invalidates_its_replacem
     });
     // Only the user's explicit refresh replaces the listing. The same
     // address, size and row number are insufficient to accept an old reply.
-    let xml = r#"<multistatus xmlns="DAV:"><response><href>/dav/opaque</href><propstat>
-        <prop><getcontentlength>409</getcontentlength><getetag>"v2"</getetag></prop>
-        <status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#;
-    let reply = format!(
-        "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
-        xml.len()
-    );
-    let request = session.request(session.folder().clone()).unwrap();
-    session
-        .receive(exchange(&server, "", &reply, || request.run()).unwrap())
-        .unwrap();
+    session::tests::seed_propfind(&server, &mut session, &[("opaque", 409, "\"v2\"")]);
     selected = Some(0);
     assert!(!old.current(Some(&session), selected));
     assert!(!old.invalidate(&mut session, &mut selected));

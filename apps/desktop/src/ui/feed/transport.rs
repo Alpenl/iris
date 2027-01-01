@@ -171,13 +171,21 @@ impl MediaTargets {
 }
 
 impl Desktop {
-    pub(super) fn claim_transport(&self, id: LoadId, attachment: bool, cx: &mut Context<Self>) {
-        let owner = Owner {
+    fn transport_session(&self) -> Option<u64> {
+        self.profile.as_ref().map(|p| p.session_id())
+    }
+
+    fn transport_owner(&self, id: LoadId, attachment: bool, cx: &Context<Self>) -> Owner {
+        Owner {
             id,
             attachment,
             view: cx.weak_entity(),
-            session: self.profile.as_ref().map(|p| p.session_id()),
-        };
+            session: self.transport_session(),
+        }
+    }
+
+    pub(super) fn claim_transport(&self, id: LoadId, attachment: bool, cx: &mut Context<Self>) {
+        let owner = self.transport_owner(id, attachment, cx);
         let state = cx.default_global::<MediaTargets>();
         if state.stops {
             return;
@@ -199,7 +207,7 @@ impl Desktop {
         }
         let explicit = explicit && !self.reference_mode().preview();
         let view = cx.entity_id();
-        let handle = cx.weak_entity();
+        let next_owner = self.transport_owner(id, false, cx);
         let state = cx.default_global::<MediaTargets>();
         if state.stops {
             return;
@@ -210,7 +218,7 @@ impl Desktop {
             .find(|o| o.view.entity_id() == view && !o.attachment)
         {
             let old = owner.id;
-            if !explicit && owner.session == self.profile.as_ref().map(|p| p.session_id()) {
+            if !explicit && owner.session == next_owner.session {
                 owner.id = id;
                 state.targets.advance(Some(old), id);
                 state.wake(old);
@@ -220,12 +228,7 @@ impl Desktop {
         }
         if !explicit {
             state.targets.advance(None, id);
-            state.owners.push(Owner {
-                id,
-                attachment: false,
-                session: self.profile.as_ref().map(|p| p.session_id()),
-                view: handle,
-            });
+            state.owners.push(next_owner);
             return;
         }
         self.claim_transport(id, false, cx);
@@ -259,12 +262,7 @@ impl Desktop {
             return;
         }
         let id = command.id();
-        let owner = Owner {
-            id,
-            attachment: false,
-            view: cx.weak_entity(),
-            session: self.profile.as_ref().map(|p| p.session_id()),
-        };
+        let owner = self.transport_owner(id, false, cx);
         let state = cx.default_global::<MediaTargets>();
         if state.stops {
             return;
@@ -291,6 +289,7 @@ impl Desktop {
         // from this callback instead of MediaTargets::release. Both paths
         // must still refer to the window and login that granted the pause.
         let view = cx.entity_id();
+        let session = self.transport_session();
         let state = cx.default_global::<MediaTargets>();
         let Some(owner) = state.owners.iter().find(|owner| owner.id == id) else {
             return;
@@ -298,9 +297,7 @@ impl Desktop {
         if owner.attachment || owner.view.entity_id() != view || !self.player.is_current(id) {
             return;
         }
-        if self.player.state().still_image
-            || owner.session != self.profile.as_ref().map(|p| p.session_id())
-        {
+        if self.player.state().still_image || owner.session != session {
             state.retire(id);
             return;
         }

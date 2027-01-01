@@ -146,6 +146,33 @@ pub(super) fn bind_page_scroll(
     listbox
 }
 
+pub(super) fn subview_header_bar(
+    left: impl IntoElement,
+    count: Option<usize>,
+    t: ThemeTokens,
+) -> Div {
+    div()
+        .flex_none()
+        .w_full()
+        .min_h(px(30.))
+        .px(px(11.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.))
+        .text_color(t.text_dim)
+        .child(left)
+        .when_some(count, |el, count| {
+            el.child(
+                div()
+                    .flex_none()
+                    .font_family(t.font_mono)
+                    .text_size(t.text_xs)
+                    .child(count.to_string()),
+            )
+        })
+}
+
 pub(super) fn subview_footer_bar(t: ThemeTokens) -> Div {
     div()
         .flex_none()
@@ -158,6 +185,54 @@ pub(super) fn subview_footer_bar(t: ThemeTokens) -> Div {
         .bg(t.bg)
         .border_t_1()
         .border_color(t.line)
+}
+
+pub(super) fn subview_action_button<S: Into<gpui::SharedString>>(
+    (id, spoken, caption): (String, S, &'static str),
+    focus: &FocusHandle,
+    (variant, selected): (ButtonVariant, bool),
+    t: ThemeTokens,
+    cx: &Context<Desktop>,
+    on_click: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + Clone + 'static,
+) -> Stateful<Div> {
+    let btn = command_button(id, spoken, focus, cx, on_click);
+    let style = ButtonStyle::new(variant, ButtonSize::Xs).selected(selected);
+    kit::style_button(btn, style, t).child(caption)
+}
+
+pub(super) fn subview_review_frame(
+    id: &'static str,
+    aria_label: String,
+    danger: bool,
+    t: ThemeTokens,
+    build: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
+) -> Div {
+    let card = build(
+        div()
+            .id(id)
+            .role(Role::Status)
+            .aria_label(aria_label)
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .overflow_scroll()
+            .p(px(10.))
+            .rounded(t.r_md)
+            .bg(t.bg)
+            .border_1()
+            .border_color(if danger { t.danger } else { t.line_strong })
+            .flex()
+            .flex_col()
+            .gap(px(8.)),
+    );
+    div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .p(px(8.))
+        .flex()
+        .flex_col()
+        .child(card)
 }
 
 impl Desktop {
@@ -239,12 +314,7 @@ impl Desktop {
         };
         let rows = &gallery.rows;
         let row = rows.at(index)?;
-        let title = if let Some(album) = &gallery.album {
-            album.title(row.slot)?.to_owned()
-        } else {
-            let input = self.inputs.gallery_batch().items().get(row.slot)?;
-            crate::startup::file_title(input.path()?)
-        };
+        let title = self.gallery_slot_title(row.slot)?;
         let current = rows.target() == Some(row.slot);
         let selected = rows.cursor == Some(index);
         let list_focused = focus.is_focused(window);
@@ -367,37 +437,28 @@ impl Desktop {
                 .w(relative(share))
                 .bg(t.accent)
         };
-        let art = if covers {
-            self.gallery_art(
-                row,
-                glyph,
-                previews::ArtSpec {
-                    width: 56.,
-                    height: 38.,
-                    current,
-                    selected,
-                    framed: true,
-                    cover: true,
-                },
-                t,
-            )
-            .relative()
-            .children(played.map(progress))
+        let (width, height, framed) = if covers {
+            (56., 38., true)
+        } else if row.pictured() {
+            (24., 18., true)
         } else {
-            self.gallery_art(
+            (16., 16., false)
+        };
+        let art = self
+            .gallery_art(
                 row,
                 glyph,
                 previews::ArtSpec {
-                    width: if row.pictured() { 24. } else { 16. },
-                    height: if row.pictured() { 18. } else { 16. },
+                    width,
+                    height,
                     current,
                     selected,
-                    framed: row.pictured(),
-                    cover: row.pictured(),
+                    framed,
+                    cover: framed,
                 },
                 t,
             )
-        };
+            .when(covers, |el| el.relative().children(played.map(progress)));
         let text_block = div()
             .flex_1()
             .min_w_0()
@@ -593,20 +654,12 @@ impl Desktop {
             "上下键移动，回车打开。F6 切换区域，Esc 收起。",
             "Use arrow keys to browse, Enter to open, F6 to move focus, Escape to close.",
         ));
-        for (action, key) in [
-            (AccessibleAction::ScrollUp, "pageup"),
-            (AccessibleAction::ScrollDown, "pagedown"),
-        ] {
-            let weak = cx.weak_entity();
-            let mount = self.gallery.mount.clone();
-            list = list.on_a11y_action(action, move |_, window, cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    if view.gallery_live(&mount) {
-                        view.gallery_move(key, window, cx);
-                    }
-                });
-            });
-        }
+        let mount = self.gallery.mount.clone();
+        list = bind_page_scroll(list, cx, move |view, key, window, cx| {
+            if view.gallery_live(&mount) {
+                view.gallery_move(key, window, cx);
+            }
+        });
         // GPUI also measures row zero when it is far offscreen. This renderer
         // only reads the granted batch and builds controls, never starts I/O.
         list.child(
@@ -690,33 +743,66 @@ impl Desktop {
                     view.hide_gallery(Hide::Close, window, cx);
                 }
             }));
-        if confirming {
-            return shell
-                .when_some(gallery.collection.as_ref(), |shell, view| {
-                    shell.when(view.owned_by(self), |shell| shell.child(view.render(a, cx)))
-                })
-                .when_some(gallery.lists.view.as_ref(), |shell, lists| {
-                    shell.child(lists.render(a, cx))
-                });
-        }
-        let shell = shell.child(self.gallery_header(panel, seat.width, a, cx));
-        let page = || div().w_full().flex_1().min_h_0();
-        if let Some(view) = &gallery.collection {
-            return shell.when(view.owned_by(self), |shell| {
-                shell.child(page().child(view.render(a, cx)))
+        let shell = shell.when(!confirming, |s| {
+            s.child(self.gallery_header(panel, seat.width, a, cx))
+        });
+        let subview = gallery
+            .collection
+            .as_ref()
+            .filter(|v| v.owned_by(self))
+            .map(|v| v.render(a, cx))
+            .or_else(|| gallery.lists.view.as_ref().map(|v| v.render(a, cx)));
+        if let Some(sub) = subview {
+            return shell.child(if confirming {
+                sub
+            } else {
+                div().w_full().flex_1().min_h_0().child(sub)
             });
         }
-        if let Some(lists) = &gallery.lists.view {
-            return shell.child(page().child(lists.render(a, cx)));
+        if confirming {
+            return shell;
         }
         shell
             .child(self.gallery_place(panel, a, cx))
             .when_some(self.gallery.search.as_ref(), |el, search| {
                 let has_query = !self.gallery.search_query.is_empty();
-                let show_placeholder = {
-                    let draft = &search.read(cx).draft;
-                    draft.text.is_empty() && draft.mark.is_none()
-                };
+                let draft = &search.read(cx).draft;
+                let show_placeholder = draft.text.is_empty() && draft.mark.is_none();
+                let clear_btn = has_query.then(|| {
+                    kit::style_icon_button(
+                        command_button(
+                            "sidebar-search-clear",
+                            a.label("清除筛选", "Clear filter"),
+                            &self.gallery.search_clear,
+                            cx,
+                            Self::clear_gallery_search,
+                        ),
+                        Glyph::Close,
+                        true,
+                        false,
+                        false,
+                        t,
+                    )
+                });
+                let field_box = div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.))
+                    .overflow_hidden()
+                    .when(show_placeholder, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .text_size(t.text_sm)
+                                .text_color(t.text_dim)
+                                .child(a.label("筛选文件或列表", "Filter files")),
+                        )
+                    })
+                    .child(search.clone());
                 el.child(
                     div()
                         .id("sidebar-search-input")
@@ -726,7 +812,7 @@ impl Desktop {
                         .px(px(8.))
                         .pb(px(6.))
                         .child(
-                            div()
+                            kit::hstack(5.)
                                 .w_full()
                                 .h(px(26.))
                                 .px(px(7.))
@@ -734,78 +820,30 @@ impl Desktop {
                                 .bg(t.bg)
                                 .border_1()
                                 .border_color(t.line)
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
                                 .child(kit::icons::render(
                                     Glyph::Search,
                                     IconSize::Sm,
                                     t.text_faint,
                                     t,
                                 ))
-                                .child(
-                                    div()
-                                        .relative()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .h(px(24.))
-                                        .overflow_hidden()
-                                        .when(show_placeholder, |d| {
-                                            d.child(
-                                                div()
-                                                    .absolute()
-                                                    .top_0()
-                                                    .bottom_0()
-                                                    .left_0()
-                                                    .right_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(t.text_sm)
-                                                    .text_color(t.text_dim)
-                                                    .child(
-                                                        a.label("筛选文件或列表", "Filter files"),
-                                                    ),
-                                            )
-                                        })
-                                        .child(search.clone()),
-                                )
-                                .when(has_query, |row| {
-                                    row.child(kit::style_icon_button(
-                                        command_button(
-                                            "sidebar-search-clear",
-                                            a.label("清除筛选", "Clear filter"),
-                                            &self.gallery.search_clear,
-                                            cx,
-                                            Self::clear_gallery_search,
-                                        ),
-                                        Glyph::Close,
-                                        true,
-                                        false,
-                                        false,
-                                        t,
-                                    ))
-                                }),
+                                .child(field_box)
+                                .children(clear_btn),
                         ),
                 )
             })
-            // Photo mark filter chips (Rating / Color / Rejection)
             .when(self.mark_filters_available(), |el| {
                 el.child(
-                    div()
+                    kit::hstack(4.)
                         .flex_none()
                         .w_full()
                         .px(px(8.))
                         .py(px(4.))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
                         .bg(t.bg)
                         .border_b_1()
                         .border_color(t.line)
                         .children(self.mark_controls(panel, cx)),
                 )
             })
-            // Anchor-changed notification banner
             .when(gallery.rows.moved, |el| {
                 let note = if gallery.rows.len() == 0 {
                     a.label("原项目已移除", "The item was removed")
@@ -815,6 +853,20 @@ impl Desktop {
                         "Item removed. Selected a nearby item.",
                     )
                 };
+                let banner = div()
+                    .id("gallery-anchor-change")
+                    .role(Role::Status)
+                    .aria_label(note)
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(t.r_sm)
+                    .bg(t.accent_tint)
+                    .border_1()
+                    .border_color(t.accent)
+                    .text_size(t.text_xs)
+                    .text_color(t.text)
+                    .child(note);
                 el.child(
                     div()
                         .flex_none()
@@ -824,27 +876,10 @@ impl Desktop {
                         .bg(t.surface)
                         .border_b_1()
                         .border_color(t.line)
-                        .child(
-                            div()
-                                .id("gallery-anchor-change")
-                                .role(Role::Status)
-                                .aria_label(note)
-                                .w_full()
-                                .px(px(8.))
-                                .py(px(4.))
-                                .rounded(t.r_sm)
-                                .bg(t.accent_tint)
-                                .border_1()
-                                .border_color(t.accent)
-                                .text_size(t.text_xs)
-                                .text_color(t.text)
-                                .child(note),
-                        ),
+                        .child(banner),
                 )
             })
-            // Main virtualized item list
             .child(self.gallery_list(panel, a, t, cx))
-            // Slideshow setup bar
             .when(
                 gallery.rows.photo_count >= 2
                     && !gallery.slideshow_active()

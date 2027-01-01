@@ -8,13 +8,19 @@ use gpui::{
     Context, Div, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Role, ScrollStrategy,
     Stateful, UniformListScrollHandle, Window, canvas, div, prelude::*, px, uniform_list,
 };
-use std::{cell::Cell, ops::Range, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
 
 const CELL_W: f32 = 156.;
 const CELL_GAP: f32 = 10.;
 const GRID_PAD: f32 = 16.;
 const THUMB_H: f32 = 100.;
 const ROW_H: f32 = 150.;
+
+type GridCacheKey = (usize, Option<usize>, usize, bool);
 
 pub(super) struct Grid {
     pub focus: FocusHandle,
@@ -24,10 +30,16 @@ pub(super) struct Grid {
     scroll: UniformListScrollHandle,
     /// Gallery index range `[start, end)` for the rows last rendered by `uniform_list`.
     visible: Rc<Cell<(usize, usize)>>,
+    cached: RefCell<Option<(GridCacheKey, Rc<[PhotoGridEntry]>)>>,
 }
 
 impl Grid {
-    pub fn new(cursor: usize, cx: &Context<Desktop>) -> Self {
+    fn with_entries(
+        cursor: usize,
+        key: GridCacheKey,
+        entries: Rc<[PhotoGridEntry]>,
+        cx: &Context<Desktop>,
+    ) -> Self {
         Self {
             focus: cx.focus_handle(),
             close: cx.focus_handle(),
@@ -35,6 +47,7 @@ impl Grid {
             columns: 0,
             scroll: UniformListScrollHandle::new(),
             visible: Rc::new(Cell::new((0, 0))),
+            cached: RefCell::new(Some((key, entries))),
         }
     }
 
@@ -96,6 +109,21 @@ impl Desktop {
         self.photo.grid.is_some()
     }
 
+    fn cached_photo_grid_entries(&self) -> Rc<[PhotoGridEntry]> {
+        let key = self.gallery_photo_cache_key();
+        if let Some(grid) = &self.photo.grid {
+            if let Some((saved, entries)) = &*grid.cached.borrow()
+                && *saved == key
+            {
+                return Rc::clone(entries);
+            }
+            let entries: Rc<[PhotoGridEntry]> = self.gallery_photo_entries().into();
+            *grid.cached.borrow_mut() = Some((key, Rc::clone(&entries)));
+            return entries;
+        }
+        self.gallery_photo_entries().into()
+    }
+
     pub(in crate::ui) fn set_photo_grid_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if open == self.photo.grid.is_some() {
             return;
@@ -104,12 +132,13 @@ impl Desktop {
             if !self.filmstrip_available() {
                 return;
             }
-            let entries = self.gallery_photo_entries();
+            let key = self.gallery_photo_cache_key();
+            let entries: Rc<[PhotoGridEntry]> = self.gallery_photo_entries().into();
             if entries.is_empty() {
                 return;
             }
             let cursor = entries.iter().position(|e| e.current).unwrap_or(0);
-            self.photo.grid = Some(Grid::new(cursor, cx));
+            self.photo.grid = Some(Grid::with_entries(cursor, key, entries, cx));
         } else {
             self.photo.grid = None;
         }
@@ -145,9 +174,24 @@ impl Desktop {
             cx.notify();
             return true;
         }
-        let entries = self.gallery_photo_entries();
+        let entries = self.cached_photo_grid_entries();
         if entries.is_empty() {
-            return false;
+            if let Some(grid) = self.photo.grid.as_mut() {
+                grid.cursor = 0;
+            }
+            return matches!(
+                key,
+                "enter"
+                    | "space"
+                    | "left"
+                    | "right"
+                    | "up"
+                    | "down"
+                    | "home"
+                    | "end"
+                    | "pageup"
+                    | "pagedown"
+            );
         }
         if matches!(key, "enter" | "space") {
             let Some(cursor) = self.photo.grid.as_ref().map(|g| g.cursor) else {
@@ -167,7 +211,8 @@ impl Desktop {
         let Some(grid) = self.photo.grid.as_mut() else {
             return false;
         };
-        let Some(next) = moved(key, grid.cursor, entries.len(), cols, 3) else {
+        let clamped = grid.cursor.min(entries.len() - 1);
+        let Some(next) = moved(key, clamped, entries.len(), cols, 3) else {
             return false;
         };
         if next != grid.cursor {
@@ -202,17 +247,13 @@ impl Desktop {
         let grid = self.photo.grid.as_ref()?;
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
-        let entries = Rc::new(self.gallery_photo_entries());
+        let entries = self.cached_photo_grid_entries();
         let cols = self.photo_grid_columns(window);
         let row_count = entries.len().div_ceil(cols);
         // Reset before layout so an empty grid (where `uniform_list` skips its
         // render callback) never re-requests the previous non-empty span.
         grid.visible.set((0, 0));
-        let count_label = if a.english() {
-            format!("{} photos", entries.len())
-        } else {
-            format!("{} 张照片", entries.len())
-        };
+        let count_label = format!("{} {}", entries.len(), a.label("张照片", "photos"));
         let close = kit::style_icon_button(
             command_button(
                 "photo-grid-close",
@@ -291,6 +332,7 @@ impl Desktop {
                                 let title =
                                     view.gallery_photo_title(entry.index).unwrap_or_default();
                                 let selected = pos == current_cursor;
+                                let active = entry.current || selected;
                                 let art = view
                                     .gallery_photo_art(
                                         entry.index,
@@ -308,11 +350,6 @@ impl Desktop {
                                             .border_1()
                                             .border_color(t.line)
                                     });
-                                let border = if entry.current || selected {
-                                    t.accent
-                                } else {
-                                    t.line
-                                };
                                 let bg = if selected {
                                     t.selected
                                 } else if entry.current {
@@ -333,7 +370,7 @@ impl Desktop {
                                     .rounded(t.r_sm)
                                     .bg(bg)
                                     .border_1()
-                                    .border_color(border)
+                                    .border_color(if active { t.accent } else { t.line })
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(t.hover).border_color(t.accent))
                                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -354,11 +391,7 @@ impl Desktop {
                                             .h(px(20.))
                                             .line_height(px(20.))
                                             .text_size(t.text_xs)
-                                            .text_color(if entry.current || selected {
-                                                t.text
-                                            } else {
-                                                t.text_muted
-                                            }),
+                                            .text_color(if active { t.text } else { t.text_muted }),
                                     )
                             }))
                     })
@@ -459,5 +492,66 @@ mod tests {
         assert_eq!(moved("pageup", 9, 10, 4, 2), Some(1));
         assert_eq!(moved("enter", 0, 10, 4, 2), None);
         assert_eq!(moved("right", 0, 0, 4, 2), None);
+    }
+
+    #[test]
+    fn benchmark_50k_photo_grid_cache_and_visible_span_projection() {
+        use std::{
+            path::{Path, PathBuf},
+            time::Instant,
+        };
+        const N: usize = 50_000;
+        let paths: Vec<PathBuf> = (0..N)
+            .map(|i| PathBuf::from(format!("/Users/studio/Shoots/2026_Wedding/DSC_{i:05}.JPG")))
+            .collect();
+        let photos: Vec<(usize, u64, bool)> =
+            (0..N).map(|i| (i, i as u64 + 1, i % 2 == 0)).collect();
+        let mk_entry = |index, (slot, id, ok): (usize, u64, bool)| {
+            (ok && paths.get(slot).is_some_and(|p| p != Path::new(""))).then_some(PhotoGridEntry {
+                index,
+                id,
+                current: slot == 400,
+            })
+        };
+
+        // Simulate 60 consecutive frames / arrow-key steps while browsing Photo Grid.
+        let t0 = Instant::now();
+        let mut before_spans = 0usize;
+        for step in 0..60usize {
+            let rebuilt: Vec<_> = photos
+                .iter()
+                .copied()
+                .enumerate()
+                .filter_map(|(i, p)| mk_entry(i, p))
+                .collect();
+            before_spans ^= visible_gallery_span(&rebuilt, step..step + 6, 6).end;
+        }
+        let before = t0.elapsed();
+
+        let t1 = Instant::now();
+        let cached: Rc<[PhotoGridEntry]> = photos
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(i, p)| mk_entry(i, p))
+            .collect::<Vec<_>>()
+            .into();
+        let saved_key: GridCacheKey = (1, Some(400), N, false);
+        let cache_cell = RefCell::new(Some((saved_key, cached)));
+        let mut after_spans = 0usize;
+        for step in 0..60usize {
+            let entries = match &*cache_cell.borrow() {
+                Some((k, v)) if *k == saved_key => Rc::clone(v),
+                _ => unreachable!(),
+            };
+            after_spans ^= visible_gallery_span(&entries, step..step + 6, 6).end;
+        }
+        let after = t1.elapsed();
+
+        assert_eq!(before_spans, after_spans);
+        let speedup = before.as_secs_f64() / after.as_secs_f64().max(1e-9);
+        eprintln!(
+            "[BENCH photo::grid 50k 60-frame nav+span] BEFORE={before:?} AFTER={after:?} SPEEDUP={speedup:.1}x"
+        );
     }
 }

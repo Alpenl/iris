@@ -59,6 +59,15 @@ impl Desktop {
         self.gallery.strip.is_some()
     }
 
+    pub(in crate::ui) fn gallery_photo_cache_key(&self) -> (usize, Option<usize>, usize, bool) {
+        (
+            self.gallery.mount.ptr_id(),
+            self.gallery.rows.target(),
+            self.gallery.rows.len(),
+            self.gallery_stale(),
+        )
+    }
+
     pub(in crate::ui) fn gallery_photo_entries(&self) -> Vec<PhotoGridEntry> {
         let gallery = &self.gallery;
         if self.gallery_stale() {
@@ -92,14 +101,8 @@ impl Desktop {
     }
 
     pub(in crate::ui) fn gallery_photo_title(&self, index: usize) -> Option<String> {
-        let gallery = &self.gallery;
-        let row = gallery.rows.at(index)?;
-        if let Some(album) = &gallery.album {
-            album.title(row.slot).map(str::to_owned)
-        } else {
-            let path = self.inputs.gallery_batch().items().get(row.slot)?.path()?;
-            Some(crate::startup::file_title(path))
-        }
+        let row = self.gallery.rows.at(index)?;
+        self.gallery_slot_title(row.slot)
     }
 
     pub(in crate::ui) fn gallery_photo_art(
@@ -154,15 +157,8 @@ impl Desktop {
         let Some(row) = self.gallery.rows.at(index).filter(|row| row.photo) else {
             return false;
         };
-        let selection = match (self.gallery.source, self.inputs.gallery_source()) {
-            (None, None) => None,
-            (Some(stamp), Some(browser)) => {
-                let Some(selected) = stamp.selected(browser, row) else {
-                    return false;
-                };
-                Some(selected)
-            }
-            _ => return false,
+        let Some(selection) = self.resolve_gallery_selection(row) else {
+            return false;
         };
         let previous = self.gallery.rows.selected();
         self.gallery.rows.select(index);
@@ -170,13 +166,7 @@ impl Desktop {
         if self.gallery.slideshow_active() {
             self.stop_slideshow(window, cx);
         }
-        if self.gallery.album.is_some() {
-            self.open_album_photo(row.slot, window, cx);
-        } else if let Some(selected) = selection {
-            self.open_source_row(row.slot, selected, window, cx);
-        } else {
-            self.open_gallery_row(row.slot, window, cx);
-        }
+        self.open_resolved_gallery_slot(row.slot, selection, window, cx);
         true
     }
 

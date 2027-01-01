@@ -21,18 +21,8 @@ pub(in crate::ui::sources) fn select_at(
     tag: &str,
 ) -> (Session, Selection) {
     let mut session = review.approve(profile).unwrap();
-    let xml = format!(
-        r#"<multistatus xmlns="DAV:"><response><href>/dav/opaque</href><propstat>
-        <prop><getcontentlength>{size}</getcontentlength><getetag>"{tag}"</getetag></prop>
-        <status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#
-    );
-    let reply = format!(
-        "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
-        xml.len()
-    );
-    let request = session.request(session.folder.clone()).unwrap();
-    let listing = exchange(server, "", &reply, || request.run()).unwrap();
-    session.receive(listing).unwrap();
+    let etag = format!("\"{tag}\"");
+    seed_propfind(server, &mut session, &[("opaque", size, &etag)]);
     let file = session.select(0).unwrap();
     (session, file)
 }

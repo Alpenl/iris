@@ -11,19 +11,18 @@ use iris_app::resources::{
 };
 use iris_base::{
     net::http_client::{
-        AddressKind, Request, address_kind, open_stream_hop, open_stream_once, parse_decimal_u64,
-        validate_parsed_stream_url, validate_stream_url,
+        Request, open_stream_hop, open_stream_once, parse_decimal_u64, validate_parsed_stream_url,
+        validate_stream_url,
     },
     rt::CancelToken,
 };
 use iris_plugin_host::ProfileMode;
 use std::{
     collections::BTreeMap,
-    net::SocketAddr,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
-use url::{Host, Url};
+use url::Url;
 
 const MAX_URL_BYTES: usize = 2048;
 const MAX_REDIRECTS: usize = 3;
@@ -46,38 +45,43 @@ pub(super) enum DirectError {
 
 impl DirectError {
     pub(super) fn message(self, english: bool) -> &'static str {
-        match (self, english) {
-            (Self::Address, false) => {
-                "请填写有效的 HTTPS 媒体地址（不含账号密码或片段）。内网请填写 IP 和端口。"
+        if english {
+            match self {
+                Self::Address => {
+                    "Enter a valid HTTPS media URL (without credentials or fragment). Use IP and port for local addresses."
+                }
+                Self::RedirectBlocked => {
+                    "Blocked an unsafe redirect (no HTTPS downgrade or public-to-private jump)."
+                }
+                Self::TooManyRedirects => "Too many redirects. Connection stopped.",
+                Self::Denied => {
+                    "Access denied. Direct URL playback supports anonymous read-only media only."
+                }
+                Self::Cancelled => "Direct URL authorization expired or was cancelled.",
+                Self::Transport => {
+                    "Connection failed. Check the address, certificate, and network."
+                }
+                Self::Oversize => {
+                    "Media is empty or exceeds 32 MiB and cannot be played temporarily."
+                }
+                Self::Response => {
+                    "Source did not provide an exact length, strong ETag, or byte range. Stopped."
+                }
             }
-            (Self::Address, true) => {
-                "Enter a valid HTTPS media URL (without credentials or fragment). Use IP and port for local addresses."
-            }
-            (Self::RedirectBlocked, false) => {
-                "已拦截不安全的重定向（拒绝降级到 HTTP 或跳往内网/不同本地目标）。"
-            }
-            (Self::RedirectBlocked, true) => {
-                "Blocked an unsafe redirect (no HTTPS downgrade or public-to-private jump)."
-            }
-            (Self::TooManyRedirects, false) => "重定向次数过多，已停止连接。",
-            (Self::TooManyRedirects, true) => "Too many redirects. Connection stopped.",
-            (Self::Denied, false) => "来源拒绝访问。直链点播仅支持匿名只读媒体。",
-            (Self::Denied, true) => {
-                "Access denied. Direct URL playback supports anonymous read-only media only."
-            }
-            (Self::Cancelled, false) => "直链授权已过期或已取消。",
-            (Self::Cancelled, true) => "Direct URL authorization expired or was cancelled.",
-            (Self::Transport, false) => "连接失败，请检查地址、证书和网络。",
-            (Self::Transport, true) => {
-                "Connection failed. Check the address, certificate, and network."
-            }
-            (Self::Oversize, false) => "媒体超过 32 MiB 或为空，无法临时点播。",
-            (Self::Oversize, true) => {
-                "Media is empty or exceeds 32 MiB and cannot be played temporarily."
-            }
-            (Self::Response, false) => "来源未提供明确大小、强版本标识或精确字节范围。已停止读取。",
-            (Self::Response, true) => {
-                "Source did not provide an exact length, strong ETag, or byte range. Stopped."
+        } else {
+            match self {
+                Self::Address => {
+                    "请填写有效的 HTTPS 媒体地址（不含账号密码或片段）。内网请填写 IP 和端口。"
+                }
+                Self::RedirectBlocked => {
+                    "已拦截不安全的重定向（拒绝降级到 HTTP 或跳往内网/不同本地目标）。"
+                }
+                Self::TooManyRedirects => "重定向次数过多，已停止连接。",
+                Self::Denied => "来源拒绝访问。直链点播仅支持匿名只读媒体。",
+                Self::Cancelled => "直链授权已过期或已取消。",
+                Self::Transport => "连接失败，请检查地址、证书和网络。",
+                Self::Oversize => "媒体超过 32 MiB 或为空，无法临时点播。",
+                Self::Response => "来源未提供明确大小、强版本标识或精确字节范围。已停止读取。",
             }
         }
     }
@@ -94,24 +98,7 @@ fn classify_destination(url: &Url) -> Result<HttpDestination, DirectError> {
     if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
         return Err(DirectError::Address);
     }
-    let ip = match url.host().ok_or(DirectError::Address)? {
-        Host::Domain(_) => None,
-        Host::Ipv4(ip) => Some(ip.into()),
-        Host::Ipv6(ip) => Some(ip.into()),
-    };
-    let destination = match ip {
-        Some(ip)
-            if matches!(
-                address_kind(ip),
-                AddressKind::Private | AddressKind::Loopback
-            ) =>
-        {
-            let port = url.port_or_known_default().ok_or(DirectError::Address)?;
-            HttpDestination::ConfirmedLocal(SocketAddr::new(ip, port))
-        }
-        _ if url.scheme() == "https" => HttpDestination::Public,
-        _ => return Err(DirectError::Address),
-    };
+    let destination = super::session::classify_url_destination(url).ok_or(DirectError::Address)?;
     // Verify with http_scope now so private/loopback/port rules stay unified.
     http_scope(
         ProfileMode::Normal,
@@ -158,22 +145,21 @@ impl DirectReview {
     }
 
     pub(super) fn warning(&self, english: bool) -> &'static str {
-        match (self.destination, english) {
-            (HttpDestination::Public, false) => "此直链只允许连接到公网 HTTPS 服务，拒绝跳往内网。",
-            (HttpDestination::Public, true) => {
-                "This direct URL may connect only to public HTTPS hosts; private-network redirects are blocked."
-            }
-            (_, false) if self.url.scheme() == "http" => {
-                "本地直连，HTTP 未加密。仅在可信网络中继续。"
-            }
-            (_, true) if self.url.scheme() == "http" => {
-                "Direct local HTTP connection (unencrypted). Continue only on a trusted network."
-            }
-            (_, false) => "仅直连以上本地地址和端口，仍需有效的 HTTPS 证书。",
-            (_, true) => {
-                "Connects directly to this local address and port; valid HTTPS certificate required."
-            }
-        }
+        let (zh, en) = match (self.destination, self.url.scheme() == "http") {
+            (HttpDestination::Public, _) => (
+                "此直链只允许连接到公网 HTTPS 服务，拒绝跳往内网。",
+                "This direct URL may connect only to public HTTPS hosts; private-network redirects are blocked.",
+            ),
+            (_, true) => (
+                "本地直连，HTTP 未加密。仅在可信网络中继续。",
+                "Direct local HTTP connection (unencrypted). Continue only on a trusted network.",
+            ),
+            (_, false) => (
+                "仅直连以上本地地址和端口，仍需有效的 HTTPS 证书。",
+                "Connects directly to this local address and port; valid HTTPS certificate required.",
+            ),
+        };
+        if english { en } else { zh }
     }
 }
 
@@ -209,7 +195,9 @@ fn parse_total_from_content_range(header: &str) -> Option<u64> {
 fn safe_title(url: &Url) -> String {
     url.path_segments()
         .and_then(|mut s| s.rfind(|seg| !seg.is_empty()))
-        .filter(|seg| !seg.is_empty() && seg.len() <= 128)
+        .filter(|seg| {
+            !seg.is_empty() && seg.len() <= 128 && !iris_base::text::has_control_or_bidi(seg)
+        })
         .unwrap_or("Direct media")
         .to_owned()
 }
@@ -429,7 +417,7 @@ mod tests {
     use crate::{startup::Mode, ui::sources::media};
     use std::{
         io::{BufRead, BufReader, ErrorKind, Write},
-        net::{Ipv4Addr, TcpListener},
+        net::{Ipv4Addr, SocketAddr, TcpListener},
     };
 
     fn bind_loopback() -> (TcpListener, SocketAddr) {
@@ -482,80 +470,55 @@ mod tests {
 
     #[test]
     fn direct_review_rejects_public_http_credentials_fragments_and_reserved_loopback_ports() {
-        assert_eq!(DirectReview::new(""), Err(DirectError::Address));
-        assert_eq!(
-            DirectReview::new("http://example.invalid/clip.wav"),
-            Err(DirectError::Address)
-        );
-        assert_eq!(
-            DirectReview::new("https://user:pass@example.invalid/clip.wav"),
-            Err(DirectError::Address)
-        );
-        assert_eq!(
-            DirectReview::new("https://example.invalid/clip.wav#frag"),
-            Err(DirectError::Address)
-        );
-        assert_eq!(
-            DirectReview::new("http://127.0.0.1:80/clip.wav"),
-            Err(DirectError::Address)
-        );
-        assert_eq!(
-            DirectReview::new("http://169.254.169.254/latest/meta-data/"),
-            Err(DirectError::Address)
-        );
+        for bad in [
+            "",
+            "http://example.invalid/clip.wav",
+            "https://user:pass@example.invalid/clip.wav",
+            "https://example.invalid/clip.wav#frag",
+            "http://127.0.0.1:80/clip.wav",
+            "http://169.254.169.254/latest/meta-data/",
+        ] {
+            assert_eq!(DirectReview::new(bad), Err(DirectError::Address));
+        }
         let public = DirectReview::new("https://cdn.example.invalid/media/clip.wav?tok=1").unwrap();
         assert_eq!(public.destination, HttpDestination::Public);
         assert_eq!(
             public.canonical_origin_path(),
             "https://cdn.example.invalid/media/clip.wav"
         );
-        assert!(public.warning(false).contains("公网 HTTPS"));
-        assert!(public.warning(true).contains("public HTTPS"));
+        assert!(
+            public.warning(false).contains("公网 HTTPS")
+                && public.warning(true).contains("public HTTPS")
+        );
     }
 
     #[test]
     fn public_to_private_and_https_to_http_redirects_are_blocked() {
         let public_url = Url::parse("https://cdn.example.invalid/start.wav").unwrap();
-        assert_eq!(
-            check_redirect_hop(
-                &public_url,
-                HttpDestination::Public,
-                "http://cdn.example.invalid/start.wav"
-            ),
-            Err(DirectError::RedirectBlocked)
-        );
-        assert_eq!(
-            check_redirect_hop(
-                &public_url,
-                HttpDestination::Public,
-                "https://127.0.0.1:8443/internal.wav"
-            ),
-            Err(DirectError::RedirectBlocked)
-        );
-        assert_eq!(
-            check_redirect_hop(
-                &public_url,
-                HttpDestination::Public,
-                "https://10.0.0.5:8443/internal.wav"
-            ),
-            Err(DirectError::RedirectBlocked)
-        );
-        assert_eq!(
-            check_redirect_hop(
-                &public_url,
-                HttpDestination::Public,
-                "https://[::1]:8443/internal.wav"
-            ),
-            Err(DirectError::RedirectBlocked)
-        );
+        for blocked in [
+            "http://cdn.example.invalid/start.wav",
+            "https://127.0.0.1:8443/internal.wav",
+            "https://10.0.0.5:8443/internal.wav",
+            "https://[::1]:8443/internal.wav",
+        ] {
+            assert_eq!(
+                check_redirect_hop(&public_url, HttpDestination::Public, blocked),
+                Err(DirectError::RedirectBlocked)
+            );
+        }
         let (ok_url, ok_dest) = check_redirect_hop(
             &public_url,
             HttpDestination::Public,
             "https://media.example.invalid/final.wav",
         )
         .unwrap();
-        assert_eq!(ok_url.as_str(), "https://media.example.invalid/final.wav");
-        assert_eq!(ok_dest, HttpDestination::Public);
+        assert_eq!(
+            (ok_url.as_str(), ok_dest),
+            (
+                "https://media.example.invalid/final.wav",
+                HttpDestination::Public
+            )
+        );
     }
 
     #[test]

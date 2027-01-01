@@ -35,66 +35,41 @@ impl Desktop {
             .active
             .as_ref()
             .is_some_and(|run| run.sequence.paused());
-        let (id, caption, label) = match action {
-            Action::Start => (
-                "slides-start",
-                a.label("放映", "Start"),
-                a.label("按队列顺序轮播照片", "Start slideshow in queue order"),
-            ),
-            Action::Shuffle => (
-                "slides-shuffle",
-                a.label("随机", "Mix"),
-                a.label("随机轮播照片", "Shuffle photos"),
-            ),
+        let (id, caption) = match action {
+            Action::Start => ("slides-start", a.label("放映", "Start")),
+            Action::Shuffle => ("slides-shuffle", a.label("随机", "Mix")),
             Action::Mark => match slides.span {
-                Span::All => (
-                    "slides-mark",
-                    a.label("起点", "From"),
-                    a.label(
-                        "将选中照片设为轮播起点",
-                        "Set first slide to selected photo",
-                    ),
-                ),
-                Span::Start(_) => (
-                    "slides-mark",
-                    a.label("终点", "To"),
-                    a.label(
-                        "将选中照片设为终点，重复选择起点可取消",
-                        "Set last slide or choose the first slide again to cancel",
-                    ),
-                ),
-                Span::Range(..) => (
-                    "slides-mark",
-                    a.label("清除", "Clear"),
-                    a.label("清除轮播选区", "Clear slideshow range"),
-                ),
+                Span::All => ("slides-mark", a.label("起点", "From")),
+                Span::Start(_) => ("slides-mark", a.label("终点", "To")),
+                Span::Range(..) => ("slides-mark", a.label("清除", "Clear")),
             },
-            Action::Interval => (
-                "slides-interval",
-                "",
-                a.label("更改每张照片的停留秒数", "Change seconds per slide"),
-            ),
-            Action::Previous => (
-                "slides-previous",
-                "",
-                a.label("轮播上一张", "Previous slide"),
-            ),
-            Action::Next => ("slides-next", "", a.label("轮播下一张", "Next slide")),
-            Action::Pause if paused => (
-                "slides-pause",
-                a.label("继续", "Resume"),
-                a.label("继续轮播", "Resume slideshow"),
-            ),
-            Action::Pause => (
-                "slides-pause",
-                a.label("暂停", "Pause"),
-                a.label("暂停轮播", "Pause slideshow"),
-            ),
-            Action::Stop => (
-                "slides-stop",
-                a.label("结束", "End"),
-                a.label("结束轮播", "End slideshow"),
-            ),
+            Action::Interval => ("slides-interval", ""),
+            Action::Previous => ("slides-previous", ""),
+            Action::Next => ("slides-next", ""),
+            Action::Pause if paused => ("slides-pause", a.label("继续", "Resume")),
+            Action::Pause => ("slides-pause", a.label("暂停", "Pause")),
+            Action::Stop => ("slides-stop", a.label("结束", "End")),
+        };
+        let label = match action {
+            Action::Start => a.label("按队列顺序轮播照片", "Start slideshow in queue order"),
+            Action::Shuffle => a.label("随机轮播照片", "Shuffle photos"),
+            Action::Mark => match slides.span {
+                Span::All => a.label(
+                    "将选中照片设为轮播起点",
+                    "Set first slide to selected photo",
+                ),
+                Span::Start(_) => a.label(
+                    "将选中照片设为终点，重复选择起点可取消",
+                    "Set last slide or choose the first slide again to cancel",
+                ),
+                Span::Range(..) => a.label("清除轮播选区", "Clear slideshow range"),
+            },
+            Action::Interval => a.label("更改每张照片的停留秒数", "Change seconds per slide"),
+            Action::Previous => a.label("轮播上一张", "Previous slide"),
+            Action::Next => a.label("轮播下一张", "Next slide"),
+            Action::Pause if paused => a.label("继续轮播", "Resume slideshow"),
+            Action::Pause => a.label("暂停轮播", "Pause slideshow"),
+            Action::Stop => a.label("结束轮播", "End slideshow"),
         };
         let (caption, label) = if matches!(action, Action::Interval) {
             let seconds = INTERVALS[slides.interval];

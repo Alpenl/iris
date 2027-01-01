@@ -33,41 +33,42 @@ pub(super) enum Notice {
 
 impl Notice {
     pub(super) fn label(self, a: Appearance) -> &'static str {
-        match self {
-            Self::Picking => a.label(
+        let (zh, en) = match self {
+            Self::Picking => (
                 "选择 JSON 预设，仅预览到草稿。",
                 "Select a JSON preset to preview in this draft.",
             ),
-            Self::Exporting => a.label(
+            Self::Exporting => (
                 "选择文件夹，新建 iris-workspace.json。",
                 "Choose a folder for iris-workspace.json.",
             ),
-            Self::Preview => a.label(
+            Self::Preview => (
                 "正在预览导入的预设。确认后才替换本窗的个人预设。",
                 "Preview only. Apply to replace this window’s personal preset.",
             ),
-            Self::Exported => a.label(
+            Self::Exported => (
                 "已导出 iris-workspace.json。",
                 "Exported iris-workspace.json.",
             ),
-            Self::Exists => a.label(
+            Self::Exists => (
                 "已有同名文件，未覆盖。请另选文件夹。",
                 "File already exists. Choose another folder.",
             ),
-            Self::Read => a.label(
+            Self::Read => (
                 "预设无效、过大或无法读取。已保留草稿。",
                 "Invalid, oversized or unreadable preset. Your draft was kept.",
             ),
-            Self::Write => a.label(
+            Self::Write => (
                 "无法导出。请另选可写文件夹。",
                 "Export failed. Choose another writable folder.",
             ),
-            Self::Cancelled => a.label("操作已取消。", "Cancelled."),
-            Self::Changed => a.label(
+            Self::Cancelled => ("操作已取消。", "Cancelled."),
+            Self::Changed => (
                 "窗口或内容已更换，本次选择已取消。",
                 "Window or content changed. This selection was cancelled.",
             ),
-        }
+        };
+        a.label(zh, en)
     }
 }
 

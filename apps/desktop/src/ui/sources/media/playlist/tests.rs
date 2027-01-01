@@ -6,7 +6,9 @@ use super::super::{
     withdrawal,
 };
 use super::*;
-use crate::ui::sources::session::tests::{exchange, exchange_series, listener, save::local};
+use crate::ui::sources::session::tests::{
+    exchange, exchange_series, listener, open_full_grant, save::local,
+};
 use iris_app::Player;
 use std::{
     fs,
@@ -87,11 +89,7 @@ fn read_manifest(
 ) -> (ReadSource, Result<Prepared, Failure>) {
     assert_eq!(session.rows()[0].name, "test.M3U8 · movie.mp4");
     assert!(manifest(session, 0) && offered(session, 0));
-    let file = session.open(0).unwrap();
-    let grant = file
-        .source
-        .grant(ReadPurpose::Open, 0..file.size, file.expires)
-        .unwrap();
+    let (file, grant) = open_full_grant(session, 0);
     let (range, wire) = response(body);
     let result = exchange_series(
         server,
@@ -102,9 +100,14 @@ fn read_manifest(
     (file.source, result)
 }
 
-fn approved(root: &Scratch) -> (TcpListener, Session, ReadSource, Job) {
-    let (server, mut session, source, plan) = manifest_only(root, Some((SECOND.len(), "\"v1\"")));
+fn reviewed(root: &Scratch) -> (TcpListener, Session, ReadSource, Playlist) {
+    let (server, session, source, plan) = manifest_only(root, Some((SECOND.len(), "\"v1\"")));
     let review = local(&server, || Playlist::review(&session, 0, plan, 1)).unwrap();
+    (server, session, source, review)
+}
+
+fn approved(root: &Scratch) -> (TcpListener, Session, ReadSource, Job) {
+    let (server, mut session, source, review) = reviewed(root);
     assert_eq!(
         review.entries().collect::<Vec<_>>(),
         [
@@ -134,8 +137,7 @@ fn manifest_alone_never_reads_siblings_or_stages_and_refresh_invalidates_approva
             Some(Failure::Hls)
         );
     }
-    let (server, mut session, source, plan) = manifest_only(&root, Some((SECOND.len(), "\"v1\"")));
-    let review = Playlist::review(&session, 0, plan, 1).unwrap();
+    let (server, mut session, source, review) = reviewed(&root);
     list(
         &server,
         &mut session,
@@ -148,8 +150,7 @@ fn manifest_alone_never_reads_siblings_or_stages_and_refresh_invalidates_approva
     );
     list(&server, &mut session, MAX_MANIFEST_BYTES + 1, None);
     assert!(!offered(&session, 0));
-    let (server, mut session, source, plan) = manifest_only(&root, Some((SECOND.len(), "\"v1\"")));
-    let review = Playlist::review(&session, 0, plan, 1).unwrap();
+    let (server, mut session, source, review) = reviewed(&root);
     let different_grantor = session.open(0).unwrap().source;
     assert_eq!(source.identity(), different_grantor.identity());
     assert_eq!(
@@ -161,8 +162,7 @@ fn manifest_alone_never_reads_siblings_or_stages_and_refresh_invalidates_approva
         .err(),
         Some(Failure::Read(ReadError::Changed))
     );
-    let (server, mut session, source, plan) = manifest_only(&root, Some((SECOND.len(), "\"v1\"")));
-    let review = Playlist::review(&session, 0, plan, 1).unwrap();
+    let (server, mut session, source, review) = reviewed(&root);
     source.revoke_all();
     assert_eq!(
         local(&server, || review.approve(&mut session, 0, &source)).err(),
@@ -227,11 +227,7 @@ fn cancellation_and_changed_digest_stop_before_the_next_request_and_remove_the_s
     let count = || fs::read_dir(scope.temporary_root()).unwrap().count();
     let before = count();
     let (server, mut session, source, job) = approved(&root);
-    let unrelated = session.open(1).unwrap();
-    let reader = unrelated
-        .source
-        .grant(ReadPurpose::Open, 0..unrelated.size, unrelated.expires)
-        .unwrap();
+    let (_, reader) = open_full_grant(&mut session, 1);
     let range = format!("0-{}", FIRST.len() - 1);
     let result = exchange_series(
         &server,
@@ -332,15 +328,7 @@ fn bounded_live_hls_window_stages_verified_ts_and_stops_on_revocation() {
         live_manifest.len(),
         Some((SECOND.len(), "\"v1\"")),
     );
-    let manifest_file = session.open(0).unwrap();
-    let manifest_grant = manifest_file
-        .source
-        .grant(
-            ReadPurpose::Open,
-            0..manifest_file.size,
-            manifest_file.expires,
-        )
-        .unwrap();
+    let (_, manifest_grant) = open_full_grant(&mut session, 0);
     let (m_range, m_wire) = response(live_manifest.as_bytes());
     let plan = exchange_series(
         &server,
@@ -356,19 +344,10 @@ fn bounded_live_hls_window_stages_verified_ts_and_stops_on_revocation() {
     );
 
     // Open the two listed segments from the same directory (indices 3 = FIRST, 2 = SECOND).
-    let seg1 = session.open(3).unwrap();
-    let seg2 = session.open(2).unwrap();
-    let h1 = seg1
-        .source
-        .grant(ReadPurpose::Open, 0..seg1.size, seg1.expires)
-        .unwrap();
-    let h2 = seg2
-        .source
-        .grant(ReadPurpose::Open, 0..seg2.size, seg2.expires)
-        .unwrap();
+    let (_, h1) = open_full_grant(&mut session, 3);
+    let (_, h2) = open_full_grant(&mut session, 2);
     let live = plan.approve(vec![h1, h2]).unwrap();
-    let (r1, w1) = response(FIRST);
-    let (r2, w2) = response(SECOND);
+    let ((r1, w1), (r2, w2)) = (response(FIRST), response(SECOND));
     let staged = exchange_series(
         &server,
         &[(FIRST_NAME, &r1, &w1), (SECOND_NAME, &r2, &w2)],
@@ -382,8 +361,7 @@ fn bounded_live_hls_window_stages_verified_ts_and_stops_on_revocation() {
     drop(session);
     assert_eq!(staged.check(), Err(Failure::Read(ReadError::Revoked)));
     drop(staged);
-    assert!(!path.exists());
-    assert_eq!(count(), before);
+    assert!(!path.exists() && count() == before);
     scope.finish().unwrap();
 }
 
@@ -399,21 +377,14 @@ fn verified_split_audio_video_tracks_enforce_digest_and_shared_revocation() {
         MANIFEST.len(),
         Some((SECOND.len(), "\"v1\"")),
     );
-    let video = session.open(3).unwrap();
-    let audio = session.open(2).unwrap();
-    let vh = video
-        .source
-        .grant(ReadPurpose::Open, 0..video.size, video.expires)
-        .unwrap();
-    let ah = audio
-        .source
-        .grant(ReadPurpose::Open, 0..audio.size, audio.expires)
-        .unwrap();
+    let (_, vh) = open_full_grant(&mut session, 3);
+    let (audio, ah) = open_full_grant(&mut session, 2);
     let split = SplitTracks::approve(vh, ah).unwrap();
-    let (r1, w1) = response(FIRST);
-    let (r2, w2) = response(SECOND);
-    let video_digest = FIRST_NAME.strip_suffix(".ts").unwrap();
-    let audio_digest = SECOND_NAME.strip_suffix(".ts").unwrap();
+    let ((r1, w1), (r2, w2)) = (response(FIRST), response(SECOND));
+    let (video_digest, audio_digest) = (
+        FIRST_NAME.strip_suffix(".ts").unwrap(),
+        SECOND_NAME.strip_suffix(".ts").unwrap(),
+    );
     let (v_bytes, a_bytes) = exchange_series(
         &server,
         &[(FIRST_NAME, &r1, &w1), (SECOND_NAME, &r2, &w2)],
@@ -421,8 +392,7 @@ fn verified_split_audio_video_tracks_enforce_digest_and_shared_revocation() {
         || split.read_verified(video_digest, audio_digest, || Ok(())),
     )
     .unwrap();
-    assert_eq!(v_bytes, FIRST);
-    assert_eq!(a_bytes, SECOND);
+    assert_eq!((v_bytes.as_slice(), a_bytes.as_slice()), (FIRST, SECOND));
 
     // Revoking the audio track immediately revokes the paired split session too.
     audio.source.revoke_all();

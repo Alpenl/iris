@@ -657,7 +657,7 @@ impl Desktop {
     }
 }
 
-fn details_rows(body: &str, a: Appearance) -> impl Iterator<Item = Div> + use<> {
+fn details_rows(body: &str, a: Appearance) -> Vec<Div> {
     let t = a.tokens();
     parse_detail_lines(body)
         .into_iter()
@@ -682,8 +682,6 @@ fn details_rows(body: &str, a: Appearance) -> impl Iterator<Item = Div> + use<> 
                     kit::ellipsis_text(value.to_owned())
                         .flex_1()
                         .text_right()
-                        // Figures line up in the mono face. Han text would only
-                        // fall back to a heavier font there.
                         .when(!value.chars().any(|c| c >= '\u{2e80}'), |v| {
                             v.font_family(a.mono())
                         })
@@ -700,8 +698,7 @@ fn details_rows(body: &str, a: Appearance) -> impl Iterator<Item = Div> + use<> 
                 .text_color(t.text_dim)
                 .child(heading.to_owned()),
         })
-        .collect::<Vec<_>>()
-        .into_iter()
+        .collect()
 }
 
 #[derive(Debug, PartialEq, Eq)]
