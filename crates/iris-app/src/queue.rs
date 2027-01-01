@@ -303,11 +303,13 @@ impl Player {
         {
             return None;
         }
-        self.eof_handled = true;
-        let len = self.queue.entries.len();
         if self.queue.playback.has_next() {
+            // The pending request itself prevents duplicate dispatch. If its
+            // grant fails, the original EOF must still reach the successor.
             return self.step_queue(QueueStep::Next);
         }
+        self.eof_handled = true;
+        let len = self.queue.entries.len();
         if self.queue.playback.interrupted() {
             // A manually queued interruption returns to the source successor.
             // Repeating a source must never loop an ephemeral insert.

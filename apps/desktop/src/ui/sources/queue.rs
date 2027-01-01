@@ -45,10 +45,10 @@ impl QueuedRemote {
         self,
         session: u64,
         profile: Option<(u64, u64)>,
-        request: PlaylistRequest,
+        request: &PlaylistRequest,
         input: media::Input,
         explicit_user: bool,
-        switch: impl FnOnce(PlaylistRequest, PlaylistGrant) -> Option<iris_app::OpenRequest>,
+        switch: impl FnOnce(&PlaylistRequest, PlaylistGrant) -> Option<iris_app::OpenRequest>,
     ) -> Option<media::QueuedRemote> {
         let key = request.media();
         let profile = profile.filter(|p| *p == (key.profile.0, session))?;
@@ -351,6 +351,7 @@ impl Desktop {
             .clone()
             .filter(|p| self.library_available() && p.profile_id() == key.profile.0)
         else {
+            self.reject_queue_insert(&request, window, cx);
             self.message = Some(a.label(
                 "当前资料无法访问此远端媒体",
                 "This profile cannot access this remote media.",
@@ -362,6 +363,7 @@ impl Desktop {
             .try_global::<SourceRoot>()
             .and_then(|root| root.for_window(self.mode))
         else {
+            self.reject_queue_insert(&request, window, cx);
             self.message = Some(a.label(
                 "当前窗口没有可用的私有临时目录，无法播放远端队列项目。",
                 "No private session temp directory is available for queued remote playback.",
@@ -370,6 +372,7 @@ impl Desktop {
             return;
         };
         let Ok(grant) = entry.grant() else {
+            self.reject_queue_insert(&request, window, cx);
             self.message = Some(a.label(
                 "远端队列项目的授权已到期或撤销，请重新授权。",
                 "Queued remote item authorization expired or was revoked.",
@@ -409,10 +412,12 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|g| g.owns(&token))
                 {
+                    view.player.reject_insert(&request);
                     return;
                 }
                 view.inputs.resolving = None;
                 if !view.player.awaiting_playlist(&request) || !view.library_available() {
+                    view.reject_queue_insert(&request, window, cx);
                     view.stop_slideshow(window, cx);
                     return;
                 }
@@ -429,7 +434,7 @@ impl Desktop {
                             .resolve(
                                 session,
                                 view.source_profile(),
-                                request,
+                                &request,
                                 input,
                                 explicit_user,
                                 |request, grant| {
@@ -449,6 +454,7 @@ impl Desktop {
                 match resolved {
                     Ok(queued) => view.start_queued_remote(queued, window, cx),
                     Err(msg) => {
+                        view.reject_queue_insert(&request, window, cx);
                         view.stop_slideshow(window, cx);
                         view.message = Some(msg);
                         cx.notify();
@@ -613,24 +619,74 @@ mod tests {
                 _ => unreachable!(),
             }
             let mut saved = None;
-            let accepted =
-                candidate.resolve(scope.1, profile, pending, staged, true, |request, grant| {
+            let accepted = candidate.resolve(
+                scope.1,
+                profile,
+                &pending,
+                staged,
+                true,
+                |request, grant| {
                     saved = Some(playing.is_current(active.id()));
                     playing.resolve_playlist(request, index.view(), grant).ok()
-                });
+                },
+            );
             assert!(accepted.is_none(), "{change}");
+            assert!(playing.reject_insert(&pending), "{change}");
+            assert!(!playing.awaiting_playlist(&pending));
             assert_eq!(saved, None, "{change}");
             assert!(playing.is_current(active.id()), "{change}");
             assert_eq!(playing.phase(), Phase::Playing);
             assert!(playing.follows_batch(&batch));
             assert_eq!(playing.queue_row(), Some(0));
+            assert!(
+                rq.enqueue(&mut playing, active.id(), scope, remote_key, queued.clone()),
+                "a fresh grant must be queueable after {change}"
+            );
+            let Some(QueueAction::Resolve(fresh)) = playing.step_queue(QueueStep::Next) else {
+                panic!("newly authorized insert was lost after {change}");
+            };
+            assert!(!playing.reject_insert(&pending));
+            assert!(playing.awaiting_playlist(&fresh));
+            let fresh_entry = rq.lookup(scope, fresh.media()).unwrap();
+            let storage = SourceRoot::capture(&run_scope)
+                .for_window(Mode::Normal)
+                .unwrap();
+            let staged = media::prepare_direct(storage, fresh_entry.grant().unwrap()).unwrap();
+            let ready = fresh_entry
+                .resolve(
+                    scope.1,
+                    Some(scope),
+                    &fresh,
+                    staged,
+                    true,
+                    |request, grant| playing.resolve_playlist(request, index.view(), grant).ok(),
+                )
+                .unwrap();
+            assert!(playing.observe(
+                ready.request.id(),
+                State {
+                    ended: true,
+                    ..State::default()
+                }
+            ));
+            let Some(QueueAction::Open(next)) = playing.advance_on_eof(ready.request.id()) else {
+                panic!("failed insert was retained after {change}");
+            };
+            assert_eq!(next.path(), b);
         }
         let staged = media::prepare_direct(scratch, queued.grant().unwrap()).unwrap();
         let ready = queued
-            .resolve(scope.1, Some(scope), req, staged, true, |request, grant| {
-                assert!(player.is_current(first.id()));
-                player.resolve_playlist(request, index.view(), grant).ok()
-            })
+            .resolve(
+                scope.1,
+                Some(scope),
+                &req,
+                staged,
+                true,
+                |request, grant| {
+                    assert!(player.is_current(first.id()));
+                    player.resolve_playlist(request, index.view(), grant).ok()
+                },
+            )
             .unwrap();
         let (open_remote, staged) = (&ready.request, &ready.input);
         assert_eq!(open_remote.path(), staged.path);

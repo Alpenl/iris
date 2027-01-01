@@ -526,6 +526,26 @@ impl Desktop {
         self.queue_action(QueueAction::Resolve(request), window, cx);
     }
 
+    pub(in crate::ui) fn reject_queue_insert(
+        &mut self,
+        request: &PlaylistRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.player.reject_insert(request)
+            && self.player.phase() == Phase::Ended
+            && let Some(id) = self.command_owner()
+        {
+            // EOF may have arrived during the lookup or initiated it. Defer
+            // so that consecutive inaccessible inserts cannot recurse here.
+            cx.defer_in(window, move |view, window, cx| {
+                if let Some(action) = view.player.advance_on_eof(id) {
+                    view.dispatch_queue(action, false, window, cx);
+                }
+            });
+        }
+    }
+
     fn resolve_source(
         &mut self,
         request: PlaylistRequest,
@@ -543,6 +563,7 @@ impl Desktop {
             .clone()
             .filter(|p| self.library_available() && p.profile_id() == key.profile.0)
         else {
+            self.reject_queue_insert(&request, window, cx);
             self.message = Some(self.appearance.label(
                 "当前资料无法访问此媒体",
                 "This profile cannot access this media.",
@@ -564,6 +585,7 @@ impl Desktop {
             .granted_path(&self.player, &request, session)
             .or_else(|| self.gallery.playlist_path(key, session))
         else {
+            self.reject_queue_insert(&request, window, cx);
             self.message = Some(self.appearance.label(
                 "请重新选择媒体并授予访问权限",
                 "Select the media again to grant access.",
@@ -593,6 +615,7 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|g| g.owns(&token))
                 {
+                    view.player.reject_insert(&request);
                     return;
                 }
                 view.inputs.resolving = None;
@@ -603,12 +626,14 @@ impl Desktop {
                         p.session_id() == session && p.profile_id() == key.profile.0
                     })
                 {
+                    view.reject_queue_insert(&request, window, cx);
                     view.stop_slideshow(window, cx);
                     return;
                 }
                 let (index, stamp) = match result {
                     Ok(Some((index, verified, stamp))) if verified == key => (index, stamp),
                     error => {
+                        view.reject_queue_insert(&request, window, cx);
                         view.stop_slideshow(window, cx);
                         view.message = Some(match error {
                             Err(issue) => issue.message(view.appearance.english()),
@@ -623,7 +648,7 @@ impl Desktop {
                 };
                 view.checkpoint_progress(cx);
                 match view.player.resolve_playlist(
-                    request,
+                    &request,
                     index.view(),
                     PlaylistGrant::Local(path),
                 ) {
@@ -632,6 +657,7 @@ impl Desktop {
                         view.open_request(open, Some((key, stamp)), explicit_user, window, cx);
                     }
                     Err(_) => {
+                        view.reject_queue_insert(&request, window, cx);
                         view.stop_slideshow(window, cx);
                         view.message = Some(view.appearance.label(
                             "列表或媒体已更改，请重新选择",
@@ -1134,7 +1160,7 @@ mod tests {
                 .unwrap();
             assert_eq!(key, first.media());
             let open = player
-                .resolve_playlist(first, index.view(), PlaylistGrant::Local(path))
+                .resolve_playlist(&first, index.view(), PlaylistGrant::Local(path))
                 .unwrap();
             assert_eq!(open.path(), folder.join("a.mp4"));
             assert_eq!(rows.follow(&player, &open), Some(false));
@@ -1157,7 +1183,7 @@ mod tests {
                 .unwrap();
             assert_eq!(key, next.media());
             let open = player
-                .resolve_playlist(next, index.view(), PlaylistGrant::Local(second))
+                .resolve_playlist(&next, index.view(), PlaylistGrant::Local(second))
                 .unwrap();
             assert_eq!(rows.follow(&player, &open), Some(false));
             assert_eq!(rows.row, 2);
@@ -1167,6 +1193,21 @@ mod tests {
             };
             let third = rows.granted_path(&player, &next, session).unwrap();
             assert_eq!(third, folder.join("c.mp4"));
+            // The same library item can also be queued as a temporary
+            // insert. Only that request should be withdrawn on failure.
+            let mut local = Player::default();
+            let batch = LocalBatch::route([
+                iris_app::LocalInput::File(folder.join("a.mp4")),
+                iris_app::LocalInput::File(folder.join("b.mp4")),
+            ]);
+            let active = local.open_batch(&batch, 0).unwrap().id();
+            assert!(local.observe(active, State::default()));
+            local
+                .play_next(active, key.profile, &[next.media()])
+                .unwrap();
+            let Some(QueueAction::Resolve(insert)) = local.step_queue(QueueStep::Next) else {
+                panic!("expected a temporary grant");
+            };
             std::fs::write(&third, b"new version").unwrap();
             assert!(
                 library::resolve_entry(&client, third, CancelToken::new())
@@ -1174,6 +1215,10 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+            assert!(local.reject_insert(&insert));
+            assert!(local.is_current(active));
+            local.play_next(active, key.profile, &[key]).unwrap();
+            assert!(!player.reject_insert(&next));
             assert!(player.awaiting_playlist(&next));
             assert!(player.is_current(open.id()));
             assert_eq!(rows.batch.start_row(), Some(2));

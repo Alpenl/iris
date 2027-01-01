@@ -65,7 +65,7 @@ fn resolve(player: &mut Player, request: PlaylistRequest, expected: u64) -> Load
     assert_eq!(request.media(), key(expected));
     let open = player
         .resolve_playlist(
-            request,
+            &request,
             &library(None),
             PlaylistGrant::Local(path(expected)),
         )
@@ -181,7 +181,7 @@ fn selected_occurrence_survives_edits_and_old_resolutions_cannot_retarget() {
     p.update_playlist(base, &list).unwrap();
     assert!(!p.awaiting_playlist(&next));
     assert!(
-        p.resolve_playlist(next, &library(None), PlaylistGrant::Local(path(1)))
+        p.resolve_playlist(&next, &library(None), PlaylistGrant::Local(path(1)))
             .is_err()
     );
     assert!(p.observe(active, State::default()));
@@ -205,17 +205,18 @@ fn repeated_open_offline_and_wrong_account_do_not_authorize_a_resource() {
     let pending = p.play_source(&source, &row).unwrap();
     let live = library(None);
     assert_eq!(
-        p.resolve_playlist(old, &live, mat_grant(81, path(6))).err(),
+        p.resolve_playlist(&old, &live, mat_grant(81, path(6)))
+            .err(),
         Some(PlaylistError::Stale)
     );
     assert_eq!(
-        p.resolve_playlist(pending, &library(Some(6)), mat_grant(81, path(6)))
+        p.resolve_playlist(&pending, &library(Some(6)), mat_grant(81, path(6)))
             .err(),
         Some(PlaylistError::Unavailable)
     );
     let retry_grant = |p: &mut Player, grant: PlaylistGrant| {
         let req = p.retry_playlist().unwrap();
-        p.resolve_playlist(req, &live, grant)
+        p.resolve_playlist(&req, &live, grant)
     };
     assert_eq!(
         retry_grant(&mut p, mat_grant(75, path(6))).err(),
@@ -241,7 +242,7 @@ fn repeated_open_offline_and_wrong_account_do_not_authorize_a_resource() {
     p.close();
     assert!(!p.awaiting_playlist(&req));
     assert!(
-        p.resolve_playlist(req, &live, mat_grant(81, path(6)))
+        p.resolve_playlist(&req, &live, mat_grant(81, path(6)))
             .is_err()
     );
 }
@@ -305,7 +306,7 @@ fn a_rejected_insert_keeps_the_exact_duplicate_playing_until_retry_is_authorized
     assert!(player.follows_batch(&batch));
     assert_eq!(
         player
-            .resolve_playlist(request, &library(None), mat_grant(75, path(6)))
+            .resolve_playlist(&request, &library(None), mat_grant(75, path(6)))
             .err(),
         Some(PlaylistError::Stale)
     );
@@ -314,7 +315,7 @@ fn a_rejected_insert_keeps_the_exact_duplicate_playing_until_retry_is_authorized
     assert!(player.follows_batch(&batch));
     let retry = player.retry_playlist().unwrap();
     let open = player
-        .resolve_playlist(retry, &library(None), mat_grant(81, path(6)))
+        .resolve_playlist(&retry, &library(None), mat_grant(81, path(6)))
         .unwrap();
     assert!(player.observe(open.id(), State::default()));
     assert_eq!(player.queue_row(), None);
@@ -325,6 +326,85 @@ fn a_rejected_insert_keeps_the_exact_duplicate_playing_until_retry_is_authorized
     assert_eq!(next.path(), path(3));
     assert!(player.observe(next.id(), State::default()));
     assert_eq!(player.queue_row(), Some(2));
+}
+
+#[test]
+fn withdrawing_the_only_insert_keeps_the_anchor_and_dispatches_its_eof_once() {
+    for when in ["before", "during", "after"] {
+        let mut player = Player::default();
+        let batch = LocalBatch::route([
+            LocalInput::File(path(1)),
+            LocalInput::File(path(1)),
+            LocalInput::File(path(3)),
+        ]);
+        let first = player.open_batch(&batch, 1).unwrap();
+        let id = first.id();
+        assert!(player.observe(id, State::default()));
+        player.play_next(id, PROFILE, &[key(6)]).unwrap();
+        let pending = if when == "before" {
+            assert!(player.observe(id, ended()));
+            resolving(player.advance_on_eof(id))
+        } else {
+            resolving(player.step_queue(QueueStep::Next))
+        };
+        if when == "during" {
+            assert!(player.observe(id, ended()));
+        }
+        assert!(player.advance_on_eof(id).is_none());
+        assert!(player.reject_insert(&pending));
+        assert!(!player.reject_insert(&pending));
+        assert!(player.is_current(id) && player.follows_batch(&batch));
+        assert_eq!(player.queue_row(), Some(1));
+        if when == "after" {
+            assert_eq!(player.phase(), Phase::Playing);
+            assert!(player.observe(id, ended()));
+        }
+        let Some(QueueAction::Open(next)) = player.advance_on_eof(id) else {
+            panic!("EOF {when} authorization must reach the successor");
+        };
+        assert_eq!(next.path(), path(3));
+        assert!(player.advance_on_eof(id).is_none());
+    }
+}
+
+#[test]
+fn rejection_preserves_other_inserts_the_accepted_occurrence_and_newer_requests() {
+    let mut player = Player::default();
+    let mut list = list();
+    let selected = list.select(2).unwrap();
+    let start = player.play_playlist(&list, selected).unwrap();
+    let id = resolve(&mut player, start, 1);
+    player
+        .play_next(id, PROFILE, &[key(6), key(4), key(6), key(5), key(5)])
+        .unwrap();
+    let first = resolving(player.step_queue(QueueStep::Next));
+    let second = resolving(player.step_queue(QueueStep::Next));
+    assert!(!player.reject_insert(&first));
+    let active = resolve(&mut player, second, 4);
+    let reverse = resolving(player.step_queue(QueueStep::Previous));
+    assert!(player.reject_insert(&reverse));
+    assert!(player.is_current(active) && player.queue_row().is_none());
+    let forward = resolving(player.step_queue(QueueStep::Next));
+    assert_eq!(forward.media(), key(6));
+    list.rename(selected.version, "修订".into()).unwrap();
+    player.update_playlist(selected.version, &list).unwrap();
+    assert!(!player.reject_insert(&forward));
+    assert!(player.play_next(active, PROFILE, &[key(4)]).is_err());
+    let retry = player.retry_playlist().unwrap();
+    assert_eq!(retry.media(), key(6));
+    assert!(!player.reject_insert(&forward));
+    assert!(player.reject_insert(&retry));
+    player.play_next(active, PROFILE, &[key(4)]).unwrap();
+    let mut current = active;
+    for n in [4, 5, 5, 3] {
+        assert!(player.observe(current, ended()));
+        let next = resolving(player.advance_on_eof(current));
+        current = resolve(&mut player, next, n);
+    }
+    assert_eq!(
+        player.playlist_checkpoint().unwrap().selected,
+        list.select(3).unwrap()
+    );
 }
 
 #[test]
@@ -376,7 +456,7 @@ fn returning_to_a_single_registered_source_rechecks_its_grant() {
     assert_eq!(back.media(), key(1));
     assert_eq!(
         player
-            .resolve_playlist(back, &library(Some(1)), PlaylistGrant::Local(path(1)))
+            .resolve_playlist(&back, &library(Some(1)), PlaylistGrant::Local(path(1)))
             .err(),
         Some(PlaylistError::Unavailable)
     );
@@ -463,13 +543,13 @@ fn a_delivery_from_another_window_or_a_prior_local_filename_is_rejected() {
     let foreign = a.play_playlist(&list, first).unwrap();
     let own = b.play_playlist(&list, first).unwrap();
     assert_eq!(
-        b.resolve_playlist(foreign, &library(None), PlaylistGrant::Local(path(1)))
+        b.resolve_playlist(&foreign, &library(None), PlaylistGrant::Local(path(1)))
             .err(),
         Some(PlaylistError::Stale)
     );
     assert!(b.awaiting_playlist(&own));
     assert_eq!(
-        b.resolve_playlist(own, &library(None), PlaylistGrant::Local(path(2)))
+        b.resolve_playlist(&own, &library(None), PlaylistGrant::Local(path(2)))
             .err(),
         Some(PlaylistError::Stale)
     );
@@ -565,7 +645,7 @@ fn a_slow_grant_for_a_duplicate_never_outranks_a_later_rewatch_in_another_window
     assert!(resume.confirm(&current, b, seek).is_some());
 
     let late = slow
-        .resolve_playlist(first, &library(None), PlaylistGrant::Local(path(1)))
+        .resolve_playlist(&first, &library(None), PlaylistGrant::Local(path(1)))
         .unwrap();
     let a = Target {
         load: late.id(),
@@ -608,7 +688,7 @@ fn a_late_playlist_grant_preserves_the_newer_windows_media_keys() {
     ));
     targets.observe(other.id(), peer.phase(), &[Receipt::Applied(pause)]);
     let late = slow
-        .resolve_playlist(pending, &library(None), PlaylistGrant::Local(path(1)))
+        .resolve_playlist(&pending, &library(None), PlaylistGrant::Local(path(1)))
         .unwrap();
     targets.selected(&late);
     assert!(slow.observe(late.id(), State::default()));

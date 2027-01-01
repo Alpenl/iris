@@ -89,7 +89,7 @@ pub(super) struct Playback {
     current: Option<usize>,
     // Navigation can select a pending insert while a source occurrence
     // is still playing. Only an accepted grant changes the active load.
-    inserted_load: Option<LoadId>,
+    inserted_load: Option<(LoadId, usize)>,
 }
 
 pub(super) enum InterludeStep {
@@ -237,7 +237,7 @@ impl Player {
         self.queue
             .playback
             .inserted_load
-            .is_some_and(|id| self.is_current(id))
+            .is_some_and(|(id, _)| self.is_current(id))
     }
 
     /// Browser UI must not apply an ordered playlist's row number to an
@@ -404,15 +404,45 @@ impl Player {
                 .is_some_and(|token| token.ptr_eq(&Arc::downgrade(&request.token)))
     }
 
+    /// A failed temporary grant has no persisted row to retry. Withdraw
+    /// just that occurrence and resume navigation from the accepted load.
+    /// A superseded request (including a list edit) cannot discard a new one.
+    pub fn reject_insert(&mut self, request: &PlaylistRequest) -> bool {
+        if !self.awaiting_playlist(request) {
+            return false;
+        }
+        let Some(failed) = self.queue.playback.current else {
+            return false;
+        };
+        let accepted = self
+            .queue
+            .playback
+            .inserted_load
+            .filter(|(id, _)| self.is_current(*id));
+        let playback = &mut self.queue.playback;
+        playback.inserted_load = accepted;
+        if accepted.is_none_or(|(_, at)| at != failed) {
+            playback.inserts.remove(failed);
+            if let Some((_, at)) = &mut playback.inserted_load
+                && *at > failed
+            {
+                *at -= 1;
+            }
+        }
+        playback.current = playback.inserted_load.map(|(_, at)| at);
+        playback.clear_pending();
+        true
+    }
+
     /// Re-check the current library after authorization. Old revisions,
     /// remapped locations and cross-account materializations cannot open.
     pub fn resolve_playlist(
         &mut self,
-        request: PlaylistRequest,
+        request: &PlaylistRequest,
         library: &Library,
         grant: PlaylistGrant,
     ) -> Result<OpenRequest, PlaylistError> {
-        if !self.awaiting_playlist(&request) {
+        if !self.awaiting_playlist(request) {
             return Err(PlaylistError::Stale);
         }
         let key = request.media();
@@ -447,7 +477,7 @@ impl Player {
         let open = self
             .begin_ordered(path, *request.token)
             .ok_or(PlaylistError::Stale)?;
-        self.queue.playback.inserted_load = self.queue.playback.interrupted().then_some(open.id());
+        self.queue.playback.inserted_load = self.queue.playback.current.map(|at| (open.id(), at));
         self.queue.playback.clear_pending();
         Ok(open)
     }

@@ -162,7 +162,7 @@ fn a_granted_insert_returns_to_the_next_duplicate_without_changing_the_named_lis
         assert_eq!(verified, main);
         let observe_local = |player: &mut Player, req, path: PathBuf| -> iris_app::LoadId {
             let id = player
-                .resolve_playlist(req, index.view(), PlaylistGrant::Local(path))
+                .resolve_playlist(&req, index.view(), PlaylistGrant::Local(path))
                 .unwrap()
                 .id();
             assert!(player.observe(id, State::default()));

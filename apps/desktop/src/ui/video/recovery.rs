@@ -494,7 +494,7 @@ mod tests {
                     .unwrap();
             assert_eq!(verified, request.media());
             let open = player
-                .resolve_playlist(request, index.view(), PlaylistGrant::Local(clip_b.clone()))
+                .resolve_playlist(&request, index.view(), PlaylistGrant::Local(clip_b.clone()))
                 .unwrap();
             let load = open.id();
             assert!(player.observe(load, interrupted()));
