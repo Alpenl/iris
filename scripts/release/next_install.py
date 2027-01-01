@@ -37,12 +37,12 @@ import zipfile
 if __package__:
     from .next_install_layout import (
         CHANNELS, FORMS, OPEN_WITH, artifact_stem, desktop_entry, encode, generated, identity, locations, record,
-        windows_imports, windows_system_library,
+        pdf_paths, windows_imports, windows_system_library,
     )
 else:
     from next_install_layout import (
         CHANNELS, FORMS, OPEN_WITH, artifact_stem, desktop_entry, encode, generated, identity, locations, record,
-        windows_imports, windows_system_library,
+        pdf_paths, windows_imports, windows_system_library,
     )
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -52,6 +52,7 @@ from run_evidence import parse_evidence_json
 MAX_INPUT = 4 << 20
 MAX_PACKAGE = 512 << 20
 MAX_FILES = 8192
+ZIP_FORMS = {"windows-zip", "macos-app"}
 WINDOWS_LENGTH_ERROR = "Windows path too long, choose a shorter local directory"
 DIGEST = re.compile(r"[0-9a-f]{64}")
 RESERVED = {"con", "prn", "aux", "nul", "clock$", *[f"{p}{i}" for p in ("com", "lpt") for i in range(10)]}
@@ -204,18 +205,24 @@ def _native(data, item, *, dll=False):
 
 def _check_player(payload, item, files):
     player = item["executable"]
+    worker, digest = pdf_paths(item)
+    require(worker in files and files[worker]["executable"] and files[worker]["size"] <= 64 << 20,
+            "missing or invalid PDF worker")
+    require(files.get(digest) == record((files[worker]["sha256"] + "\n").encode()),
+            "missing or mismatched PDF worker digest")
     if item["platform"] != "windows":
         _native(_transfer(payload / player, files[player]), item)
+        _native(_transfer(payload / worker, files[worker]), item)
         return
     # Inspect the exact files that the installed loader will need. Resolve
     # names against pinned siblings only, never turn an import into a path.
     siblings = {name.lower(): name for name in files if "/" not in name and name.lower().endswith(".dll")}
-    pending, seen = [player], {player}
+    pending, seen = [worker, player], {player, worker}
     while pending:
         name = pending.pop()
         entry = files[name]
         with _open(payload / name, entry["size"]) as source:
-            _native(_stream(source, entry), item, dll=name != player)
+            _native(_stream(source, entry), item, dll=name not in (player, worker))
             try:
                 imports = windows_imports(source, "package member")
             except RuntimeError as exc:
@@ -228,6 +235,8 @@ def _check_player(payload, item, files):
         for key in keys:
             require("/" not in key and "\\" not in key and ":" not in key, "invalid Windows DLL name")
             dependency = siblings.get(key)
+            if name == worker:
+                require(dependency is None and windows_system_library(key), "non-system PDF worker DLL")
             if dependency is None:
                 require(windows_system_library(key), "missing colocated Windows DLL")
             elif dependency not in seen:
@@ -413,7 +422,7 @@ def _assemble(folder, build, additions, extras, source):
     _check_player(payload, item, files)
     records = {f"payload/{item['root']}/{name}": details for name, details in files.items()}
     records.update({name: record(data) for name, data in extras.items()})
-    if item["install_type"] == "windows-zip":
+    if item["install_type"] in ZIP_FORMS:
         name = artifact_stem(build) + ".zip"
         if write:
             with (folder / name).open("xb") as sink:
@@ -521,7 +530,7 @@ def layout(output, digest, scratch, *, portable=False):
 
 def _materialize(output, index, destination, files):
     source = _payload(output, index)
-    if index["identity"]["install_type"] != "windows-zip":
+    if index["identity"]["install_type"] not in ZIP_FORMS:
         _copy_files(source, destination, files)
         return
     name = artifact_stem(index) + ".zip"

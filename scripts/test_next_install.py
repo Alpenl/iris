@@ -77,6 +77,13 @@ class _Fixture(unittest.TestCase):
                         identity=identity, files={})
         self.add(manifest, identity["executable"], header(target))
         self.add(manifest, identity["compliance"] + "/LICENSE", b"fixture notice")
+        directory = PurePosixPath(identity["executable"]).parent
+        worker = directory / ("iris-pdf-worker.exe" if target.startswith("windows") else "iris-pdf-worker")
+        data = windows_image("USER32.dll") if target.startswith("windows") else header(target) + b" worker"
+        self.add(manifest, worker.as_posix(), data)
+        manifest["files"][worker.as_posix()]["executable"] = True
+        digest = PurePosixPath("Contents/Resources") if target.startswith("macos") else directory
+        self.add(manifest, (digest / "iris-pdf-worker.sha256").as_posix(), sha256(data).hexdigest().encode() + b"\n")
         if target.startswith("windows"):
             self.add(manifest, "libmpv-2.dll", windows_image("USER32.dll", dll=True))
         return manifest
@@ -98,6 +105,42 @@ class _Fixture(unittest.TestCase):
 
 
 class NextInstallTests(_Fixture):
+    def test_pdf_worker_requires_native_sibling_and_exact_runtime_digest(self):
+        for target, form, worker, digest in (
+            ("windows-x86_64", "windows-zip", "iris-pdf-worker.exe", "iris-pdf-worker.sha256"),
+            ("macos-arm64", "macos-app", "Contents/MacOS/iris-pdf-worker", "Contents/Resources/iris-pdf-worker.sha256"),
+            ("linux-x86_64", "linux-extracted", "usr/bin/iris-pdf-worker", "usr/bin/iris-pdf-worker.sha256"),
+        ):
+            for fault in ("missing", "no-digest", "changed", "not-executable", "wrong-target"):
+                manifest = self.source(target, form)
+                if fault == "missing":
+                    del manifest["files"][worker]
+                elif fault == "no-digest":
+                    del manifest["files"][digest]
+                elif fault == "changed":
+                    self.add(manifest, digest, b"0" * 64 + b"\n")
+                elif fault == "not-executable":
+                    manifest["files"][worker]["executable"] = False
+                else:
+                    data = header("macos-x86_64")
+                    self.add(manifest, worker, data)
+                    manifest["files"][worker]["executable"] = True
+                    self.add(manifest, digest, sha256(data).hexdigest().encode() + b"\n")
+                with self.subTest(target=target, fault=fault), self.assertRaises(ValueError):
+                    self.stage(manifest)
+                self.assertFalse(self.out.exists())
+
+    def test_windows_worker_cannot_load_player_or_untracked_dll(self):
+        for dll in ("libmpv-2.dll", "unknown.dll"):
+            manifest = self.source()
+            data = windows_image(dll, delay=True)
+            self.add(manifest, "iris-pdf-worker.exe", data)
+            manifest["files"]["iris-pdf-worker.exe"]["executable"] = True
+            self.add(manifest, "iris-pdf-worker.sha256", sha256(data).hexdigest().encode() + b"\n")
+            with self.subTest(dll=dll), self.assertRaises(ValueError):
+                self.stage(manifest)
+            self.assertFalse(self.out.exists())
+
     def test_missing_colocated_media_runtime_cannot_fall_back_to_the_builder(self):
         for form in ("windows-setup", "windows-zip"):
             manifest = self.source(form=form)
@@ -399,7 +442,7 @@ class NextInstallTests(_Fixture):
         setup = path.read_text(encoding="utf-8-sig")
         self.assertIn("UsePreviousTasks=no", setup)
         self.assertEqual(setup.count("Flags: unchecked"), 2)
-        self.assertEqual(setup.count("if not InstalledFileMatches("), 4)
+        self.assertEqual(setup.count("if not InstalledFileMatches("), 6)
         for row in manifest["files"].values():
             self.assertIn(row["sha256"], setup)
         self.assertIn('"""{app}\\iris.exe"" -- ""%1"""', setup)
@@ -487,6 +530,8 @@ class NextInstallTests(_Fixture):
             self.assertEqual(sorted(entries.namelist()), [
                 "Iris Next Preview/compliance/LICENSE",
                 "Iris Next Preview/compliance/next-install.json",
+                "Iris Next Preview/iris-pdf-worker.exe",
+                "Iris Next Preview/iris-pdf-worker.sha256",
                 "Iris Next Preview/iris.exe",
                 "Iris Next Preview/libmpv-2.dll",
             ])
@@ -515,6 +560,20 @@ class NextInstallTests(_Fixture):
             self.assertEqual(binding["stage"], "offline-unsigned")
             self.assertFalse((app / "_CodeSignature").exists())
             self.assertFalse(any(self.out.glob("*.dmg")))
+            archive = self.out / f"Iris-Next-stable-0.0.68-b7-{target}.zip"
+            with zipfile.ZipFile(archive) as zipped:
+                self.assertIsNone(zipped.testzip())
+                for member in zipped.infolist():
+                    real = self.out / "payload" / member.filename
+                    self.assertEqual(zipped.read(member), real.read_bytes())
+                    expected = 0o755 if "Contents/MacOS/" in member.filename else 0o644
+                    self.assertEqual(stat.S_IMODE(member.external_attr >> 16), expected)
+                self.assertEqual(set(zipped.namelist()), {
+                    f"Iris Next.app/Contents/{name}" for name in (
+                        "MacOS/iris", "MacOS/iris-pdf-worker", "Resources/iris-pdf-worker.sha256",
+                        "Resources/AppIcon.icns", "Resources/compliance/LICENSE",
+                        "Resources/compliance/next-install.json", "Info.plist")
+                })
 
     def test_linux_appdir_and_extracted_run_use_only_the_colocated_entry(self):
         for form in ["linux-appimage", "linux-extracted"]:
@@ -669,7 +728,7 @@ class NextInstallTests(_Fixture):
         with patch.object(os, "link", side_effect=OSError(unsupported, "no hard links")):
             _, digest = self.stage(manifest)
             report = install.rehearse([(self.out, digest)], self.root / "z")
-        self.assertEqual(report["removed_files"], 4)
+        self.assertEqual(report["removed_files"], 6)
         install.verify(self.out, digest)
 
     @unittest.skipIf(os.name == "nt", "ordinary Windows accounts may lack symlink privilege")
@@ -900,7 +959,7 @@ class NextRehearsalTests(_Fixture):
         self.assertTrue(report["portable"])
         self.assertEqual(report["verified_copies"], 4)
         self.assertEqual(report["after_retirement"], 3)
-        self.assertEqual(report["removed_files"], 16)
+        self.assertEqual(report["removed_files"], 24)
         self.assertEqual([row["build"] for row in report["channels"]["dev"]], [7, 8])
         for channel, releases in report["channels"].items():
             for release in releases:
@@ -1349,7 +1408,7 @@ class NextRehearsalTests(_Fixture):
         with self.assertRaises(ValueError):
             install.rehearse([candidate], scratch)
         result = install.rehearse([candidate], self.root / "retry")
-        self.assertEqual(result["removed_files"], 4)
+        self.assertEqual(result["removed_files"], 6)
 
     def test_handoff_refuses_a_preexisting_install_destination(self):
         originals = [self.candidate("dev"), self.candidate("stable")]

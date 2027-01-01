@@ -195,6 +195,14 @@ def artifact_stem(build):
             f"{item['platform']}-{item['arch']}")
 
 
+def pdf_paths(item):
+    """Match apps/desktop/src/platform/pdf/host.rs, including the macOS resource seal."""
+    directory = PurePosixPath(item["executable"]).parent
+    suffix = ".exe" if item["platform"] == "windows" else ""
+    resources = PurePosixPath("Contents/Resources") if item["platform"] == "macos" else directory
+    return (directory / ("iris-pdf-worker" + suffix)).as_posix(), (resources / "iris-pdf-worker.sha256").as_posix()
+
+
 def desktop_entry(item, read_resource, folder=None, *, expected=None):
     """The AppDir entry is packaging metadata. A desktop copy needs an absolute command."""
     command, icon = "AppRun", item["app_id"]
