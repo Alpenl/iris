@@ -116,7 +116,7 @@ iris-cli test --sha256 "$REVIEWED_SHA256" dist/demo.counter-v0.0.1.irisplugin
 
 ### 声明式定位预期与 SDK 参考回放
 
-没有主仓时可使用随工具提供的版本参考目录。下例中的 `example-reference` 是从仓内导出后带到作者工程外的目录，也可用仓内的 `tests/fixtures/sdk`。
+没有主仓时可使用随工具提供的版本参考目录。下例中的 `example-reference` 指包含三个版本和 README 的参考根目录。
 
 ```sh
 iris-cli check --sdk-reference example-reference
@@ -186,25 +186,13 @@ iris-cli check --sha256 "$ARCHIVE_SHA256" candidate/example.minutes-v0.0.1.irisp
 
 `--wasm` 与 `--wasm-sha256` 必须同时给出。工程已有 `plugin.wasm` 或为脚本工程时拒绝组合。CLI 不调用 Cargo。
 
-维护者可用[离线重打包测试](tests/legacy_pack.py)复验[锁定的 11 个 Wasm 示例](tests/legacy_build.py)。
-
-```sh
-python3 -B tools/cli/tests/legacy_pack.py --cli /opt/bin/iris-cli \
-  --wasm-examples /work/rebuilt-examples --wasm-lock-sha256 "$LOCK_SHA256" \
-  --validator /opt/iris/0.0.10/validate-manifest
-```
-
 ## 在主仓外创建查看器
 
-查看器实验使用[独立 Rust 起步工程](templates/viewer.md)。请从可信的 SDK 提供方取得已导出的 `viewer-starter` 目录、匹配的 `iris-cli` 和离线依赖。复制整个工程，在副本中编辑 `plugin.json`、`src/lib.rs` 和 `src/tests.rs`。工程自带公开 API、SDK 源码、依赖锁和三版参考，无需检出主仓。使用 `cargo test --offline --locked --lib --tests` 和 SDK 的 `MockHost` 回放 Wasm 查看器。脚本查看器使用上文的 `--sample-file`，用 `iris-cli check` 核对脚本声明。SDK 里的 Rust 清单校验示例要求查看器入口为 `plugin.wasm`。
-
-## 在主仓外构建媒体笔记和高能片段
-
-维护者运行 `python3 -B tools/cli/sdk_reference.py --export-learning learning`，目标可以是新目录或已有空目录。把整个目录交给作者，按其中的 [README](templates/learning.md) 离线构建。
+按照[独立 Rust 起步工程](templates/viewer.md)准备完整工程、匹配的 `iris-cli` 与离线依赖。复制整个工程，在副本中编辑 `plugin.json`、`src/lib.rs` 和 `src/tests.rs`。工程自带公开 API、SDK 源码、依赖锁和三版参考，无需检出主仓。使用 `cargo test --offline --locked --lib --tests` 和 SDK 的 `MockHost` 回放 Wasm 查看器。脚本查看器使用上文的 `--sample-file`，用 `iris-cli check` 核对脚本声明。SDK 里的 Rust 清单校验示例要求查看器入口为 `plugin.wasm`。
 
 ## 在主仓外对照 SDK
 
-将 [author_archive.py](tests/author_archive.py) 单独复制到空目录，准备可信的预编译程序和下文导出的 `example-reference`。
+将 [author_archive.py](tests/author_archive.py) 单独复制到空目录，准备可信的预编译程序和独立参考目录 `example-reference`。
 
 ```sh
 python3 -B author_archive.py --cli /opt/bin/iris-cli
@@ -213,6 +201,30 @@ python3 -B author_archive.py --cli /opt/bin/iris-cli \
   --legacy-validator /opt/iris/0.0.9/validate-manifest \
   --sdk-reference /opt/iris/example-reference
 ```
+
+<!-- repository-only -->
+
+## 维护者导出与复验
+
+在主仓生成 Rust 起步工程时，提供可信 Cargo 的绝对路径可将锁定的第三方源码和本地配置一起导出。示例命令只读取已备好的依赖，锁不匹配或缓存缺项时停止。
+
+```sh
+python3 -B tools/cli/sdk_reference.py --export-viewer viewer-starter --vendor-cargo "$(command -v cargo)"
+```
+
+`--export-example` 也支持 `--vendor-cargo`。省略这个参数时不调用 Cargo，作者须自行备齐锁内依赖。交接前请在主仓外用完整副本复验，核对 `registry_vendored` 与实际交付内容。
+
+维护者可用[离线重打包测试](tests/legacy_pack.py)复验[锁定的 11 个 Wasm 示例](tests/legacy_build.py)。
+
+```sh
+python3 -B tools/cli/tests/legacy_pack.py --cli /opt/bin/iris-cli \
+  --wasm-examples /work/rebuilt-examples --wasm-lock-sha256 "$LOCK_SHA256" \
+  --validator /opt/iris/0.0.10/validate-manifest
+```
+
+## 在主仓外构建媒体笔记和高能片段
+
+维护者运行 `python3 -B tools/cli/sdk_reference.py --export-learning learning`，目标可以是新目录或已有空目录。把整个目录交给作者，按其中的 [README](templates/learning.md) 离线构建。
 
 ## 测试
 

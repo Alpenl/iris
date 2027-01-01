@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -505,14 +506,56 @@ class Batch4FreezeAndExternalPackageTests(unittest.TestCase):
             self.assertTrue((out_dir / "author_tools" / "iris-cli").is_file())
             self.assertTrue((out_dir / "public_reference" / "sdk/0.0.10/en.md").is_file())
             self.assertTrue((out_dir / "public_reference" / "CLI-README.md").is_file())
+            sdk = out_dir / "sdk"
+            manifest = tomllib.loads((sdk / "Cargo.toml").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["dependencies"]["iris-plugin-sdk"], {"path": "crates/iris-plugin-sdk"})
+            lock = tomllib.loads((sdk / "Cargo.lock").read_text(encoding="utf-8"))["package"]
+            original_lock = tomllib.loads((sdk / "crates/iris-plugin-sdk/tests/fixtures/rust/Cargo.lock")
+                                          .read_text(encoding="utf-8"))["package"]
+            self.assertEqual([p for p in lock if "source" in p], [p for p in original_lock if "source" in p])
+            for name in ("plugin.json", "src/lib.rs", "src/tests.rs", "README.md", "templates/viewer.js",
+                         "reference/replay.rs", "tests/reference.rs"):
+                self.assertTrue((sdk / name).is_file(), name)
+            tools = out_dir / "author_tools"
+            self.assertTrue((tools / "author_archive.py").is_file())
+            self.assertEqual((tools / "deno").read_bytes(), fake_deno.read_bytes())
+            self.assertNotIn(str(root), (tools / "tools-manifest.json").read_text(encoding="utf-8"))
+            self.assertNotIn(str(root), manifest_path.read_text(encoding="utf-8"))
+            guide = out_dir / "public_reference/CLI-README.md"
+            text = guide.read_text(encoding="utf-8")
+            self.assertIn("--sample-file", text)
+            self.assertNotIn("tools/cli/", text)
+            self.assertNotIn("tests/fixtures/", text)
+            self.assertNotIn("repository-only", text)
+            self.assertIn("../sdk/README.md", text)
+            for href in re.findall(r"\]\(([^)]+)\)", text):
+                linked = (guide.parent / href).resolve(strict=True)
+                self.assertTrue(linked.is_file() and linked.is_relative_to(out_dir), href)
 
             # Zero host internals leaked anywhere under staged out_dir.
             webdav._assert_zero_host_internals(out_dir)
 
             # verify-frozen passes cleanly before tampering.
-            verified = webdav.verify_frozen(manifest_path)
+            verified = webdav.verify_frozen(manifest_path, manifest_sha256=summary["manifest_sha256"])
+            self.assertTrue(verified["manifest_digest_matched"])
             self.assertTrue(verified["all_5_byte_identical"])
             self.assertEqual(verified["overall_sha256"], summary["overall_sha256"])
+            original_manifest = manifest_path.read_bytes()
+            manifest_path.write_bytes(original_manifest + b"\n")
+            with self.assertRaisesRegex(ValueError, "independent record"):
+                webdav.verify_frozen(manifest_path, manifest_sha256=summary["manifest_sha256"])
+            manifest_path.write_bytes(original_manifest)
+            extra = out_dir / "extra-material"
+            extra.touch()
+            with self.assertRaisesRegex(ValueError, "five frozen"):
+                webdav.verify_frozen(manifest_path)
+            extra.unlink()
+            locked = sdk / "Cargo.lock"
+            original_lock_bytes = locked.read_bytes()
+            locked.write_bytes(original_lock_bytes + b"\n")
+            with self.assertRaisesRegex(ValueError, "sdk"):
+                webdav.verify_frozen(manifest_path)
+            locked.write_bytes(original_lock_bytes)
 
             # Mutating 1 byte in `public_reference` fails closed.
             readme = out_dir / "public_reference" / "CLI-README.md"

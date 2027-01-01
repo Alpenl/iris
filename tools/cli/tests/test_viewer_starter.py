@@ -22,18 +22,66 @@ class ViewerStarter(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def generate(self, destination, status=0):
+    def generate(self, destination, status=0, *args):
         env = {name: str(self.root) for name in ("HOME", "USERPROFILE", "TMP", "TEMP", "TMPDIR")}
         if os.name == "nt":
             env["SystemRoot"] = os.environ["SystemRoot"]
         result = subprocess.run(
-            [sys.executable, "-B", sdk.__file__, "--export-viewer", destination],
+            [sys.executable, "-B", sdk.__file__, "--export-viewer", destination, *args],
             cwd=self.root, env=env, capture_output=True, stdin=subprocess.DEVNULL, timeout=30, check=False,
         )
         self.assertEqual(result.returncode, status, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["ok"], status == 0)
         return report
+
+    def test_no_implicit_tool_and_no_relative_vendor_executable(self):
+        target = self.root / "new"
+        failure = self.generate(target, 1, "--vendor-cargo", "cargo")
+        self.assertEqual(failure["diagnostics"][0]["field"], "cargo")
+        self.assertFalse(target.exists())
+        report = self.generate(target)
+        self.assertFalse(report["registry_vendored"])
+        self.assertFalse((target / ".cargo").exists())
+        self.assertFalse((target / "rust-vendor").exists())
+
+    def test_dependency_export_checks_complete_file_set_identity_and_checksum(self):
+        from hashlib import sha256
+        vendor = self.root / "rust-vendor"
+        crate = vendor / "fixture-0.0.1"
+        crate.mkdir(parents=True)
+        manifest = b'[package]\nname="fixture"\nversion="0.0.1"\n'
+        digest = sha256(b"trusted package").hexdigest()
+        lock = ('version = 4\n[[package]]\n' + manifest.decode().split("\n", 1)[1] +
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n' +
+                f'checksum = "{digest}"\n').encode()
+        cargo = crate / "Cargo.toml"
+        cargo.write_bytes(manifest)
+        checks = crate / ".cargo-checksum.json"
+        record = {"package": digest, "files": {"Cargo.toml": sha256(manifest).hexdigest()}}
+        checks.write_text(json.dumps(record))
+        sdk.verify_vendor(vendor, lock)
+        for path, data in (
+            (checks, json.dumps(record | {"package": "f" * 64}).encode()),
+            (checks, json.dumps(record | {"files": {}}).encode()),
+            (crate / "unexpected", b"extra"),
+            (cargo, manifest + b"# changed"),
+        ):
+            old = path.read_bytes() if path.exists() else None
+            path.write_bytes(data)
+            with self.subTest(path=path.name), self.assertRaises(sdk.Drift):
+                sdk.verify_vendor(vendor, lock)
+            if old is None:
+                path.unlink()
+            else:
+                path.write_bytes(old)
+        wrong = manifest.replace(b"fixture", b"foreign")
+        cargo.write_bytes(wrong)
+        checks.write_text(json.dumps(record | {"files": {"Cargo.toml": sha256(wrong).hexdigest()}}))
+        with self.assertRaises(sdk.Drift):
+            sdk.verify_vendor(vendor, lock)
+        with self.assertRaises(sdk.Drift):
+            sdk.verify_vendor(vendor, lock.replace(b"registry+", b"git+"))
 
     def test_move_outside_the_checkout_and_edit_only_author_files(self):
         original = self.root / "starter"

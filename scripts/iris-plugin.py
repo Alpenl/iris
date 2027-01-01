@@ -616,7 +616,7 @@ def _copy_sdk_sources(target: Path, sdk: Path) -> None:
         shutil.copyfile(src, dest)
 
 
-def _write_scaffold_lock(build: Path, sdk: Path) -> None:
+def _write_scaffold_lock(build: Path, sdk: Path, *, sources_dir: str = "vendor") -> None:
     """Reuse the standalone guest's registry pins without invoking Rust during init."""
     fixture = sdk / "tests/fixtures/rust/Cargo.lock"
     header, *entries = fixture.read_text(encoding="utf-8").split("[[package]]")
@@ -627,7 +627,7 @@ def _write_scaffold_lock(build: Path, sdk: Path) -> None:
             packages[(pkg["name"], pkg["version"])] = entry.strip()
     # The generated workspace also includes both vendored crates, so Cargo
     # resolves their dev dependencies, unlike the standalone guest fixture.
-    manifests = [build / "Cargo.toml", *(build / "vendor" / name / "Cargo.toml" for name in SCAFFOLD_PINS)]
+    manifests = [build / "Cargo.toml", *(build / sources_dir / name / "Cargo.toml" for name in SCAFFOLD_PINS)]
     for manifest in manifests:
         data = tomllib.loads(manifest.read_text(encoding="utf-8"))
         if "package" in data:
@@ -660,7 +660,7 @@ def _scaffold_config_validator(target: Path, sdk_path: Path | None) -> None:
     _write_scaffold_lock(build, sdk)
 
 
-def _render_cargo_toml(crate_name: str, version: str, description: str) -> str:
+def _render_cargo_toml(crate_name: str, version: str, description: str, *, sources_dir: str = "vendor") -> str:
     return f"""[workspace]
 resolver = "2"
 default-members = ["."]
@@ -687,7 +687,7 @@ workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-iris-plugin-sdk = {{ path = "vendor/iris-plugin-sdk" }}
+iris-plugin-sdk = {{ path = "{_toml_escape(sources_dir)}/iris-plugin-sdk" }}
 
 [profile.release]
 opt-level = "z"

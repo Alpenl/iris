@@ -915,6 +915,33 @@ def checked_webdav_candidate(path: Path, repo_root: Path = REPO_ROOT) -> tuple[d
     return manifest, expected
 
 
+def _portable_guide(source: str, out_dir: Path) -> str:
+    """Only export the author section and explicitly shipped, local links."""
+    guide, boundary, _ = source.partition("<!-- repository-only -->")
+    if not boundary:
+        raise ValueError("missing author guide boundary")
+    links = {
+        "../../tests/fixtures/sdk/0.0.10/zh-Hans.md": "sdk/0.0.10/zh-Hans.md",
+        "templates/viewer.md": "../sdk/README.md",
+        "tests/author_archive.py": "../author_tools/author_archive.py",
+    }
+    guide = re.sub(r"\]\(([^)]+)\)", lambda m: "](" + links.get(m[1], m[1]) + ")", guide)
+    guide = (
+        "本目录中的 [SDK 索引](sdk/README.md) 可单独阅读。以下命令请在独立空目录中运行，"
+        "将 `iris-cli` 换成已核对的 `author_tools/iris-cli` 绝对路径，"
+        "将 `example-reference` 换成 `public_reference/sdk` 的完整路径。"
+        "Rust 示例请复制整个 `sdk` 目录后按副本内的 [说明](../sdk/README.md) 操作。"
+        "请勿改写冻结原件。随附的 [WebDAV 候选说明](../webdav/README.md) 记录其授权边界。\n\n"
+        + guide.rstrip() + "\n"
+    )
+    for href in re.findall(r"\]\(([^)]+)\)", guide):
+        target = (out_dir / "public_reference" / href).resolve()
+        if (Path(href).is_absolute() or "\\" in href or ":" in href
+                or not target.is_relative_to(out_dir) or not target.is_file()):
+            raise ValueError("broken or external link in exported author guide")
+    return guide
+
+
 def freeze_handoff(
     out_dir: Path,
     *,
@@ -922,6 +949,7 @@ def freeze_handoff(
     iris_cli: Path,
     webdav_package: Path,
     deno_bin: Path | None = None,
+    vendor_cargo: Path | None = None,
     cargo_target_dir: Path | None = None,
     pdf_worker: Path | None = None,
     repo_root: Path = REPO_ROOT,
@@ -935,6 +963,13 @@ def freeze_handoff(
         raise ValueError(f"--out must be a new or empty directory: {out_dir}")
 
     provider, candidate = checked_webdav_candidate(webdav_package, repo_root)
+    # The checked-in generator is trusted. Never import Python from a caller's snapshot.
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from tools.cli import sdk_reference as sdk
+    artifacts = sdk.verify(repo_root, repo_root / sdk.FIXTURES)
+    if vendor_cargo is not None:
+        sdk.check_cargo(vendor_cargo, out_dir)
     iris_bin = iris_bin.resolve(strict=True)
     iris_cli = iris_cli.resolve(strict=True)
     if deno_bin is not None:
@@ -964,8 +999,7 @@ def freeze_handoff(
             newline="\n",
         )
 
-    # 2. `sdk`: public `crates/iris-api`, `crates/iris-plugin-sdk`, standalone workspace shim,
-    #    licenses, and public `tools/cli/templates` (ZERO host internal source code!)
+    # 2. A complete, locked copy of the editable viewer and its public SDK.
     sdk_dir = out_dir / "sdk"
     sdk_dir.mkdir()
     _copy_filtered_tree(repo_root / "crates/iris-api", sdk_dir / "crates/iris-api", skip_dirs=skip_build)
@@ -974,21 +1008,9 @@ def freeze_handoff(
     )
     _copy_filtered_tree(repo_root / "tools/cli/templates", sdk_dir / "templates", skip_dirs=skip_build)
     shutil.copy2(repo_root / "LICENSE-MIT", sdk_dir / "LICENSE-MIT")
-    # Standalone virtual workspace manifest so external Rust/Wasm authors can compile against
-    # `sdk/crates/iris-plugin-sdk` completely outside the Iris repo without host internals.
-    (sdk_dir / "Cargo.toml").write_text(
-        '[workspace]\n'
-        'members = ["crates/iris-api", "crates/iris-plugin-sdk"]\n'
-        'resolver = "2"\n\n'
-        '[workspace.package]\n'
-        'edition = "2024"\n'
-        'rust-version = "1.100"\n'
-        'license = "MIT"\n\n'
-        '[workspace.lints.rust]\n'
-        'unsafe_op_in_unsafe_fn = "deny"\n',
-        encoding="utf-8",
-        newline="\n",
-    )
+    sdk.write_rust_project(sdk_dir, artifacts, root=repo_root, sources_dir="crates", viewer=True)
+    if vendor_cargo is not None:
+        sdk.vendor_dependencies(sdk_dir, vendor_cargo)
 
     # 3. Freeze the actual source package; no official installation approval is implied.
     webdav_dir = out_dir / "webdav"
@@ -1022,12 +1044,17 @@ def freeze_handoff(
     tools_dir = out_dir / "author_tools"
     tools_dir.mkdir()
     shutil.copy2(iris_cli, tools_dir / iris_cli.name)
+    (tools_dir / "author_archive.py").write_bytes(sdk.read(repo_root, "tools/cli/tests/author_archive.py"))
     tools_meta: dict[str, object] = {
         "iris_cli": iris_cli.name,
         "iris_cli_sha256": b3.sha256_file(iris_cli),
+        "registry_vendored": vendor_cargo is not None,
     }
     if deno_bin is not None:
-        tools_meta["deno_path"] = str(deno_bin)
+        if (tools_dir / deno_bin.name).exists() or deno_bin.name == "tools-manifest.json":
+            raise ValueError("Deno executable conflicts with another author tool")
+        shutil.copy2(deno_bin, tools_dir / deno_bin.name)
+        tools_meta["deno"] = deno_bin.name
         tools_meta["deno_sha256"] = b3.sha256_file(deno_bin)
     (tools_dir / "tools-manifest.json").write_text(
         json.dumps(tools_meta, indent=2, sort_keys=True) + "\n",
@@ -1039,8 +1066,9 @@ def freeze_handoff(
     #    historical 0.0.3/0.0.9 snapshots) + `tools/cli/README.md`
     ref_dir = out_dir / "public_reference"
     ref_dir.mkdir()
-    _copy_filtered_tree(repo_root / "tests/fixtures/sdk", ref_dir / "sdk", skip_dirs=skip_build)
-    shutil.copy2(repo_root / "tools/cli/README.md", ref_dir / "CLI-README.md")
+    sdk.export(ref_dir / "sdk", artifacts)
+    guide = _portable_guide(sdk.read(repo_root, "tools/cli/README.md").decode(), out_dir)
+    (ref_dir / "CLI-README.md").write_text(guide, encoding="utf-8", newline="\n")
 
     # Fail closed if any host internal directory slipped into the handoff staging area.
     _assert_zero_host_internals(out_dir)
@@ -1059,7 +1087,6 @@ def freeze_handoff(
     manifest = {
         "schema_version": 1,
         "repo_commit": _git_head_commit(repo_root),
-        "staging_dir": str(out_dir),
         "zero_host_internals_verified": True,
         "overall_sha256": overall_hasher.hexdigest(),
         "inputs": inputs_summary,
@@ -1073,6 +1100,7 @@ def freeze_handoff(
     return {
         "command": "freeze-handoff",
         "manifest": str(manifest_path),
+        "manifest_sha256": b3.sha256_file(manifest_path),
         "overall_sha256": manifest["overall_sha256"],
         "categories": {
             cat: {
@@ -1085,11 +1113,19 @@ def freeze_handoff(
     }
 
 
-def verify_frozen(manifest_path: Path) -> dict:
+def verify_frozen(manifest_path: Path, *, manifest_sha256: str | None = None) -> dict:
     """Re-hash all 5 frozen inputs against `FROZEN-INPUTS.json` and fail on any drift."""
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError("frozen manifest must be a regular file")
     manifest_path = manifest_path.resolve(strict=True)
     staged_root = manifest_path.parent
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if {p.name for p in staged_root.iterdir()} != {*FROZEN_INPUT_CATEGORIES, manifest_path.name}:
+        raise ValueError("only the five frozen input categories and manifest are allowed")
+    raw = manifest_path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if manifest_sha256 is not None and manifest_sha256 != digest:
+        raise ValueError("frozen manifest SHA-256 differs from independent record")
+    manifest = json.loads(raw)
     if manifest.get("schema_version") != 1:
         raise ValueError(f"unsupported FROZEN-INPUTS.json schema_version: {manifest.get('schema_version')!r}")
 
@@ -1111,6 +1147,8 @@ def verify_frozen(manifest_path: Path) -> dict:
         expected = expected_inputs[category]
         actual_files, actual_agg = _hash_directory_tree(staged_root / category)
         expected_files = expected["files"]
+        if expected.get("file_count") != len(actual_files):
+            mismatches.append(f"{category}: file count differs")
         if actual_files != expected_files:
             missing = sorted(set(expected_files) - set(actual_files))
             extra = sorted(set(actual_files) - set(expected_files))
@@ -1155,6 +1193,8 @@ def verify_frozen(manifest_path: Path) -> dict:
     return {
         "command": "verify-frozen",
         "manifest": str(manifest_path),
+        "manifest_sha256": digest,
+        "manifest_digest_matched": manifest_sha256 is not None,
         "overall_sha256": actual_overall,
         "categories": verified_categories,
         "all_5_byte_identical": True,
@@ -1732,11 +1772,14 @@ def main(argv: list[str] | None = None) -> int:
     frz.add_argument("--iris-cli", type=Path, required=True)
     frz.add_argument("--webdav-package", type=Path, required=True)
     frz.add_argument("--deno", type=Path, default=None)
+    frz.add_argument("--vendor-cargo", type=Path, metavar="ABSOLUTE_CARGO",
+                     help="include locked registry crates from the offline cache for a cold Rust build")
     frz.add_argument("--cargo-target-dir", type=Path, default=None)
     frz.add_argument("--pdf-worker", type=Path, default=None)
 
     vfz = sub.add_parser("verify-frozen")
     vfz.add_argument("--manifest", type=Path, required=True)
+    vfz.add_argument("--manifest-sha256", help="verify the independently recorded manifest digest")
 
     vw = sub.add_parser("verify-webdav")
     vw.add_argument("--iris-bin", type=Path, required=True)
@@ -1767,11 +1810,12 @@ def main(argv: list[str] | None = None) -> int:
                 iris_cli=args.iris_cli,
                 webdav_package=args.webdav_package,
                 deno_bin=args.deno,
+                vendor_cargo=args.vendor_cargo,
                 cargo_target_dir=args.cargo_target_dir,
                 pdf_worker=args.pdf_worker,
             )
         elif args.command == "verify-frozen":
-            summary = verify_frozen(args.manifest)
+            summary = verify_frozen(args.manifest, manifest_sha256=args.manifest_sha256)
         elif args.command == "verify-webdav":
             summary = verify_webdav(
                 iris_bin=args.iris_bin,

@@ -151,6 +151,8 @@ class ReferenceTests(unittest.TestCase):
 
     def test_viewer_source_drift_blocks_generation_even_with_unchanged_artifacts(self):
         for relative, old, new, field in (
+            (sdk.VIEWER / "Cargo.lock", 'name = "itoa"', 'name = "other"', "registry"),
+            (sdk.SDK / "tests/fixtures/rust/Cargo.lock", 'version = "2.8.4"', 'version = "2.8.5"', "registry"),
             (sdk.VIEWER / "Cargo.lock", 'version = "0.0.10"', 'version = "0.0.9"', "iris-api"),
             (sdk.VIEWER / "Cargo.lock", ' "iris-api",', ' "iris-base",', "iris-plugin-sdk"),
             (sdk.VIEWER / "Cargo.toml", "iris-plugin-sdk =", "iris-base =", "dependencies"),

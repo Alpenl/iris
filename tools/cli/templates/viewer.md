@@ -1,6 +1,6 @@
 # Iris 查看器起步工程
 
-这个可独立移动的 Rust 工程使用 SDK 0.0.10 的查看器实验 1。复制整个目录后，在副本根目录操作。需要同版 `iris-cli`、Rust 1.100、`wasm32-unknown-unknown` 目标，以及本地已经备齐的 `Cargo.lock` 第三方依赖。`vendor/` 只含公开 Iris API、SDK、校验器源码和许可。命令不会下载依赖。
+这个可独立移动的 Rust 工程使用 SDK 0.0.10 的查看器实验 1。复制整个目录后，在副本根目录操作。需要同版 `iris-cli`、Rust 1.100、`wasm32-unknown-unknown` 目标，以及 `Cargo.lock` 锁定的第三方依赖。完整离线版含 `rust-vendor/` 和 `.cargo/config.toml`，复制时请保留隐藏目录。未附第三方源码时，需另备锁内各版本的离线缓存。两个版本均含公开 Iris API、SDK、校验器源码和许可。以下命令不会下载依赖。
 
 ## 检查和打包
 
@@ -38,6 +38,6 @@ iris-cli check candidate/example.viewer-v0.0.1.irisplugin
 
 1. 示例读取 `first\nsecond` 这 12 个 UTF-8 字节，不带末尾换行。即使没有扩展名，首部 `first\n` 也会匹配 `plugin.json` 中的 `magic_hex`。把 `id`、`name`、首部和 `src/lib.rs` 中的 `render` 改成自己的格式。保留 `viewer.experiment = 1`、`entry = "plugin.wasm"` 和唯一请求的 `read_selected_resource`。
 2. 把 `src/tests.rs` 中的样本、预期文字和失败输入一起更新。先验证错误首部、坏编码、过大输入和无效定位，再验证前后翻页。示例只接受完整且不超过 256 字节的输入。更大的资源可以按 `reference/0.0.10/zh-Hans.md` 请求下一段。授权由用户决定，插件拿不到路径或账号。
-3. 保留 `reference/`、`vendor/` 和依赖锁，在干净的工程副本中重跑检查。独立校验器可用 `cargo run --offline --locked -p iris-plugin-sdk --example validate-manifest --target-dir "$PWD/build" -- --dir .` 检查当前目录。
+3. 保留 `reference/`、SDK 源码、依赖锁及随附的离线依赖，在干净的工程副本中重跑检查。独立校验器可用 `cargo run --offline --locked -p iris-plugin-sdk --example validate-manifest --target-dir "$PWD/build" -- --dir .` 检查当前目录。
 
 `lint` 只检查声明。`check` 和 `pack` 静态检查 Wasm 段、导入与必需导出。使用上面的 `cargo test` 在 SDK 模拟宿主中回放样本，`iris-cli dev` 和 `iris-cli test` 不执行 Wasm。归档始终标为 `UNVERIFIED`，不授予资源权限，不安装或发布。真实宿主、来源和独立作者验收另行进行。

@@ -20,6 +20,7 @@ SDK = Path("crates/iris-plugin-sdk")
 EXAMPLE = Path("examples/plugins/notebook")
 VIEWER = SDK / "examples/viewer"
 SCRIPT_VIEWER = Path("tools/cli/templates/viewer.js")
+GUEST_LOCK = SDK / "tests/fixtures/rust/Cargo.lock"
 LEARNING = Path("tests/fixtures/learning")
 CURRENT = "0.0.10"
 PLAYBACK = "0.0.9"
@@ -29,7 +30,7 @@ FROZEN = "b0319076f31378304868380620feeb41e5c6814fe3b088624675e0c4797f66fa"
 # methods and experiments are not promoted by discovery or a glob.
 COMMANDS = ("seek_absolute", "seek_relative", "seek_percent")
 SOURCES = (
-    "Cargo.lock", API / "Cargo.toml", SDK / "Cargo.toml", SDK / "tests/fixtures/rust/Cargo.lock",
+    "Cargo.lock", API / "Cargo.toml", SDK / "Cargo.toml", GUEST_LOCK,
     SDK / "README.md", API / "src/lib.rs", API / "src/v2/wire.rs", API / "src/v2/mod.rs",
     SDK / "src/client.rs", SDK / "src/ui.rs", SDK / "src/window.rs", SDK / "src/ops.rs",
     SDK / "src/lib.rs", EXAMPLE / "plugin.json", EXAMPLE / "Cargo.toml", EXAMPLE / "src/lib.rs",
@@ -79,8 +80,22 @@ def between(source, path, start, end):
     return text[index:stop]
 
 
+def registry_packages(packages, path):
+    locked = {}
+    for p in packages:
+        if "source" not in p:
+            continue
+        identity = f"{p['name']}-{p['version']}"
+        require(p["source"] == "registry+https://github.com/rust-lang/crates.io-index"
+                and re.fullmatch("[a-f0-9]{64}", p.get("checksum", ""))
+                and identity not in locked, path, "registry", "invalid registry pin")
+        locked[identity] = p
+    require(locked, path, "registry", "missing registry pins")
+    return locked
+
+
 def check_versions(source):
-    for path in ("Cargo.lock", SDK / "tests/fixtures/rust/Cargo.lock", VIEWER / "Cargo.lock"):
+    for path in ("Cargo.lock", GUEST_LOCK, VIEWER / "Cargo.lock"):
         packages = tomllib.loads(source[Path(path)])["package"]
         for name in ("iris-api", "iris-plugin-sdk"):
             locked = [pkg for pkg in packages if pkg["name"] == name]
@@ -90,6 +105,9 @@ def check_versions(source):
                 require(locked[0].get("dependencies", []).count("iris-api") == 1,
                         path, name, "the locked SDK must resolve the candidate API")
         if path == VIEWER / "Cargo.lock":
+            guest_lock = tomllib.loads(source[GUEST_LOCK])["package"]
+            require(registry_packages(packages, path) == registry_packages(guest_lock, GUEST_LOCK),
+                    path, "registry", "viewer and standalone SDK dependency locks disagree")
             guest = [pkg for pkg in packages if pkg["name"] == "iris-viewer-example"]
             require(len(guest) == 1 and guest[0].get("dependencies") == ["iris-plugin-sdk"]
                     and "source" not in guest[0] and guest[0]["version"] == "0.0.1",
@@ -813,40 +831,117 @@ def export_learning(target: Path, artifacts: dict[str, bytes]):
                     file.write(item.read_bytes())
 
 
+def verify_vendor(directory: Path, lock: bytes):
+    """Require the exact registry crates and every file emitted by Cargo."""
+    locked = registry_packages(tomllib.loads(lock.decode())["package"], "Cargo.lock")
+    require(directory.is_dir() and not directory.is_symlink()
+            and {p.name for p in directory.iterdir()} == locked.keys(),
+            "rust-vendor", "registry", "missing or unexpected vendored dependency")
+    for key, package in locked.items():
+        folder = directory / key
+        require(folder.is_dir() and not folder.is_symlink(), key, "path", "invalid crate directory")
+        record = json.loads(read(folder, ".cargo-checksum.json"))
+        require(isinstance(record, dict) and record.get("package") == package["checksum"],
+                key, "checksum", "vendored package differs from Cargo.lock")
+        actual = {}
+        for path in folder.rglob("*"):
+            require(not path.is_symlink() and (path.is_file() or path.is_dir()),
+                    key, "path", "non-regular vendored input")
+            name = path.relative_to(folder).as_posix()
+            if path.is_file() and name != ".cargo-checksum.json":
+                with path.open("rb") as stream:
+                    actual[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        require("Cargo.toml" in actual and record.get("files") == actual,
+                key, "checksum", "vendored file missing, changed or unlisted")
+        crate = tomllib.loads(read(folder, "Cargo.toml").decode())["package"]
+        require(all(crate.get(k) == package[k] for k in ("name", "version")),
+                key, "registry", "crate identity differs from Cargo.lock")
+
+
+def check_cargo(cargo: Path, target: Path):
+    require(cargo.is_absolute() and cargo.is_file() and os.access(cargo, os.X_OK)
+            and not cargo.resolve().is_relative_to(target.resolve()),
+            "tool", "cargo", "use an absolute trusted Cargo executable outside the output")
+
+
+def vendor_dependencies(target: Path, cargo: Path):
+    """Explicit, offline-only dependency export. No build or guest code runs here."""
+    check_cargo(cargo, target)
+    lock = read(target, "Cargo.lock")
+    env = {k: os.environ[k] for k in (
+        "HOME", "USERPROFILE", "RUSTUP_HOME", "CARGO_HOME", "CARGO_TARGET_DIR",
+        "PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR",
+    ) if k in os.environ}
+    env.update(CARGO_NET_OFFLINE="true", RUSTUP_AUTO_INSTALL="0", CARGO_TERM_COLOR="never")
+    with tempfile.TemporaryDirectory(prefix=".iris-deps-", dir=target) as raw:
+        stage = Path(raw)
+        try:
+            result = subprocess.run(
+                [cargo, "vendor", "--offline", "--locked", "--versioned-dirs",
+                 "--manifest-path", target.resolve() / "Cargo.toml", "rust-vendor"],
+                cwd=stage, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=120,
+            )
+        except (subprocess.TimeoutExpired, OSError) as error:
+            raise Drift("tool", "cargo", "offline dependency export unavailable") from error
+        require(result.returncode == 0 and read(target, "Cargo.lock") == lock,
+                "Cargo.lock", "registry", "offline export failed, check lock and preloaded registry crates")
+        config = tomllib.loads(result.stdout.decode())
+        require(config == {"source": {"crates-io": {"replace-with": "vendored-sources"},
+                                     "vendored-sources": {"directory": "rust-vendor"}}},
+                "rust-vendor", "cargo", "unexpected dependency source configuration")
+        verify_vendor(stage / "rust-vendor", lock)
+        (target / ".cargo").mkdir()
+        (stage / "rust-vendor").rename(target / "rust-vendor")
+        with (target / ".cargo/config.toml").open("xb") as file:
+            file.write(result.stdout.strip().replace(b"\r\n", b"\n") + b"\n\n[net]\noffline = true\n")
+
+
+def write_rust_project(target: Path, artifacts: dict[str, bytes], *, root: Path, sources_dir: str, viewer: bool):
+    """Use the same editable guest and lock for a standalone export and a full SDK handoff."""
+    # Only run the maintained scaffold, never Python from the source or snapshot supplied by a caller.
+    tools = runpy.run_path(str(ROOT / "scripts/iris-plugin.py"))
+    if viewer:
+        crate = tomllib.loads(read(root, VIEWER / "Cargo.toml").decode())["package"]
+        manifest = tools["_render_cargo_toml"](crate["name"], crate["version"], "Selected resource viewer",
+                                              sources_dir=sources_dir)
+        manifest = manifest.replace("[package]\n", "[package]\npublish = false\n", 1)
+    else:
+        manifest = tools["_render_cargo_toml"]("iris-reference-test", "0.0.1", "Public SDK replay",
+                                              sources_dir=sources_dir)
+    (target / "Cargo.toml").write_bytes(manifest.encode())
+    tools["_write_scaffold_lock"](target, root / SDK, sources_dir=sources_dir)
+    source = target / "src"
+    source.mkdir()
+    destination = source
+    if viewer:
+        # Keep the editable project separate from the reference inputs.
+        # Cargo picks up the original example's unit tests and the shared
+        # SDK replay without adding any guest dependencies.
+        for name in ("lib.rs", "tests.rs"):
+            (source / name).write_bytes(read(root, VIEWER / "src" / name, size_limit=65536))
+        (target / "plugin.json").write_bytes(artifacts[f"{CURRENT}/plugin.json"])
+        (target / "README.md").write_bytes(read(root, "tools/cli/templates/viewer.md"))
+        (target / "tests").mkdir()
+        (target / "tests/reference.rs").write_bytes(b'#[path = "../reference/replay.rs"]\nmod replay;\n')
+        destination = target / "reference"
+        destination.mkdir()
+    else:
+        (source / "lib.rs").write_bytes(b"#[cfg(test)]\nmod replay;\n")
+    write_reference(destination, artifacts)
+
+
 def export(target: Path, artifacts: dict[str, bytes], *, consumer=False, viewer=False):
     """Always create a new destination. Never update the baseline in place."""
     target.mkdir()
-    destination = target
     if consumer or viewer:
-        # Reuse the official scaffold's offline SDK sources and exact registry
-        # pins. Never import code from a caller-supplied snapshot or run Cargo.
         tools = runpy.run_path(str(ROOT / "scripts/iris-plugin.py"))
         tools["_scaffold_sdk"](target, ROOT / SDK)
-        if viewer:
-            crate = tomllib.loads(read(ROOT, VIEWER / "Cargo.toml").decode())["package"]
-            manifest = tools["_render_cargo_toml"](crate["name"], crate["version"], "Selected resource viewer")
-            manifest = manifest.replace("[package]\n", "[package]\npublish = false\n", 1)
-        else:
-            manifest = tools["_render_cargo_toml"]("iris-reference-test", "0.0.1", "Public SDK replay")
-        (target / "Cargo.toml").write_bytes(manifest.encode())
-        tools["_write_scaffold_lock"](target, ROOT / SDK)
-        source = target / "src"
-        source.mkdir()
-        destination = source
-        if viewer:
-            # Keep the editable project separate from the reference inputs.
-            # Cargo picks up the original example's unit tests and the shared
-            # SDK replay without adding any guest dependencies.
-            for name in ("lib.rs", "tests.rs"):
-                (source / name).write_bytes(read(ROOT, VIEWER / "src" / name, size_limit=65536))
-            (target / "plugin.json").write_bytes(artifacts[f"{CURRENT}/plugin.json"])
-            (target / "README.md").write_bytes(read(ROOT, "tools/cli/templates/viewer.md"))
-            (target / "tests").mkdir()
-            (target / "tests/reference.rs").write_bytes(b'#[path = "../reference/replay.rs"]\nmod replay;\n')
-            destination = target / "reference"
-            destination.mkdir()
-        else:
-            (source / "lib.rs").write_bytes(b"#[cfg(test)]\nmod replay;\n")
+        write_rust_project(target, artifacts, root=ROOT, sources_dir="vendor", viewer=viewer)
+    else:
+        write_reference(target, artifacts)
+
+
+def write_reference(destination: Path, artifacts: dict[str, bytes]):
     for name, data in artifacts.items():
         path = destination / name
         path.parent.mkdir(exist_ok=True)
@@ -863,14 +958,29 @@ def main() -> int:
     group.add_argument("--export-viewer", type=Path, help="create an editable offline Wasm viewer with SDK tests")
     group.add_argument("--export-learning", type=Path, metavar="DIR",
                        help="export both learning plugins and the SDK to a new or empty directory")
+    parser.add_argument("--vendor-cargo", type=Path, metavar="ABSOLUTE_CARGO",
+                        help="include locked registry sources from the offline cache in a viewer or example")
     args = parser.parse_args()
     try:
         artifacts = generate(ROOT) if args.emit else verify(ROOT, args.snapshot or ROOT / FIXTURES)
         target = args.emit or args.export_example or args.export_viewer
+        if args.vendor_cargo:
+            require(args.export_example or args.export_viewer, "tool", "cargo",
+                    "use --vendor-cargo with --export-viewer or --export-example")
+            check_cargo(args.vendor_cargo, target)
         if args.export_learning:
             export_learning(args.export_learning, artifacts)
         elif target:
-            export(target, artifacts, consumer=args.export_example is not None, viewer=args.export_viewer is not None)
+            if target.exists() or target.is_symlink():
+                raise FileExistsError
+            with tempfile.TemporaryDirectory(dir=target.parent, prefix=".iris-export-") as temp:
+                project = Path(temp) / "project"
+                export(project, artifacts, consumer=args.export_example is not None, viewer=args.export_viewer is not None)
+                if args.vendor_cargo:
+                    vendor_dependencies(project, args.vendor_cargo)
+                target.mkdir()
+                for item in project.iterdir():
+                    item.rename(target / item.name)
     except Drift as error:
         print(json.dumps({"ok": False, "diagnostics": [error.issue]}))
         return 1
@@ -882,6 +992,7 @@ def main() -> int:
     print(json.dumps({"ok": True, "files": len(artifacts), "api_versions": [LEGACY, PLAYBACK, CURRENT],
                       "scope": "learning_projects" if args.export_learning else scope,
                       "consumer_created": bool(args.export_example or args.export_viewer or args.export_learning),
+                      "registry_vendored": bool(args.vendor_cargo),
                       "runtime_tested": False}))
     return 0
 
