@@ -8,10 +8,15 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import plistlib
 import runpy
+import struct
 import sys
+import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [
@@ -22,9 +27,11 @@ sys.path[:0] = [
 
 import iris_tasks
 import next_candidate as candidate
+import next_install as install
 import redelivery
 import preview as site_preview
 import site_delivery
+from test_next_install import header, windows_image
 
 GATE = runpy.run_path(str(ROOT / "scripts/release/check-release-gate.py"))
 PREVIEW_CHECKS = runpy.run_path(str(ROOT / "scripts/preview-next-checks.py"))
@@ -36,6 +43,75 @@ VERSION = "0.0.67"
 BUILD = 3
 REPO = "alpenl-next/iris-next"
 TAG = "next-v0.0.67-rc1"
+
+
+def _desktop_zip(target, *, channel="stable", commit=COMMIT, build=BUILD):
+    """Inert native headers, real Next metadata and ZIP layout. Never launch any member."""
+    windows = target.startswith("windows")
+    item = install.identity(target, "windows-zip" if windows else "macos-app", channel)
+    metadata = dict(schema=1, identity=item, version=VERSION, build=build, commit=commit)
+    worker = windows_image("KERNEL32.dll") if windows else header(target) + b"worker"
+    files = {item["executable"]: (header(target), True)}
+    if windows:
+        files["libmpv-2.dll"] = (windows_image(dll=True), False)
+    files["iris-pdf-worker.exe" if windows else "Contents/MacOS/iris-pdf-worker"] = worker, True
+    files["iris-pdf-worker.sha256" if windows else "Contents/Resources/iris-pdf-worker.sha256"] = (
+        (hashlib.sha256(worker).hexdigest() + "\n").encode(), False)
+    inputs = install.encode(dict(metadata, files={k: install.record(*v) for k, v in files.items()}))
+    additions, _ = install.generated(metadata, hashlib.sha256(inputs).hexdigest(), install._small)
+    files.update(additions)
+    rows = []
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w") as archive:
+        for path, (data, executable) in sorted(files.items()):
+            entry = zipfile.ZipInfo(item["root"] + "/" + path)
+            entry.create_system = 3
+            entry.external_attr = (0o100755 if executable else 0o100644) << 16
+            archive.writestr(entry, data)
+            rows.append(dict(path=path, op="copy", size=len(data), sha256=hashlib.sha256(data).hexdigest()))
+    return output.getvalue(), rows
+
+
+def _container(role):
+    if role == "windows-x64-installer":
+        return windows_image("USER32.dll")
+    if role == "linux-x64-appimage":
+        binary = bytearray(header("linux-x86_64"))
+        binary[8:11] = b"AI\x02"
+        squash = bytearray(b"hsqs" + bytes(128))
+        struct.pack_into("<HH", squash, 28, 4, 0)
+        struct.pack_into("<Q", squash, 40, 128)
+        return bytes(binary) + squash
+    block = plistlib.dumps({"resource-fork": {"blkx": [{"Name": role, "Data": b"mish" + bytes(256)}]}})
+    footer = bytearray(512)
+    struct.pack_into(">4sIIIQQQ", footer, 0, b"koly", 4, 512, 1, 0, 0, 512)
+    struct.pack_into(">QQ", footer, 216, 512, len(block))
+    return bytes(512) + block + bytes(footer)
+
+
+def _sources(folder, names):
+    vendor = b'[package]\nname="dummy"\nversion="1.0.0"\n'
+    checksum = "d" * 64
+    lock = (b'[[package]]\nname="dummy"\nversion="1.0.0"\n'
+            b'source="registry+https://github.com/rust-lang/crates.io-index"\n'
+            + f'checksum="{checksum}"\n'.encode())
+    media = b'{"schema":1}'
+    recipe = b"# test recipe"
+    data = {
+        "iris-source": {"Cargo.toml": f'[workspace.package]\nversion="{VERSION}"\n'.encode(),
+                        "Cargo.lock": lock, "rust-toolchain.toml": b'[toolchain]\nchannel="stable"',
+                        "LICENSE-MIT": b"fixture", "scripts/release/sources.lock.json": media,
+                        "scripts/release/build-media.py": recipe},
+        "rust-source": {"dummy-1.0.0/Cargo.toml": vendor, "dummy-1.0.0/.cargo-checksum.json": json.dumps(
+            dict(package=checksum, files={"Cargo.toml": hashlib.sha256(vendor).hexdigest()})).encode()},
+        "media-source": {"build-evidence/sources.lock.json": media, "iris-build-recipes/build-media.py": recipe},
+    }
+    for role, name in names.items():
+        with tarfile.open(folder / name, "w:gz") as archive:
+            for path, body in data[role].items():
+                member = tarfile.TarInfo(path)
+                member.size = len(body)
+                archive.addfile(member, io.BytesIO(body))
 
 
 def _run_record(**updates):
@@ -117,30 +193,179 @@ class NextCandidateGateTests(unittest.TestCase):
 
     def _populate_stage(self, *, omit_role: str | None = None, include_delta: bool = True):
         desktop = redelivery._packages(VERSION, BUILD)
-        for idx, (role, name) in enumerate(sorted(desktop.items()), 1):
+        entries = {}
+        for role, name in sorted(desktop.items()):
             if role == omit_role:
                 continue
-            body = f"iris-next-artifact:{role}:{idx}:".encode() + (b"X" * (256 + idx * 17))
+            if role.endswith("-zip"):
+                target = role.removesuffix("-zip").replace("x64", "x86_64")
+                body, entries[target] = _desktop_zip(target)
+            else:
+                body = _container(role)
             (self.stage / name).write_bytes(body)
         sources = {
             "iris-source": f"IrisNext-{VERSION}-b{BUILD}.iris-corresponding-source.tar.gz",
             "rust-source": f"IrisNext-{VERSION}-b{BUILD}.rust-corresponding-source.tar.gz",
             "media-source": f"IrisNext-{VERSION}-b{BUILD}.corresponding-source.tar.gz",
         }
-        for role, name in sources.items():
-            (self.stage / name).write_bytes(f"source:{role}".encode())
+        _sources(self.stage, sources)
         deltas = []
         if include_delta:
             delta_name = f"IrisNext-0.0.66-to-{VERSION}-macos-arm64.delta.zip"
-            (self.stage / delta_name).write_bytes(b"compact-delta")
+            changes = entries["macos-arm64"]
+            tree = "".join(f'F\t{r["path"]}\t{r["size"]}\t{r["sha256"]}\n' for r in changes)
+            with zipfile.ZipFile(self.stage / delta_name, "w") as archive:
+                archive.writestr("delta-manifest.json", json.dumps(dict(
+                    schema=1, platform="macos-arm64", from_version="0.0.66", to_version=VERSION,
+                    root_dir="Iris Next.app", entries=changes, deleted=[])))
             deltas.append({
                 "name": delta_name,
                 "platform": "macos-arm64",
                 "from_version": "0.0.66",
                 "target_kind": "mac_app_zip",
-                "target_tree_sha256": "c" * 64,
+                "target_tree_sha256": hashlib.sha256(tree.encode()).hexdigest(),
             })
         return desktop, sources, deltas
+
+    def build(self, sources, deltas, **overrides):
+        args = dict(version=VERSION, build=BUILD, commit=COMMIT, repository=REPO, tag=TAG,
+                    runs_snapshot=self.runs, jobs_snapshot=self.jobs, run_id=RUN_ID,
+                    coverage_sha256=self.coverage, source_files=sources, deltas=deltas)
+        return candidate.build_candidate(self.stage, **(args | overrides))
+
+    def test_payload_headers_metadata_and_corresponding_sources_are_checked_before_writing(self):
+        desktop, sources, deltas = self._populate_stage()
+        for role, name in (desktop | sources | {"delta": deltas[0]["name"]}).items():
+            path = self.stage / name
+            original = path.read_bytes()
+            path.write_bytes(f"label-only file {role}".encode())
+            with self.subTest(role=role):
+                with self.assertRaises(ValueError):
+                    self.build(sources, deltas)
+                self.assertFalse((self.stage / candidate.MANIFEST_FILENAME).exists())
+                self.assertFalse((self.stage / candidate.SUMS_FILENAME).exists())
+            path.write_bytes(original)
+        target = self.stage / desktop["macos-x64-zip"]
+        for changes in (dict(channel="preview"), dict(commit="a" * 40), dict(build=1), dict(channel="dev")):
+            target.write_bytes(_desktop_zip("macos-x86_64", **changes)[0])
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.build(sources, deltas)
+
+    def test_metadata_cannot_overwrite_a_prior_build_or_an_input_alias(self):
+        desktop, sources, deltas = self._populate_stage()
+        for name in (candidate.SUMS_FILENAME, candidate.MANIFEST_FILENAME):
+            target = self.stage / name
+            for link in (False, True):
+                original = self.root / "retained"
+                original.write_bytes(b"keep")
+                if link:
+                    target.hardlink_to(original)
+                else:
+                    target.write_bytes(b"keep")
+                with self.subTest(name=name, linked=link):
+                    with self.assertRaises(ValueError):
+                        self.build(sources, deltas)
+                    self.assertEqual(original.read_bytes(), b"keep")
+                    self.assertEqual(target.read_bytes(), b"keep")
+                    self.assertEqual({p.name for p in self.stage.iterdir()},
+                                     set(desktop.values()) | set(sources.values()) | {name, deltas[0]["name"]})
+                target.unlink()
+        swapped = (self.stage / sources["rust-source"])
+        swapped.rename(self.stage / candidate.SUMS_FILENAME)
+        with self.assertRaises(ValueError):
+            self.build(sources | {"rust-source": candidate.SUMS_FILENAME}, deltas)
+
+    def test_unbound_zip_members_and_missing_or_swapped_delta_payloads_fail(self):
+        desktop, sources, deltas = self._populate_stage()
+        package = self.stage / desktop["windows-x64-zip"]
+        original = package.read_bytes()
+        with zipfile.ZipFile(package, "a") as archive:
+            extra = zipfile.ZipInfo("Iris Next/another.txt")
+            extra.external_attr = 0o100644 << 16
+            archive.writestr(extra, b"unlisted")
+        with self.assertRaisesRegex(ValueError, "next-build"):
+            self.build(sources, deltas)
+        package.write_bytes(original)
+        delta = self.stage / deltas[0]["name"]
+        with zipfile.ZipFile(delta) as archive:
+            actual = json.loads(archive.read("delta-manifest.json"))
+        for change in ("missing", "wrong", "extra", "deleted", "mode", "control"):
+            body = deepcopy(actual)
+            with zipfile.ZipFile(delta, "w") as archive:
+                row = body["entries"][0]
+                if change in ("missing", "wrong"):
+                    row.update(op="replace", blob_id="0")
+                    if change == "wrong":
+                        archive.writestr("blobs/0", b"wrong bytes")
+                elif change == "extra":
+                    archive.writestr("unlisted", b"ignored")
+                elif change == "control":
+                    row.update(op="patch", patch_id="0", base_sha256="e" * 64,
+                               target_size=row.pop("size"), target_sha256=row.pop("sha256"))
+                    for suffix in ("ctrl", "extra", "diff"):
+                        archive.writestr("patches/0." + suffix, b"bad")
+                elif change == "mode":
+                    row["mode"] = 0o777
+                else:
+                    body["deleted"] = ["../outside"]
+                archive.writestr("delta-manifest.json", json.dumps(body))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.build(sources, deltas)
+        with self.assertRaisesRegex(ValueError, "another program tree"):
+            self.build(sources, [dict(deltas[0], target_tree_sha256="d" * 64)])
+
+    def test_command_rechecks_the_separately_kept_digest_and_redacts_errors(self):
+        _, sources, deltas = self._populate_stage()
+        shared = ["--dir", str(self.stage), "--coverage-sha256", self.coverage, "--commit", COMMIT]
+        for key, content in (("runs", self.runs), ("jobs", self.jobs)):
+            path = self.root / (key + ".json")
+            path.write_text(json.dumps(content), encoding="utf-8")
+            shared.extend(["--" + key, str(path)])
+        delta_index = self.root / "deltas.json"
+        delta_index.write_text(json.dumps(deltas), encoding="utf-8")
+        build = ["build", *shared, "--version", VERSION, "--build", str(BUILD), "--repository", REPO,
+                 "--tag", TAG, "--deltas", str(delta_index), "--run-id", str(RUN_ID)]
+        for key, name in sources.items():
+            build.extend(["--" + key, name])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(candidate.main(build), 0)
+        result = json.loads(out.getvalue())
+        self.assertTrue(result["built"])
+        self.assertIs(result["release_authorized"], False)
+        path = self.stage / candidate.MANIFEST_FILENAME
+        pinned = result["manifest_sha256"]
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), pinned)
+        verify = ["verify", *shared, "--manifest", str(path), "--manifest-sha256"]
+        for tail in (["d" * 64], [pinned, "--publication", str(self.root / "unverified.json")],
+                     [pinned, "--qualification", str(self.root / "missing-private-path.json")]):
+            errors = io.StringIO()
+            with self.subTest(tail=tail), contextlib.redirect_stderr(errors):
+                self.assertEqual(candidate.main(verify + tail), 1)
+                self.assertNotIn(str(self.root), errors.getvalue())
+                self.assertNotIn("missing-private-path", errors.getvalue())
+
+    def test_late_change_and_mismatched_job_identity_stop_handoff(self):
+        desktop, sources, deltas = self._populate_stage()
+        changed = self.stage / desktop["linux-x64-appimage"]
+        original = changed.read_bytes()
+        fingerprint = candidate._sha256_file
+
+        def swap(path):
+            result = fingerprint(path)
+            if path == changed:
+                changed.write_bytes(original[:-1] + b"Z")
+            return result
+
+        with patch.object(candidate, "_sha256_file", side_effect=swap), self.assertRaises(ValueError):
+            self.build(sources, deltas)
+        self.assertFalse((self.stage / candidate.MANIFEST_FILENAME).exists())
+        changed.write_bytes(original)
+        self.build(sources, deltas)
+        self.jobs["jobs"][0]["id"] += 1000
+        with self.assertRaisesRegex(ValueError, "checks"):
+            candidate.verify_candidate(self.stage, self.stage / candidate.MANIFEST_FILENAME,
+                                       runs_snapshot=self.runs, jobs_snapshot=self.jobs)
 
     def test_next_checks_gate_matches_preview_matrix_and_preserves_legacy_block(self):
         # Matrix parity between check-release-gate.py and preview-next-checks.py.
@@ -201,16 +426,20 @@ class NextCandidateGateTests(unittest.TestCase):
             source_files=sources,
             deltas=deltas,
         )
-        self.assertEqual(doc["schema"], 2)
+        self.assertEqual(doc["schema"], 3)
         self.assertEqual(doc["channel"], "next-candidate")
         self.assertIs(doc["legacy_latest_untouched"], True)
         self.assertEqual(doc["legacy_upgrade_prompt"], "disabled")
         self.assertIs(doc["release_authorized"], False)
-        self.assertIs(doc["candidate_qualified"], True)
+        self.assertNotIn("candidate_qualified", doc)
+        self.assertEqual(doc["checks"]["job_ids"], {job["name"]: job["id"] for job in self.jobs["jobs"]})
+        self.assertEqual(doc["zip_inputs"].keys(), {key for key in iris_tasks.RELEASE_FILES if key.endswith("-zip")})
+        self.assertEqual(doc["zip_inputs"]["macos-arm64-zip"]["tree_sha256"], deltas[0]["target_tree_sha256"])
         self.assertIs(doc["publish_approval_separate"], True)
         self.assertEqual(set(doc["artifacts"].keys()), iris_tasks.RELEASE_FILES)
 
         manifest_path = self.stage / candidate.MANIFEST_FILENAME
+        digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
         verified = candidate.verify_candidate(
             self.stage,
             manifest_path,
@@ -218,6 +447,7 @@ class NextCandidateGateTests(unittest.TestCase):
             jobs_snapshot=self.jobs,
             expected_commit=COMMIT,
             expected_coverage_sha256=self.coverage,
+            expected_manifest_sha256=digest,
         )
         self.assertEqual(verified, doc)
 
@@ -236,9 +466,12 @@ class NextCandidateGateTests(unittest.TestCase):
                 "--jobs", str(jobs_file),
                 "--commit", COMMIT,
                 "--coverage-sha256", self.coverage,
+                "--manifest-sha256", digest,
             ])
         self.assertEqual(rc, 0)
-        self.assertEqual(json.loads(out.getvalue()), {"release_authorized": False, "verified": True})
+        self.assertEqual(json.loads(out.getvalue()), dict(release_authorized=False, verified=True,
+                         manifest_sha256=digest, manual_review_required=True, platform_signatures_verified=False,
+                         history_audited=False))
 
     def test_rejects_missing_appimage_extra_files_tampering_and_policy_violations(self):
         # Missing Linux AppImage must fail build.
@@ -259,46 +492,25 @@ class NextCandidateGateTests(unittest.TestCase):
                 deltas=deltas,
             )
 
-        # Restore AppImage and verify full set, then inject every violation class.
+        # Restore AppImage and test policy before writing any metadata.
         desktop, sources, deltas = self._populate_stage()
-        doc = candidate.build_candidate(
-            self.stage,
-            version=VERSION,
-            build=BUILD,
-            commit=COMMIT,
-            repository=REPO,
-            tag=TAG,
-            runs_snapshot=self.runs,
-            jobs_snapshot=self.jobs,
-            run_id=RUN_ID,
-            coverage_sha256=self.coverage,
-            source_files=sources,
-            deltas=deltas,
-        )
-        manifest_path = self.stage / candidate.MANIFEST_FILENAME
-
         # 1. Non-0.0.x version and legacy repository refused.
         for bad_kwargs in (
             {"version": "0.1.0"},
             {"version": "1.0.0"},
             {"repository": "Alpenl/iris"},
             {"tag": "latest"},
+            {"tag": "next-v0.0.63"},
+            {"tag": "next-dev"},
+            {"build": True},
+            {"build": 65536},
+            {"coverage_sha256": "0" * 64},
         ):
             with self.subTest(bad_kwargs=bad_kwargs), self.assertRaises(ValueError):
-                candidate.build_candidate(
-                    self.stage,
-                    version=bad_kwargs.get("version", VERSION),
-                    build=BUILD,
-                    commit=COMMIT,
-                    repository=bad_kwargs.get("repository", REPO),
-                    tag=bad_kwargs.get("tag", TAG),
-                    runs_snapshot=self.runs,
-                    jobs_snapshot=self.jobs,
-                    run_id=RUN_ID,
-                    coverage_sha256=self.coverage,
-                    source_files=sources,
-                    deltas=deltas,
-                )
+                self.build(sources, deltas, **bad_kwargs)
+        doc = self.build(sources, deltas)
+        manifest_path = self.stage / candidate.MANIFEST_FILENAME
+        original_manifest = manifest_path.read_bytes()
 
         # 2. latest.json / latest.json.sig collision refused.
         for forbidden in ("latest.json", "latest.json.sig", "LATEST.JSON"):
@@ -321,13 +533,16 @@ class NextCandidateGateTests(unittest.TestCase):
             ("legacy_latest_untouched", False),
             ("release_authorized", True),
             ("publish_approval_separate", False),
+            ("candidate_qualified", True),
+            ("release_authorized", 0),
+            ("schema", 2),
             ("channel", "stable"),
         ):
             tampered = dict(doc, **{field: bad_val})
-            tampered_path = self.root / f"tampered-{field}.json"
-            tampered_path.write_text(json.dumps(tampered), encoding="utf-8")
+            manifest_path.write_bytes(candidate._manifest_bytes(tampered))
             with self.subTest(field=field), self.assertRaises(ValueError):
-                candidate.verify_candidate(self.stage, tampered_path, runs_snapshot=self.runs, jobs_snapshot=self.jobs)
+                candidate.verify_candidate(self.stage, manifest_path, runs_snapshot=self.runs, jobs_snapshot=self.jobs)
+        manifest_path.write_bytes(original_manifest)
 
         # 5. Tampered AppImage bytes refused.
         appimage = self.stage / desktop["linux-x64-appimage"]
@@ -390,10 +605,16 @@ class NextCandidateGateTests(unittest.TestCase):
         self.assertTrue(both["candidate_approved"])
         self.assertTrue(both["publish_approved"])
         self.assertIs(both["release_authorized"], False)
+        fake = "c" * 64
+        with self.assertRaisesRegex(ValueError, "invalid manifest digest"):
+            candidate.verify_approval_separation(doc, fake, dict(cand_approval, candidate_sha256=fake),
+                                                  dict(pub_approval, candidate_sha256=fake))
 
         # Reusing approval ID, self-approval, wrong stage, or mismatched digest MUST fail.
         for label, c_ov, p_ov in (
             ("reused_id", {}, {"approval_id": cand_approval["approval_id"]}),
+            ("same_id_case", {}, {"approval_id": cand_approval["approval_id"].upper()}),
+            ("premature", {}, {"reviewed_on": "2026-12-29"}),
             ("self_review_cand", {"reviewed_by": "builder-bot"}, {}),
             ("self_review_pub", {}, {"reviewed_by": "release-mgr"}),
             ("wrong_stage", {}, {"stage": "candidate-qualification"}),
@@ -440,6 +661,15 @@ class NextCandidateGateTests(unittest.TestCase):
         self.assertEqual(identity, (VERSION, BUILD, COMMIT, "stable"))
         self.assertEqual(set(checked.keys()), iris_tasks.RELEASE_FILES)
         self.assertIsNone(manifest)
+        renamed = deepcopy(doc)
+        renamed["artifacts"]["windows-x64-zip"]["name"] = "../outside"
+        for origin in (renamed, doc):
+            if origin is doc:
+                (self.stage / doc["artifacts"]["windows-x64-zip"]["name"]).write_bytes(b"swapped")
+            output = self.root / "unapproved-export"
+            with self.assertRaises(ValueError):
+                candidate.export_desktop_packages(self.stage, origin, output)
+            self.assertFalse(output.exists())
 
     def test_end_to_end_seven_artifact_site_preview_pause_erratum_and_switchback(self):
         if site_preview.legacy.git(
