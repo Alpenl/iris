@@ -939,6 +939,7 @@ pub(super) mod tests {
         extensionless_pdf_filename: String,
         unknown_filename: String,
         packages_dir: String,
+        source_provider: ProbePackageSpec,
         pdf_viewer: ProbePackageSpec,
         external: Option<ProbeExternalSpec>,
     }
@@ -1015,7 +1016,10 @@ pub(super) mod tests {
     #[test]
     #[ignore = "invoked by scripts/probe_batch4_webdav_v02.py with live loopback WebDAV servers and signed .irisplugin packages"]
     fn probe_batch4_external_webdav_v02() {
-        use crate::platform::pdf::host;
+        use crate::{
+            platform::pdf::host,
+            ui::sources::{probe_connection, probe_listing},
+        };
         use iris_app::{
             document::{DocumentError, DocumentView, PageTarget, PageText},
             resources::ReadPurpose,
@@ -1028,6 +1032,17 @@ pub(super) mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
 
+        let trust = LocalTrust::default();
+        let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust.clone());
+        assert!(center.source_offers(KEY).is_empty());
+        approve_and_install_probe_pkg(&root, &packages_dir, &trust, &spec.source_provider);
+        scan(&mut center, &root);
+        let source_id = &spec.source_provider.plugin_id;
+        let offers = center.source_offers(KEY);
+        assert_eq!(offers.len(), 1);
+        assert!(offers[0].label.contains(source_id));
+        assert!(center.inspect(|_, sessions| sessions.is_empty()).unwrap());
+        let vault = Arc::new(EphemeralVault::default());
         for (url, auth) in [
             (&spec.basic_url, None),
             (&spec.digest_url, None),
@@ -1040,12 +1055,19 @@ pub(super) mod tests {
                 Some(WebDavAuth::digest(&spec.username, &spec.wrong_password).unwrap()),
             ),
         ] {
-            assert_auth_required(url, auth, KEY.0);
+            let (mut session, lease) = probe_connection(&mut center, KEY, url, auth, vault.clone());
+            assert_eq!(
+                probe_listing(&mut center, &lease, &mut session),
+                Err(iris_plugin_host::webdav::Error::AuthRequired)
+            );
+            session.revoke();
+            center.release_source(&lease.sessions);
         }
 
-        let vault = Arc::new(EphemeralVault::default());
-        let check_listing = |url: &str, auth: WebDavAuth| {
-            let session = listed_session(url, auth, KEY.0, vault.clone());
+        let check_listing = |center: &mut PluginCenter, url: &str, auth: WebDavAuth| {
+            let (mut session, lease) =
+                probe_connection(center, KEY, url, Some(auth), vault.clone());
+            probe_listing(center, &lease, &mut session).unwrap();
             assert!(session.is_authenticated() && session.account() != 0);
             let names: Vec<&str> = session.rows().iter().map(|r| r.name.as_str()).collect();
             for expected in [
@@ -1058,26 +1080,29 @@ pub(super) mod tests {
                     "missing {expected} in {names:?}"
                 );
             }
-            session
+            (session, lease)
         };
 
-        let mut basic_session = check_listing(
+        let (mut basic_session, basic_source) = check_listing(
+            &mut center,
             &spec.basic_url,
             WebDavAuth::basic(&spec.username, &spec.password).unwrap(),
         );
-        drop(check_listing(
+        let (mut auto, auto_source) = check_listing(
+            &mut center,
             &spec.digest_url,
             WebDavAuth::auto(&spec.username, &spec.password).unwrap(),
-        ));
-        let mut digest_session = check_listing(
+        );
+        auto.revoke();
+        center.release_source(&auto_source.sessions);
+        let (mut digest_session, digest_source) = check_listing(
+            &mut center,
             &spec.digest_url,
             WebDavAuth::digest(&spec.username, &spec.password).unwrap(),
         );
 
-        let trust = LocalTrust::default();
         let pdf_store =
             approve_and_install_probe_pkg(&root, &packages_dir, &trust, &spec.pdf_viewer);
-        let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust.clone());
         scan(&mut center, &root);
 
         let pdf_stage = crate::platform::pdf::test_pdf_engine_if_available();
@@ -1161,6 +1186,7 @@ pub(super) mod tests {
             }
         }
         digest_session.revoke();
+        center.release_source(&digest_source.sessions);
         for win in [&mut win1, &mut win2] {
             assert!(win.page().is_none());
             assert_eq!(
@@ -1170,7 +1196,8 @@ pub(super) mod tests {
         }
         assert!(center.release_viewer_lease(&lease1) && center.release_viewer_lease(&lease2));
 
-        let mut digest_session2 = check_listing(
+        let (mut digest_session2, next_digest_source) = check_listing(
+            &mut center,
             &spec.digest_url,
             WebDavAuth::digest(&spec.username, &spec.password).unwrap(),
         );
@@ -1189,10 +1216,6 @@ pub(super) mod tests {
             center.release_viewer_lease(&lease);
         }
 
-        let relist = |s: &mut crate::ui::sources::TestWebDavSession| {
-            let r = s.request(s.folder().clone()).unwrap().run().unwrap();
-            s.receive(r).unwrap();
-        };
         pdf_store
             .uninstall(
                 &pdf_store
@@ -1206,7 +1229,7 @@ pub(super) mod tests {
             open_pdf(&mut center, &mut digest_session2, &spec.pdf_filename, 407).err(),
             Some(EMPTY)
         );
-        relist(&mut digest_session2);
+        probe_listing(&mut center, &next_digest_source, &mut digest_session2).unwrap();
 
         approve_and_install_probe_pkg(&root, &packages_dir, &trust, &spec.pdf_viewer);
         scan(&mut center, &root);
@@ -1318,7 +1341,7 @@ pub(super) mod tests {
                 Some(EMPTY)
             );
             assert_eq!(fs::read(&local_path).unwrap(), local_before);
-            relist(&mut digest_session2);
+            probe_listing(&mut center, &next_digest_source, &mut digest_session2).unwrap();
 
             approve_and_install_probe_pkg(&root, &packages_dir, &trust, &ext.spec);
             scan(&mut center, &root);
@@ -1337,6 +1360,30 @@ pub(super) mod tests {
             assert!(center.release_activation(&rest_lease.id));
         }
 
+        let index = digest_session2
+            .rows()
+            .iter()
+            .position(|item| item.name == spec.unknown_filename)
+            .unwrap();
+        let last = digest_session2.open(index).unwrap();
+        let reader = last
+            .source
+            .grant(ReadPurpose::Open, 0..last.size, last.expires)
+            .unwrap();
+        assert!(center.disable_plugin(ProfileMode::Normal, source_id));
+        assert_eq!(reader.read_at(0, 1), Err(ReadError::Revoked));
+        assert!(
+            basic_session
+                .request(basic_session.folder().clone())
+                .is_err()
+        );
+        assert!(
+            digest_session2
+                .request(digest_session2.folder().clone())
+                .is_err()
+        );
+        center.release_source(&basic_source.sessions);
+        center.release_source(&next_digest_source.sessions);
         basic_session.revoke();
         digest_session2.revoke();
         center.take_runner().shutdown().unwrap();

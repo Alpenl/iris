@@ -450,6 +450,12 @@ class Batch4WebDavServerTests(unittest.TestCase):
             self.assertEqual(res["basic_server"]["post_revoke_request_count"], 0)
             self.assertEqual(res["digest_server"]["post_revoke_request_count"], 0)
             self.assertEqual(captured_spec["unknown_filename"], "sample.cards")
+            source = captured_spec["source_provider"]
+            self.assertTrue(Path(source["release_dir"]).is_absolute())
+            self.assertEqual(source["plugin_id"], "trial.directory")
+            self.assertEqual(source["sha256_hex"], res["loopback_source"]["sha256"])
+            self.assertNotEqual(source["sha256_hex"], res["loopback_source"]["candidate_sha256"])
+            self.assertEqual(res["loopback_source"]["scope"], "isolated-third-party-test")
             self.assertTrue(Path(captured_spec["external"]["spec"]["release_dir"]).is_absolute())
 
 
@@ -704,7 +710,7 @@ class Batch4V03AndV10Tests(unittest.TestCase):
         args = dict(iris_bin=Path(), desktop_test=Path(), pdf_worker=Path(), packages_dir=Path())
         with self.assertRaisesRegex(ValueError, "requires --webdav-package"):
             webdav.verify_webdav(**args, windows_uia=True)
-        with self.assertRaisesRegex(ValueError, "require --windows-uia"):
+        with self.assertRaisesRegex(ValueError, "requires --windows-uia"):
             webdav.verify_webdav(**args, dev_source_bin=Path())
         with self.assertRaisesRegex(ValueError, "does not install"):
             sources.exercise(Path(), "pointer", dev_source=True)

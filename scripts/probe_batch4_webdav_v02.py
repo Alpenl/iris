@@ -895,9 +895,8 @@ def _git_head_commit(repo_root: Path) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def checked_webdav_candidate(path: Path, repo_root: Path = REPO_ROOT) -> tuple[dict, bytes]:
-    """Pin the exact two-file public candidate, including archive metadata."""
-    # Only staging needs the repository's deterministic official archive writer.
+def source_candidate(repo_root: Path = REPO_ROOT) -> tuple[dict, bytes]:
+    """Current two-file candidate, without release approval."""
     if __package__:
         from .official_packages import legacy
         from .release.next_install import _small
@@ -907,8 +906,16 @@ def checked_webdav_candidate(path: Path, repo_root: Path = REPO_ROOT) -> tuple[d
 
     project = repo_root / "plugins/bundled/webdav"
     parts = {name: _small(project / name) for name in ("plugin.json", "plugin.js")}
-    manifest = legacy.parse_evidence_json(parts["plugin.json"])
-    expected = legacy.packed(parts)
+    return legacy.parse_evidence_json(parts["plugin.json"]), legacy.packed(parts)
+
+
+def checked_webdav_candidate(path: Path, repo_root: Path = REPO_ROOT) -> tuple[dict, bytes]:
+    """Pin the exact two-file public candidate, including archive metadata."""
+    if __package__:
+        from .release.next_install import _small
+    else:
+        from release.next_install import _small
+    manifest, expected = source_candidate(repo_root)
     filename = f"{manifest['id']}-v{manifest['version']}.irisplugin"
     if path.name != filename or _small(path) != expected:
         raise ValueError(f"--webdav-package must match the exact source candidate {filename}")
@@ -1532,15 +1539,22 @@ def verify_webdav(
     webdav_package: Path | None = None,
     dev_source_bin: Path | None = None,
 ) -> dict:
-    """Exercise REAL loopback Basic + Digest WebDAV servers against ordinary desktop + pdf-worker."""
-    if windows_uia:
-        if webdav_package is None:
-            raise ValueError("--windows-uia requires --webdav-package")
-        checked_webdav_candidate(webdav_package)
-        if dev_source_bin is not None:
-            dev_source_bin = dev_source_bin.resolve(strict=True)
-    elif webdav_package is not None or dev_source_bin is not None:
-        raise ValueError("--webdav-package and --dev-source-bin require --windows-uia")
+    """Check a signed trial source with Basic, Digest, PDF and optional third-party viewers.
+
+    Only ordinary Windows UIA exercises the candidate's release approval.
+    """
+    if __package__:
+        from .probe_source_install import trial_archive
+    else:
+        from probe_source_install import trial_archive
+
+    if windows_uia and webdav_package is None:
+        raise ValueError("--windows-uia requires --webdav-package")
+    if dev_source_bin is not None:
+        if not windows_uia:
+            raise ValueError("--dev-source-bin requires --windows-uia")
+        dev_source_bin = dev_source_bin.resolve(strict=True)
+    candidate = source_candidate() if webdav_package is None else checked_webdav_candidate(webdav_package)
     iris_bin = iris_bin.resolve(strict=True)
     desktop_test = desktop_test.resolve(strict=True)
     pdf_worker = pdf_worker.resolve(strict=True)
@@ -1584,6 +1598,18 @@ def verify_webdav(
         root = Path(tmp).resolve()
         _verify_ordinary_binary_baseline(iris_bin, root, mpv_lib_dir=mpv_lib_dir)
 
+        # The transport + viewer test uses a freshly approved user package.
+        # Only the ordinary UIA route can establish release trust for the original.
+        descriptor, archive = trial_archive(*candidate)
+        source_stage = root / "test-source"
+        source_spec = b3.sign_release(
+            source_stage, secrets.token_bytes(32), plugin_id=descriptor["id"],
+            version=descriptor["version"], repository="offline/source-fixture",
+            archive_bytes=archive,
+        )
+        b3.verify_signed_spec(source_stage, source_spec)
+        source_dir = (source_stage / source_spec["release_dir"]).resolve()
+
         external_payload = None
         if external_package is not None and external_file is not None:
             ext_stage = root / "external-signed"
@@ -1626,6 +1652,7 @@ def verify_webdav(
                 "extensionless_pdf_filename": "opaque-pdf",
                 "unknown_filename": unknown_filename,
                 "packages_dir": str(packages_dir),
+                "source_provider": dict(source_spec, release_dir=str(source_dir)),
                 "pdf_viewer": pdf_viewer_spec,
                 "external": external_payload,
             }
@@ -1650,6 +1677,7 @@ def verify_webdav(
             # Immediately mark servers revoked and verify ZERO trailing requests arrive.
             basic_srv.mark_revoked()
             digest_srv.mark_revoked()
+            b3.verify_signed_spec(source_stage, source_spec)
             time.sleep(0.15)
 
             basic_audit = basic_srv.snapshot_audit()
@@ -1704,6 +1732,13 @@ def verify_webdav(
         "ordinary_binary": str(iris_bin),
         "pdf_worker": str(pdf_worker),
         "pdf_viewer_sha256": pdf_viewer_spec["sha256_hex"],
+        "loopback_source": {
+            "scope": "isolated-third-party-test",
+            "plugin_id": source_spec["plugin_id"],
+            "version": source_spec["version"],
+            "sha256": source_spec["sha256_hex"],
+            "candidate_sha256": b3.sha256_bytes(candidate[1]),
+        },
         "unknown_filename": unknown_filename,
         "external_package_verified": external_package is not None,
         "external_package_sha256": ext_pkg_sha_before,
@@ -1793,7 +1828,7 @@ def main(argv: list[str] | None = None) -> int:
     vw.add_argument("--external-expect", type=str, default=None)
     vw.add_argument("--mpv-lib-dir", type=Path, default=None)
     vw.add_argument("--windows-uia", action="store_true")
-    vw.add_argument("--webdav-package", type=Path, help="exact source candidate for --windows-uia")
+    vw.add_argument("--webdav-package", type=Path, help="pin the source candidate for loopback testing, required with --windows-uia")
     vw.add_argument("--dev-source-bin", type=Path, help="separate devtools UI rehearsal with a third-party ID")
 
     srv = sub.add_parser("serve")

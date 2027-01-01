@@ -1,7 +1,7 @@
 """Install the exact source candidate through the isolated player's own controls.
 
-Only the explicit development exercise creates a new third-party package. Its
-one-use approval can be opened only in the generated --dev-profile fixture.
+Only isolated tests and the explicit development exercise create third-party
+packages. The UI accepts a test approval only in the generated --dev-profile.
 """
 import argparse
 import hashlib

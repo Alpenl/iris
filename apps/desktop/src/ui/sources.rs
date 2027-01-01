@@ -11,6 +11,8 @@ mod http_url;
 mod media;
 pub(super) use media::{Playing, SourceRoot};
 mod provider;
+#[cfg(test)]
+pub(in crate::ui) use provider::tests::{probe_connection, probe_listing};
 mod queue;
 pub(super) use queue::RemoteQueue;
 mod render;

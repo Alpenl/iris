@@ -38,6 +38,15 @@ fn activate(center: &mut PluginCenter, login: bool) -> SourceLease {
 }
 
 fn connect(center: &mut PluginCenter, lease: &mut SourceLease, review: Review) -> Session {
+    connect_with_vault(center, lease, review, Arc::new(TestMemoryVault::default()))
+}
+
+fn connect_with_vault(
+    center: &mut PluginCenter,
+    lease: &mut SourceLease,
+    review: Review,
+    vault: Arc<TestMemoryVault>,
+) -> Session {
     let (endpoint, account) = review.target();
     assert!(lease.approved(endpoint, account).is_none());
     let ready = center
@@ -51,7 +60,6 @@ fn connect(center: &mut PluginCenter, lease: &mut SourceLease, review: Review) -
     assert!(center.authorize_source(lease, endpoint, account).is_err());
     assert!(lease.approved(endpoint.wrapping_add(1), account).is_none());
     assert!(lease.approved(endpoint, account.wrapping_add(1)).is_none());
-    let vault = Arc::new(TestMemoryVault::default());
     assert!(
         Review::new("https://wrong.invalid/")
             .unwrap()
@@ -75,6 +83,39 @@ fn arrange(
         panic!()
     };
     Listing(folder, rows, cursor)
+}
+
+// The external viewer exercise shares this exact installed source and
+// PluginCenter. A protocol-only Session would skip the plugin entirely.
+pub(in crate::ui) fn probe_connection(
+    center: &mut PluginCenter,
+    key: (u64, u64),
+    url: &str,
+    auth: Option<WebDavAuth>,
+    vault: Arc<TestMemoryVault>,
+) -> (Session, SourceLease) {
+    let offers = center.source_offers(key);
+    assert_eq!(offers.len(), 1);
+    let window = center.allocate_window_id();
+    let mut lease = center.enable_source(key, window, &offers[0]).unwrap();
+    assert!(center.submit_source(&lease, SourceInput::Request).is_err());
+    let review = match auth {
+        Some(auth) => Review::with_auth(url, auth),
+        None => Review::new(url),
+    }
+    .unwrap();
+    let session = connect_with_vault(center, &mut lease, review, vault);
+    (session, lease)
+}
+
+pub(in crate::ui) fn probe_listing(
+    center: &mut PluginCenter,
+    lease: &SourceLease,
+    session: &mut Session,
+) -> Result<(), Error> {
+    assert!(center.source_current(lease));
+    let listing = session.request(session.folder().clone())?.run()?;
+    session.receive(arrange(center, lease, listing))
 }
 
 #[test]
