@@ -781,19 +781,22 @@ impl Desktop {
             || self.player.phase() == Phase::Closed
             || profile != panel.profile
         {
-            if let Some(session) = &panel.session {
+            if let Some(id) = panel.session_id() {
                 if action == Action::Close
                     && self.mode == Mode::Normal
                     && self.player.phase() != Phase::Closed
                     && profile == panel.profile
-                    && !session.is_authenticated()
+                    && panel
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| !s.is_authenticated())
                 {
                     // Only explicitly queued files retain a provider reference.
                     // Drop the browser now, revoking every unqueued selection.
                     panel.session = None;
                     panel.provider = None;
                 } else {
-                    self.remote_queue.revoke_source(session.id());
+                    self.remote_queue.revoke_source(id);
                 }
             }
             panel.disconnect_with_ui(cx);
@@ -830,7 +833,7 @@ impl Desktop {
                 let Some(offer) = panel.provider.as_ref().map(|lease| lease.offer.clone()) else {
                     return;
                 };
-                if let Some(id) = panel.session.as_ref().map(Session::id) {
+                if let Some(id) = panel.session_id() {
                     self.remote_queue.revoke_source(id);
                 }
                 panel.disconnect_with_ui(cx);
@@ -838,7 +841,7 @@ impl Desktop {
                 return;
             }
             Action::Disconnect => {
-                if let Some(id) = panel.session.as_ref().map(Session::id) {
+                if let Some(id) = panel.session_id() {
                     self.remote_queue.revoke_source(id);
                 }
                 panel.disconnect_with_ui(cx);
