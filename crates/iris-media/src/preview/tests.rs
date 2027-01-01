@@ -182,4 +182,21 @@ fn a_poster_needs_no_player_and_respects_the_observed_file() {
         poster(&path, None, None, &stop),
         Err(Error::Closed)
     ));
+    assert_eq!(
+        resume_frame(&path, Duration::from_secs(1), (128, 72), &stop).err(),
+        Some(Error::Closed)
+    );
+    let live = CancelToken::new();
+    for bad_size in [
+        (0, 72),
+        (128, 0),
+        (4097, 16),
+        (1920, 1081),
+        (u32::MAX, u32::MAX),
+    ] {
+        assert_eq!(
+            resume_frame(&path, Duration::from_secs(1), bad_size, &live).err(),
+            Some(Error::ImageLimit)
+        );
+    }
 }

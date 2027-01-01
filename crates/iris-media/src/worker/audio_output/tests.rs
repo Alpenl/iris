@@ -4,31 +4,42 @@ use super::*;
 use iris_core::audio_output::{Channels, Downmix, MixLevel, OutputPolicy};
 use std::time::Duration;
 
-fn output() -> AudioOutput {
-    let mut output = AudioOutput::default();
-    output
-        .devices
-        .replace([("wasapi/headset", "Same"), ("wasapi/desk", "Same")].into_iter());
-    output
-}
-
-fn request(output: &AudioOutput, index: usize) -> OutputRequest {
-    OutputRequest {
-        device: output.snapshot().devices[index].choice,
-        policy: OutputPolicy::default(),
+pub(super) fn prop_ev(id: u64, name: &str, value: Value) -> Event {
+    Event::PropertyChange {
+        id,
+        name: name.into(),
+        value,
     }
 }
 
-fn read_reply(id: u64, field: Field, value: Value) -> Event {
+pub(super) fn read_named(id: u64, name: &str, value: Value) -> Event {
     Event::GetPropertyReply {
         id,
-        name: field.name().into(),
+        name: name.into(),
         error: 0,
         value,
     }
 }
 
-fn healthy(id: u64, operation: Operation, target: &Route) -> Event {
+fn output() -> AudioOutput {
+    let mut out = AudioOutput::default();
+    out.devices
+        .replace([("wasapi/headset", "Same"), ("wasapi/desk", "Same")].into_iter());
+    out
+}
+
+fn request(out: &AudioOutput, index: usize) -> OutputRequest {
+    OutputRequest {
+        device: out.snapshot().devices[index].choice,
+        policy: OutputPolicy::default(),
+    }
+}
+
+fn read_reply(id: u64, field: Field, value: Value) -> Event {
+    read_named(id, field.name(), value)
+}
+
+pub(super) fn healthy(id: u64, operation: Operation, target: &Route) -> Event {
     let Operation::Read(field) = operation else {
         return Event::CommandReply { id, error: 0 };
     };
@@ -44,20 +55,19 @@ fn healthy(id: u64, operation: Operation, target: &Route) -> Event {
 }
 
 fn drive(
-    output: &mut AudioOutput,
+    out: &mut AudioOutput,
     now: Instant,
     first: u64,
     moving: bool,
     mut reply: impl FnMut(u64, Operation, &Route) -> Event,
 ) -> Progress {
     for serial in first..first + 48 {
-        let mut response = None;
-        let progress = output.advance(serial, moving, now, |op, target| {
-            response = Some(reply(serial, op, target));
+        let mut resp = None;
+        match out.advance(serial, moving, now, |op, t| {
+            resp = Some(reply(serial, op, t));
             true
-        });
-        match progress {
-            Progress::Sent => output.observe(&response.unwrap(), now),
+        }) {
+            Progress::Sent => out.observe(&resp.unwrap(), now),
             other => return other,
         }
     }
@@ -66,15 +76,12 @@ fn drive(
 
 #[test]
 fn selection_needs_observed_configuration_an_active_driver_and_the_correct_clock_reply() {
-    let mut output = output();
-    let now = Instant::now();
-    let choice = request(&output, 1);
-    assert!(output.begin(choice, now));
-    assert!(!output.begin(choice, now));
-    let mut writes = Vec::new();
-    let mut clock_id = None;
+    let (mut out, now) = (output(), Instant::now());
+    let choice = request(&out, 1);
+    assert!(out.begin(choice, now) && !out.begin(choice, now));
+    let (mut writes, mut clock_id) = (Vec::new(), None);
     assert_eq!(
-        drive(&mut output, now, 2, true, |id, op, route| {
+        drive(&mut out, now, 2, true, |id, op, route| {
             if let Operation::Set(field) = op {
                 writes.push((field, route.option(field)));
             }
@@ -87,37 +94,33 @@ fn selection_needs_observed_configuration_an_active_driver_and_the_correct_clock
         Progress::Wait
     );
     assert_eq!(writes, [(Field::Device, "wasapi/headset".into())]);
-    assert_eq!(output.snapshot().status, OutputStatus::Applying);
+    assert_eq!(out.snapshot().status, OutputStatus::Applying);
     let id = clock_id.unwrap();
-    output.observe(&read_reply(id, Field::Clock, Value::Double(0.5)), now);
+    out.observe(&read_reply(id, Field::Clock, Value::Double(0.5)), now);
     assert_eq!(
-        drive(&mut output, now, id + 1, true, healthy),
+        drive(&mut out, now, id + 1, true, healthy),
         Progress::Applied
     );
-    let state = output.snapshot();
+    let state = out.snapshot();
     assert_eq!(state.status, OutputStatus::Ready);
     assert_eq!(state.selected, Some(choice.device));
-    assert_eq!(state.actual.unwrap().channels, 2);
-    assert_eq!(state.actual.unwrap().sample_rate, 48000);
+    let actual = state.actual.unwrap();
+    assert_eq!((actual.channels, actual.sample_rate), (2, 48000));
 }
 
 #[test]
 fn partial_change_is_rejected_only_after_previous_policy_and_device_are_restored() {
-    let mut output = output();
-    let now = Instant::now();
-    let old = request(&output, 1);
-    assert!(output.begin(old, now));
-    assert_eq!(
-        drive(&mut output, now, 2, false, healthy),
-        Progress::Applied
-    );
-    let mut change = request(&output, 2);
+    let (mut out, now) = (output(), Instant::now());
+    let old = request(&out, 1);
+    assert!(out.begin(old, now));
+    assert_eq!(drive(&mut out, now, 2, false, healthy), Progress::Applied);
+    let mut change = request(&out, 2);
     change.policy.channels = Channels::Surround51;
     change.policy.downmix.normalize = true;
-    assert!(output.begin(change, now));
+    assert!(out.begin(change, now));
     let mut writes = Vec::new();
     assert_eq!(
-        drive(&mut output, now, 30, false, |id, op, route| {
+        drive(&mut out, now, 30, false, |id, op, route| {
             if let Operation::Set(field) = op {
                 writes.push(field);
             }
@@ -129,10 +132,10 @@ fn partial_change_is_rejected_only_after_previous_policy_and_device_are_restored
         Progress::Wait
     );
     assert_eq!(writes, [Field::Normalize, Field::Channels, Field::Device]);
-    assert_eq!(output.snapshot().status, OutputStatus::Restoring);
+    assert_eq!(out.snapshot().status, OutputStatus::Restoring);
     let mut restored = Vec::new();
     assert_eq!(
-        drive(&mut output, now, 60, false, |id, op, route| {
+        drive(&mut out, now, 60, false, |id, op, route| {
             if let Operation::Set(field) = op {
                 restored.push((field, route.option(field)));
             }
@@ -140,48 +143,42 @@ fn partial_change_is_rejected_only_after_previous_policy_and_device_are_restored
         }),
         Progress::Rejected
     );
-    assert!(restored.contains(&(Field::Device, "wasapi/headset".into())));
-    assert!(restored.contains(&(Field::Channels, "stereo".into())));
-    assert!(restored.contains(&(Field::Normalize, "no".into())));
-    assert_eq!(output.snapshot().selected, Some(old.device));
-    assert_eq!(output.snapshot().policy, old.policy);
-    assert_eq!(output.snapshot().status, OutputStatus::Ready);
+    for expected in [
+        (Field::Device, "wasapi/headset"),
+        (Field::Channels, "stereo"),
+        (Field::Normalize, "no"),
+    ] {
+        assert!(restored.contains(&(expected.0, expected.1.into())));
+    }
+    let snap = out.snapshot();
+    assert_eq!(
+        (snap.selected, snap.policy, snap.status),
+        (Some(old.device), old.policy, OutputStatus::Ready)
+    );
 }
 
 #[test]
 fn lost_device_requires_fresh_explicit_selection_even_if_it_reappears() {
-    let mut output = output();
-    let now = Instant::now();
-    let old = request(&output, 1);
-    assert!(output.begin(old, now));
+    let (mut out, now) = (output(), Instant::now());
+    let old = request(&out, 1);
+    assert!(out.begin(old, now));
+    assert_eq!(drive(&mut out, now, 2, false, healthy), Progress::Applied);
+    assert!(out.begin(request(&out, 2), now));
+    out.devices.replace([("wasapi/desk", "Same")].into_iter());
+    out.changed_list();
     assert_eq!(
-        drive(&mut output, now, 2, false, healthy),
-        Progress::Applied
-    );
-    let replacement = request(&output, 2);
-    assert!(output.begin(replacement, now));
-    output
-        .devices
-        .replace([("wasapi/desk", "Same")].into_iter());
-    output.changed_list();
-    assert_eq!(
-        drive(&mut output, now, 20, false, |_, _, _| panic!("stale")),
+        drive(&mut out, now, 20, false, |_, _, _| panic!("stale")),
         Progress::Rejected
     );
-    output
-        .devices
+    out.devices
         .replace([("wasapi/headset", "Same"), ("wasapi/desk", "Same")].into_iter());
-    output.changed_list();
-    assert_eq!(output.snapshot().status, OutputStatus::Reselect);
-    assert!(output.snapshot().selected.is_none());
-    assert!(!output.begin(old, now));
-    let new = request(&output, 2);
-    assert!(output.begin(new, now));
-    assert_eq!(
-        drive(&mut output, now, 22, false, healthy),
-        Progress::Applied
-    );
-    assert_eq!(output.snapshot().selected, Some(new.device));
+    out.changed_list();
+    assert_eq!(out.snapshot().status, OutputStatus::Reselect);
+    assert!(out.snapshot().selected.is_none() && !out.begin(old, now));
+    let new = request(&out, 2);
+    assert!(out.begin(new, now));
+    assert_eq!(drive(&mut out, now, 22, false, healthy), Progress::Applied);
+    assert_eq!(out.snapshot().selected, Some(new.device));
 }
 
 #[test]

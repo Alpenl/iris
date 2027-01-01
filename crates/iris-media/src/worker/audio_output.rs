@@ -1,6 +1,5 @@
 //! One device menu and one asynchronous settings transaction per player.
 //! All requests use the transport's serial allocator and the existing pump.
-mod device_list;
 mod devices;
 mod policy;
 mod transaction;
@@ -79,7 +78,7 @@ impl AudioOutput {
             let raw = client
                 .get_property_string("audio-device-list")
                 .unwrap_or_default();
-            device_list::update(&mut self.devices, &raw);
+            self.devices.update_json(&raw);
             let Some(name) = self.devices.match_saved(digest) else {
                 client.set_property_string("mute", "yes")?;
                 self.lost = true;
@@ -174,7 +173,7 @@ impl AudioOutput {
                     Value::Str(raw) => raw.as_str(),
                     _ => "",
                 };
-                if device_list::update(&mut self.devices, raw) {
+                if self.devices.update_json(raw) {
                     self.changed_list();
                 }
             } else {
@@ -523,8 +522,307 @@ impl AudioOutput {
 }
 
 #[cfg(test)]
-mod captured;
+mod captured {
+    use super::tests::{healthy, prop_ev, read_named};
+    use super::*;
+    use iris_core::audio_output::MixLevel;
+
+    fn pcm() -> AudioOutput {
+        let (mut output, now) = (AudioOutput::default(), Instant::now());
+        for (k, v) in [
+            ("audio-device", Value::Str("auto".into())),
+            ("current-ao", Value::Str("wasapi".into())),
+            ("audio-out-params/channels", Value::Str("stereo".into())),
+            ("audio-out-params/samplerate", Value::Int(48000)),
+            ("audio-out-params/format", Value::Str("float".into())),
+        ] {
+            output.observe(&prop_ev(1, k, v), now);
+        }
+        output
+    }
+
+    fn voice() -> AudioEffects {
+        AudioEffects {
+            equalizer: Equalizer::Voice,
+            gain: MixLevel::new(3.5),
+        }
+    }
+
+    fn run(
+        output: &mut AudioOutput,
+        now: Instant,
+        base: u64,
+        af: &mut String,
+        reject: bool,
+    ) -> Progress {
+        for serial in base..base + 20 {
+            let mut reply = None;
+            let result = output.advance_effects(serial, true, now, |op, route| {
+                reply = Some(match op {
+                    EffectOp::Read => read_named(serial, "af", Value::Str(af.clone())),
+                    EffectOp::Write(graph) => {
+                        *af = graph;
+                        Event::CommandReply {
+                            id: serial,
+                            error: if reject { -10 } else { 0 },
+                        }
+                    }
+                    EffectOp::Verify(op @ Operation::Read(_)) => healthy(serial, op, route),
+                    EffectOp::Verify(_) => panic!("PCM verification must be read-only"),
+                });
+                true
+            });
+            if result != Progress::Sent {
+                return result;
+            }
+            output.observe(&reply.unwrap(), now);
+        }
+        panic!("unbounded effect verification")
+    }
+
+    #[test]
+    fn presets_are_static_and_default_clears_the_owned_graph() {
+        let (mut out, now, mut af) = (pcm(), Instant::now(), String::new());
+        let dev = out.snapshot().selected.unwrap();
+        for (i, (equalizer, filter)) in [
+            (Equalizer::Voice, "highpass=f=100"),
+            (Equalizer::BassBoost, "equalizer=f=80"),
+            (Equalizer::Cinema, "equalizer=f=10000"),
+            (Equalizer::LateNight, "dynaudnorm=f=150"),
+            (Equalizer::Flat, "volume=3.5dB"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let effects = AudioEffects {
+                equalizer,
+                ..voice()
+            };
+            assert!(out.begin_effects(dev, effects, now));
+            assert_eq!(
+                run(&mut out, now, 2 + i as u64 * 20, &mut af, false),
+                Progress::Applied
+            );
+            assert_eq!(out.snapshot().effects, effects);
+            assert!(af.contains(filter) && af.contains("volume=3.5dB"));
+        }
+        assert!(out.begin_effects(dev, AudioEffects::default(), now));
+        assert_eq!(run(&mut out, now, 130, &mut af, false), Progress::Applied);
+        assert!(af.is_empty());
+    }
+
+    #[test]
+    fn foreign_filters_and_unconfirmed_routes_are_never_replaced() {
+        let (now, mut out) = (Instant::now(), pcm());
+        let dev = out.snapshot().selected.unwrap();
+        assert!(!AudioOutput::default().begin_effects(dev, voice(), now));
+        assert!(out.begin_effects(dev, voice(), now));
+        let mut af = String::from("@marker:lavfi=[astats]");
+        assert_eq!(run(&mut out, now, 2, &mut af, false), Progress::Rejected);
+        assert_eq!(
+            (af.as_str(), out.snapshot().effects),
+            ("@marker:lavfi=[astats]", AudioEffects::default())
+        );
+        out.committed.policy.passthrough = Passthrough::All;
+        assert!(!out.begin_effects(dev, voice(), now));
+    }
+
+    #[test]
+    fn a_failed_edit_verifies_the_restore_before_retaining_the_previous_preset() {
+        let (mut out, now, mut af) = (pcm(), Instant::now(), String::new());
+        let dev = out.snapshot().selected.unwrap();
+        assert!(out.begin_effects(dev, voice(), now));
+        assert_eq!(run(&mut out, now, 2, &mut af, false), Progress::Applied);
+        let prev = af.clone();
+        assert!(out.begin_effects(dev, AudioEffects::default(), now));
+        assert_eq!(run(&mut out, now, 30, &mut af, true), Progress::Wait);
+        assert_eq!(out.snapshot().status, OutputStatus::Restoring);
+        assert_eq!(run(&mut out, now, 60, &mut af, false), Progress::Rejected);
+        assert_eq!(
+            (af, out.snapshot().effects, out.snapshot().status),
+            (prev, voice(), OutputStatus::Ready)
+        );
+    }
+
+    #[test]
+    fn wrong_receipt_cannot_authorize_a_write_or_unlock_a_late_one() {
+        let (mut out, now) = (pcm(), Instant::now());
+        let dev = out.snapshot().selected.unwrap();
+        assert!(out.begin_effects(dev, voice(), now));
+        assert_eq!(
+            out.advance_effects(2, true, now, |op, _| matches!(op, EffectOp::Read)),
+            Progress::Sent
+        );
+        out.observe(&read_named(1, "af", Value::Str(String::new())), now);
+        assert_eq!(
+            out.advance_effects(3, true, now, |_, _| panic!()),
+            Progress::Wait
+        );
+        out.observe(&read_named(2, "af", Value::Str(String::new())), now);
+        assert_eq!(
+            out.advance_effects(3, true, now, |op, _| matches!(op, EffectOp::Write(_))),
+            Progress::Sent
+        );
+        out.observe(&Event::CommandReply { id: 4, error: 0 }, now);
+        let expired = now + Duration::from_secs(4);
+        assert_eq!(
+            out.advance_effects(4, true, expired, |_, _| panic!()),
+            Progress::Retire
+        );
+    }
+
+    #[test]
+    fn confirmation_requires_the_whole_filter_and_disallows_a_foreign_tail() {
+        let (effects, spec, graph) = (voice(), graph_spec(voice()), effect_graph(voice()));
+        assert!(confirmed_graph(effects, &spec));
+        assert!(confirmed_graph(
+            effects,
+            &format!("@iris-effects:lavfi=graph=%{}%{graph}", graph.len())
+        ));
+        assert!(!confirmed_graph(
+            effects,
+            &format!("{spec},lavfi=[volume=9dB]")
+        ));
+        assert!(!confirmed_graph(AudioEffects::default(), &spec));
+    }
+
+    #[test]
+    fn locked_engine_accepts_effect_specs_on_the_null_sink() {
+        let client = super::super::open(0.into()).unwrap();
+        for effects in [voice(), AudioEffects::default()] {
+            client
+                .command(&["set", "af", &graph_spec(effects)])
+                .unwrap();
+            assert!(confirmed_graph(
+                effects,
+                &client.get_property_string("af").unwrap()
+            ));
+        }
+    }
+
+    #[test]
+    fn removal_after_a_filter_write_preserves_reselection_after_the_restore() {
+        let (mut out, now, mut af) = (pcm(), Instant::now(), String::new());
+        let dev = out.snapshot().selected.unwrap();
+        assert!(out.begin_effects(dev, voice(), now));
+        assert_eq!(run(&mut out, now, 2, &mut af, true), Progress::Wait);
+        out.observe(&prop_ev(21, "current-ao", Value::None), now);
+        assert_eq!(run(&mut out, now, 30, &mut af, false), Progress::Rejected);
+        let recovered = out.snapshot();
+        assert!(af.is_empty() && recovered.status == OutputStatus::Reselect);
+        assert!(recovered.actual.is_none() && recovered.selected.is_none());
+        assert!(recovered.menu().is_some() && !out.busy());
+    }
+}
+
 #[cfg(test)]
-mod null_playback;
+mod null_playback {
+    use super::*;
+    use crate::{Playback, timeline::CLIP};
+    use iris_core::{Action, AudioTrack, Receipt, Session, State};
+    use std::sync::mpsc::sync_channel;
+
+    #[test]
+    fn stale_settings_are_rejected_and_the_same_null_sink_playback_keeps_moving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output-interruption.mkv");
+        std::fs::write(&path, CLIP).unwrap();
+        let mut session = Session::default();
+        let id = session.begin().unwrap();
+        let old = OutputSnapshot {
+            status: OutputStatus::Reselect,
+            devices: AudioOutput::default().snapshot().devices,
+            ..Default::default()
+        };
+        assert!(session.observe(
+            id,
+            State {
+                output_menu: old.menu(),
+                ..State::default()
+            }
+        ));
+        let device = old.devices[0].choice;
+        let route = Action::AudioOutput(OutputRequest {
+            device,
+            policy: Default::default(),
+        });
+        let effects = Action::AudioEffects {
+            device,
+            effects: AudioEffects {
+                equalizer: Equalizer::Voice,
+                ..Default::default()
+            },
+        };
+        let (stale_route, stale_effect) = (
+            session.command(route).unwrap(),
+            session.command(effects).unwrap(),
+        );
+        let (wake, updates) = sync_channel(1);
+        let player = Playback::start(id, path, 0, move || {
+            let _ = wake.try_send(());
+        })
+        .unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        let (mut expected, mut receipts, mut resumed) = (None, Vec::new(), None);
+        loop {
+            updates
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+                .unwrap();
+            let Some(delivery) = player.take() else {
+                continue;
+            };
+            let u = delivery.unwrap();
+            assert!(u.id == id && session.observe(id, u.state));
+            assert!(
+                u.output.status == OutputStatus::Waiting
+                    && u.output.actual.is_none()
+                    && u.output.selected.is_none()
+                    && u.output.menu().is_none()
+                    && u.state.output_menu.is_none()
+                    && u.output.effects == AudioEffects::default()
+            );
+            assert!(session.command(route).is_none() && session.command(effects).is_none());
+            assert!(!u.state.ended && Instant::now() < until);
+            receipts.extend(u.receipts);
+            if let Some((ordinal, order)) = &expected {
+                let order: &[Receipt; 4] = order;
+                assert!(order.starts_with(&receipts));
+                if receipts.len() == order.len() {
+                    assert_eq!(u.state.audio.map(|t| t.ordinal), Some(*ordinal));
+                    let start = *resumed.get_or_insert(u.state.position);
+                    if u.state.position.saturating_sub(start) >= Duration::from_millis(250) {
+                        assert!(
+                            !u.state.paused && u.state.audio_delay_ms == 50 && u.state.volume == 0
+                        );
+                        break;
+                    }
+                }
+            } else if let Some(track) = u.state.audio.filter(|t| t.count == 2)
+                && u.state.position >= Duration::from_millis(50)
+            {
+                let ordinal = 3 - track.ordinal;
+                let select = session
+                    .command(Action::SelectAudio(AudioTrack { ordinal, ..track }))
+                    .unwrap();
+                let delay = session.command(Action::AudioDelayMs(50)).unwrap();
+                for cmd in [stale_route, stale_effect, select, delay] {
+                    player.send(cmd).unwrap();
+                }
+                expected = Some((
+                    ordinal,
+                    [
+                        Receipt::Rejected(stale_route),
+                        Receipt::Rejected(stale_effect),
+                        Receipt::Applied(select),
+                        Receipt::Applied(delay),
+                    ],
+                ));
+            }
+        }
+        player.shutdown().unwrap();
+        dir.close().unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests;

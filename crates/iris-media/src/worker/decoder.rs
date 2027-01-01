@@ -59,8 +59,6 @@ impl Settings {
         match name {
             "vid" => {
                 let next = track(value);
-                // The option is player-wide, the active decoder belongs
-                // to one track. Initial observations can arrive in any order.
                 if self.track.is_some() && self.track != next {
                     self.hardware = None;
                 }
@@ -88,17 +86,13 @@ impl Settings {
 
     pub(super) fn publish(&self, state: &mut State, pending: Option<Action>) {
         if !state.can_step_frames || self.track.is_none() {
-            state.hwdec = None;
-            state.hwdec_active = None;
-            state.deinterlace = None;
+            (state.hwdec, state.hwdec_active, state.deinterlace) = (None, None, None);
             return;
         }
         if matches!(pending, Some(Action::Hwdec(_))) {
-            // The old decoder may still be draining after the option changed.
             state.hwdec_active = None;
         } else {
-            state.hwdec = self.policy;
-            state.hwdec_active = self.hardware;
+            (state.hwdec, state.hwdec_active) = (self.policy, self.hardware);
         }
         if !matches!(pending, Some(Action::Deinterlace(_))) {
             state.deinterlace = self.fields;
@@ -153,31 +147,30 @@ impl Change {
         if !current.loaded || !current.can_step_frames() || current.state.ended || current.seeking {
             return None;
         }
-        let settings = &current.decoder;
+        let s = &current.decoder;
         let (key, expected) = match action {
-            Action::Hwdec(mode) if settings.policy.is_some() => {
-                // A software renderer cannot consume zero-copy GPU surfaces.
-                // Keep the native path on the same preflighted Mac backend.
-                let value = match mode {
-                    Hwdec::Off => "no",
-                    Hwdec::AutoSafe if settings.surface => "videotoolbox",
-                    Hwdec::AutoSafe => "auto-copy",
-                };
-                (HWDEC, value)
-            }
-            Action::Deinterlace(mode) if settings.fields.is_some() => {
-                let value = match mode {
+            Action::Hwdec(Hwdec::Off) if s.policy.is_some() => (HWDEC, "no"),
+            Action::Hwdec(Hwdec::AutoSafe) if s.policy.is_some() => (
+                HWDEC,
+                if s.surface {
+                    "videotoolbox"
+                } else {
+                    "auto-copy"
+                },
+            ),
+            Action::Deinterlace(mode) if s.fields.is_some() => (
+                FIELDS,
+                match mode {
                     DeinterlaceMode::Auto => "auto",
                     DeinterlaceMode::Yes => "yes",
                     DeinterlaceMode::No => "no",
-                };
-                (FIELDS, value)
-            }
+                },
+            ),
             _ => return None,
         };
         Some(Self {
             action,
-            track: settings.track?,
+            track: s.track?,
             key,
             expected,
             deadline: now + Duration::from_secs(3),
@@ -227,10 +220,7 @@ impl Change {
                     (Step::Waiting(Request::Read(ACTIVE)), 0, Value::Str(text))
                         if name == ACTIVE =>
                     {
-                        match hardware(text) {
-                            Some(active) => Step::Confirmed(Some(active)),
-                            None => Step::Failed,
-                        }
+                        hardware(text).map_or(Step::Failed, |a| Step::Confirmed(Some(a)))
                     }
                     (Step::Waiting(Request::Read(key)), 0, Value::Str(text))
                         if name == key && text == self.expected =>

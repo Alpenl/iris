@@ -67,9 +67,17 @@ impl SoftwareRenderer {
         let (mut stride, bytes) = layout(width, height)?;
         let mut size = [width as c_int, height as c_int];
         let mut block: c_int = 0;
-        // bgr0 requires a 4-byte-aligned address even for a byte slice.
-        let mut frame = vec![0u8; bytes + 3];
-        let offset = frame.as_ptr().align_offset(4);
+        // bgr0 requires a 4-byte-aligned address. System allocators already
+        // align >= 4-byte buffers; fall back to a +3 pad only if unaligned.
+        let mut frame = Vec::<u8>::with_capacity(bytes);
+        let fast_aligned = frame.as_ptr().align_offset(4) == 0;
+        let (ptr, offset) = if fast_aligned {
+            (frame.as_mut_ptr(), 0)
+        } else {
+            frame = vec![0u8; bytes + 3];
+            let off = frame.as_ptr().align_offset(4);
+            (frame[off..].as_mut_ptr(), off)
+        };
         let mut params = [
             param_ptr(sys::MPV_RENDER_PARAM_SW_SIZE, size.as_mut_ptr().cast()),
             param_ptr(
@@ -77,10 +85,7 @@ impl SoftwareRenderer {
                 c"bgr0".as_ptr().cast_mut().cast(),
             ),
             param(sys::MPV_RENDER_PARAM_SW_STRIDE, &mut stride),
-            param_ptr(
-                sys::MPV_RENDER_PARAM_SW_POINTER,
-                frame[offset..].as_mut_ptr().cast(),
-            ),
+            param_ptr(sys::MPV_RENDER_PARAM_SW_POINTER, ptr.cast()),
             param(sys::MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &mut block),
             END_PARAM,
         ];
@@ -90,15 +95,21 @@ impl SoftwareRenderer {
             unsafe { sys::mpv_render_context_render(self.0.ctx, params.as_mut_ptr()) },
             || "mpv_render_context_render(sw)".into(),
         )?;
-        // bgr0 leaves its fourth byte unspecified. Normalize it before copying
-        // or exposing the result to an alpha-compositing renderer.
-        for pixel in frame[offset..offset + bytes].as_chunks_mut::<4>().0 {
-            pixel[3] = 255;
+        if fast_aligned {
+            // SAFETY: `mpv_render_context_render` synchronously wrote `height * stride == bytes` bytes.
+            unsafe { frame.set_len(bytes) };
+        }
+        // bgr0 leaves its fourth byte unspecified. Normalize it with 4-byte word ORs.
+        let mask = u32::from_ne_bytes([0, 0, 0, 0xFF]);
+        // SAFETY: `ptr` is 4-byte-aligned and `bytes` is a multiple of 4 within `frame`.
+        let words = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u32>(), bytes / 4) };
+        for word in words {
+            *word |= mask;
         }
         if offset != 0 {
             frame.copy_within(offset..offset + bytes, 0);
+            frame.truncate(bytes);
         }
-        frame.truncate(bytes);
         Ok(frame)
     }
 

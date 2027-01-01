@@ -15,6 +15,8 @@ use std::{
 };
 
 mod animation;
+#[cfg(test)]
+pub(super) use animation::Patch;
 mod dng;
 mod icc;
 mod orientation;
@@ -299,20 +301,12 @@ fn inspect(path: &Path, stop: &CancelToken, staged: bool) -> Result<Option<Still
     if is_unsupported_ext || is_jxl_signature(header) {
         return Err(Error::ImageUnsupported);
     }
-    if is_dng {
-        if revision.len() > MAX_INPUT as u64 {
-            return Err(Error::ImageLimit);
-        }
-        if !dng::signature(header) {
-            return Err(Error::ImageUnsupported);
-        }
-    }
-    if is_tiff {
+    if is_dng || is_tiff {
         if revision.len() > MAX_INPUT as u64 {
             return Err(Error::ImageLimit);
         }
         if !tiff::signature(header) {
-            return Err(if tiff::is_bigtiff(header) {
+            return Err(if is_dng || tiff::is_bigtiff(header) {
                 Error::ImageUnsupported
             } else {
                 Error::Open
@@ -380,12 +374,12 @@ fn inspect(path: &Path, stop: &CancelToken, staged: bool) -> Result<Option<Still
     }))
 }
 
-struct Pixels {
-    size: (u32, u32),
+pub(super) struct Pixels {
+    pub(super) size: (u32, u32),
     /// Stored size of the source, only when `raw` was sampled down from it.
-    reduced_from: Option<(u32, u32)>,
-    orientation: u8,
-    raw: Vec<u8>,
+    pub(super) reduced_from: Option<(u32, u32)>,
+    pub(super) orientation: u8,
+    pub(super) raw: Vec<u8>,
 }
 
 fn pixel_count((w, h): (u32, u32)) -> Result<usize, Error> {
@@ -489,6 +483,26 @@ fn jpeg(data: &[u8], stop: &CancelToken) -> Result<Option<Pixels>, Error> {
     jpeg_sized(data, stop, None)
 }
 
+pub(in crate::worker) fn has_second_jpeg_frame(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 34 <= data.len() {
+        let (s0, s2) = (&data[i..i + 32], &data[i + 2..i + 34]);
+        let mut hit = false;
+        for k in 0..32 {
+            hit |= (s0[k] & s2[k]) == 0xff;
+        }
+        if hit
+            && data[i..(i + 35).min(data.len())]
+                .windows(4)
+                .any(|p| p == b"\xff\xd9\xff\xd8")
+        {
+            return true;
+        }
+        i += 32;
+    }
+    data[i..].windows(4).any(|p| p == b"\xff\xd9\xff\xd8")
+}
+
 fn jpeg_sized(
     data: &[u8],
     stop: &CancelToken,
@@ -498,7 +512,7 @@ fn jpeg_sized(
         bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions,
     };
     // Concatenated JPEG frames are a movie, not a static cover.
-    if data.windows(4).any(|pair| pair == b"\xff\xd9\xff\xd8") {
+    if has_second_jpeg_frame(data) {
         return Ok(None);
     }
     if !data.ends_with(b"\xff\xd9") {
@@ -544,7 +558,7 @@ fn webp(data: &[u8], stop: &CancelToken) -> Result<Option<Pixels>, Error> {
     }
     let size = decoder.dimensions();
     pixel_count(size)?;
-    validate_webp(data, size)?;
+    animation::webp::validate_still(data, size)?;
     decoder.set_memory_limit(MAX_METADATA);
     let metadata_error = |e| match e {
         image_webp::DecodingError::MemoryLimitExceeded => Error::ImageLimit,
@@ -556,35 +570,6 @@ fn webp(data: &[u8], stop: &CancelToken) -> Result<Option<Pixels>, Error> {
     let mut raw = buffer(decoder.output_buffer_size().ok_or(Error::ImageLimit)?)?;
     decoder.read_image(&mut raw).map_err(|_| Error::Open)?;
     decoded(size, orientation, raw, profile.as_deref(), stop)
-}
-
-// image-webp 0.2 validates VP8 against VP8X after allocating YUV planes.
-// Check the actual coded dimensions first, including even-byte RIFF padding.
-fn validate_webp(data: &[u8], canvas: (u32, u32)) -> Result<(), Error> {
-    let (header, mut chunks) = data.split_first_chunk::<12>().ok_or(Error::Open)?;
-    let len = u32::from_le_bytes(header[4..8].try_into().map_err(|_| Error::Open)?) as usize;
-    if len != data.len() - 8 {
-        return Err(Error::Open);
-    }
-    while !chunks.is_empty() {
-        let (header, rest) = chunks.split_first_chunk::<8>().ok_or(Error::Open)?;
-        let len = u32::from_le_bytes(header[4..].try_into().map_err(|_| Error::Open)?) as usize;
-        let (payload, next) = rest.split_at_checked(len).ok_or(Error::Open)?;
-        chunks = next.get(len % 2..).ok_or(Error::Open)?;
-        if &header[..4] == b"VP8 " {
-            let &[a, b, c, d] = payload
-                .get(6..10)
-                .and_then(|p| p.first_chunk())
-                .ok_or(Error::Open)?;
-            let edge = |x, y| u32::from(u16::from_le_bytes([x, y]) & 0x3fff);
-            let size = (edge(a, b), edge(c, d));
-            pixel_count(size)?;
-            if size != canvas {
-                return Err(Error::Open);
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

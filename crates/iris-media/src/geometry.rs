@@ -170,6 +170,7 @@ impl VideoLayout {
         }
         if swap {
             const TILE: usize = 32;
+            const STRIDE: usize = TILE + 1;
             let mut rotated = Vec::new();
             if rotated.try_reserve_exact(bgra.len()).is_err() {
                 return false;
@@ -177,7 +178,7 @@ impl VideoLayout {
             rotated.resize(bgra.len(), 0);
             let pixels = bgra.as_chunks::<4>().0;
             let dst = rotated.as_chunks_mut::<4>().0;
-            let mut tile = [[0_u8; 4]; TILE * TILE];
+            let mut tile = [[0_u8; 4]; TILE * STRIDE];
             for sy0 in (0..h).step_by(TILE) {
                 let th = (h - sy0).min(TILE);
                 let dst_col0 = if x { h - sy0 - th } else { sy0 };
@@ -189,28 +190,37 @@ impl VideoLayout {
                         let col = if x { th - 1 - dy } else { dy };
                         if y {
                             for (r, &px) in src_row.iter().rev().enumerate() {
-                                tile[r * TILE + col] = px;
+                                tile[r * STRIDE + col] = px;
                             }
                         } else {
                             for (r, &px) in src_row.iter().enumerate() {
-                                tile[r * TILE + col] = px;
+                                tile[r * STRIDE + col] = px;
                             }
                         }
                     }
                     for r in 0..tw {
                         let start = (dst_row0 + r) * h + dst_col0;
-                        dst[start..start + th].copy_from_slice(&tile[r * TILE..r * TILE + th]);
+                        dst[start..start + th].copy_from_slice(&tile[r * STRIDE..r * STRIDE + th]);
                     }
                 }
             }
             *bgra = rotated;
             std::mem::swap(width, height);
+        } else if y && !x {
+            // Single-pass SIMD row swap instead of reversing all pixels twice.
+            let row_bytes = w * 4;
+            let mut rest = bgra.as_mut_slice();
+            while rest.len() >= 2 * row_bytes {
+                let (top, tail) = rest.split_at_mut(row_bytes);
+                let (mid, bottom) = tail.split_at_mut(tail.len() - row_bytes);
+                top.swap_with_slice(bottom);
+                rest = mid;
+            }
         } else {
             let pixels = bgra.as_chunks_mut::<4>().0;
-            if y {
+            if x && y {
                 pixels.reverse();
-            }
-            if x != y {
+            } else {
                 for row in pixels.chunks_exact_mut(w) {
                     row.reverse();
                 }

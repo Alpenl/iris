@@ -3,19 +3,19 @@ use Progress::{Applied, Rejected, Send, Wait};
 use Request::{Read, Set};
 
 fn video(surface: bool) -> Observed {
-    let mut current = Observed {
+    let mut c = Observed {
         loaded: true,
         has_frame: true,
         decoder: Settings::new(surface),
         ..Observed::default()
     };
-    current.state.can_step_frames = true;
-    current.state.paused = true;
-    for (key, value) in [("vid", "3"), (HWDEC, "no"), (ACTIVE, "no"), (FIELDS, "no")] {
-        current.property(key, Value::Str(value.into()));
+    c.state.can_step_frames = true;
+    c.state.paused = true;
+    for (k, v) in [("vid", "3"), (HWDEC, "no"), (ACTIVE, "no"), (FIELDS, "no")] {
+        c.property(k, Value::Str(v.into()));
     }
-    current.decoder.publish(&mut current.state, None);
-    current
+    c.decoder.publish(&mut c.state, None);
+    c
 }
 
 fn reply(id: u64, name: &str, value: &str) -> Event {
@@ -27,6 +27,10 @@ fn reply(id: u64, name: &str, value: &str) -> Event {
     }
 }
 
+fn cmd_ok(id: u64) -> Event {
+    Event::CommandReply { id, error: 0 }
+}
+
 #[test]
 fn auto_requires_an_acknowledged_policy_and_independent_decoder_readback() {
     for (surface, policy, active) in [
@@ -34,18 +38,16 @@ fn auto_requires_an_acknowledged_policy_and_independent_decoder_readback() {
         (false, "auto-copy", "vaapi-copy"),
         (true, "videotoolbox", "videotoolbox"),
     ] {
-        let mut c = video(surface);
-        let now = Instant::now();
-        let action = Action::Hwdec(Hwdec::AutoSafe);
-        let mut change = Change::new(action, &c, now).unwrap();
+        let (mut c, now) = (video(surface), Instant::now());
+        let mut change = Change::new(Action::Hwdec(Hwdec::AutoSafe), &c, now).unwrap();
         assert_eq!(change.poll(&mut c, now), Send(Set("hwdec", policy)));
         c.property(HWDEC, Value::Str(policy.into()));
         c.decoder.publish(&mut c.state, Some(change.action));
         assert_eq!(c.state.hwdec, Some(Hwdec::Off));
         assert_eq!(c.state.hwdec_active, None);
-        change.observe(3, &Event::CommandReply { id: 2, error: 0 });
+        change.observe(3, &cmd_ok(2));
         assert_eq!(change.poll(&mut c, now), Wait);
-        change.observe(3, &Event::CommandReply { id: 3, error: 0 });
+        change.observe(3, &cmd_ok(3));
         assert_eq!(change.poll(&mut c, now), Send(Read("hwdec")));
         change.observe(4, &reply(4, "hwdec", policy));
         assert_eq!(change.poll(&mut c, now), Send(Read("hwdec-current")));
@@ -66,12 +68,11 @@ fn auto_requires_an_acknowledged_policy_and_independent_decoder_readback() {
 
 #[test]
 fn paused_restart_uses_the_fresh_decoder_read_when_the_observer_stays_unavailable() {
-    let mut c = video(false);
-    let now = Instant::now();
+    let (mut c, now) = (video(false), Instant::now());
     let mut change = Change::new(Action::Hwdec(Hwdec::AutoSafe), &c, now).unwrap();
     assert_eq!(change.poll(&mut c, now), Send(Set(HWDEC, "auto-copy")));
     change.observe(3, &Event::VideoReconfig);
-    change.observe(3, &Event::CommandReply { id: 3, error: 0 });
+    change.observe(3, &cmd_ok(3));
     change.observe(3, &Event::Seek);
     c.property(HWDEC, Value::Str("auto-copy".into()));
     c.property(ACTIVE, Value::None);
@@ -81,16 +82,12 @@ fn paused_restart_uses_the_fresh_decoder_read_when_the_observer_stays_unavailabl
     change.observe(4, &reply(4, HWDEC, "auto-copy"));
     assert_eq!(change.poll(&mut c, now), Send(Read(ACTIVE)));
     change.observe(5, &reply(5, ACTIVE, "videotoolbox-copy"));
-    // A new invalidation after the read, in the same event batch,
-    // prevents that stale hardware result from ever reaching the user.
-    change.observe(
-        5,
-        &Event::PropertyChange {
-            id: 0x151,
-            name: ACTIVE.into(),
-            value: Value::None,
-        },
-    );
+    let lost = Event::PropertyChange {
+        id: 0x151,
+        name: ACTIVE.into(),
+        value: Value::None,
+    };
+    change.observe(5, &lost);
     assert_eq!(change.poll(&mut c, now), Send(Read(HWDEC)));
     c.decoder.publish(&mut c.state, Some(change.action));
     assert_eq!(c.state.hwdec_active, None);
@@ -112,7 +109,7 @@ fn active_hardware_unavailable_and_late_reads_cannot_confirm_software_only() {
         let mut c = video(true);
         let mut change = Change::new(Action::Hwdec(Hwdec::Off), &c, now).unwrap();
         assert_eq!(change.poll(&mut c, now), Send(Set(HWDEC, "no")));
-        change.observe(4, &Event::CommandReply { id: 4, error: 0 });
+        change.observe(4, &cmd_ok(4));
         assert_eq!(change.poll(&mut c, now), Send(Read(HWDEC)));
         change.observe(5, &reply(5, HWDEC, "no"));
         assert_eq!(change.poll(&mut c, now), Send(Read(ACTIVE)));
@@ -127,23 +124,27 @@ fn active_hardware_unavailable_and_late_reads_cannot_confirm_software_only() {
 
 #[test]
 fn a_new_video_track_does_not_inherit_the_previous_decoder() {
-    let mut current = video(true);
-    current.property(HWDEC, Value::Str("videotoolbox".into()));
-    current.property(ACTIVE, Value::Str("videotoolbox".into()));
-    current.property("vid", Value::Str("3".into()));
-    current.decoder.publish(&mut current.state, None);
-    assert_eq!(current.state.hwdec_active, Some(true));
-    current.property("vid", Value::Str("4".into()));
-    current.decoder.publish(&mut current.state, None);
-    assert_eq!(current.state.hwdec, Some(Hwdec::AutoSafe));
-    assert_eq!(current.state.hwdec_active, None);
-    current.property(ACTIVE, Value::Str("no".into()));
-    current.decoder.publish(&mut current.state, None);
-    assert_eq!(current.state.hwdec_active, Some(false));
-    current.property("vid", Value::None);
-    current.property("vid", Value::Str("3".into()));
-    current.decoder.publish(&mut current.state, None);
-    assert_eq!(current.state.hwdec_active, None);
+    let mut c = video(true);
+    for (k, v) in [
+        (HWDEC, "videotoolbox"),
+        (ACTIVE, "videotoolbox"),
+        ("vid", "3"),
+    ] {
+        c.property(k, Value::Str(v.into()));
+    }
+    c.decoder.publish(&mut c.state, None);
+    assert_eq!(c.state.hwdec_active, Some(true));
+    c.property("vid", Value::Str("4".into()));
+    c.decoder.publish(&mut c.state, None);
+    assert_eq!(c.state.hwdec, Some(Hwdec::AutoSafe));
+    assert_eq!(c.state.hwdec_active, None);
+    c.property(ACTIVE, Value::Str("no".into()));
+    c.decoder.publish(&mut c.state, None);
+    assert_eq!(c.state.hwdec_active, Some(false));
+    c.property("vid", Value::None);
+    c.property("vid", Value::Str("3".into()));
+    c.decoder.publish(&mut c.state, None);
+    assert_eq!(c.state.hwdec_active, None);
 }
 
 #[test]
@@ -159,9 +160,8 @@ fn missing_or_unknown_decoder_values_do_not_invent_hardware() {
         assert_eq!(c.state.hwdec_active, None);
     }
     c.property(FIELDS, Value::None);
-    let now = Instant::now();
+    let (now, auto) = (Instant::now(), Action::Hwdec(Hwdec::AutoSafe));
     assert!(Change::new(Action::Deinterlace(DeinterlaceMode::Auto), &c, now).is_none());
-    let auto = Action::Hwdec(Hwdec::AutoSafe);
     assert!(Change::new(auto, &c, now).is_some());
     c.seeking = true;
     assert!(Change::new(auto, &c, now).is_none());
@@ -180,17 +180,12 @@ fn native_denial_mismatch_track_change_and_timeout_cannot_confirm_a_request() {
         let mut c = video(false);
         let mut change = Change::new(Action::Deinterlace(DeinterlaceMode::Auto), &c, now).unwrap();
         assert_eq!(change.poll(&mut c, now), Send(Set("deinterlace", "auto")));
-        change.observe(
-            7,
-            &Event::CommandReply {
-                id: 7,
-                error: if case == 0 { -1 } else { 0 },
-            },
-        );
+        let err = if case == 0 { -1 } else { 0 };
+        change.observe(7, &Event::CommandReply { id: 7, error: err });
         if case != 0 {
             assert_eq!(change.poll(&mut c, now), Send(Read("deinterlace")));
             c.property(FIELDS, Value::Str("auto".into()));
-            let event = match case {
+            let ev = match case {
                 1 => reply(8, "deinterlace", "yes"),
                 2 => reply(8, "hwdec", "auto"),
                 3 => Event::PropertyChange {
@@ -201,24 +196,24 @@ fn native_denial_mismatch_track_change_and_timeout_cannot_confirm_a_request() {
                 4 => Event::StartFile(8),
                 _ => reply(8, "deinterlace", "auto"),
             };
-            change.observe(8, &event);
+            change.observe(8, &ev);
         }
-        let when = if case == 5 {
-            now + Duration::from_secs(3)
-        } else {
-            now
-        };
+        let when = now
+            + if case == 5 {
+                Duration::from_secs(3)
+            } else {
+                Duration::ZERO
+            };
         assert_eq!(change.poll(&mut c, when), Rejected);
     }
 }
 
 #[test]
 fn reconfiguration_revokes_old_reads_without_replaying_the_write() {
-    let mut c = video(false);
-    let now = Instant::now();
+    let (mut c, now) = (video(false), Instant::now());
     let mut change = Change::new(Action::Deinterlace(DeinterlaceMode::Yes), &c, now).unwrap();
     assert_eq!(change.poll(&mut c, now), Send(Set("deinterlace", "yes")));
-    change.observe(4, &Event::CommandReply { id: 4, error: 0 });
+    change.observe(4, &cmd_ok(4));
     assert_eq!(change.poll(&mut c, now), Send(Read("deinterlace")));
     c.property(FIELDS, Value::Str("yes".into()));
     change.observe(5, &Event::Seek);

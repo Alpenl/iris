@@ -1,10 +1,19 @@
-//! Validate ANMF and nested bitstream sizes before image-webp decodes a
-//! lossy frame. A small canvas must never hide a large VP8 allocation.
+//! Validate RIFF WEBP chunks, ANMF frames, and nested VP8/VP8L bitstream
+//! dimensions before `image-webp` allocates internal decoder buffers.
 use super::{Error, MAX_FRAMES, check, dimensions};
 use iris_base::rt::CancelToken;
 
 pub(super) fn u24(p: &[u8]) -> u32 {
     u32::from_le_bytes([p[0], p[1], p[2], 0])
+}
+
+fn riff_chunks(data: &[u8]) -> Result<&[u8], Error> {
+    let (header, rest) = data.split_first_chunk::<12>().ok_or(Error::Open)?;
+    let declared = u32::from_le_bytes(header[4..8].try_into().map_err(|_| Error::Open)?);
+    if &header[..4] != b"RIFF" || &header[8..12] != b"WEBP" || declared as usize != rest.len() + 4 {
+        return Err(Error::Open);
+    }
+    Ok(rest)
 }
 
 fn chunk<'a>(input: &mut &'a [u8]) -> Result<(&'a [u8], &'a [u8]), Error> {
@@ -15,12 +24,42 @@ fn chunk<'a>(input: &mut &'a [u8]) -> Result<(&'a [u8], &'a [u8]), Error> {
     Ok((&header[..4], bytes))
 }
 
-pub(super) fn validate(data: &[u8], canvas: (u32, u32), stop: &CancelToken) -> Result<u32, Error> {
-    let (header, mut rest) = data.split_first_chunk::<12>().ok_or(Error::Open)?;
-    let declared = u32::from_le_bytes(header[4..8].try_into().map_err(|_| Error::Open)?);
-    if declared as usize != data.len() - 8 {
-        return Err(Error::Open);
+fn frame_dimensions(kind: &[u8], data: &[u8]) -> Result<(u32, u32), Error> {
+    match (kind, data) {
+        (b"VP8 ", [tag0, _, _, 0x9d, 0x01, 0x2a, lo, hi, x, y, ..]) if tag0 & 1 == 0 => {
+            let edge = |a, b| u32::from(u16::from_le_bytes([a, b]) & 0x3fff);
+            Ok((edge(*lo, *hi), edge(*x, *y)))
+        }
+        (b"VP8L", [0x2f, a, b, c, d, ..]) => {
+            let bits = u32::from_le_bytes([*a, *b, *c, *d]);
+            Ok(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+        }
+        _ => Err(Error::Open),
     }
+}
+
+pub(in crate::worker::still) fn validate_still(
+    data: &[u8],
+    canvas: (u32, u32),
+) -> Result<(), Error> {
+    let mut rest = riff_chunks(data)?;
+    let mut seen_image = false;
+    while !rest.is_empty() {
+        let (kind, body) = chunk(&mut rest)?;
+        if matches!(kind, b"VP8 " | b"VP8L") {
+            let size = frame_dimensions(kind, body)?;
+            super::super::pixel_count(size)?;
+            if size != canvas || seen_image {
+                return Err(Error::Open);
+            }
+            seen_image = true;
+        }
+    }
+    seen_image.then_some(()).ok_or(Error::Open)
+}
+
+pub(super) fn validate(data: &[u8], canvas: (u32, u32), stop: &CancelToken) -> Result<u32, Error> {
+    let mut rest = riff_chunks(data)?;
     let mut count = 0;
     while !rest.is_empty() {
         check(stop)?;
@@ -41,32 +80,12 @@ pub(super) fn validate(data: &[u8], canvas: (u32, u32), stop: &CancelToken) -> R
         let mut image = chunk(&mut payload)?;
         if image.0 == b"ALPH" {
             image = chunk(&mut payload)?;
-            if image.0 != b"VP8 " {
-                return Err(Error::Open);
-            }
         }
-        let actual = match image {
-            (b"VP8 ", data) => {
-                let &[lo, hi, x, y] = data
-                    .get(6..10)
-                    .and_then(|b| b.first_chunk())
-                    .ok_or(Error::Open)?;
-                let edge = |a, b| u32::from(u16::from_le_bytes([a, b]) & 0x3fff);
-                (edge(lo, hi), edge(x, y))
-            }
-            (b"VP8L", [0x2f, a, b, c, d, ..]) => {
-                let bits = u32::from_le_bytes([*a, *b, *c, *d]);
-                ((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
-            }
-            _ => return Err(Error::Open),
-        };
+        let actual = frame_dimensions(image.0, image.1)?;
         dimensions(actual)?;
         if actual != size {
             return Err(Error::Open);
         }
     }
-    if count == 0 {
-        return Err(Error::Open);
-    }
-    Ok(count)
+    (count > 0).then_some(count).ok_or(Error::Open)
 }

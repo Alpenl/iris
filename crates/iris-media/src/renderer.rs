@@ -20,18 +20,61 @@ enum Backend {
 
 impl Backend {
     fn new(handle: RenderHandle, output: VideoOutput) -> Result<Self, Error> {
-        match output {
-            VideoOutput::Software => {}
-            #[cfg(target_os = "macos")]
-            VideoOutput::PreferSurface => {
-                if let Ok(renderer) = MacRenderer::new(handle.clone()) {
-                    return Ok(Self::Surface(renderer));
-                }
-            }
+        #[cfg(target_os = "macos")]
+        if matches!(output, VideoOutput::PreferSurface)
+            && let Ok(renderer) = MacRenderer::new(handle.clone())
+        {
+            return Ok(Self::Surface(renderer));
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = output;
         SoftwareRenderer::new(handle)
             .map(Self::Software)
             .map_err(|_| Error::Render)
+    }
+
+    fn error(&self) -> Error {
+        match self {
+            Self::Software(_) => Error::Render,
+            #[cfg(target_os = "macos")]
+            Self::Surface(_) => Error::Surface,
+        }
+    }
+
+    fn set_update_callback(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        match self {
+            Self::Software(r) => r.set_update_callback(wake),
+            #[cfg(target_os = "macos")]
+            Self::Surface(r) => r.set_update_callback(wake),
+        }
+    }
+
+    fn update(&mut self) -> bool {
+        match self {
+            Self::Software(r) => r.update(),
+            #[cfg(target_os = "macos")]
+            Self::Surface(r) => r.update(),
+        }
+    }
+
+    fn next_is_video(&mut self) -> Result<bool, Error> {
+        let err = self.error();
+        match self {
+            Self::Software(r) => r.next_is_video(),
+            #[cfg(target_os = "macos")]
+            Self::Surface(r) => r.next_is_video(),
+        }
+        .map_err(|_| err)
+    }
+
+    fn skip_frame(&mut self) -> Result<(), Error> {
+        let err = self.error();
+        match self {
+            Self::Software(r) => r.skip_frame(),
+            #[cfg(target_os = "macos")]
+            Self::Surface(r) => r.skip_frame(),
+        }
+        .map_err(|_| err)
     }
 }
 
@@ -39,12 +82,7 @@ impl Renderer {
     pub(super) fn new(handle: RenderHandle, output: VideoOutput) -> Result<Self, Error> {
         let mut backend = Backend::new(handle, output)?;
         let pump = thread::current();
-        let wake = move || pump.unpark();
-        match &mut backend {
-            Backend::Software(renderer) => renderer.set_update_callback(wake),
-            #[cfg(target_os = "macos")]
-            Backend::Surface(renderer) => renderer.set_update_callback(wake),
-        }
+        backend.set_update_callback(move || pump.unpark());
         Ok(Self {
             backend,
             blocked_since: None,
@@ -88,24 +126,12 @@ impl Renderer {
         redraw: bool,
         _now: Instant,
     ) -> Result<Option<Frame>, Error> {
-        let changed = match &mut self.backend {
-            Backend::Software(renderer) => renderer.update(),
-            #[cfg(target_os = "macos")]
-            Backend::Surface(renderer) => renderer.update(),
-        };
+        let changed = self.backend.update();
         // A resize, empty redraw or configured video output can precede
         // the first decoded picture. Remember a real picture even if it
         // was skipped while hidden or while waiting for its geometry.
         if changed && !self.decoded {
-            self.decoded = match &mut self.backend {
-                Backend::Software(renderer) => {
-                    renderer.next_is_video().map_err(|_| Error::Render)?
-                }
-                #[cfg(target_os = "macos")]
-                Backend::Surface(renderer) => {
-                    renderer.next_is_video().map_err(|_| Error::Surface)?
-                }
-            };
+            self.decoded = self.backend.next_is_video()?;
         }
         let blocked_since = self.blocked_since.take();
         let requested = self.decoded && (changed || redraw || blocked_since.is_some());
@@ -138,11 +164,7 @@ impl Renderer {
             }
         }
         if changed {
-            match &mut self.backend {
-                Backend::Software(renderer) => renderer.skip_frame().map_err(|_| Error::Render)?,
-                #[cfg(target_os = "macos")]
-                Backend::Surface(renderer) => renderer.skip_frame().map_err(|_| Error::Surface)?,
-            }
+            self.backend.skip_frame()?;
         }
         Ok(None)
     }

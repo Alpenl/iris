@@ -1,38 +1,52 @@
 //! Real worker and coalesced command receipts with a reversible local clip.
 use super::*;
+use SubtitleSlot::Primary;
 use iris_core::{Receipt, Session};
-use std::{sync::mpsc::sync_channel, time::Instant};
+use std::{
+    path::PathBuf,
+    sync::mpsc::{Receiver, sync_channel},
+    time::Instant,
+};
+
+fn start_clip(path: PathBuf) -> (Session, LoadId, Playback, Receiver<()>) {
+    let mut session = Session::default();
+    let id = session.begin().unwrap();
+    let (tx, wake) = sync_channel(1);
+    let playback = Playback::start(id, path, 0, move || {
+        let _ = tx.try_send(());
+    })
+    .unwrap();
+    (session, id, playback, wake)
+}
 
 #[test]
 fn album_art_is_optional_and_its_frame_cannot_confirm_audio() {
-    let mut observed = super::super::Observed {
+    let mut obs = super::super::Observed {
         loaded: true,
         aid: Some(1),
         cover: Some(true),
         has_frame: true,
         ..Default::default()
     };
-    assert!(!observed.ready());
-    assert!(!observed.can_step_frames());
-    observed.has_frame = false;
-    observed.audio_samples = true;
-    observed.audio_output = true;
-    assert!(observed.ready());
-    observed.audio_output = false;
+    assert!(!obs.ready() && !obs.can_step_frames());
+    obs.has_frame = false;
+    obs.audio_samples = true;
+    obs.audio_output = true;
+    assert!(obs.ready());
+    obs.audio_output = false;
     let now = Instant::now();
-    let mut deadline = Some(now);
     assert_eq!(
-        observed.check_wait(false, &mut deadline, now + Duration::from_secs(16)),
+        obs.check_wait(false, &mut Some(now), now + Duration::from_secs(16)),
         Err(Error::Audio)
     );
-    observed.cover = Some(false);
-    observed.has_frame = true;
-    assert!(observed.ready());
+    obs.cover = Some(false);
+    obs.has_frame = true;
+    assert!(obs.ready());
 }
 
 /// A generated silent WAV with ordinary RIFF INFO tags. Neither lyrics nor
 /// album art are present. A same-name file outside the gesture is not read.
-fn tagged_audio() -> Vec<u8> {
+pub(in crate::worker) fn tagged_audio() -> Vec<u8> {
     fn chunk(out: &mut Vec<u8>, key: &[u8; 4], bytes: &[u8]) {
         out.extend_from_slice(key);
         out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -64,13 +78,7 @@ fn audio_card_uses_only_observed_tags_and_explicit_lyrics() {
     let clip = dir.path().join("test.wav");
     std::fs::write(&clip, tagged_audio()).unwrap();
     std::fs::write(dir.path().join("test.lrc"), "[00:00]unselected").unwrap();
-    let mut session = Session::default();
-    let id = session.begin().unwrap();
-    let (tx, wake) = sync_channel(1);
-    let playback = Playback::start(id, clip, 0, move || {
-        let _ = tx.try_send(());
-    })
-    .unwrap();
+    let (mut session, id, playback, wake) = start_clip(clip);
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut sent = None;
     loop {
@@ -80,13 +88,11 @@ fn audio_card_uses_only_observed_tags_and_explicit_lyrics() {
             continue;
         };
         let update = delivery.unwrap();
-        assert!(session.observe(id, update.state));
-        assert!(update.frame.is_none());
+        assert!(session.observe(id, update.state) && update.frame.is_none());
         let Some(song) = &update.subtitles.song else {
             continue;
         };
-        assert!(!song.cover);
-        assert!(song.embedded.is_none());
+        assert!(!song.cover && song.embedded.is_none());
         if let Some(command) = sent {
             if update.receipts.contains(&Receipt::Applied(command)) {
                 assert_eq!(song.rows.len(), 2);
@@ -114,17 +120,10 @@ fn paused_bilingual_click_seeks_to_the_observed_pair_not_the_earlier_translation
     let dir = tempfile::tempdir().unwrap();
     let clip = dir.path().join("hall.wav");
     std::fs::write(&clip, tagged_audio()).unwrap();
-    let mut session = Session::default();
-    let id = session.begin().unwrap();
-    let (tx, wake) = sync_channel(1);
-    let playback = Playback::start(id, clip, 0, move || {
-        let _ = tx.try_send(());
-    })
-    .unwrap();
+    let (mut session, id, playback, wake) = start_clip(clip);
     let wait = |expected: Option<Command>, ready: fn(&crate::Update) -> bool| {
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut applied = expected.is_none();
-        let mut last = None;
+        let (mut applied, mut last) = (expected.is_none(), None);
         while Instant::now() < deadline {
             if wake
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -146,7 +145,7 @@ fn paused_bilingual_click_seeks_to_the_observed_pair_not_the_earlier_translation
                 return update;
             }
         }
-        panic!("missing state for {expected:?}, applied={applied}, last pause and time={last:?}");
+        panic!("missing state for {expected:?}, applied={applied}, last={last:?}");
     };
     let initial = wait(None, |u| {
         u.subtitles.song.is_some() && u.state.duration.is_some()
@@ -157,10 +156,7 @@ fn paused_bilingual_click_seeks_to_the_observed_pair_not_the_earlier_translation
         playback.send(pause).unwrap();
         assert!(session.observe(id, wait(Some(pause), |u| u.state.paused).state));
     }
-    let main = r"[Script Info]
-[Events]
-Format: Layer, Start, End, Text
-Dialogue: 0,0:00:00.00,0:00:02.00,{\b1}大厅, 东门";
+    let main = "[Script Info]\n[Events]\nFormat: Layer, Start, End, Text\nDialogue: 0,0:00:00.00,0:00:02.00,{\\b1}大厅, 东门";
     let other = "[offset:+500]\n[00:00.50]East door\n[00:01.25]Access check";
     for (slot, ext, words) in [(Primary, "ass", main), (Secondary, "lrc", other)] {
         let attach = session
@@ -184,19 +180,31 @@ Dialogue: 0,0:00:00.00,0:00:02.00,{\b1}大厅, 东门";
         u.state.paused && u.state.position == Duration::from_millis(1500)
     });
     assert!(session.observe(id, shown.state));
-    let song = shown.subtitles.song.unwrap();
-    let row = song.rows.iter().find(|row| row.active).unwrap();
-    assert_eq!(row.time, Duration::from_millis(250));
-    assert_eq!(row.primary.as_deref(), Some("大厅, 东门"));
-    assert_eq!(row.secondary.as_deref(), Some("Access check"));
-    assert_eq!(row.seek, Duration::from_secs(1));
+    let row = shown
+        .subtitles
+        .song
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|r| r.active)
+        .unwrap();
+    assert_eq!(
+        (row.time, row.seek),
+        (Duration::from_millis(250), Duration::from_secs(1))
+    );
+    assert_eq!(
+        (row.primary.as_deref(), row.secondary.as_deref()),
+        (Some("大厅, 东门"), Some("Access check"))
+    );
     let click = session.command(Action::Seek(row.seek)).unwrap();
     playback.send(click).unwrap();
     let landed = wait(Some(click), |u| {
         u.state.paused && u.state.position == Duration::from_secs(1)
     });
-    assert_eq!(landed.subtitles.primary, row.primary);
-    assert_eq!(landed.subtitles.secondary, row.secondary);
+    assert_eq!(
+        (landed.subtitles.primary, landed.subtitles.secondary),
+        (row.primary, row.secondary)
+    );
     playback.shutdown().unwrap();
 }
 
@@ -205,13 +213,7 @@ fn a_rejected_track_change_keeps_the_local_movie_and_previous_cue() {
     let dir = tempfile::tempdir().unwrap();
     let clip = dir.path().join("captions.mkv");
     std::fs::write(&clip, crate::timeline::CLIP).unwrap();
-    let mut session = Session::default();
-    let id = session.begin().unwrap();
-    let (tx, wake) = sync_channel(1);
-    let playback = Playback::start(id, clip, 0, move || {
-        let _ = tx.try_send(());
-    })
-    .unwrap();
+    let (mut session, id, playback, wake) = start_clip(clip);
     let wait = |receipt: Option<Receipt>| {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -238,8 +240,10 @@ fn a_rejected_track_change_keeps_the_local_movie_and_previous_cue() {
     let stale = send(SubtitleAction::Select(Secondary, Some(998)));
     playback.send(stale).unwrap();
     let after = wait(Some(Receipt::Rejected(stale)));
-    assert_eq!(after.subtitles.primary, current.subtitles.primary);
-    assert_eq!(after.subtitles.selected, current.subtitles.selected);
+    assert_eq!(
+        (after.subtitles.primary, after.subtitles.selected),
+        (current.subtitles.primary, current.subtitles.selected)
+    );
     let remove = send(SubtitleAction::Remove(1));
     playback.send(remove).unwrap();
     assert_eq!(

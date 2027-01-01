@@ -94,7 +94,13 @@ impl Paused {
                     count: self.from.count,
                 }))
             }
-            (Step::Start(chapter), key, Value::Double(time)) if key == start_key(chapter) => {
+            (Step::Start(chapter), key, Value::Double(time))
+                if key
+                    .strip_prefix("chapter-list/")
+                    .and_then(|s| s.strip_suffix("/time"))
+                    .and_then(|s| s.parse::<usize>().ok())
+                    == Some(chapter.ordinal - 1) =>
+            {
                 let at = Duration::try_from_secs_f64(*time).ok()?;
                 (at < self.duration).then_some(Step::Clock(chapter, at))
             }
@@ -106,10 +112,6 @@ impl Paused {
             _ => None,
         }
     }
-}
-
-fn start_key(chapter: Chapter) -> String {
-    format!("chapter-list/{}/time", chapter.ordinal - 1)
 }
 
 impl Receipts {
@@ -160,9 +162,6 @@ impl Receipts {
         self.paused_chapter = None;
     }
 
-    // Keep the existing motion fence and its original deadline while
-    // sampling the native result. A missing property falls back to the
-    // media clock. Never relaunch the seek or unpause the device.
     pub(super) fn poll_chapter(
         &mut self,
         current: &mut Observed,
@@ -180,8 +179,6 @@ impl Receipts {
                 current.state.position = at;
                 self.paused_chapter = Some(check);
             } else if self.motion.is_some() && current.state.chapter == Some(check.from) {
-                // The direct reads can beat the coalesced chapter notification.
-                // Retain this motion's fence until the index agrees or it expires.
                 self.paused_chapter = Some(check);
                 return true;
             }
@@ -198,7 +195,11 @@ impl Receipts {
             let id = self.next_id();
             let queued = match check.step {
                 Step::Index => issue(id, "chapter", Format::Int),
-                Step::Start(chapter) => issue(id, &start_key(chapter), Format::Double),
+                Step::Start(c) => issue(
+                    id,
+                    &format!("chapter-list/{}/time", c.ordinal - 1),
+                    Format::Double,
+                ),
                 Step::Clock(..) => issue(id, "time-pos", Format::Double),
                 Step::Aligned(..) => unreachable!(),
             };

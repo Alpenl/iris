@@ -220,6 +220,15 @@ pub fn resume_frame(
     size: (u32, u32),
     stop: &CancelToken,
 ) -> Result<thumbnail::Thumbnail, Error> {
+    if stop.is_cancelled() {
+        return Err(Error::Closed);
+    }
+    if !(1..=4096).contains(&size.0)
+        || !(1..=4096).contains(&size.1)
+        || u64::from(size.0) * u64::from(size.1) > 1920 * 1080
+    {
+        return Err(Error::ImageLimit);
+    }
     let source = Grant::capture(path).ok_or(Error::Open)?;
     still(&source, &format!("{:.3}", at.as_secs_f64()), size, stop)
 }

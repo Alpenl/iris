@@ -53,16 +53,17 @@ mod surface {
     impl Drop for Lock<'_> {
         fn drop(&mut self) {
             // SAFETY: the frame lease outlives this read-only lock.
-            let code = unsafe { IOSurfaceUnlock(self.0.as_ptr(), READ_ONLY, ptr::null_mut()) };
-            assert_eq!(code, 0);
+            assert_eq!(
+                unsafe { IOSurfaceUnlock(self.0.as_ptr(), READ_ONLY, ptr::null_mut()) },
+                0
+            );
         }
     }
 
     pub(super) fn patches(frame: &SurfaceFrame) -> super::Patches {
         let raw = frame.as_ptr();
         assert!(!raw.is_null());
-        // SAFETY: the renderer has completed this lease. Validate its packed
-        // BGRA layout and bounds before copying only the two BGR samples.
+        // SAFETY: validate packed BGRA layout and bounds under a read-only lock.
         unsafe {
             assert_eq!(IOSurfaceLock(raw, READ_ONLY, ptr::null_mut()), 0);
             let _lock = Lock(frame);
@@ -96,13 +97,8 @@ impl Picture {
                 bgra,
             } => {
                 assert_eq!((*width, *height), (64, 32));
-                Self {
-                    native: false,
-                    bgr: [16, 48].map(|x| {
-                        let start = 4 * (64 * 16 + x);
-                        bgra[start..start + 3].try_into().unwrap()
-                    }),
-                }
+                let bgr = [16, 48].map(|x| bgra[4 * (64 * 16 + x)..][..3].try_into().unwrap());
+                Self { native: false, bgr }
             }
             #[cfg(target_os = "macos")]
             Frame::Surface(frame) => Self {
@@ -113,16 +109,13 @@ impl Picture {
     }
 
     fn check(self, expected: Patches) {
-        for (actual, reference) in self
+        for (a, r) in self
             .bgr
             .into_iter()
             .flatten()
             .zip(expected.into_iter().flatten())
         {
-            assert!(
-                actual.abs_diff(reference) < 5,
-                "{self:?}, expected {expected:?}"
-            );
+            assert!(a.abs_diff(r) < 5, "{self:?}, expected {expected:?}");
         }
     }
 }
@@ -142,15 +135,10 @@ impl Video {
         let mut session = Session::default();
         let id = session.begin().unwrap();
         let (tx, wake) = mpsc::sync_channel(1);
-        let player = Playback::start_with_output(
-            id,
-            path,
-            0.into(),
-            iris_media::PlaybackOptions::new(output),
-            move || {
-                let _ = tx.try_send(());
-            },
-        )
+        let opts = iris_media::PlaybackOptions::new(output);
+        let player = Playback::start_with_output(id, path, 0.into(), opts, move || {
+            let _ = tx.try_send(());
+        })
         .unwrap();
         let mut video = Self {
             player,
@@ -178,33 +166,29 @@ impl Video {
         ready: impl Fn(State, Option<Picture>) -> bool,
     ) -> Option<Picture> {
         let deadline = Instant::now() + Duration::from_secs(7);
-        let mut received = expected.is_none();
-        let mut picture = None;
+        let (mut received, mut picture) = (expected.is_none(), None);
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(!remaining.is_zero(), "timeout waiting for {expected:?}");
-            self.wake.recv_timeout(remaining).unwrap();
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timeout waiting for {expected:?}");
+            self.wake.recv_timeout(rem).unwrap();
             let Some(delivery) = self.player.take() else {
                 continue;
             };
-            let update = delivery.unwrap();
-            assert_eq!(update.id, self.player.id());
-            assert!(self.session.observe(update.id, update.state));
-            if let Some(frame) = update.frame.as_ref() {
+            let u = delivery.unwrap();
+            assert!(u.id == self.player.id() && self.session.observe(u.id, u.state));
+            if let Some(frame) = u.frame.as_ref() {
                 picture = Some(Picture::sample(frame));
             }
-            for receipt in update.receipts {
-                assert!(!received);
-                assert_eq!(Some(receipt), expected);
+            for receipt in u.receipts {
+                assert!(!received && Some(receipt) == expected);
                 if let Receipt::Applied(cmd) = receipt
                     && let Action::VideoAdjust(settings) = cmd.action()
                 {
-                    assert!(update.frame.is_some(), "receipt needs a new picture");
-                    assert_eq!(update.state.video_adjustments, Some(settings));
+                    assert!(u.frame.is_some() && u.state.video_adjustments == Some(settings));
                 }
                 received = true;
             }
-            if received && ready(update.state, picture) {
+            if received && ready(u.state, picture) {
                 return picture;
             }
         }
@@ -219,17 +203,14 @@ impl Video {
             ..stale
         });
         assert!(self.session.command(target).is_none());
-        // Simulate a request already validated against an obsolete menu.
-        assert!(self.session.observe(
-            self.player.id(),
-            State {
-                video_adjustments: Some(stale),
-                ..state
-            }
-        ));
-        let command = self.session.command(target).unwrap();
-        self.player.send(command).unwrap();
-        self.wait(Some(Receipt::Rejected(command)), |_, _| true);
+        let obsolete = State {
+            video_adjustments: Some(stale),
+            ..state
+        };
+        assert!(self.session.observe(self.player.id(), obsolete));
+        let cmd = self.session.command(target).unwrap();
+        self.player.send(cmd).unwrap();
+        self.wait(Some(Receipt::Rejected(cmd)), |_, _| true);
         assert_eq!(
             self.session.state().video_adjustments,
             state.video_adjustments
@@ -255,8 +236,7 @@ impl Video {
 #[test]
 fn software_output_rejects_native_controls_and_preserves_the_paused_movie() {
     let (mut video, baseline) = Video::open(VideoOutput::Software);
-    assert!(!baseline.native);
-    assert!(video.session.state().video_adjustments.is_none());
+    assert!(!baseline.native && video.session.state().video_adjustments.is_none());
     video.stale_choice_and_seek(baseline);
     video.close();
 }
@@ -283,26 +263,24 @@ fn native_adjustments_require_new_surface_pixels_and_a_confirmed_reset_or_explic
                 saturation,
                 gamma,
             };
-            let command = video.session.command(Action::VideoAdjust(target)).unwrap();
-            video.player.send(command).unwrap();
+            let cmd = video.session.command(Action::VideoAdjust(target)).unwrap();
+            video.player.send(cmd).unwrap();
             let next = video
-                .wait(Some(Receipt::Applied(command)), |_, _| true)
+                .wait(Some(Receipt::Applied(cmd)), |_, _| true)
                 .unwrap();
             assert!(next.native && video.session.state().paused);
             assert_eq!(video.session.state().position, state.position);
             next.check(expected);
         }
-        // A hidden output cannot acknowledge an unseen picture. Showing
-        // the same paused movie again must reveal the confirmed reset.
         video.player.set_visible(false);
         let hidden = VideoAdjustments {
             revision,
             brightness: 30,
-            ..VideoAdjustments::default()
+            ..Default::default()
         };
-        let command = video.session.command(Action::VideoAdjust(hidden)).unwrap();
-        video.player.send(command).unwrap();
-        video.wait(Some(Receipt::Rejected(command)), |_, _| true);
+        let cmd = video.session.command(Action::VideoAdjust(hidden)).unwrap();
+        video.player.send(cmd).unwrap();
+        video.wait(Some(Receipt::Rejected(cmd)), |_, _| true);
         assert_eq!(
             video.session.state().video_adjustments,
             state.video_adjustments
@@ -312,10 +290,7 @@ fn native_adjustments_require_new_surface_pixels_and_a_confirmed_reset_or_explic
         assert!(shown.native);
         shown.check(baseline.bgr);
     } else {
-        assert!(
-            std::env::var_os("IRIS_TEST_REQUIRE_SURFACE").is_none(),
-            "native output required"
-        );
+        assert!(std::env::var_os("IRIS_TEST_REQUIRE_SURFACE").is_none());
         assert!(video.session.state().video_adjustments.is_none());
     }
     video.stale_choice_and_seek(baseline);

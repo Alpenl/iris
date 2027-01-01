@@ -11,6 +11,11 @@ use std::{
 
 pub(super) const CLIP: &[u8] = include_bytes!("../../../tests/probes/media/timeline.mkv");
 
+pub(crate) fn ebml_element(id: &[u8], bytes: &[u8]) -> Vec<u8> {
+    let length = (0x1000_0000 | u32::try_from(bytes.len()).unwrap()).to_be_bytes();
+    [id, &length, bytes].concat()
+}
+
 fn wait(player: &Playback, wake: &Receiver<()>, accept: impl Fn(&Update) -> bool) -> State {
     let until = Instant::now() + Duration::from_secs(5);
     let mut last = None;

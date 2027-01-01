@@ -11,7 +11,6 @@ use std::sync::Mutex;
 
 mod event;
 pub mod render;
-mod reply;
 mod stream;
 pub use stream::{LiveStream, LiveWriter, Push};
 pub(crate) mod sys;
@@ -140,12 +139,21 @@ pub(crate) fn with_cstr_array<R>(
     f(ptrs.as_mut_ptr())
 }
 
+pub(crate) const fn str_node(s: *const c_char) -> sys::mpv_node {
+    sys::mpv_node {
+        u: sys::mpv_node_u {
+            string: s.cast_mut(),
+        },
+        format: sys::MPV_FORMAT_STRING,
+    }
+}
+
 /// An mpv client handle. The client API is thread-safe. [`Mpv::wait_event`]
 /// additionally serializes access to the handle's borrowed event storage.
 pub struct Mpv {
     handle: *mut sys::mpv_handle,
     wait_lock: Mutex<()>,
-    event_thread: Option<Box<std::thread::Thread>>,
+    event_thread: Option<ptr::NonNull<std::thread::Thread>>,
     stream: Option<LiveStream>,
 }
 
@@ -187,12 +195,11 @@ impl Mpv {
             // has returned. Callbacks share only the thread-safe wakeup handle.
             unsafe { &*data.cast::<std::thread::Thread>() }.unpark();
         }
-        let thread = Box::new(std::thread::current());
-        let data = ptr::from_ref(&*thread).cast_mut().cast();
+        let thread = ptr::NonNull::from(Box::leak(Box::new(std::thread::current())));
         self.event_thread = Some(thread);
-        // SAFETY: this is the only registration. The box is stable even if
-        // this Mpv moves. The callback just posts a wakeup token.
-        unsafe { sys::mpv_set_wakeup_callback(self.handle, Some(signal), data) };
+        // SAFETY: this is the only registration. Using `Box::leak` avoids any
+        // `Box` `noalias` retag while background mpv threads invoke `signal`.
+        unsafe { sys::mpv_set_wakeup_callback(self.handle, Some(signal), thread.as_ptr().cast()) };
         Ok(())
     }
 
@@ -231,30 +238,68 @@ impl Mpv {
 
     /// Runs a command synchronously, e.g. `["loadfile", path]`.
     pub fn command(&self, args: &[&str]) -> Result<()> {
+        let head = args.first().copied().unwrap_or("<empty>");
         with_cstr_array(args, |ptrs| {
-            // SAFETY: `self.handle` is valid and `ptrs` is a NULL-terminated array of C strings
-            // kept alive for the duration of the call.
+            // SAFETY: `self.handle` is valid and `ptrs` is a NULL-terminated array of C strings.
             check(unsafe { sys::mpv_command(self.handle, ptrs) }, || {
-                format!("command {}", args.first().copied().unwrap_or("<empty>"))
+                format!("command {head}")
             })
         })
     }
 
     /// Runs a command without waiting for it (the reply event is ignored).
     pub fn command_async(&self, args: &[&str]) -> Result<()> {
+        let head = args.first().copied().unwrap_or("<empty>");
         with_cstr_array(args, |ptrs| {
-            // SAFETY: `self.handle` is valid and `ptrs` is a NULL-terminated array of C strings
-            // kept alive until `mpv_command_async` returns.
+            // SAFETY: `self.handle` is valid and `ptrs` is a NULL-terminated array of C strings.
             check(
                 unsafe { sys::mpv_command_async(self.handle, 0, ptrs) },
-                || {
-                    format!(
-                        "command_async {}",
-                        args.first().copied().unwrap_or("<empty>")
-                    )
-                },
+                || format!("command_async {head}"),
             )
         })
+    }
+
+    /// Explicit command receipts for resources that must outlive native work.
+    pub fn command_with_reply(&self, id: u64, args: &[&str]) -> Result<()> {
+        if id == 0 {
+            return Err(Error {
+                code: sys::MPV_ERROR_INVALID_PARAMETER,
+                context: "zero command receipt".into(),
+            });
+        }
+        with_cstr_array(args, |ptrs| {
+            // SAFETY: a live handle and NULL-terminated borrowed strings; libmpv copies before returning.
+            check(
+                unsafe { sys::mpv_command_async(self.handle, id, ptrs) },
+                || "command_with_reply".into(),
+            )
+        })
+    }
+
+    fn command_node<T>(
+        &self,
+        cmd: &mut sys::mpv_node,
+        ctx: &'static str,
+        decode: impl FnOnce(&sys::mpv_node) -> Result<T>,
+    ) -> Result<T> {
+        let mut result = sys::mpv_node {
+            u: sys::mpv_node_u { int64: 0 },
+            format: sys::MPV_FORMAT_NONE,
+        };
+        // SAFETY: `cmd` stays alive through `mpv_command_node`; `result` is owned and freed once below.
+        let code = unsafe { sys::mpv_command_node(self.handle, cmd, &raw mut result) };
+        let out = if code >= 0 {
+            decode(&result)
+        } else {
+            Err(Error {
+                code,
+                context: ctx.into(),
+            })
+        };
+        // SAFETY: mpv owns any result allocations even when reporting an error; free once here.
+        unsafe { sys::mpv_free_node_contents(&raw mut result) };
+        check(code, || ctx.into())?;
+        out
     }
 
     /// Queues playback with structured per-file options and returns the new
@@ -270,63 +315,35 @@ impl Mpv {
             code: sys::MPV_ERROR_INVALID_PARAMETER,
             context: "loadfile_with_options: too many options".into(),
         })?;
-
-        // The legacy `name` key on purpose: mpv 0.42 added `_name` but still
-        // accepts `name`, while 0.41 (the last Homebrew bottle for Intel macs)
-        // only knows `name` and rejects the whole command as an invalid
-        // parameter. `loadfile` has no argument called `name`, so the key is
-        // unambiguous on both.
-        let url_val = cstr(url)?;
-        let flags_val = cstr(flags)?;
-
+        // Keep `name` for mpv 0.41 compatibility alongside 0.42+.
+        let (url_val, flags_val) = (cstr(url)?, cstr(flags)?);
         let opt_cstrs = options
             .iter()
             .map(|&(k, v)| Ok((cstr(k)?, cstr(v)?)))
-            .collect::<Result<Vec<(CString, CString)>>>()?;
+            .collect::<Result<Vec<_>>>()?;
         let mut opt_keys: Vec<*mut c_char> = opt_cstrs
             .iter()
             .map(|(k, _)| k.as_ptr().cast_mut())
             .collect();
         let mut opt_values: Vec<sys::mpv_node> = opt_cstrs
             .iter()
-            .map(|(_, v)| sys::mpv_node {
-                u: sys::mpv_node_u {
-                    string: v.as_ptr().cast_mut(),
-                },
-                format: sys::MPV_FORMAT_STRING,
-            })
+            .map(|(_, v)| str_node(v.as_ptr()))
             .collect();
         let mut opt_list = sys::mpv_node_list {
             num: opt_num,
             values: opt_values.as_mut_ptr(),
             keys: opt_keys.as_mut_ptr(),
         };
-
-        let mut root_keys: [*mut c_char; 4] = [
+        let mut root_keys = [
             c"name".as_ptr().cast_mut(),
             c"url".as_ptr().cast_mut(),
             c"flags".as_ptr().cast_mut(),
             c"options".as_ptr().cast_mut(),
         ];
-        let mut root_values: [sys::mpv_node; 4] = [
-            sys::mpv_node {
-                u: sys::mpv_node_u {
-                    string: c"loadfile".as_ptr().cast_mut(),
-                },
-                format: sys::MPV_FORMAT_STRING,
-            },
-            sys::mpv_node {
-                u: sys::mpv_node_u {
-                    string: url_val.as_ptr().cast_mut(),
-                },
-                format: sys::MPV_FORMAT_STRING,
-            },
-            sys::mpv_node {
-                u: sys::mpv_node_u {
-                    string: flags_val.as_ptr().cast_mut(),
-                },
-                format: sys::MPV_FORMAT_STRING,
-            },
+        let mut root_values = [
+            str_node(c"loadfile".as_ptr()),
+            str_node(url_val.as_ptr()),
+            str_node(flags_val.as_ptr()),
             sys::mpv_node {
                 u: sys::mpv_node_u {
                     list: &raw mut opt_list,
@@ -334,7 +351,6 @@ impl Mpv {
                 format: sys::MPV_FORMAT_NODE_MAP,
             },
         ];
-
         let mut root_list = sys::mpv_node_list {
             num: if options.is_empty() { 3 } else { 4 },
             values: root_values.as_mut_ptr(),
@@ -346,46 +362,21 @@ impl Mpv {
             },
             format: sys::MPV_FORMAT_NODE_MAP,
         };
-
-        let mut result = sys::mpv_node {
-            u: sys::mpv_node_u { int64: 0 },
-            format: sys::MPV_FORMAT_NONE,
-        };
-        // SAFETY: The option tree stays alive through the command. mpv fills
-        // the result node on success and transfers ownership to this caller.
-        let code =
-            unsafe { sys::mpv_command_node(self.handle, &raw mut root_node, &raw mut result) };
-        let id = if code >= 0 {
-            // SAFETY: `code >= 0` guarantees `result` is a valid node populated by `mpv_command_node`.
-            unsafe { event::node_int(&result, b"playlist_entry_id") }
-        } else {
-            None
-        };
-        // SAFETY: mpv owns any result allocations even when a command reports an error; free once here.
-        unsafe { sys::mpv_free_node_contents(&raw mut result) };
-        check(code, || "loadfile_with_options".into())?;
-        id.ok_or_else(|| Error {
-            code: sys::MPV_ERROR_PROPERTY_UNAVAILABLE,
-            context: "loadfile did not return a playlist entry ID".into(),
+        self.command_node(&mut root_node, "loadfile_with_options", |res| {
+            // SAFETY: `res` is a valid node populated by `mpv_command_node`.
+            unsafe { event::node_int(res, b"playlist_entry_id") }.ok_or_else(|| Error {
+                code: sys::MPV_ERROR_PROPERTY_UNAVAILABLE,
+                context: "loadfile did not return a playlist entry ID".into(),
+            })
         })
     }
 
     /// Captures the current decoded video frame as tightly-packed straight BGRA
     /// via `screenshot-raw video`.
     pub fn screenshot_raw_video(&self) -> Result<RawFrame> {
-        let mut arg_values: [sys::mpv_node; 2] = [
-            sys::mpv_node {
-                u: sys::mpv_node_u {
-                    string: c"screenshot-raw".as_ptr().cast_mut(),
-                },
-                format: sys::MPV_FORMAT_STRING,
-            },
-            sys::mpv_node {
-                u: sys::mpv_node_u {
-                    string: c"video".as_ptr().cast_mut(),
-                },
-                format: sys::MPV_FORMAT_STRING,
-            },
+        let mut arg_values = [
+            str_node(c"screenshot-raw".as_ptr()),
+            str_node(c"video".as_ptr()),
         ];
         let mut arg_list = sys::mpv_node_list {
             num: 2,
@@ -398,26 +389,10 @@ impl Mpv {
             },
             format: sys::MPV_FORMAT_NODE_ARRAY,
         };
-        let mut result = sys::mpv_node {
-            u: sys::mpv_node_u { int64: 0 },
-            format: sys::MPV_FORMAT_NONE,
-        };
-        // SAFETY: `args` stays alive through `mpv_command_node`. On success, mpv
-        // populates `result` and transfers ownership to this caller.
-        let code = unsafe { sys::mpv_command_node(self.handle, &raw mut args, &raw mut result) };
-        let frame = if code >= 0 {
-            // SAFETY: `code >= 0` guarantees `result` is a valid node returned by `screenshot-raw`.
-            unsafe { event::decode_raw_frame(&result) }
-        } else {
-            Err(Error {
-                code,
-                context: "screenshot-raw video".into(),
-            })
-        };
-        // SAFETY: Free the result node contents exactly once regardless of command or decode outcome.
-        unsafe { sys::mpv_free_node_contents(&raw mut result) };
-        check(code, || "screenshot-raw video".into())?;
-        frame
+        // SAFETY: `res` inside `command_node` is a live node returned by `screenshot-raw`.
+        self.command_node(&mut args, "screenshot-raw video", |res| unsafe {
+            event::decode_raw_frame(res)
+        })
     }
 
     pub fn set_property_string(&self, name: &str, value: &str) -> Result<()> {
@@ -631,11 +606,15 @@ impl Drop for Mpv {
             stream.cancel();
         }
         if self.event_thread.is_some() {
-            // SAFETY: unregister on the live handle before the allocation drops.
+            // SAFETY: unregister on the live handle before destroying it.
             unsafe { sys::mpv_set_wakeup_callback(self.handle, None, ptr::null_mut()) };
         }
         // SAFETY: `self.handle` was created by `mpv_create` and is destroyed once on drop.
-        unsafe { sys::mpv_terminate_destroy(self.handle) }
+        unsafe { sys::mpv_terminate_destroy(self.handle) };
+        if let Some(thread) = self.event_thread.take() {
+            // SAFETY: `mpv_terminate_destroy` has returned, so no callback can run again.
+            unsafe { drop(Box::from_raw(thread.as_ptr())) };
+        }
     }
 }
 
@@ -666,30 +645,22 @@ mod tests {
 
     #[test]
     fn with_cstr_handles_short_boundary_and_interior_nul() {
-        assert_eq!(roundtrip_with_cstr(""), "");
-        assert_eq!(roundtrip_with_cstr("volume"), "volume");
-
-        let s127 = "a".repeat(127);
-        assert_eq!(roundtrip_with_cstr(&s127), s127);
-
-        let s128 = "b".repeat(128);
-        assert_eq!(roundtrip_with_cstr(&s128), s128);
-
-        let s200 = "c".repeat(200);
-        assert_eq!(roundtrip_with_cstr(&s200), s200);
-
-        // Stripping NUL bytes would hand mpv a different path or URL than the caller
-        // passed, so both the stack and heap paths reject them without echoing input.
-        let long_with_nul = format!("{}\0{}", "x".repeat(100), "y".repeat(100));
-        for input in ["\0", "ab\0cd\0ef", "secret-token\0", long_with_nul.as_str()] {
-            let error = rejects_with_cstr(input);
-            assert_eq!(error.code, super::sys::MPV_ERROR_INVALID_PARAMETER);
-            assert!(!error.context.contains("secret"));
+        for len in [0, 6, 127, 128, 200] {
+            let s = "a".repeat(len);
+            assert_eq!(roundtrip_with_cstr(&s), s);
         }
+        let long_with_nul = format!("{}\0{}", "x".repeat(100), "y".repeat(100));
         let long_secret = format!("{}secret\0", "z".repeat(200));
-        let error = super::cstr(&long_secret).unwrap_err();
-        assert_eq!(error.code, super::sys::MPV_ERROR_INVALID_PARAMETER);
-        assert!(!error.context.contains("secret"));
+        for err in [
+            rejects_with_cstr("\0"),
+            rejects_with_cstr("ab\0cd\0ef"),
+            rejects_with_cstr("secret-token\0"),
+            rejects_with_cstr(&long_with_nul),
+            super::cstr(&long_secret).unwrap_err(),
+        ] {
+            assert_eq!(err.code, super::sys::MPV_ERROR_INVALID_PARAMETER);
+            assert!(!err.context.contains("secret"));
+        }
     }
 
     #[test]
@@ -741,20 +712,51 @@ mod tests {
         assert!(rendered.contains("min-code"));
     }
 
+    fn headless_mpv(extra: &[(&str, &str)]) -> Result<Mpv> {
+        let mut mpv = Mpv::create()?;
+        for (k, v) in [
+            ("vo", "null"),
+            ("ao", "null"),
+            ("aid", "no"),
+            ("sid", "no"),
+            ("hwdec", "no"),
+            ("idle", "yes"),
+            ("config", "no"),
+            ("access-references", "no"),
+            ("keep-open", "yes"),
+        ] {
+            mpv.set_option(k, v)?;
+        }
+        for &(k, v) in extra {
+            mpv.set_option(k, v)?;
+        }
+        for opt in ["osc", "load-scripts"] {
+            if let Err(e) = mpv.set_option(opt, "no")
+                && e.code != -5
+            {
+                return Err(e);
+            }
+        }
+        mpv.initialize()?;
+        Ok(mpv)
+    }
+
+    fn wait_raw_screenshot(mpv: &Mpv) -> Result<super::RawFrame> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match mpv.screenshot_raw_video() {
+                Ok(frame) => return Ok(frame),
+                Err(_) if std::time::Instant::now() < deadline => {
+                    let _ = mpv.wait_event(0.02);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     #[test]
     fn headless_mpv_loadfile_with_options_and_render_handle() -> Result<()> {
-        let mut mpv = Mpv::create()?;
-        mpv.set_option("vo", "null")?;
-        mpv.set_option("ao", "null")?;
-        mpv.set_option("idle", "yes")?;
-        match mpv.set_option("osc", "no") {
-            Ok(()) => {}
-            Err(e) if e.code == -5 => {}
-            Err(e) => return Err(e),
-        }
-        mpv.set_option("config", "no")?;
-        mpv.initialize()?;
-
+        let mpv = headless_mpv(&[])?;
         mpv.loadfile_with_options(
             "memory://",
             "replace",
@@ -771,60 +773,20 @@ mod tests {
         assert_eq!(mpv.get_property_string("target-prim")?, "bt.709");
         assert_eq!(mpv.get_property_string("target-trc")?, "bt.1886");
         render_handle.set_display_icc_profile("")?;
-
         Ok(())
     }
 
     #[test]
     fn headless_mpv_screenshot_raw_video_decodes_bgra_frame() -> Result<()> {
-        use std::time::{Duration, Instant};
-
-        let mut mpv = Mpv::create()?;
-        for (k, v) in [
-            ("vo", "null"),
-            ("ao", "null"),
-            ("aid", "no"),
-            ("sid", "no"),
-            ("hwdec", "no"),
-            ("idle", "yes"),
-            ("config", "no"),
-            ("access-references", "no"),
-            ("keep-open", "yes"),
-        ] {
-            mpv.set_option(k, v)?;
-        }
-        for opt in ["osc", "load-scripts"] {
-            match mpv.set_option(opt, "no") {
-                Ok(()) => {}
-                Err(e) if e.code == -5 => {}
-                Err(e) => return Err(e),
-            }
-        }
-        mpv.initialize()?;
-
-        // 16x16 YUV420 synthetic clip (10 fps, 2 seconds).
+        let mpv = headless_mpv(&[])?;
         let clip = format!(
             "memory://YUV4MPEG2 W16 H16 F10:1 Ip A1:1 C420jpeg\n{}",
             format!("FRAME\n{}", "x".repeat(384)).repeat(20)
         );
         mpv.loadfile_with_options(&clip, "replace", &[("pause", "yes")])?;
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let frame = loop {
-            match mpv.screenshot_raw_video() {
-                Ok(frame) => break frame,
-                Err(err) if Instant::now() < deadline => {
-                    let _ = mpv.wait_event(0.02);
-                    let _ = err;
-                }
-                Err(err) => return Err(err),
-            }
-        };
-
+        let frame = wait_raw_screenshot(&mpv)?;
         assert_eq!(mpv.video_output_size(), Some((16, 16)));
-        assert_eq!(frame.width, 16);
-        assert_eq!(frame.height, 16);
-        assert_eq!(frame.stride, 16 * 4);
+        assert_eq!((frame.width, frame.height, frame.stride), (16, 16, 64));
         assert_eq!(frame.bgra.len(), 16 * 16 * 4);
         assert!(frame.bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF));
         Ok(())
@@ -833,40 +795,17 @@ mod tests {
     #[test]
     fn headless_mpv_screenshot_raw_video_preserves_bgra_channel_order_with_scale_filter()
     -> Result<()> {
-        use std::time::{Duration, Instant};
-
-        let mut mpv = Mpv::create()?;
-        for (k, v) in [
-            ("vo", "null"),
-            ("ao", "null"),
-            ("aid", "no"),
-            ("sid", "no"),
-            ("hwdec", "no"),
-            ("idle", "yes"),
-            ("config", "no"),
-            ("access-references", "no"),
-            ("keep-open", "yes"),
+        let mpv = headless_mpv(&[
             ("hr-seek", "no"),
             ("vf", "scale=w=240:h=-2:flags=fast_bilinear"),
-        ] {
-            mpv.set_option(k, v)?;
-        }
-        for opt in ["osc", "load-scripts"] {
-            match mpv.set_option(opt, "no") {
-                Ok(()) => {}
-                Err(e) if e.code == -5 => {}
-                Err(e) => return Err(e),
-            }
-        }
-        mpv.initialize()?;
-
+        ])?;
         // Pure red YUV420 (C420jpeg: Y=76, Cb=85, Cr=255) written to a temp file so binary bytes pass cleanly.
         let mut y4m = Vec::from(b"YUV4MPEG2 W32 H16 F10:1 Ip A1:1 C420jpeg\n".as_slice());
         for _ in 0..10 {
             y4m.extend_from_slice(b"FRAME\n");
-            y4m.resize(y4m.len() + 32 * 16, 76); // Y
-            y4m.resize(y4m.len() + 16 * 8, 85); // U (Cb)
-            y4m.resize(y4m.len() + 16 * 8, 255); // V (Cr)
+            y4m.resize(y4m.len() + 32 * 16, 76);
+            y4m.resize(y4m.len() + 16 * 8, 85);
+            y4m.resize(y4m.len() + 16 * 8, 255);
         }
         let path = std::env::temp_dir().join(format!(
             "iris_mpv_red_bgra_{}_{:?}.y4m",
@@ -879,23 +818,10 @@ mod tests {
             "replace",
             &[("pause", "yes")],
         );
-        let res = (|| -> Result<super::RawFrame> {
-            load_res?;
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                match mpv.screenshot_raw_video() {
-                    Ok(frame) => return Ok(frame),
-                    Err(_) if Instant::now() < deadline => {
-                        let _ = mpv.wait_event(0.02);
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        })();
+        let res = load_res.and_then(|_| wait_raw_screenshot(&mpv));
         let _ = std::fs::remove_file(&path);
         let frame = res?;
-        assert_eq!(frame.width, 240);
-        assert_eq!(frame.height, 120);
+        assert_eq!((frame.width, frame.height), (240, 120));
         // Center pixel must be pure red in straight BGRA: [B~0, G~0, R~255, A=255].
         let center =
             ((frame.height / 2) as usize * frame.width as usize + (frame.width / 2) as usize) * 4;
@@ -904,6 +830,30 @@ mod tests {
             px[2] > 210 && px[0] < 40 && px[1] < 40 && px[3] == 0xFF,
             "expected pure red in straight BGRA [B,G,R,A], got {px:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn wakeup_callback_survives_handle_moves_and_drops_cleanly() -> Result<()> {
+        let mut mpv = headless_mpv(&[])?;
+        mpv.bind_event_thread()?;
+        assert_eq!(mpv.bind_event_thread().unwrap_err().code, -4);
+        assert_eq!(mpv.command_with_reply(0, &["stop"]).unwrap_err().code, -4);
+
+        // Move `Mpv` across heap and Arc boundaries while wakeup callback is active.
+        let shared = Arc::new(*Box::new(mpv));
+        shared.command_with_reply(77, &["set", "pause", "yes"])?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut got_reply = false;
+        while std::time::Instant::now() < deadline && !got_reply {
+            while let Some(ev) = shared.wait_event(0.0) {
+                got_reply |= matches!(ev, super::Event::CommandReply { id: 77, error: 0 });
+            }
+            if !got_reply {
+                std::thread::park_timeout(std::time::Duration::from_millis(20));
+            }
+        }
+        assert!(got_reply, "expected command reply after wakeup unpark");
         Ok(())
     }
 }

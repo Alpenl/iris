@@ -40,6 +40,31 @@ pub(super) enum Write {
 }
 
 impl Write {
+    pub(super) fn send(self, client: &iris_mpv::Mpv, id: u64) -> bool {
+        match self {
+            Self::Volume(v) => client.set_property_f64_with_reply(id, "volume", mpv_volume(v)),
+            Self::Muted(m) => {
+                client.command_with_reply(id, &["set", "mute", if m { "yes" } else { "no" }])
+            }
+            Self::Boost(b) => {
+                client.command_with_reply(id, &["set", "volume-max", if b { "200" } else { "100" }])
+            }
+            Self::Delay(ms) => {
+                client.set_property_f64_with_reply(id, "audio-delay", f64::from(ms) / 1000.)
+            }
+            Self::Speed(s) => client.set_property_f64_with_reply(id, "speed", f64::from(s) / 100.),
+            Self::Pitch(b) => client.command_with_reply(
+                id,
+                &[
+                    "set",
+                    "audio-pitch-correction",
+                    if b { "yes" } else { "no" },
+                ],
+            ),
+        }
+        .is_ok()
+    }
+
     fn confirmed(self, state: &State) -> bool {
         match self {
             Self::Volume(level) => state.volume == level,

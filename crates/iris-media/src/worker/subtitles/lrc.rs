@@ -1,37 +1,43 @@
 //! Local timed lyrics share the subtitle clock and its selection rules.
-use super::{Cue, MAX_CUES, push};
-use std::collections::BTreeMap;
+use super::{Arena, Cue, MAX_CUES, fast_trim, push};
+use std::borrow::Cow;
 
 pub(super) const MAX_LYRICS_BYTES: usize = 1 << 20;
 const MIN_INTERLUDE_MS: i64 = 5_000;
 
 /// Plain mm:ss, mm:ss.xx and mm:ss:xx. Retain millisecond precision.
 fn time(raw: &str) -> Option<i64> {
-    fn number(raw: &str, width: usize) -> Option<i64> {
-        if raw.len() > width || !raw.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        raw.parse().ok()
-    }
-    let (minutes, rest) = raw.trim().split_once(':')?;
-    let (seconds, millis) = match rest.split_once(['.', ',', ':']) {
-        Some((seconds, decimal)) => {
-            let fraction = number(decimal, 6)?;
-            (seconds, 1000 * fraction / 10i64.pow(decimal.len() as u32))
+    let number = |s: &[u8], width: usize| -> Option<i64> {
+        (!s.is_empty() && s.len() <= width).then_some(())?;
+        s.iter().try_fold(0i64, |n, &b| {
+            b.is_ascii_digit().then(|| n * 10 + i64::from(b - b'0'))
+        })
+    };
+    let bytes = raw.trim_ascii().as_bytes();
+    let colon = bytes.iter().position(|&b| b == b':')?;
+    let minutes = number(&bytes[..colon], 4)?;
+    let rest = &bytes[colon + 1..];
+    let (seconds, millis) = match rest.iter().position(|&b| matches!(b, b'.' | b',' | b':')) {
+        Some(sep) => {
+            let dec = &rest[sep + 1..];
+            (
+                &rest[..sep],
+                1000 * number(dec, 6)? / 10i64.pow(dec.len() as u32),
+            )
         }
         None => (rest, 0),
     };
     let seconds = number(seconds, 2)?;
-    if seconds >= 60 {
-        return None;
-    }
-    Some((60 * number(minutes, 4)? + seconds) * 1000 + millis)
+    (seconds < 60).then_some((60 * minutes + seconds) * 1000 + millis)
 }
 
 /// Keep section labels and literal punctuation. A word-level timing tag
 /// cannot consume following text if its closing bracket is missing.
-fn remove_times(mut text: &str) -> String {
-    let mut plain = String::new();
+fn remove_times(mut text: &str) -> Cow<'_, str> {
+    if !text.as_bytes().contains(&b'<') && !text.as_bytes().contains(&b'[') {
+        return Cow::Borrowed(fast_trim(text));
+    }
+    let mut plain = String::with_capacity(text.len());
     while let Some((i, ch)) = text.match_indices(['<', '[']).next() {
         plain.push_str(&text[..i]);
         text = &text[i + 1..];
@@ -46,19 +52,21 @@ fn remove_times(mut text: &str) -> String {
         }
     }
     plain.push_str(text);
-    plain
+    Cow::Owned(if plain.trim().len() == plain.len() {
+        plain
+    } else {
+        plain.trim().to_owned()
+    })
 }
 
-pub(super) fn lyrics(text: &str) -> Option<Vec<Cue>> {
+pub(super) fn lyrics(text: &str, arena: &mut Arena) -> Option<Vec<Cue>> {
     if text.len() > MAX_LYRICS_BYTES {
         return None;
     }
-    let mut budget = MAX_LYRICS_BYTES;
-    let mut offset = 0i32;
-    let mut times = Vec::new();
-    let mut verses: BTreeMap<i64, String> = BTreeMap::new();
-    let mut count = 0;
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+    let (mut budget, mut offset, mut count) = (MAX_LYRICS_BYTES, 0i32, 0usize);
+    let mut times = Vec::with_capacity(4);
+    let mut entries: Vec<(i64, Cow<'_, str>)> = Vec::with_capacity((text.len() / 16).min(MAX_CUES));
+    for line in text.lines().map(str::trim_ascii).filter(|l| !l.is_empty()) {
         times.clear();
         let mut body = line;
         while let Some((tag, rest)) = body.strip_prefix('[').and_then(|s| s.split_once(']')) {
@@ -68,59 +76,72 @@ pub(super) fn lyrics(text: &str) -> Option<Vec<Cue>> {
                     return None;
                 }
                 times.push(start);
-                body = rest.trim_start();
+                body = rest.trim_ascii_start();
             } else {
                 if times.is_empty()
-                    && let Some((name, value)) = tag.split_once(':')
-                    && name.trim().eq_ignore_ascii_case("offset")
+                    && let Some((name, val)) = tag.split_once(':')
+                    && name.trim_ascii().eq_ignore_ascii_case("offset")
                 {
-                    offset = value.trim().parse().ok()?;
+                    offset = val.trim_ascii().parse().ok()?;
                 }
                 break;
             }
         }
-        if times.is_empty() {
-            continue;
-        }
-        let words = remove_times(body);
-        let words = words.trim();
-        for &start in &times {
-            let target = verses.entry(start).or_default();
-            if !words.is_empty() {
-                let separator = !target.is_empty();
-                budget = budget.checked_sub(words.len() + usize::from(separator))?;
-                if separator {
-                    target.push('\n');
+        if !times.is_empty() {
+            let words = remove_times(body);
+            if let &[only] = times.as_slice() {
+                entries.push((only, words));
+            } else {
+                for &start in &times {
+                    entries.push((start, words.clone()));
                 }
-                target.push_str(words);
             }
         }
     }
-    // Positive LRC offsets advance the words, independently of user delay.
-    let mut cues = Vec::new();
-    let mut lines = verses.into_iter().peekable();
-    let mut current: Option<(i64, String)> = None;
-    while let Some((start, words)) = lines.next() {
-        if words.is_empty()
-            && lines
-                .peek()
-                .is_some_and(|(next, _)| next - start < MIN_INTERLUDE_MS)
+    if entries.windows(2).any(|w| w[0].0 > w[1].0) {
+        entries.sort_by_key(|&(start, _)| start);
+    }
+
+    let mut cues = Vec::with_capacity(entries.len());
+    let mut current = String::new();
+    let (mut pending_start, mut i) = (None::<i64>, 0);
+    while i < entries.len() {
+        let (start, group_start) = (entries[i].0, i);
+        let mut has_words = false;
+        while i < entries.len() && entries[i].0 == start {
+            has_words |= !entries[i].1.is_empty();
+            i += 1;
+        }
+        if !has_words
+            && entries
+                .get(i)
+                .is_some_and(|&(next, _)| next - start < MIN_INTERLUDE_MS)
         {
             continue;
         }
-        // Do not collapse early lines into zero before applying user delay.
         let at = start - i64::from(offset);
-        if let Some((prev, last)) = current.take()
+        if let Some(prev) = pending_start.take()
             && prev < at
         {
-            push(&mut cues, prev, at, &last)?;
+            push(&mut cues, arena, prev, at, &current)?;
         }
-        if !words.is_empty() {
-            current = Some((at, words));
+        current.clear();
+        if has_words {
+            for (_, w) in &entries[group_start..i] {
+                if !w.is_empty() {
+                    let sep = !current.is_empty();
+                    budget = budget.checked_sub(w.len() + usize::from(sep))?;
+                    if sep {
+                        current.push('\n');
+                    }
+                    current.push_str(w);
+                }
+            }
+            pending_start = Some(at);
         }
     }
-    if let Some((start, last)) = current {
-        push(&mut cues, start, i64::MAX, &last)?;
+    if let Some(start) = pending_start {
+        push(&mut cues, arena, start, i64::MAX, &current)?;
     }
     Some(cues)
 }

@@ -18,7 +18,7 @@ impl Request {
             Self::B(time) => ("ab-loop-b", time),
         };
         match time {
-            Some(time) => client.set_property_f64_with_reply(id, key, time.as_secs_f64()),
+            Some(t) => client.set_property_f64_with_reply(id, key, t.as_secs_f64()),
             None => client.command_with_reply(id, &["set", key, "no"]),
         }
     }
@@ -26,17 +26,9 @@ impl Request {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
-    ReadClock {
-        audio: Option<AudioTrack>,
-        duration: Duration,
-    },
-    First {
-        then: Request,
-        undo: Request,
-    },
-    Last {
-        undo: Option<Request>,
-    },
+    ReadClock(Option<AudioTrack>, Duration),
+    First(Request, Request),
+    Last(Option<Request>),
     Restore,
 }
 
@@ -51,24 +43,14 @@ pub(super) struct Change {
 fn plan(from: AbLoop, to: AbLoop) -> Option<(Request, Step)> {
     use AbLoop::{Off, Range, Start};
     use Request::{A, B};
-    let single = Step::Last { undo: None };
+    let single = Step::Last(None);
     Some(match (from, to) {
         (Off, Start(a)) => (A(Some(a)), single),
         (Start(_), Off) => (A(None), single),
-        (Range { end, .. }, Off) => (
-            B(None),
-            Step::First {
-                then: A(None),
-                undo: B(Some(end)),
-            },
-        ),
-        (Start(a), Range { start, end }) if a != start => (
-            A(Some(start)),
-            Step::First {
-                then: B(Some(end)),
-                undo: A(Some(a)),
-            },
-        ),
+        (Range { end, .. }, Off) => (B(None), Step::First(A(None), B(Some(end)))),
+        (Start(a), Range { start, end }) if a != start => {
+            (A(Some(start)), Step::First(B(Some(end)), A(Some(a))))
+        }
         (Start(_), Range { end, .. }) => (B(Some(end)), single),
         (Range { start: a, end: b }, Range { start, end }) if start == a && end != b => {
             (B(Some(end)), single)
@@ -88,11 +70,10 @@ impl Receipts {
         issue: impl FnOnce(u64, Request) -> bool,
     ) -> bool {
         self.last = self.next_id();
-        if !issue(self.last, request) {
-            return false;
+        issue(self.last, request) && {
+            self.loop_change = Some(change);
+            true
         }
-        self.loop_change = Some(change);
-        true
     }
 
     pub(super) fn start_loop(
@@ -104,8 +85,6 @@ impl Receipts {
         let (write, step) = if action == Action::ClearAbLoop {
             plan(current.state.ab_loop, AbLoop::Off)?
         } else {
-            // A seek's restart can precede the corresponding time-pos notification.
-            // Read the clock only after the motion fence, never use the old picture.
             let Some(duration) = current.state.duration else {
                 return Some(action);
             };
@@ -113,7 +92,7 @@ impl Receipts {
             if current.seeking || (!current.can_step_frames() && audio.is_none()) {
                 return Some(action);
             }
-            (Request::ReadClock, Step::ReadClock { audio, duration })
+            (Request::ReadClock, Step::ReadClock(audio, duration))
         };
         let change = Change {
             action,
@@ -132,10 +111,9 @@ impl Receipts {
             return Ok(None);
         }
         self.loop_change = None;
-        if matches!(change.step, Step::ReadClock { .. }) {
+        if matches!(change.step, Step::ReadClock(..)) {
             Ok(Some(change.action))
         } else {
-            // A missing write reply leaves the native policy unknown.
             Err(Error::Decoder)
         }
     }
@@ -154,15 +132,11 @@ impl Receipts {
             return self.poll_loop(now);
         }
         let rejected = Ok(Some(change.action));
-        if let Step::ReadClock { audio, duration } = change.step {
-            // A matching request ID cannot authorize a sample from a
-            // previous route. Once writes start, still finish or undo them.
+        if let Step::ReadClock(audio, duration) = change.step {
             let interrupted = match event {
                 Event::Seek | Event::StartFile(_) | Event::FileLoaded | Event::EndFile { .. } => {
                     true
                 }
-                // A timed video frame keeps its own clock through an
-                // output reconfiguration if its track is unchanged.
                 Event::AudioReconfig => audio.is_some() && !current.can_step_frames(),
                 Event::PropertyChange {
                     name,
@@ -198,7 +172,7 @@ impl Receipts {
             let before = current.state.ab_loop;
             let Some(target) = self
                 .mark_position(current, *seconds)
-                .and_then(|position| before.mark(position, duration))
+                .and_then(|pos| before.mark(pos, duration))
             else {
                 return rejected;
             };
@@ -217,18 +191,18 @@ impl Receipts {
         }
         self.loop_change = None;
         let undo = match (change.step, error >= 0) {
-            (Step::First { then, undo }, true) => {
-                change.step = Step::Last { undo: Some(undo) };
+            (Step::First(then, undo), true) => {
+                change.step = Step::Last(Some(undo));
                 if self.send_loop(change, then, &mut issue) {
                     return Ok(None);
                 }
                 undo
             }
-            (Step::Last { .. }, true) => {
+            (Step::Last(_), true) => {
                 current.state.ab_loop = change.target;
                 return Ok(None);
             }
-            (Step::Last { undo: Some(undo) }, false) => undo,
+            (Step::Last(Some(undo)), false) => undo,
             (Step::Restore, false) => return Err(Error::Decoder),
             _ => return rejected,
         };
@@ -246,12 +220,12 @@ mod tests {
     use Request::{A, B, ReadClock};
 
     fn timed() -> Observed {
-        let mut current = Observed {
+        let mut c = Observed {
             has_frame: true,
             ..Observed::default()
         };
-        current.state.duration = Some(Duration::from_secs(12));
-        current
+        c.state.duration = Some(Duration::from_secs(12));
+        c
     }
 
     fn clock(id: u64, seconds: f64) -> Event {
@@ -268,90 +242,65 @@ mod tests {
     }
 
     fn paused_audio() -> Observed {
-        let mut current = timed();
-        current.has_frame = false;
-        current.no_video = true;
-        current.state.paused = true;
-        current.property("track-list", crate::worker::tests::audio_tracks(&[3, 17]));
-        current.property("aid", Value::Str("3".into()));
-        current
+        let mut c = timed();
+        c.has_frame = false;
+        c.no_video = true;
+        c.state.paused = true;
+        c.property("track-list", crate::worker::tests::audio_tracks(&[3, 17]));
+        c.property("aid", Value::Str("3".into()));
+        c
     }
 
-    fn start_read(r: &mut Receipts, current: &Observed) {
+    fn start_read(r: &mut Receipts, c: &Observed) {
         assert_eq!(
-            r.start_loop(Action::CycleAbLoop, current, |_, op| op == ReadClock),
+            r.start_loop(Action::CycleAbLoop, c, |_, op| op == ReadClock),
             None
         );
     }
 
     fn observe_only(
+        ev: &Event,
         r: &mut Receipts,
-        current: &mut Observed,
-        event: &Event,
+        c: &mut Observed,
     ) -> Result<Option<Action>, Error> {
-        r.observe_loop(current, event, |_, _| panic!("unexpected loop write"))
+        r.observe_loop(c, ev, |_, _| panic!("unexpected loop write"))
     }
 
-    fn observe_write(r: &mut Receipts, current: &mut Observed, event: &Event, expected: Request) {
-        assert_eq!(
-            r.observe_loop(current, event, |_, op| op == expected),
-            Ok(None)
-        );
-    }
-
-    fn observe_clock_write(
-        r: &mut Receipts,
-        current: &mut Observed,
-        seconds: f64,
-        expected: Request,
-    ) {
-        let ev = clock(r.last, seconds);
-        observe_write(r, current, &ev, expected);
-    }
-
-    fn observe_reply_only(
-        r: &mut Receipts,
-        current: &mut Observed,
-        error: i32,
-    ) -> Result<Option<Action>, Error> {
-        let ev = reply(r.last, error);
-        observe_only(r, current, &ev)
+    fn observe_write(ev: &Event, r: &mut Receipts, c: &mut Observed, expected: Request) {
+        assert_eq!(r.observe_loop(c, ev, |_, op| op == expected), Ok(None));
     }
 
     #[test]
     fn marks_follow_the_latest_track_and_ignore_superseded_reads() {
-        let mut r = Receipts::default();
-        let mut current = paused_audio();
-        let mark = Action::CycleAbLoop;
+        let (mut r, mut c, mark) = (Receipts::default(), paused_audio(), Action::CycleAbLoop);
         for (name, updated) in [
             ("aid", Value::Str("17".into())),
             ("aid", Value::Str("3".into())),
             ("track-list", crate::worker::tests::audio_tracks(&[3, 42])),
             ("duration", Value::Double(15.)),
         ] {
-            start_read(&mut r, &current);
-            current.property(name, updated);
-            let stale = clock(r.last, 5.);
-            assert_eq!(observe_only(&mut r, &mut current, &stale), Ok(Some(mark)));
-            assert!(r.ready());
-            assert_eq!(current.state.ab_loop, AbLoop::Off);
+            start_read(&mut r, &c);
+            c.property(name, updated);
+            assert_eq!(
+                observe_only(&clock(r.last, 5.), &mut r, &mut c),
+                Ok(Some(mark))
+            );
+            assert!(r.ready() && c.state.ab_loop == AbLoop::Off);
         }
         let late = clock(r.last, 5.);
-        start_read(&mut r, &current);
-        current.property("track-list", crate::worker::tests::audio_tracks(&[3, 42]));
-        assert_eq!(observe_only(&mut r, &mut current, &late), Ok(None));
-        let position = Duration::from_millis(1375);
-        observe_clock_write(&mut r, &mut current, 1.375, A(Some(position)));
-        assert_eq!(observe_reply_only(&mut r, &mut current, 0), Ok(None));
-        assert_eq!(current.state.ab_loop, AbLoop::Start(position));
+        start_read(&mut r, &c);
+        c.property("track-list", crate::worker::tests::audio_tracks(&[3, 42]));
+        assert_eq!(observe_only(&late, &mut r, &mut c), Ok(None));
+        let pos = Duration::from_millis(1375);
+        observe_write(&clock(r.last, 1.375), &mut r, &mut c, A(Some(pos)));
+        assert_eq!(observe_only(&reply(r.last, 0), &mut r, &mut c), Ok(None));
+        assert_eq!(c.state.ab_loop, AbLoop::Start(pos));
     }
 
     #[test]
     fn losing_the_audio_route_or_reaching_eof_invalidates_only_the_in_flight_read() {
-        let mut current = paused_audio();
-        let mark = Action::CycleAbLoop;
-        let mut r = Receipts::default();
-        for event in [
+        let (mut c, mark, mut r) = (paused_audio(), Action::CycleAbLoop, Receipts::default());
+        for ev in [
             Event::AudioReconfig,
             Event::StartFile(42),
             Event::FileLoaded,
@@ -366,63 +315,60 @@ mod tests {
                 value: Value::Flag(true),
             },
         ] {
-            start_read(&mut r, &current);
+            start_read(&mut r, &c);
             let stale = clock(r.last, 5.);
-            assert_eq!(observe_only(&mut r, &mut current, &event), Ok(Some(mark)));
-            assert_eq!(observe_only(&mut r, &mut current, &stale), Ok(None));
-            assert!(r.ready());
-            assert_eq!(current.state.ab_loop, AbLoop::Off);
+            assert_eq!(observe_only(&ev, &mut r, &mut c), Ok(Some(mark)));
+            assert_eq!(observe_only(&stale, &mut r, &mut c), Ok(None));
+            assert!(r.ready() && c.state.ab_loop == AbLoop::Off);
         }
-        current.state.ended = true;
-        start_read(&mut r, &current);
-        let end = current.state.duration.unwrap();
-        observe_clock_write(&mut r, &mut current, 12., A(Some(end)));
+        c.state.ended = true;
+        start_read(&mut r, &c);
+        let end = c.state.duration.unwrap();
+        observe_write(&clock(r.last, 12.), &mut r, &mut c, A(Some(end)));
         assert_eq!(
-            observe_only(&mut r, &mut current, &Event::AudioReconfig),
+            observe_only(&Event::AudioReconfig, &mut r, &mut c),
             Ok(None)
         );
-        assert_eq!(observe_reply_only(&mut r, &mut current, 0), Ok(None));
-        assert_eq!(current.state.ab_loop, AbLoop::Start(end));
+        assert_eq!(observe_only(&reply(r.last, 0), &mut r, &mut c), Ok(None));
+        assert_eq!(c.state.ab_loop, AbLoop::Start(end));
     }
 
     #[test]
     fn reconfiguring_audio_does_not_discard_an_unchanged_video_clock() {
-        let mut current = timed();
-        current.property("track-list", crate::worker::tests::audio_tracks(&[3]));
-        current.property("aid", Value::Str("3".into()));
+        let mut c = timed();
+        c.property("track-list", crate::worker::tests::audio_tracks(&[3]));
+        c.property("aid", Value::Str("3".into()));
         let mut r = Receipts::default();
-        start_read(&mut r, &current);
+        start_read(&mut r, &c);
         assert_eq!(
-            observe_only(&mut r, &mut current, &Event::AudioReconfig),
+            observe_only(&Event::AudioReconfig, &mut r, &mut c),
             Ok(None)
         );
         let at = Duration::from_secs(4);
-        observe_clock_write(&mut r, &mut current, 4., A(Some(at)));
-        assert_eq!(observe_reply_only(&mut r, &mut current, 0), Ok(None));
-        assert_eq!(current.state.ab_loop, AbLoop::Start(at));
+        observe_write(&clock(r.last, 4.), &mut r, &mut c, A(Some(at)));
+        assert_eq!(observe_only(&reply(r.last, 0), &mut r, &mut c), Ok(None));
+        assert_eq!(c.state.ab_loop, AbLoop::Start(at));
     }
 
     #[test]
     fn non_crossing_marks_only_change_the_selected_native_endpoint() {
         let t = Duration::from_secs;
-        let mut current = timed();
-        let mut r = Receipts::default();
-        for (second, expected) in [
+        let (mut c, mut r) = (timed(), Receipts::default());
+        for (sec, expected) in [
             (1, A(Some(t(1)))),
             (9, B(Some(t(9)))),
             (8, B(Some(t(8)))),
             (3, A(Some(t(3)))),
         ] {
-            let before = current.state.ab_loop;
-            start_read(&mut r, &current);
-            observe_clock_write(&mut r, &mut current, f64::from(second), expected);
-            assert_eq!(current.state.ab_loop, before);
-            assert!(!r.ready());
-            assert_eq!(observe_reply_only(&mut r, &mut current, 0), Ok(None));
+            let before = c.state.ab_loop;
+            start_read(&mut r, &c);
+            observe_write(&clock(r.last, f64::from(sec)), &mut r, &mut c, expected);
+            assert!(c.state.ab_loop == before && !r.ready());
+            assert_eq!(observe_only(&reply(r.last, 0), &mut r, &mut c), Ok(None));
             assert!(r.ready());
         }
         assert_eq!(
-            current.state.ab_loop,
+            c.state.ab_loop,
             AbLoop::Range {
                 start: t(3),
                 end: t(8)
@@ -432,11 +378,10 @@ mod tests {
 
     #[test]
     fn a_missing_write_receipt_cannot_release_a_session_with_unknown_loop_state() {
-        let mut current = timed();
-        current.state.ab_loop = AbLoop::Start(Duration::from_secs(1));
-        let mut r = Receipts::default();
+        let (mut c, mut r) = (timed(), Receipts::default());
+        c.state.ab_loop = AbLoop::Start(Duration::from_secs(1));
         assert_eq!(
-            r.start_loop(Action::ClearAbLoop, &current, |_, op| op == A(None)),
+            r.start_loop(Action::ClearAbLoop, &c, |_, op| op == A(None)),
             None
         );
         assert_eq!(
@@ -447,105 +392,101 @@ mod tests {
 
     #[test]
     fn late_or_invalid_clocks_cannot_mark_a_previous_frame() {
-        let mut current = timed();
-        let mut r = Receipts::default();
-        let mark = Action::CycleAbLoop;
-        current.seeking = true;
-        assert_eq!(r.start_loop(mark, &current, |_, _| panic!()), Some(mark));
-        current.seeking = false;
-        start_read(&mut r, &current);
+        let (mut c, mut r, mark) = (timed(), Receipts::default(), Action::CycleAbLoop);
+        c.seeking = true;
+        assert_eq!(r.start_loop(mark, &c, |_, _| panic!()), Some(mark));
+        c.seeking = false;
+        start_read(&mut r, &c);
         let stale = r.last;
         assert_eq!(
             r.poll_loop(Instant::now() + Duration::from_secs(4)),
             Ok(Some(mark))
         );
-        for seconds in [f64::NAN, f64::INFINITY, -1., 13.] {
-            start_read(&mut r, &current);
-            assert_eq!(
-                observe_only(&mut r, &mut current, &clock(stale, 3.)),
-                Ok(None)
-            );
+        for s in [f64::NAN, f64::INFINITY, -1., 13.] {
+            start_read(&mut r, &c);
+            assert_eq!(observe_only(&clock(stale, 3.), &mut r, &mut c), Ok(None));
             assert!(!r.ready());
-            let bad = clock(r.last, seconds);
-            assert_eq!(observe_only(&mut r, &mut current, &bad), Ok(Some(mark)));
+            assert_eq!(
+                observe_only(&clock(r.last, s), &mut r, &mut c),
+                Ok(Some(mark))
+            );
             assert!(r.ready());
         }
-        start_read(&mut r, &current);
-        assert_eq!(
-            observe_only(&mut r, &mut current, &Event::Seek),
-            Ok(Some(mark))
-        );
-        assert_eq!(current.state.ab_loop, AbLoop::Off);
+        start_read(&mut r, &c);
+        assert_eq!(observe_only(&Event::Seek, &mut r, &mut c), Ok(Some(mark)));
+        assert_eq!(c.state.ab_loop, AbLoop::Off);
     }
 
     #[test]
     fn a_failed_second_write_restores_the_previous_pair_before_accepting_more_input() {
         let t = Duration::from_secs;
-        let mut current = timed();
+        let mut c = timed();
         let original = AbLoop::Range {
             start: t(2),
             end: t(9),
         };
-        current.state.ab_loop = original;
+        c.state.ab_loop = original;
         let clear = Action::ClearAbLoop;
         for restored in [true, false] {
             let mut r = Receipts::default();
-            assert_eq!(r.start_loop(clear, &current, |_, op| op == B(None)), None);
+            assert_eq!(r.start_loop(clear, &c, |_, op| op == B(None)), None);
             let first = r.last;
-            observe_write(&mut r, &mut current, &reply(first, 0), A(None));
-            assert_eq!(
-                observe_only(&mut r, &mut current, &reply(first, -1)),
-                Ok(None)
-            );
-            assert_eq!(current.state.ab_loop, original);
-            let fail = reply(r.last, -1);
-            observe_write(&mut r, &mut current, &fail, B(Some(t(9))));
+            observe_write(&reply(first, 0), &mut r, &mut c, A(None));
+            assert_eq!(observe_only(&reply(first, -1), &mut r, &mut c), Ok(None));
+            assert_eq!(c.state.ab_loop, original);
+            observe_write(&reply(r.last, -1), &mut r, &mut c, B(Some(t(9))));
             assert!(!r.ready());
-            let result = observe_reply_only(&mut r, &mut current, if restored { 0 } else { -1 });
+            let res = observe_only(
+                &reply(r.last, if restored { 0 } else { -1 }),
+                &mut r,
+                &mut c,
+            );
             assert_eq!(
-                result,
+                res,
                 if restored {
                     Ok(Some(clear))
                 } else {
                     Err(Error::Decoder)
                 }
             );
-            assert_eq!(current.state.ab_loop, original);
+            assert_eq!(c.state.ab_loop, original);
         }
     }
 
     #[test]
     fn reverse_mark_waits_for_both_writes_and_failed_enqueue_undoes_the_first() {
         let t = Duration::from_secs;
-        let original = AbLoop::Start(t(9));
-        let pair = AbLoop::Range {
-            start: t(2),
-            end: t(9),
-        };
-        let mark = Action::CycleAbLoop;
+        let (original, pair, mark) = (
+            AbLoop::Start(t(9)),
+            AbLoop::Range {
+                start: t(2),
+                end: t(9),
+            },
+            Action::CycleAbLoop,
+        );
         for enqueue in [true, false] {
-            let mut r = Receipts::default();
-            let mut current = timed();
-            current.state.ab_loop = original;
-            start_read(&mut r, &current);
-            observe_clock_write(&mut r, &mut current, 2., A(Some(t(2))));
+            let (mut r, mut c) = (Receipts::default(), timed());
+            c.state.ab_loop = original;
+            start_read(&mut r, &c);
+            observe_write(&clock(r.last, 2.), &mut r, &mut c, A(Some(t(2))));
             let mut writes = vec![];
             let ok = reply(r.last, 0);
             assert_eq!(
-                r.observe_loop(&mut current, &ok, |_, op| {
+                r.observe_loop(&mut c, &ok, |_, op| {
                     writes.push(op);
                     enqueue || op == A(Some(t(9)))
                 }),
                 Ok(None)
             );
-            assert_eq!(current.state.ab_loop, original);
-            assert_eq!(writes[0], B(Some(t(9))));
+            assert_eq!((c.state.ab_loop, writes[0]), (original, B(Some(t(9)))));
             if !enqueue {
                 assert_eq!(writes[1], A(Some(t(9))));
             }
-            let result = observe_reply_only(&mut r, &mut current, 0);
-            assert_eq!(result, Ok((!enqueue).then_some(mark)));
-            assert_eq!(current.state.ab_loop, if enqueue { pair } else { original });
+            assert_eq!(
+                observe_only(&reply(r.last, 0), &mut r, &mut c),
+                Ok((!enqueue).then_some(mark))
+            );
+            assert_eq!(c.state.ab_loop, if enqueue { pair } else { original });
             assert!(r.ready());
         }
     }

@@ -23,10 +23,10 @@ pub(super) struct Observed {
 
 impl Observed {
     pub(super) fn property(&mut self, name: &str, value: Value) {
-        match name {
-            "chapter-list" => {
+        match (name, value) {
+            ("chapter-list", value) => {
                 let times = match value {
-                    Value::Chapters(times) => times,
+                    Value::Chapters(t) => t,
                     _ => vec![],
                 };
                 if self.latest.chapters.as_ref() != times {
@@ -34,9 +34,9 @@ impl Observed {
                     self.dirty = true;
                 }
             }
-            "demuxer-cache-state" => {
+            ("demuxer-cache-state", value) => {
                 let ranges = match value {
-                    Value::SeekableRanges(ranges) => ranges,
+                    Value::SeekableRanges(r) => r,
                     _ => vec![],
                 };
                 if self.latest.buffered.as_ref() != ranges {

@@ -17,7 +17,9 @@ use std::{
 
 mod codecs;
 mod compose;
-mod webp;
+#[cfg(test)]
+pub(in crate::worker) use compose::Patch;
+pub(super) mod webp;
 
 const MAX_INPUT: usize = 32 * 1024 * 1024;
 const MAX_EDGE: u32 = 4096;

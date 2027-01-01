@@ -10,10 +10,7 @@ use std::{
 /// A four-second silent 8 kHz PCM Matroska with chapters at 0, 1 and 2 s.
 /// Keep the reviewed sample intact. Only its EBML header is shared.
 fn chapter_audio() -> Vec<u8> {
-    fn element(id: &[u8], bytes: &[u8]) -> Vec<u8> {
-        let length = (0x1000_0000 | u32::try_from(bytes.len()).unwrap()).to_be_bytes();
-        [id, &length, bytes].concat()
-    }
+    use super::ebml_element as element;
     let info = [
         element(&[0x2a, 0xd7, 0xb1], &1_000_000_u32.to_be_bytes()),
         element(&[0x44, 0x89], &4000_f64.to_be_bytes()),

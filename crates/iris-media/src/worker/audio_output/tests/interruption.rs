@@ -1,7 +1,5 @@
 use super::*;
 
-/// Hold the very last audio-pts reply until the backend has read the
-/// proposed device and all format fields. None of them are durable yet.
 fn pending_clock(output: &mut AudioOutput, now: Instant, serial: u64) -> u64 {
     let mut clock = None;
     assert_eq!(
@@ -29,15 +27,11 @@ fn changes_after_a_read_revoke_the_format_and_any_in_flight_clock() {
     ] {
         for after_clock in [false, true] {
             let mut output = output();
-            let request = request(&output, 1);
-            assert!(output.begin(request, now));
+            let req = request(&output, 1);
+            assert!(output.begin(req, now));
             let clock = pending_clock(&mut output, now, 2);
             let final_reply = read_reply(clock, Field::Clock, Value::Double(1.25));
-            let loss = Event::PropertyChange {
-                id: 0x100,
-                name: field.name().into(),
-                value: Value::None,
-            };
+            let loss = prop_ev(0x100, field.name(), Value::None);
             if after_clock {
                 output.observe(&final_reply, now);
                 output.observe(&loss, now);
@@ -47,12 +41,12 @@ fn changes_after_a_read_revoke_the_format_and_any_in_flight_clock() {
             }
             let mut reads = Vec::new();
             assert_eq!(
-                drive(&mut output, now, clock + 1, true, |id, operation, route| {
-                    reads.push(operation);
-                    if operation == Operation::Read(field) {
+                drive(&mut output, now, clock + 1, true, |id, op, route| {
+                    reads.push(op);
+                    if op == Operation::Read(field) {
                         read_reply(id, field, Value::None)
                     } else {
-                        healthy(id, operation, route)
+                        healthy(id, op, route)
                     }
                 }),
                 Progress::Wait,
@@ -74,19 +68,17 @@ fn changes_after_a_read_revoke_the_format_and_any_in_flight_clock() {
                 drive(&mut output, later, next + 1, true, healthy),
                 Progress::Applied
             );
-            assert_eq!(output.snapshot().selected, Some(request.device));
+            assert_eq!(output.snapshot().selected, Some(req.device));
         }
     }
 }
 
 #[test]
 fn removing_a_destination_while_writing_waits_for_its_own_reply_then_restores() {
-    let mut output = output();
-    let now = Instant::now();
+    let (mut output, now) = (output(), Instant::now());
     assert!(output.begin(request(&output, 1), now));
     assert_eq!(drive(&mut output, now, 2, true, healthy), Progress::Applied);
-    let before = output.snapshot();
-    let second = request(&output, 2);
+    let (before, second) = (output.snapshot(), request(&output, 2));
     assert!(output.begin(second, now));
     assert_eq!(
         output.advance(32, true, now, |op, _| op == Operation::Set(Field::Device)),
@@ -118,30 +110,23 @@ fn removing_a_destination_while_writing_waits_for_its_own_reply_then_restores() 
         Progress::Rejected
     );
     let restored = output.snapshot();
-    assert_eq!(restored.status, OutputStatus::Ready);
-    assert_eq!(restored.actual, before.actual);
+    assert_eq!(
+        (restored.status, restored.actual),
+        (OutputStatus::Ready, before.actual)
+    );
     assert_eq!(restored.selected, Some(restored.devices[1].choice));
     assert_ne!(restored.selected, before.selected);
-    assert!(!output.begin(second, now));
-    assert!(!output.busy());
+    assert!(!output.begin(second, now) && !output.busy());
 }
 
 #[test]
 fn normal_clock_ticks_do_not_starve_verification_and_null_revokes_a_live_route() {
-    let now = Instant::now();
-    let mut output = output();
+    let (now, mut output) = (Instant::now(), output());
     let selected = request(&output, 1);
     assert!(output.begin(selected, now));
     let clock = pending_clock(&mut output, now, 2);
     for name in ["time-pos", "audio-pts", "duration"] {
-        output.observe(
-            &Event::PropertyChange {
-                id: 2,
-                name: name.into(),
-                value: Value::Double(1.5),
-            },
-            now,
-        );
+        output.observe(&prop_ev(2, name, Value::Double(1.5)), now);
     }
     output.observe(&read_reply(clock, Field::Clock, Value::Double(1.5)), now);
     assert_eq!(
@@ -153,25 +138,15 @@ fn normal_clock_ticks_do_not_starve_verification_and_null_revokes_a_live_route()
     assert_eq!(output.snapshot().selected, Some(selected.device));
     for driver in ["null", "pcm"] {
         output.observe(
-            &Event::PropertyChange {
-                id: 20,
-                name: Field::Driver.name().into(),
-                value: Value::Str(driver.into()),
-            },
+            &prop_ev(20, Field::Driver.name(), Value::Str(driver.into())),
             now,
         );
-        output.observe(
-            &Event::PropertyChange {
-                id: 2,
-                name: "time-pos".into(),
-                value: Value::Double(2.),
-            },
-            now,
-        );
+        output.observe(&prop_ev(2, "time-pos", Value::Double(2.)), now);
         let lost = output.snapshot();
-        assert_eq!(lost.status, OutputStatus::Reselect);
-        assert_eq!(lost.actual, None);
-        assert_eq!(lost.selected, None);
+        assert_eq!(
+            (lost.status, lost.actual, lost.selected),
+            (OutputStatus::Reselect, None, None)
+        );
         assert!(!output.begin_effects(selected.device, AudioEffects::default(), now));
     }
 }

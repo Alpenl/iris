@@ -35,7 +35,7 @@ impl SourceColor {
         let values = serde_json::from_str::<serde_json::Value>(text).ok()?;
         let tag = |key: &str, allowed: &'static [&'static str]| {
             let value = values.get(key)?.as_str()?;
-            allowed.iter().copied().find(|name| *name == value)
+            allowed.iter().copied().find(|&name| name == value)
         };
         const PIXELS: &[&str] = &[
             "yuv420p",
@@ -66,61 +66,52 @@ impl SourceColor {
             "bgra",
             "gray",
         ];
+        const PRIMARIES: &[&str] = &[
+            "bt.601-525",
+            "bt.601-625",
+            "bt.709",
+            "bt.2020",
+            "display-p3",
+            "dci-p3",
+            "bt.470m",
+            "smpte-240m",
+            "film",
+            "adobe",
+            "prophoto",
+            "cie1931",
+        ];
+        const TRANSFERS: &[&str] = &[
+            "bt.1886", "srgb", "linear", "gamma1.8", "gamma2.0", "gamma2.2", "gamma2.4",
+            "gamma2.6", "gamma2.8", "pq", "hlg", "v-log", "s-log1", "s-log2",
+        ];
+        const MATRICES: &[&str] = &[
+            "bt.601",
+            "bt.709",
+            "smpte-240m",
+            "bt.2020-ncl",
+            "bt.2020-cl",
+            "rgb",
+            "xyz",
+            "ycgco",
+            "ictcp-pq",
+            "ictcp-hlg",
+        ];
         let pixel_format = tag("pixelformat", PIXELS).or_else(|| tag("hw-pixelformat", PIXELS));
-        let primaries = tag(
-            "primaries",
-            &[
-                "bt.601-525",
-                "bt.601-625",
-                "bt.709",
-                "bt.2020",
-                "display-p3",
-                "dci-p3",
-                "bt.470m",
-                "smpte-240m",
-                "film",
-                "adobe",
-                "prophoto",
-                "cie1931",
-            ],
-        );
-        let transfer = tag(
-            "gamma",
-            &[
-                "bt.1886", "srgb", "linear", "gamma1.8", "gamma2.0", "gamma2.2", "gamma2.4",
-                "gamma2.6", "gamma2.8", "pq", "hlg", "v-log", "s-log1", "s-log2",
-            ],
-        );
-        let matrix = tag(
-            "colormatrix",
-            &[
-                "bt.601",
-                "bt.709",
-                "smpte-240m",
-                "bt.2020-ncl",
-                "bt.2020-cl",
-                "rgb",
-                "xyz",
-                "ycgco",
-                "ictcp-pq",
-                "ictcp-hlg",
-            ],
-        );
+        let primaries = tag("primaries", PRIMARIES);
+        let transfer = tag("gamma", TRANSFERS);
+        let matrix = tag("colormatrix", MATRICES);
         let range = tag("colorlevels", &["full", "limited"]);
-        if [pixel_format, primaries, transfer, matrix, range]
+        [pixel_format, primaries, transfer, matrix, range]
             .iter()
-            .all(Option::is_none)
-        {
-            return None;
-        }
-        Some(Self {
-            subscription,
-            pixel_format,
-            primaries,
-            transfer,
-            matrix,
-            range,
-        })
+            .any(Option::is_some)
+            .then_some(Self {
+                subscription,
+                pixel_format,
+                primaries,
+                transfer,
+                matrix,
+                range,
+            })
     }
 }
 
@@ -139,8 +130,7 @@ impl Observation {
         let next = match event {
             Event::PropertyChange { name, value, .. } if name == "vid" => decoder::track(value),
             Event::PropertyChange { id, name, value } if name == PARAMS => {
-                self.receive(*id, value);
-                return;
+                return self.receive(*id, value);
             }
             Event::StartFile(_) | Event::EndFile { .. } | Event::Shutdown => None,
             _ => return,
@@ -176,10 +166,9 @@ impl Observation {
         };
         self.revision = next;
         // Low observation ids are already reserved for transport properties.
-        let Some(id) = next.checked_add(1 << 32) else {
-            return;
-        };
-        self.subscription = register(id).then_some(id);
+        if let Some(id) = next.checked_add(1 << 32) {
+            self.subscription = register(id).then_some(id);
+        }
     }
 
     fn receive(&mut self, id: u64, value: &Value) {
@@ -199,11 +188,7 @@ impl Observation {
 
     pub(super) fn snapshot(&mut self, timed_video: bool) -> Option<Arc<SourceColor>> {
         self.changed = false;
-        if timed_video {
-            self.source.clone()
-        } else {
-            None
-        }
+        timed_video.then(|| self.source.clone()).flatten()
     }
 }
 
