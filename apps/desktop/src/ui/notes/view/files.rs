@@ -125,28 +125,70 @@ impl NotesView {
     }
 
     pub(super) fn revert(&mut self, id: u64, cx: &mut Context<Self>) {
-        let Some((saved, editor)) = self
-            .tab(id)
-            .and_then(|tab| Some((tab.saved_text.clone()?, tab.editor.clone())))
-        else {
+        let Some((work, editor, expected_rev)) = self.tab(id).and_then(|tab| {
+            (tab.saved_text.is_some() && tab.progress.idle() && !tab.damaged).then(|| {
+                let rev = tab.editor.read(cx).revision();
+                (tab.work.clone(), tab.editor.clone(), rev)
+            })
+        }) else {
             return;
         };
-        editor.update(cx, |e, cx| e.replace(0..e.text().len(), &saved, cx));
-        let (rev, committed) = {
-            let e = editor.read(cx);
-            (e.revision(), e.committed_text().into_owned())
-        };
-        let edited = if let Some(tab) = self.tab_mut(id) {
-            let edited = tab.progress.edited(rev);
-            tab.reading = text::Reading::of(&committed);
-            edited
-        } else {
-            false
-        };
-        if edited {
-            self.bump_content();
+        if let Some(tab) = self.tab_mut(id) {
+            tab.pause = None;
+            tab.exporting = None;
         }
-        self.want(id, Job::Save, cx);
+        self.run_db(
+            cx,
+            move |db| store::revert(db, &work),
+            move |v, reverted, cx| match reverted {
+                Ok(opened) => {
+                    if v.tab(id)
+                        .is_none_or(|tab| tab.editor.read(cx).revision() != expected_rev)
+                    {
+                        return;
+                    }
+                    editor.update(cx, |e, cx| e.replace(0..e.text().len(), &opened.text, cx));
+                    let (rev, committed) = {
+                        let e = editor.read(cx);
+                        (e.revision(), e.committed_text().into_owned())
+                    };
+                    if let Some(tab) = v.tab_mut(id) {
+                        tab.work = opened.work;
+                        tab.key = opened.key;
+                        tab.saved_text = Some(committed.clone().into());
+                        tab.progress = super::progress::Progress::opened(rev, true, true);
+                        tab.reading = text::Reading::of(&committed);
+                        tab.frames.clear();
+                        tab.pause = None;
+                        tab.closing = false;
+                        tab.damaged = false;
+                        tab.exporting = None;
+                    }
+                    v.bump_content();
+                    if v.active == Some(id) {
+                        v.bump_marks();
+                        v.sync_page(cx);
+                        v.refresh_related(cx);
+                    }
+                    v.refresh_list(Duration::ZERO, cx);
+                    v.refresh_mentions(false, cx);
+                    cx.notify();
+                }
+                Err(DbError::Corrupt) => {
+                    if let Some(tab) = v.tab_mut(id) {
+                        tab.damaged = true;
+                        v.select(id, cx);
+                        cx.notify();
+                    }
+                }
+                Err(_) => v.warn_l(
+                    "无法读取上次保存的内容，已保留当前文字。",
+                    "The saved text could not be read. Your current text was kept.",
+                    cx,
+                ),
+            },
+        )
+        .detach();
     }
 
     pub(super) fn find_originals(&mut self, cx: &mut Context<Self>) {

@@ -488,12 +488,11 @@ mod tests {
         let marker = directory.path().join("session.lock");
         let owner = std::fs::File::create_new(&marker).unwrap();
         owner.try_lock().unwrap();
+        let stamp =
+            iris_base::fs_util::FileStamp::from_file(&owner, &owner.metadata().unwrap()).unwrap();
         let scope = Scope {
             mode: Mode::Normal,
-            stamp: iris_base::fs_util::FileStamp::from_file(&owner, &owner.metadata().unwrap())
-                .unwrap(),
-            owner,
-            directory,
+            directory: crate::startup::SessionDir::from_parts(owner, stamp, directory),
             persistent: None,
             repair: None,
             #[cfg(feature = "devtools")]

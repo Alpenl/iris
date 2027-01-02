@@ -6,7 +6,10 @@ use crate::{
     db::DbError,
     profile::single_file,
 };
-use iris_base::fs_util::{self, FileStamp, new_file::NewFile};
+use iris_base::{
+    fs_util::{self, FileStamp, new_file::NewFile},
+    rt::CancelToken,
+};
 use iris_core::{annotations::NOTE_BYTES, history::valid_digest};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -108,6 +111,9 @@ pub(super) struct Originals {
     root: PathBuf,
     pinned: Option<fs::File>,
     pub files: BTreeMap<String, FileStamp>,
+    // Damaged unindexed work files stay untouched on disk, pinned by stamp
+    // against mid-backup replacement, and are never copied into a backup.
+    pub damaged: BTreeMap<String, FileStamp>,
     // A changed omitted file must invalidate a displayed total too. Keep
     // its stamp and name private, never copy or interpret its contents.
     ignored: BTreeMap<OsString, FileStamp>,
@@ -115,10 +121,15 @@ pub(super) struct Originals {
 
 impl Originals {
     fn scan(root: &Path) -> Result<Self> {
+        Self::scan_checked(root, &CancelToken::new())
+    }
+
+    fn scan_checked(root: &Path, cancel: &CancelToken) -> Result<Self> {
         let mut found = Self {
             root: root.to_owned(),
             pinned: open_directory(root)?,
             files: BTreeMap::new(),
+            damaged: BTreeMap::new(),
             ignored: BTreeMap::new(),
         };
         if found.pinned.is_none() {
@@ -126,6 +137,9 @@ impl Originals {
         }
         let mut budgets = BTreeMap::new();
         for entry in root.read_dir()? {
+            if cancel.is_cancelled() {
+                return Err(DbError::Stale);
+            }
             if found.ignored.len() + found.files.len() >= MAX_FILES {
                 return Err(DbError::Limit);
             }
@@ -153,10 +167,27 @@ impl Originals {
     }
 
     pub fn open(root: &Path, report: &mut Report) -> Result<Self> {
-        let found = Self::scan(root)?;
+        Self::open_checked(root, report, &CancelToken::new())
+    }
+
+    pub fn open_checked(root: &Path, report: &mut Report, cancel: &CancelToken) -> Result<Self> {
+        let mut found = Self::scan_checked(root, cancel)?;
+        let mut damaged = Vec::new();
         for (name, &stamp) in &found.files {
-            read(root, name, stamp)?;
+            if cancel.is_cancelled() {
+                return Err(DbError::Stale);
+            }
+            match read(root, name, stamp) {
+                Ok(_) => {}
+                Err(DbError::Corrupt) => damaged.push((name.clone(), stamp)),
+                Err(err) => return Err(err),
+            }
         }
+        for (name, stamp) in damaged {
+            found.files.remove(&name);
+            found.damaged.insert(name, stamp);
+        }
+        report.damaged_originals = found.damaged.len();
         report.unrecognized = found.ignored.len();
         Ok(found)
     }
@@ -164,6 +195,7 @@ impl Originals {
     pub fn total_bytes(&self, database: FileStamp) -> Result<u64> {
         self.files
             .values()
+            .chain(self.damaged.values())
             .chain(self.ignored.values())
             .try_fold(database.len(), |total, stamp| {
                 total.checked_add(stamp.len()).ok_or(DbError::Limit)
@@ -176,8 +208,13 @@ impl Originals {
     }
 
     pub fn verify(&self) -> Result<()> {
-        let current = Self::scan(&self.root)?;
+        let mut current = Self::scan(&self.root)?;
         same_directory(&self.root, self.pinned.as_ref())?;
+        for (name, &stamp) in &self.damaged {
+            if current.files.remove(name) != Some(stamp) {
+                return Err(DbError::Stale);
+            }
+        }
         if current.files != self.files || current.ignored != self.ignored {
             return Err(DbError::Stale);
         }
@@ -192,9 +229,22 @@ impl Originals {
         selected: Option<&BTreeSet<String>>,
         report: &mut Report,
     ) -> Result<Transfer> {
+        self.plan_checked(root, selected, report, &CancelToken::new())
+    }
+
+    pub fn plan_checked(
+        &self,
+        root: PathBuf,
+        selected: Option<&BTreeSet<String>>,
+        report: &mut Report,
+        cancel: &CancelToken,
+    ) -> Result<Transfer> {
         let mut baseline = BTreeMap::new();
         let pinned = open_directory(&root)?;
         for (name, &original) in &self.files {
+            if cancel.is_cancelled() {
+                return Err(DbError::Stale);
+            }
             if selected.is_some_and(|set| !set.contains(name)) {
                 continue;
             }
@@ -261,6 +311,19 @@ impl Transfer {
         profile: Option<&crate::Profile>,
         validate: impl Fn() -> Result<()>,
     ) -> Result<()> {
+        self.copy_checked(source, profile, &CancelToken::new(), validate)
+    }
+
+    pub fn copy_checked(
+        &mut self,
+        source: &Originals,
+        profile: Option<&crate::Profile>,
+        cancel: &CancelToken,
+        validate: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        if cancel.is_cancelled() {
+            return Err(DbError::Stale);
+        }
         validate()?;
         source.verify()?;
         self.verify()?;
@@ -281,6 +344,9 @@ impl Transfer {
             return Err(DbError::Stale);
         }
         for (name, existing) in &mut self.baseline {
+            if cancel.is_cancelled() {
+                return Err(DbError::Stale);
+            }
             if existing.is_some() {
                 continue;
             }
@@ -295,6 +361,10 @@ impl Transfer {
             let mut blocked = None;
             pending
                 .publish(|| {
+                    if cancel.is_cancelled() {
+                        blocked = Some(DbError::Stale);
+                        return false;
+                    }
                     blocked = validate().err();
                     blocked.is_none()
                         && stamp(&source.root.join(name)).ok() == Some(Some(*expected))
@@ -313,6 +383,9 @@ impl Transfer {
                 return Err(DbError::Stale);
             }
             *existing = Some(published);
+        }
+        if cancel.is_cancelled() {
+            return Err(DbError::Stale);
         }
         validate()?;
         source.verify()?;

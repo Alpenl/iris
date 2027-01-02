@@ -213,8 +213,13 @@ impl Desktop {
 
     pub(in crate::ui) fn unlink_notes(&mut self, cx: &mut Context<Self>) {
         self.photo.cancel_pick();
+        self.cancel_enrolling();
         self.notes.link = None;
         cx.notify();
+    }
+
+    pub(in crate::ui) fn cancel_enrolling(&mut self) {
+        self.notes.enrolling.clear();
     }
 
     fn media_parts(&self) -> Option<(Option<MediaKey>, &str, Kind)> {
@@ -486,6 +491,7 @@ impl Desktop {
     }
 
     pub(in crate::ui) fn note_load(&mut self, load: LoadId) {
+        self.cancel_enrolling();
         self.notes.jump.loading(self.inputs.slide_revision(), load);
     }
 
@@ -494,6 +500,9 @@ impl Desktop {
     }
 
     pub(in crate::ui) fn note_load_failed(&mut self, load: LoadId, cx: &mut Context<Self>) {
+        if self.command_owner().is_none() || self.command_owner() == Some(load) {
+            self.cancel_enrolling();
+        }
         self.notes.jump.failed(load);
         self.follow_notes(cx);
     }

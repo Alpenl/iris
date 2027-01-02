@@ -169,6 +169,50 @@ impl Desktop {
                     request.map_err(|_| Issue::Busy)?.await.map_err(Issue::from)
                 })
             }
+            Operation::Archive(mut plan) => {
+                let cancel = CancelToken::new();
+                cx.spawn(async move |_, cx| {
+                    // Cancel off-writer staging if the task is dropped (e.g. window closed).
+                    struct CancelOnDrop(CancelToken);
+                    impl Drop for CancelOnDrop {
+                        fn drop(&mut self) {
+                            self.0.cancel();
+                        }
+                    }
+                    let _drop_cancel = CancelOnDrop(cancel.clone());
+                    let checked = {
+                        let plan_ref = plan;
+                        let pending = client.submit(move |db| {
+                            let res = super::inspect::verify_archive_live(db, owner, &plan_ref);
+                            (res, plan_ref)
+                        });
+                        let (res, returned) = pending
+                            .map_err(|_| Issue::Busy)?
+                            .recv()
+                            .await
+                            .map_err(|_| Issue::Busy)?;
+                        plan = returned;
+                        res
+                    };
+                    checked?;
+                    let stage_cancel = cancel.clone();
+                    let staged = cx
+                        .background_executor()
+                        .spawn(async move {
+                            plan.stage_files(&stage_cancel)
+                                .map_err(super::inspect::archive_issue)?;
+                            Ok::<_, Issue>(plan)
+                        })
+                        .await?;
+                    let pending = client
+                        .submit(move |db| super::inspect::publish_archive(db, owner, *staged));
+                    pending
+                        .map_err(|_| Issue::Busy)?
+                        .recv()
+                        .await
+                        .map_err(|_| Issue::Busy)?
+                })
+            }
             operation => {
                 let pending = client.submit(move |db| operation.commit(owner, db));
                 cx.spawn(async move |_, _| {

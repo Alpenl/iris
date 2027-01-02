@@ -1,9 +1,9 @@
 //! Shared filesystem helpers: application data directory lookup and atomic file writes.
 
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::rt::Deadline;
@@ -14,8 +14,6 @@ mod stamp;
 pub use stamp::FileStamp;
 #[cfg(windows)]
 pub use stamp::same_file;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Canonical directory name placed beside the executable (Windows) or beside
 /// `Iris.app` (macOS) to opt into self-contained portable mode (#340).
@@ -260,21 +258,48 @@ pub fn home_dir() -> Option<PathBuf> {
         .filter(|home| home.is_absolute())
 }
 
+fn absolute_env_dir(value: Option<OsString>) -> Option<PathBuf> {
+    value
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_default_data_dir(home: Option<OsString>) -> Option<PathBuf> {
+    absolute_env_dir(home).map(|h| h.join("Library/Application Support/Iris"))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_default_data_dir(appdata: Option<OsString>) -> Option<PathBuf> {
+    absolute_env_dir(appdata).map(|a| a.join("Iris"))
+}
+
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+fn xdg_default_data_dir(
+    xdg_config_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
+    absolute_env_dir(xdg_config_home)
+        .or_else(|| absolute_env_dir(home).map(|h| h.join(".config")))
+        .map(|d| d.join("iris"))
+}
+
 fn platform_default_data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/Iris"))
+        macos_default_data_dir(std::env::var_os("HOME"))
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Iris"))
+        windows_default_data_dir(std::env::var_os("APPDATA"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .map(|d| d.join("iris"))
+        xdg_default_data_dir(
+            std::env::var_os("XDG_CONFIG_HOME"),
+            std::env::var_os("HOME"),
+        )
     }
 }
 
@@ -613,6 +638,52 @@ pub fn atomic_write_private_checked(
     write_impl(path, bytes.as_ref(), true, check)
 }
 
+fn random_temp_name() -> io::Result<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| io_err(io::ErrorKind::Other, "cannot generate temporary file name"))?;
+    Ok(format!(".iris.{}.tmp", crate::text::hex_encode(&bytes)))
+}
+
+fn remove_owned_temp(tmp: &Path, file: std::fs::File) {
+    let owned = file
+        .metadata()
+        .ok()
+        .and_then(|meta| FileStamp::from_file(&file, &meta).ok())
+        .is_some_and(|stamp| FileStamp::verify(tmp, Some(&stamp)).is_ok())
+        && open_regular_file(tmp)
+            .ok()
+            .flatten()
+            .is_some_and(|cur| same_directory(&file, &cur).unwrap_or(false));
+    #[cfg(unix)]
+    {
+        if owned {
+            let _ = std::fs::remove_file(tmp);
+        }
+        drop(file);
+    }
+    #[cfg(windows)]
+    {
+        let held = owned
+            .then(|| tmp.parent().filter(|p| !p.as_os_str().is_empty()))
+            .flatten()
+            .and_then(|p| hold_directory(p).ok());
+        // Re-verify once the parent directory is held, then close before unlinking.
+        let owned = owned
+            && open_regular_file(tmp)
+                .ok()
+                .flatten()
+                .is_some_and(|cur| same_directory(&file, &cur).unwrap_or(false));
+        drop(file);
+        if owned {
+            let _ = retry_sharing_violation(|| std::fs::remove_file(tmp));
+        }
+        drop(held);
+    }
+}
+
 fn write_impl(
     path: &Path,
     bytes: &[u8],
@@ -635,9 +706,8 @@ fn write_impl(
     }
     let mut opened = None;
     for _ in 0..64 {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         // Never stage under the destination itself, even on case-insensitive volumes.
-        let tmp_name = format!(".iris.{}.{seq}.tmp", std::process::id());
+        let tmp_name = random_temp_name()?;
         if base_name.eq_ignore_ascii_case(std::ffi::OsStr::new(&tmp_name)) {
             continue;
         }
@@ -673,8 +743,7 @@ fn write_impl(
             })
         });
     if let Err(err) = result {
-        drop(file);
-        let _ = retry_sharing_violation(|| std::fs::remove_file(&tmp));
+        remove_owned_temp(&tmp, file);
         return Err(err);
     }
     Ok(file)
@@ -1092,5 +1161,106 @@ mod tests {
 
         let valid = dir.join("valid.lock");
         let _guard = lock_file_with_timeout(&valid, Duration::MAX).unwrap();
+    }
+
+    #[test]
+    fn platform_default_data_dir_rejects_empty_and_relative_env_vars() {
+        use std::ffi::OsString;
+        let abs = |s: &str| Some(OsString::from(s));
+
+        // Empty or relative paths never degenerate to a relative CWD path.
+        assert_eq!(super::macos_default_data_dir(None), None);
+        assert_eq!(super::macos_default_data_dir(abs("")), None);
+        assert_eq!(super::macos_default_data_dir(abs("relative/home")), None);
+        assert_eq!(super::windows_default_data_dir(abs("")), None);
+        assert_eq!(
+            super::windows_default_data_dir(abs("relative/appdata")),
+            None
+        );
+        assert_eq!(super::xdg_default_data_dir(abs(""), abs("")), None);
+        assert_eq!(
+            super::xdg_default_data_dir(abs("relative/xdg"), abs("relative/home")),
+            None
+        );
+
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                super::macos_default_data_dir(abs("/Users/alice")),
+                Some(PathBuf::from(
+                    "/Users/alice/Library/Application Support/Iris"
+                ))
+            );
+            // Empty or relative XDG_CONFIG_HOME falls back to absolute HOME/.config/iris.
+            assert_eq!(
+                super::xdg_default_data_dir(abs(""), abs("/home/alice")),
+                Some(PathBuf::from("/home/alice/.config/iris"))
+            );
+            assert_eq!(
+                super::xdg_default_data_dir(abs("rel/cfg"), abs("/home/alice")),
+                Some(PathBuf::from("/home/alice/.config/iris"))
+            );
+            assert_eq!(
+                super::xdg_default_data_dir(abs("/srv/xdg"), abs("/home/alice")),
+                Some(PathBuf::from("/srv/xdg/iris"))
+            );
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                super::windows_default_data_dir(abs(r"C:\Users\Alice\AppData\Roaming")),
+                Some(PathBuf::from(r"C:\Users\Alice\AppData\Roaming\Iris"))
+            );
+        }
+    }
+
+    #[test]
+    fn write_impl_uses_unpredictable_temp_name_and_verifies_identity_before_cleanup() {
+        let dir = TestDir::new("ir034-cleanup");
+        let target = dir.join("config.toml");
+
+        // 1. Replaced temp file is never deleted on failure, and temp name has 32 random hex chars.
+        let mut observed_tmp: Option<PathBuf> = None;
+        let err = super::atomic_write_private_checked(&target, b"hello", || {
+            let tmp = std::fs::read_dir(&dir.0)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(".iris.") && n.ends_with(".tmp"))
+                })
+                .expect("staging temp file should exist during check");
+            let name = tmp.file_name().unwrap().to_str().unwrap().to_owned();
+            let hex = name
+                .strip_prefix(".iris.")
+                .and_then(|s| s.strip_suffix(".tmp"))
+                .expect("expected .iris.<hex>.tmp format");
+            assert_eq!(hex.len(), 32);
+            assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(!name.starts_with(&format!(".iris.{}.", std::process::id())));
+            // Replace the staging path with an unrelated victim file.
+            let moved = dir.join("moved-aside");
+            std::fs::rename(&tmp, &moved).unwrap();
+            std::fs::write(&tmp, b"victim-data").unwrap();
+            observed_tmp = Some(tmp);
+            Err(io::Error::other("abort rename"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        let victim = observed_tmp.expect("check must run");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim-data");
+        assert!(!target.exists());
+
+        // 2. Normal failure control: our own untouched staging temp file IS cleaned up.
+        let dir2 = TestDir::new("ir034-normal-cleanup");
+        let target2 = dir2.join("config.toml");
+        let err2 = super::atomic_write_private_checked(&target2, b"hello", || {
+            Err(io::Error::other("abort rename"))
+        })
+        .unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::Other);
+        assert_eq!(std::fs::read_dir(&dir2.0).unwrap().count(), 0);
     }
 }

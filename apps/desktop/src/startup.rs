@@ -21,13 +21,76 @@ use tempfile::TempDir;
 // archive and its persistent portable data also start with "iris-next-dev-".
 const SESSION_PREFIX: &str = "iris-next-dev-session-";
 
+pub(super) struct SessionDir {
+    // Drop `owner` before `dir` so Windows releases `session.lock` before cleanup.
+    owner: Option<File>,
+    stamp: FileStamp,
+    dir: Option<TempDir>,
+}
+
+impl SessionDir {
+    #[cfg(test)]
+    pub(super) fn from_parts(owner: File, stamp: FileStamp, dir: TempDir) -> Self {
+        Self {
+            owner: Some(owner),
+            stamp,
+            dir: Some(dir),
+        }
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.dir
+            .as_ref()
+            .map_or(std::path::Path::new(""), TempDir::path)
+    }
+
+    fn owns_directory(&self) -> std::io::Result<()> {
+        let path = self
+            .dir
+            .as_ref()
+            .ok_or(std::io::ErrorKind::NotFound)?
+            .path();
+        let root = path.symlink_metadata()?;
+        if !root.is_dir() || is_symlink_or_reparse(&root) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        FileStamp::verify(&path.join("session.lock"), Some(&self.stamp))
+    }
+
+    fn cleanup(&mut self) -> Result<(), &'static str> {
+        let Some(dir) = self.dir.take() else {
+            return Ok(());
+        };
+        let owned = {
+            let path = dir.path();
+            path.symlink_metadata()
+                .ok()
+                .filter(|root| root.is_dir() && !is_symlink_or_reparse(root))
+                .and_then(|_| FileStamp::verify(&path.join("session.lock"), Some(&self.stamp)).ok())
+                .is_some()
+        };
+        if !owned {
+            // The old pathname may now identify somebody else's directory.
+            let _ = dir.keep();
+            self.owner = None;
+            return Err("temporary session ownership changed");
+        }
+        self.owner = None;
+        dir.close().map_err(|_| "temporary profile cleanup failed")
+    }
+}
+
+impl Drop for SessionDir {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+
 /// Every launch owns a temporary session. The ordinary profile always lives
 /// outside the directory removed by finish().
 pub struct Scope {
     pub(crate) mode: Mode,
-    owner: File,
-    stamp: FileStamp,
-    directory: TempDir,
+    directory: SessionDir,
     pub(crate) persistent: Option<profile::Persistent>,
     pub(crate) repair: Option<safe::RepairTarget>,
     #[cfg(feature = "devtools")]
@@ -60,9 +123,11 @@ impl Scope {
             .map_err(|_| "cannot verify temporary session")?;
         let scope = Self {
             mode,
-            stamp,
-            owner,
-            directory,
+            directory: SessionDir {
+                owner: Some(owner),
+                stamp,
+                dir: Some(directory),
+            },
             persistent: None,
             repair: None,
             #[cfg(feature = "devtools")]
@@ -91,24 +156,11 @@ impl Scope {
     }
 
     fn owns_directory(&self) -> std::io::Result<()> {
-        let path = self.directory.path();
-        let root = path.symlink_metadata()?;
-        if !root.is_dir() || is_symlink_or_reparse(&root) {
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        }
-        FileStamp::verify(&path.join("session.lock"), Some(&self.stamp))
+        self.directory.owns_directory()
     }
 
-    pub fn finish(self) -> Result<(), &'static str> {
-        if self.owns_directory().is_err() {
-            // The old pathname may now identify somebody else's directory.
-            let _ = self.directory.keep();
-            return Err("temporary session ownership changed");
-        }
-        drop(self.owner);
-        self.directory
-            .close()
-            .map_err(|_| "temporary profile cleanup failed")
+    pub fn finish(mut self) -> Result<(), &'static str> {
+        self.directory.cleanup()
     }
 }
 
@@ -144,12 +196,35 @@ mod tests {
             assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
         }
         first.verify_lock().unwrap();
-        first.owner.unlock().unwrap();
+        first.directory.owner.as_ref().unwrap().unlock().unwrap();
         assert!(first.verify_lock().is_err());
         first.finish().unwrap();
         assert!(!path.exists());
         assert!(second.directory.path().exists());
         second.finish().unwrap();
+    }
+
+    #[test]
+    fn dropping_scope_verifies_ownership_and_preserves_replaced_directory() {
+        // Counterexample path: replaced directory is kept untouched on Drop without finish().
+        let scope = Scope::acquire(Mode::Normal).unwrap();
+        let path = scope.directory.path().to_path_buf();
+        let displaced = tempfile::tempdir().unwrap();
+        let moved = displaced.path().join("original");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let bystander = path.join("bystander.txt");
+        std::fs::write(&bystander, b"keep-me").unwrap();
+        drop(scope);
+        assert_eq!(std::fs::read(&bystander).unwrap(), b"keep-me");
+        let _ = std::fs::remove_dir_all(&path);
+
+        // Normal control: dropping an owned Scope without finish() cleans up its temp directory.
+        let owned = Scope::acquire(Mode::Normal).unwrap();
+        let owned_path = owned.directory.path().to_path_buf();
+        assert!(owned_path.exists());
+        drop(owned);
+        assert!(!owned_path.exists());
     }
 
     #[cfg(feature = "devtools")]

@@ -20,7 +20,10 @@ use crate::{
     profile::single_file,
 };
 use files::{MAX_FILES, Originals, Transfer, directory, open_directory, same_directory};
-use iris_base::fs_util::{FileStamp, new_file::NewFile};
+use iris_base::{
+    fs_util::{FileStamp, new_file::NewFile},
+    rt::CancelToken,
+};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -38,6 +41,8 @@ pub struct Report {
     pub missing_frames: Vec<(NoteId, String)>,
     /// Native originals outside the current index, including older revisions.
     pub detached: usize,
+    /// Damaged unindexed work files left untouched on disk and excluded from backup.
+    pub damaged_originals: usize,
     /// Unrecognized files stay in the original directory.
     pub unrecognized: usize,
     /// Repair excludes changed or absent records in the current database.
@@ -98,14 +103,15 @@ impl Index {
         collection: Collection,
         key: &str,
         record: &Record,
-        target: (&Profile, Option<&Database<'_>>),
+        profile_id: u64,
+        live: Option<&Database<'_>>,
     ) -> Result<()> {
         let read_md = |name: &str| originals.text(name);
-        let Some(work) = annotations::work_files(target.0.id(), collection, key, record, read_md)?
+        let Some(work) = annotations::work_files(profile_id, collection, key, record, read_md)?
         else {
             return Ok(());
         };
-        let selected = match target.1 {
+        let selected = match live {
             None => false,
             Some(db) if Self::row_matches_live(db, collection, key, record)? => true,
             Some(_) => {
@@ -143,11 +149,27 @@ impl Index {
     }
 }
 
+/// Lightweight SQLite index snapshot captured briefly on the profile writer
+/// so heavy `works/` scanning and digest verification run off-writer and honor
+/// collaborative cancellation.
+pub struct CreateSnapshot {
+    profile_id: u64,
+    session: u64,
+    profile_root: PathBuf,
+    revision: u64,
+    database: FileStamp,
+    selection: PathBuf,
+    folder: PathBuf,
+    destination: NewFile,
+    rows: Vec<(Collection, String, Record)>,
+}
+
 /// Pin a complete, read-only review, including the empty destination and
 /// any verified files reusable after an interrupted copy. No temporary
 /// SQLite database or works directory is created during the review.
 pub struct Creation {
     session: u64,
+    profile_root: PathBuf,
     database: FileStamp,
     selection: PathBuf,
     folder: PathBuf,
@@ -158,46 +180,85 @@ pub struct Creation {
     report: Report,
 }
 
-pub fn preview_create(db: &Database<'_>, destination: &Path) -> Result<Creation> {
+/// Fast on-writer step: validates destination and reads SQLite index rows only.
+pub fn snapshot_create(db: &Database<'_>, destination: &Path) -> Result<CreateSnapshot> {
     let profile = db.profile();
     let folder = external(profile, destination)?;
     check_new(&folder, None)?;
     let destination_file = NewFile::selected(&folder.join(db::FILE))?;
     let revision = db.revision()?;
-    let database = database_stamp(profile.root()?)?;
-    let mut index = Index::default();
-    let source = Originals::open(&profile.root()?.join("works"), &mut index.report)?;
+    let profile_root = profile.root()?.to_owned();
+    let database = database_stamp(&profile_root)?;
+    let mut rows = Vec::new();
     db.visit_works(|collection, key, row| {
-        index.collect(&source, collection, key, &row, (profile, None))
+        rows.push((collection, key.to_owned(), row));
+        Ok(())
     })?;
-    index.finish(&source);
-    let works = folder.join("works");
-    source.check_backup_destination(&works)?;
-    let transfer = source.plan(works, None, &mut index.report)?;
-    index.report.write_bytes = index
-        .report
-        .write_bytes
-        .checked_add(database.len())
-        .ok_or(DbError::Limit)?;
-    index.report.revision = revision;
-    let source_bytes = source.total_bytes(database)?;
-    source.verify()?;
-    transfer.verify()?;
-    destination_file.check_space(index.report.write_bytes)?;
-    if db.revision()? != revision {
-        return Err(DbError::Stale);
-    }
-    Ok(Creation {
+    Ok(CreateSnapshot {
+        profile_id: profile.id(),
         session: db.session_id(),
+        profile_root,
+        revision,
         database,
         selection: destination.to_owned(),
         folder,
         destination: destination_file,
-        source_bytes,
-        originals: source,
-        transfer,
-        report: index.report,
+        rows,
     })
+}
+
+impl CreateSnapshot {
+    /// Heavy off-writer step: scans and verifies all originals and plans copies
+    /// while checking `cancel` between files.
+    pub fn prepare(self, cancel: &CancelToken) -> Result<Creation> {
+        if cancel.is_cancelled() {
+            return Err(DbError::Stale);
+        }
+        let mut index = Index::default();
+        let source =
+            Originals::open_checked(&self.profile_root.join("works"), &mut index.report, cancel)?;
+        for (collection, key, row) in &self.rows {
+            if cancel.is_cancelled() {
+                return Err(DbError::Stale);
+            }
+            index.collect(&source, *collection, key, row, self.profile_id, None)?;
+        }
+        index.finish(&source);
+        let works = self.folder.join("works");
+        source.check_backup_destination(&works)?;
+        let transfer = source.plan_checked(works, None, &mut index.report, cancel)?;
+        index.report.write_bytes = index
+            .report
+            .write_bytes
+            .checked_add(self.database.len())
+            .ok_or(DbError::Limit)?;
+        index.report.revision = self.revision;
+        let source_bytes = source.total_bytes(self.database)?;
+        source.verify()?;
+        transfer.verify()?;
+        self.destination.check_space(index.report.write_bytes)?;
+        if cancel.is_cancelled() || database_stamp(&self.profile_root)? != self.database {
+            return Err(DbError::Stale);
+        }
+        Ok(Creation {
+            session: self.session,
+            profile_root: self.profile_root,
+            database: self.database,
+            selection: self.selection,
+            folder: self.folder,
+            destination: self.destination,
+            source_bytes,
+            originals: source,
+            transfer,
+            report: index.report,
+        })
+    }
+}
+
+pub fn preview_create(db: &Database<'_>, destination: &Path) -> Result<Creation> {
+    let plan = snapshot_create(db, destination)?.prepare(&CancelToken::new())?;
+    plan.verify_live(db)?;
+    Ok(plan)
 }
 
 impl Creation {
@@ -205,17 +266,51 @@ impl Creation {
         &self.report
     }
 
-    /// Size and count include unrelated files left in the original folder.
+    /// Size and count include unrelated and damaged files left in the original folder.
     pub fn source_bytes(&self) -> u64 {
         self.source_bytes
     }
     pub fn source_files(&self) -> usize {
-        self.originals.files.len() + self.report.unrecognized
+        self.originals.files.len() + self.originals.damaged.len() + self.report.unrecognized
     }
 
     pub fn cancel(self) {}
 
-    pub fn create(mut self, db: &Database<'_>) -> Result<Report> {
+    /// Brief on-writer check confirming the live profile and database still match this plan.
+    pub fn verify_live(&self, db: &Database<'_>) -> Result<()> {
+        if db.session_id() != self.session
+            || db.revision()? != self.report.revision
+            || database_stamp(db.profile().root()?)? != self.database
+            || external(db.profile(), &self.selection)? != self.folder
+        {
+            return Err(DbError::Stale);
+        }
+        self.destination.check().map_err(|_| DbError::Stale)?;
+        check_new(&self.folder, None).map_err(|_| DbError::Stale)
+    }
+
+    /// Heavy off-writer step: copies verified original files into `<dest>/works`
+    /// while checking `cancel` and database stamp between files.
+    pub fn stage_files(&mut self, cancel: &CancelToken) -> Result<()> {
+        let check_off_writer = || {
+            if cancel.is_cancelled() || database_stamp(&self.profile_root)? != self.database {
+                return Err(DbError::Stale);
+            }
+            self.destination.check().map_err(|_| DbError::Stale)?;
+            check_new(&self.folder, None).map_err(|_| DbError::Stale)
+        };
+        check_off_writer()?;
+        let works = self.folder.join("works");
+        self.originals
+            .check_backup_destination(&works)
+            .map_err(|_| DbError::Stale)?;
+        self.destination.check_space(self.report.write_bytes)?;
+        self.transfer
+            .copy_checked(&self.originals, None, cancel, check_off_writer)
+    }
+
+    /// Brief on-writer step: re-verifies originals/staged copies and publishes the SQLite snapshot.
+    pub fn publish_database(self, db: &Database<'_>) -> Result<Report> {
         let check = |staged: Option<&Path>| {
             if db.session_id() != self.session
                 || db.revision()? != self.report.revision
@@ -229,11 +324,6 @@ impl Creation {
         };
         check(None)?;
         let works = self.folder.join("works");
-        self.originals
-            .check_backup_destination(&works)
-            .map_err(|_| DbError::Stale)?;
-        self.destination.check_space(self.report.write_bytes)?;
-        self.transfer.copy(&self.originals, None, || check(None))?;
         db.backup_checked(&self.folder.join(db::FILE), |staged| {
             check(Some(staged))?;
             self.originals.verify()?;
@@ -241,6 +331,12 @@ impl Creation {
             self.transfer.verify()
         })?;
         Ok(self.report)
+    }
+
+    pub fn create(mut self, db: &Database<'_>) -> Result<Report> {
+        self.verify_live(db)?;
+        self.stage_files(&CancelToken::new())?;
+        self.publish_database(db)
     }
 }
 
@@ -270,7 +366,7 @@ fn preview(profile: &Profile, source: &Path, repair: Option<&Database<'_>>) -> R
     let mut index = Index::default();
     let originals = Originals::open(&folder.join("works"), &mut index.report)?;
     let (stamp, revision) = db::inspect_backup(profile, &folder.join(db::FILE), |c, k, row| {
-        index.collect(&originals, c, k, &row, (profile, repair))
+        index.collect(&originals, c, k, &row, profile.id(), repair)
     })?;
     if stamp != database {
         return Err(DbError::Stale);

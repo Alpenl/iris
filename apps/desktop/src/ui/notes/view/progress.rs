@@ -105,15 +105,25 @@ impl Progress {
     }
 
     pub fn done(&mut self, ok: bool) {
+        self.finish(ok, false);
+    }
+
+    /// A failed `Job::Save` that committed a durable draft checkpoint before
+    /// failing updates `kept` while keeping `failed` set and `saved` unchanged.
+    pub fn done_with_checkpoint(&mut self) {
+        self.finish(false, true);
+    }
+
+    fn finish(&mut self, ok: bool, kept_on_err: bool) {
         let Some((job, revision)) = self.running.take() else {
             return;
         };
         self.failed = (!ok).then_some((job, revision));
-        if ok {
+        if ok || kept_on_err {
             self.kept = Some(revision);
-            if job == Job::Save {
-                self.saved = Some(revision);
-            }
+        }
+        if ok && job == Job::Save {
+            self.saved = Some(revision);
         }
     }
 }

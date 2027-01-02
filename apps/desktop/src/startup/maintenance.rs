@@ -101,7 +101,7 @@ fn imported(outcome: Outcome) -> String {
 }
 
 fn summary(report: &backup::Report) -> String {
-    format!(
+    let mut text = format!(
         "revision={} notes={} drafts={} missing_frames={} detached={} unrecognized={} skipped={} already_present={} to_copy={} write_bytes={}",
         report.revision,
         report.notes,
@@ -113,7 +113,11 @@ fn summary(report: &backup::Report) -> String {
         report.already_present,
         report.to_copy,
         report.write_bytes
-    )
+    );
+    if report.damaged_originals > 0 {
+        text.push_str(&format!(" damaged_originals={}", report.damaged_originals));
+    }
+    text
 }
 
 /// None means ordinary startup. Once recognized, even a malformed command

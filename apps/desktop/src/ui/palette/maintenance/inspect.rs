@@ -13,7 +13,10 @@ use iris_data::{
         notes,
     },
 };
-use std::{fmt::Write as _, path::Path};
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+};
 
 #[cfg(test)]
 mod tests;
@@ -75,7 +78,7 @@ impl From<ImportError> for Issue {
     }
 }
 
-fn archive_issue(error: DbError) -> Issue {
+pub(super) fn archive_issue(error: DbError) -> Issue {
     match error {
         DbError::Busy => Issue::Busy,
         DbError::Stale => Issue::Changed,
@@ -290,6 +293,76 @@ impl Operation {
     }
 }
 
+pub(super) fn verify_archive_live(
+    db: &Database<'_>,
+    owner: (u64, u64),
+    plan: &backup::Creation,
+) -> Result<(), Issue> {
+    if (db.profile_id(), db.session_id()) != owner || db.is_read_only() {
+        return Err(Issue::Changed);
+    }
+    plan.verify_live(db).map_err(archive_issue)
+}
+
+pub(super) fn publish_archive(
+    db: &Database<'_>,
+    owner: (u64, u64),
+    plan: backup::Creation,
+) -> Result<(), Issue> {
+    if (db.profile_id(), db.session_id()) != owner || db.is_read_only() {
+        return Err(Issue::Changed);
+    }
+    plan.publish_database(db).map(drop).map_err(archive_issue)
+}
+
+pub(super) fn snapshot_archive(
+    db: &Database<'_>,
+    owner: (u64, u64),
+    path: &Path,
+    token: &CancelToken,
+) -> Result<(backup::CreateSnapshot, PathBuf), Issue> {
+    if token.is_cancelled() {
+        return Err(Issue::Cancelled);
+    }
+    if (db.profile_id(), db.session_id()) != owner {
+        return Err(Issue::Changed);
+    }
+    let folder = selected_folder(path).ok_or(Issue::Archive)?;
+    let root = db.profile().root().map_err(|_| Issue::Changed)?;
+    if folder.starts_with(root) || root.starts_with(&folder) {
+        return Err(Issue::Archive);
+    }
+    let snapshot = backup::snapshot_create(db, &folder).map_err(archive_issue)?;
+    if token.is_cancelled() {
+        return Err(Issue::Cancelled);
+    }
+    Ok((snapshot, folder))
+}
+
+pub(super) fn finish_archive_review(
+    db: &Database<'_>,
+    owner: (u64, u64),
+    path: &Path,
+    folder: &Path,
+    plan: backup::Creation,
+    token: &CancelToken,
+    en: bool,
+) -> Result<(String, Option<Operation>), Issue> {
+    if token.is_cancelled() {
+        return Err(Issue::Cancelled);
+    }
+    if (db.profile_id(), db.session_id()) != owner {
+        return Err(Issue::Changed);
+    }
+    if selected_folder(path).as_deref() != Some(folder) || db.profile().root().is_err() {
+        return Err(Issue::Changed);
+    }
+    plan.verify_live(db).map_err(archive_issue)?;
+    let text = archive_summary(plan.report(), false, en);
+    let action = (!db.is_read_only()).then(|| Operation::Archive(Box::new(plan)));
+    Ok((text, action))
+}
+
 fn archive_summary(report: &backup::Report, repair: bool, en: bool) -> String {
     let backup::Report {
         revision,
@@ -297,6 +370,7 @@ fn archive_summary(report: &backup::Report, repair: bool, en: bool) -> String {
         drafts,
         missing_frames,
         detached,
+        damaged_originals,
         unrecognized,
         skipped,
         already_present,
@@ -313,6 +387,19 @@ fn archive_summary(report: &backup::Report, repair: bool, en: bool) -> String {
             "修订 {revision} · 笔记 {notes} 篇 · 已保存的草稿 {drafts} 份\n需复制原件 {to_copy} 个，已有 {already_present} 个。\n帧图缺失 {missing} 张，未索引 {detached} 个，未识别 {unrecognized} 个。\n预计写入 {write_bytes} 字节。\n\n"
         )
     };
+    if *damaged_originals > 0 {
+        if en {
+            let _ = write!(
+                text,
+                "Excluded {damaged_originals} damaged unindexed original(s) left untouched on disk.\n\n"
+            );
+        } else {
+            let _ = write!(
+                text,
+                "已跳过 {damaged_originals} 个未索引的损坏原件（原文件保留在原处）。\n\n"
+            );
+        }
+    }
     match (repair, en) {
         (false, true) => text.push_str("Includes the library, history, indexed works and verified unindexed originals. Unrecognized files stay in place. Keep this copy private. Media files and preferences require separate backups."),
         (false, false) => text.push_str("包含资料库、历史、已索引作品和校验通过的未索引原件。未识别文件保留在原处。请妥善保管副本。媒体和偏好需单独备份。"),
