@@ -254,10 +254,11 @@ impl MacRenderer {
         unsafe { self.render.update() & RenderContext::UPDATE_FRAME != 0 }
     }
 
-    /// Query after an update, before consuming the pending image.
-    pub fn next_is_video(&mut self) -> Result<bool> {
+    /// Query before rendering. None marks a redraw or no new picture.
+    /// A fresh picture has a monotonic deadline in ns, or zero if untimed.
+    pub fn next_video_target_ns(&mut self) -> Result<Option<i64>> {
         // SAFETY: same exclusive render-thread access as update().
-        unsafe { self.render.next_is_video() }
+        unsafe { self.render.next_video_target_ns() }
     }
 
     pub fn skip_frame(&mut self) -> Result<()> {

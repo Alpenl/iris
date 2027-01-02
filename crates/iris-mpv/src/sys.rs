@@ -215,6 +215,7 @@ pub struct mpv_d3d11_fbo {
 unsafe extern "C" {
     pub fn mpv_error_string(error: c_int) -> *const c_char;
     pub fn mpv_free(data: *mut c_void);
+    pub fn mpv_get_time_ns(ctx: *mut mpv_handle) -> i64;
     pub fn mpv_create() -> *mut mpv_handle;
     pub fn mpv_initialize(ctx: *mut mpv_handle) -> c_int;
     pub fn mpv_terminate_destroy(ctx: *mut mpv_handle);

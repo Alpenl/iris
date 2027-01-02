@@ -1,5 +1,6 @@
-//! Explicit, test-only M3-2l exercise. A session's confirmed position is
-//! the clock. Only the observer reads the painted marker and joint locations.
+//! Explicit M3-2l exercise. A's confirmed position drives the session.
+//! Pair actual pictures by their render deadlines. Only the independent
+//! observer reads the painted marker and joint locations.
 //! Keep this in a separate test binary. Other libmpv tests must not start
 //! decoders in the same harness while we sample both live outputs.
 #[path = "sync_group/capture.rs"]
@@ -75,10 +76,12 @@ struct Video {
     wake: Rc<Receiver<()>>,
     back: bool,
     frame: Option<Picture>,
+    stamp: Duration,
     stats: PlaybackStats,
     pending: Option<Command>,
     follower: Option<FollowerFrames>,
     received: Vec<i64>,
+    received_stamps: Vec<i64>,
 }
 
 impl Video {
@@ -88,9 +91,11 @@ impl Video {
         let mut session = Session::default();
         let id = session.begin().unwrap();
         let mut options = PlaybackOptions::new(VideoOutput::Software);
-        if back {
-            options.input = PlaybackInput::SilentFollower;
-        }
+        options.input = if back {
+            PlaybackInput::SilentFollower
+        } else {
+            PlaybackInput::SyncMaster
+        };
         let player = Playback::start_with_output(id, path, 0.into(), options, move || {
             let _ = notify.try_send(());
         })
@@ -101,10 +106,12 @@ impl Video {
             wake,
             back,
             frame: None,
+            stamp: Duration::ZERO,
             stats: PlaybackStats::default(),
             pending: None,
             follower: None,
             received: Vec::new(),
+            received_stamps: Vec::new(),
         };
         video.wait(|v| v.session.state().duration.is_some() && v.frame.is_some());
         video.pause(true);
@@ -115,12 +122,14 @@ impl Video {
         assert!(self.session.observe(update.id, update.state));
         self.stats = update.stats;
         if let Some(follower) = &mut self.follower {
-            for frame in update.pictures() {
+            for (stamp, frame) in update.pictures() {
+                self.received_stamps.push(stamp.as_millis() as i64);
                 self.received.push(inspect(frame, true).unwrap().time_ms);
             }
             follower.observe(&mut update);
             assert!(update.frame.is_none(), "untimed follower image");
         } else if let Some(frame) = update.frame {
+            self.stamp = update.frame_position.unwrap();
             self.frame = Some(inspect(&frame, self.back).expect("missing marker or joint"));
         }
         for receipt in update.receipts {
@@ -178,6 +187,7 @@ impl Video {
     fn seek(&mut self, ms: i64) {
         self.follower = None;
         self.received.clear();
+        self.received_stamps.clear();
         self.frame = None;
         self.send(Action::Seek(Duration::from_millis(ms.try_into().unwrap())));
         self.wait(|v| v.frame.is_some());
@@ -256,6 +266,8 @@ struct Samples {
     drift: Vec<i64>,
     pose: Vec<i64>,
     back_updates: Vec<i64>,
+    // Master session position, master frame position, B deliveries so far.
+    timing: Vec<[i64; 3]>,
 }
 
 impl Group<'_> {
@@ -280,6 +292,7 @@ impl Group<'_> {
             start + Duration::from_millis(BACK_OFFSET as u64),
         ));
         self.back.received.clear();
+        self.back.received_stamps.clear();
         let deadline = Instant::now() + FOLLOWER_PREROLL;
         self.back.send(Action::Toggle);
         // The deadline is independent of B's progress, including a gap or EOF.
@@ -367,7 +380,7 @@ impl Group<'_> {
             samples.back_updates.append(&mut self.back.received);
             if let Some(buffer) = &mut self.back.follower
                 && let Some(frame) = buffer.take_due(
-                    self.master.session.state().position,
+                    self.master.stamp,
                     self.master.session.state().speed_percent,
                     self.back.session.state().speed_percent,
                 )
@@ -376,6 +389,11 @@ impl Group<'_> {
             }
             let front = self.master.frame.unwrap();
             let back = self.back.frame.unwrap();
+            samples.timing.push([
+                self.master.clock(),
+                self.master.stamp.as_millis() as i64,
+                self.back.received_stamps.len() as i64,
+            ]);
             samples.frames.push([
                 start.elapsed().as_micros() as i64,
                 front.time_ms,
@@ -445,7 +463,10 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
             drift: stable,
             pose,
             back_updates,
+            timing,
         } = group.play_until(1200);
+        let back_stamps = std::mem::take(&mut group.back.received_stamps);
+        assert_eq!(back_stamps.len(), preroll.len() + back_updates.len());
         // libmpv resets drop counters at a seek. Snapshot the actual run
         // before the speed change and the subsequent realignment.
         let master_counters = group.master.counters();
@@ -457,13 +478,8 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
             stable.len() >= 2
                 && back_updates.iter().any(|&ms| ms > 800)
                 && frames.iter().any(|&[_, _, ms]| ms > 800)
-                && stable
-                    .iter()
-                    .filter(|ms| ms.abs() <= VIDEO_TOLERANCE)
-                    .count()
-                    * 2
-                    >= stable.len(),
-            "stable_drift_ms={stable:?} frames={frames:?} preroll_ms={preroll:?} back_updates_ms={back_updates:?} master_counters={master_counters} back_counters={back_counters}"
+                && stable.iter().all(|ms| ms.abs() <= VIDEO_TOLERANCE),
+            "stable_drift_ms={stable:?} frames={frames:?} timing={timing:?} back_stamps_ms={back_stamps:?} preroll_ms={preroll:?} back_updates_ms={back_updates:?} master_counters={master_counters} back_counters={back_counters}"
         );
         group.back.speed(200);
         let speed_start = group.back.frame.unwrap().time_ms;
@@ -502,6 +518,7 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
             "paired {}",
             serde_json::json!({
                 "initial_error_ms":wrong, "stable_drift_ms":stable,
+                "timing":timing,"back_stamps_ms":back_stamps,
                 "frames":frames, "double_speed_frames":fast_frames,
                 "preroll_ms":preroll,
                 "back_updates_ms":back_updates,

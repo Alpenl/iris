@@ -10,6 +10,8 @@ pub(super) struct Renderer {
     backend: Backend,
     blocked_since: Option<Instant>,
     decoded: bool,
+    pub(super) target_ns: Option<i64>,
+    pub(super) sync: bool,
 }
 
 enum Backend {
@@ -61,6 +63,8 @@ impl Renderer {
             backend,
             blocked_since: None,
             decoded: false,
+            sync: false,
+            target_ns: None,
         })
     }
 
@@ -99,8 +103,11 @@ impl Renderer {
     ) -> Result<Option<Frame>, Error> {
         let err = self.backend.error();
         let changed = backend_call!(&mut self.backend, update);
-        if changed && !self.decoded {
-            self.decoded = backend_call!(&mut self.backend, next_is_video).map_err(|_| err)?;
+        self.target_ns = None;
+        if changed && (self.sync || !self.decoded) {
+            self.target_ns =
+                backend_call!(&mut self.backend, next_video_target_ns).map_err(|_| err)?;
+            self.decoded |= self.target_ns.is_some();
         }
         let blocked_since = self.blocked_since.take();
         if self.decoded

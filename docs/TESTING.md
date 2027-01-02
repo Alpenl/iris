@@ -769,7 +769,7 @@ M0-6a/b/c/f/g/h 在通用环境验证协议和状态，按风险增加真机、�
 
 [双路同步](../tests/probes/sync_group/README.md)用 `python3 -B tests/probes/sync_group/generate.py` 复核两路视频和骨架采样，再用 `cargo test --locked --offline -p iris-media --test sync_group -- --nocapture` 读取实际画面时间，检验起始偏移、独立倍速、重对齐、缺口和提前结束。独立测试进程隔开其他解码用例的并发负载，不接管普通桌面的媒体键和历史。
 
-在 macOS 上排查调度抖动时，可先用 `cargo test --locked --offline -p iris-media --test sync_group --no-run` 定位本次测试程序，在同一台设备上分别运行 `"$TEST_BIN" --nocapture` 与 `taskpolicy -c utility "$TEST_BIN" --nocapture`。只限制这次测试的子进程。对照单路画面标记、视频输出和解码丢帧数，再看双路每次实际输出与偏差。整进程暂停会同时停住两路时钟，不能代表两路各自调度。暂停逐帧、正常实时、受限调度三组结果分列，保留失败样本。
+在 macOS 上排查调度抖动时，可先用 `cargo test --locked --offline -p iris-media --test sync_group --no-run` 定位本次测试程序，在同一台设备上分别运行 `"$TEST_BIN" --nocapture` 与 `taskpolicy -c utility "$TEST_BIN" --nocapture`。只限制这次测试的子进程。对照单路画面标记、视频输出和解码丢帧数，再看双路每次实际输出与偏差。800 至 1200 毫秒稳定段的每个新主画面都须满足 ±50 毫秒，逐行核对 `frames`、`timing` 和 `back_stamps_ms`。运行 `cargo test --locked -p iris-media --lib follower::tests` 可单独复核主钟仍在 960 毫秒而实际画面已到 1040 毫秒、跟随端两张画面共用一次位置通知等情形。整进程暂停会同时停住两路时钟，不能代表两路各自调度。暂停逐帧、正常实时、受限调度三组结果分列，保留失败样本。
 
 ### 从用户操作到确定性回放
 

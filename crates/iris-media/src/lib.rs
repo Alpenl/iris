@@ -77,6 +77,8 @@ impl AudioRoute {
 pub enum PlaybackInput {
     #[default]
     File,
+    /// A local master with normal playback and per-picture synchronization timing.
+    SyncMaster,
     /// A local video decoded ahead for FollowerFrames. Audio belongs to the master.
     SilentFollower,
     /// A private, extensionless stage. Reject non-images without libmpv.
@@ -145,8 +147,9 @@ pub struct Update {
     /// Real playback counters observed from the active media backend.
     pub stats: PlaybackStats,
     pub frame: Option<Frame>,
-    /// Session position observed with the rendered video, unaffected by
-    /// subsequent state-only updates in the single delivery slot.
+    /// Media position of this picture. Explicit sync inputs use the render
+    /// deadline during playback. Other images carry the observed position.
+    /// State-only updates cannot retime an image already in the slot.
     pub frame_position: Option<std::time::Duration>,
     // Only an explicit follower retains pictures displaced before take().
     earlier: std::collections::VecDeque<(std::time::Duration, Frame)>,

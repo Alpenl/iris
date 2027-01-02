@@ -163,6 +163,12 @@ unsafe impl Send for Mpv {}
 unsafe impl Sync for Mpv {}
 
 impl Mpv {
+    /// Monotonic nanoseconds on the clock used for render deadlines.
+    pub fn render_time_ns(&self) -> i64 {
+        // SAFETY: the handle is live and this only reads the monotonic clock.
+        unsafe { sys::mpv_get_time_ns(self.handle) }
+    }
+
     /// Creates an uninitialized handle. Set options, then call [`Mpv::initialize`].
     pub fn create() -> Result<Self> {
         // SAFETY: `mpv_create` takes no arguments and returns a new handle or NULL on OOM.

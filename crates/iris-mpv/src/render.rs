@@ -220,7 +220,7 @@ impl RenderContext {
     ///
     /// # Safety
     /// The same context and serialization conditions as update() must hold.
-    unsafe fn next_is_video(&self) -> Result<bool> {
+    unsafe fn next_video_target_ns(&self) -> Result<Option<i64>> {
         let mut info = sys::mpv_render_frame_info::default();
         let param = sys::mpv_render_param {
             type_: sys::MPV_RENDER_PARAM_NEXT_FRAME_INFO,
@@ -233,7 +233,13 @@ impl RenderContext {
             || "mpv_render_context_get_info(next frame)".into(),
         )?;
         let redraw = sys::MPV_RENDER_FRAME_INFO_REDRAW | sys::MPV_RENDER_FRAME_INFO_REPEAT;
-        Ok(info.flags & sys::MPV_RENDER_FRAME_INFO_PRESENT != 0 && info.flags & redraw == 0)
+        // mpv 0.37 (Ubuntu 24.04) and the pinned SDK pass vo_frame.pts
+        // straight through vo_libmpv.c. player/video.c computes it in ns
+        // despite the microsecond comment in render.h. Zero is untimed.
+        Ok(
+            (info.flags & sys::MPV_RENDER_FRAME_INFO_PRESENT != 0 && info.flags & redraw == 0)
+                .then_some(info.target_time),
+        )
     }
 
     /// Advances the current frame without drawing to a target. mpv holds the

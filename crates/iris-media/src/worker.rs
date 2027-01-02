@@ -92,6 +92,7 @@ fn open_with_sink<const TIMED_NULL: bool>(
     if matches!(
         input,
         crate::PlaybackInput::File
+            | crate::PlaybackInput::SyncMaster
             | crate::PlaybackInput::SilentFollower
             | crate::PlaybackInput::Split(_)
     ) {
@@ -701,6 +702,11 @@ fn pump(
     }
     // Drop order matters: detach the renderer and its callback before the client.
     let mut renderer = Renderer::new(RenderHandle::new(Arc::clone(&client)), shared.output)?;
+    renderer.sync = matches!(
+        shared.input,
+        crate::PlaybackInput::SyncMaster | crate::PlaybackInput::SilentFollower
+    );
+    let mut clock = super::follower::FrameClock::default();
     let limit = renderer.limit();
     let software = renderer.software();
     if shared.stop.is_cancelled() {
@@ -760,7 +766,20 @@ fn pump(
             if shared.stop.is_cancelled() {
                 break 'pump;
             }
+            let seek = matches!(event, Event::Seek);
+            let paused = current.state.paused;
+            let speed = current.state.speed_percent;
             current.pump_event(&client, &mut receipts, event)?;
+            if renderer.sync {
+                if seek || current.state.paused || speed != current.state.speed_percent {
+                    clock = Default::default();
+                } else if paused {
+                    clock = super::follower::FrameClock::resume(
+                        client.render_time_ns(),
+                        current.state.position,
+                    );
+                }
+            }
         }
         let active = current.subtitles.native_active();
         if let Some(normal) = normal_readahead
@@ -820,8 +839,12 @@ fn pump(
         // Keep the last visible frame and caption while mpv fills and
         // confirms the original PTS, including a possible cache miss.
         if !receipts.staging_line()
-            && let Some(update) = current.update(id, before, frame, video, &mut receipts.finished)
+            && let Some(mut update) =
+                current.update(id, before, frame, video, &mut receipts.finished)
         {
+            if renderer.sync && !update.state.paused {
+                clock.stamp(&mut update, renderer.target_ns);
+            }
             if let Some(resume) = recovery.take() {
                 resume.verify()?;
                 if !update.state.paused

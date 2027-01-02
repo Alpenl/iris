@@ -117,7 +117,7 @@ fn switching_equal_sized_tracks_and_stopping_revoke_the_previous_source() {
                 }
             }
             if rx.recv_timeout(Duration::from_millis(8)).is_ok() && renderer.update() {
-                let timed = renderer.next_is_video().unwrap();
+                let timed = renderer.next_video_target_ns().unwrap().is_some();
                 let image = renderer.render(32, 16).unwrap();
                 renderer.report_swap();
                 let left = image[4 * (8 * 32 + 8) + 1];

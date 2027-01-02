@@ -12,6 +12,58 @@ pub const FOLLOWER_PREROLL: Duration = Duration::from_millis(200);
 // 200 ms at 60 Hz. Retain only software output, never native surface leases.
 const CAPACITY: usize = 12;
 
+/// A position notification can precede or trail the picture, and may
+/// cover several renders. Anchor a continuous segment at confirmed resume.
+/// The renderer schedules each actual picture, including after VO drops.
+#[derive(Default)]
+pub(super) struct FrameClock {
+    anchor: Option<(i64, Duration)>,
+    last: Option<Duration>,
+}
+
+impl FrameClock {
+    pub(super) fn resume(now_ns: i64, position: Duration) -> Self {
+        Self {
+            anchor: Some((now_ns, position)),
+            last: Some(position),
+        }
+    }
+
+    pub(super) fn stamp(&mut self, update: &mut Update, target_ns: Option<i64>) {
+        let Some(position) = &mut update.frame_position else {
+            return;
+        };
+        let Some(target) = target_ns else {
+            // Repainting the same buffer must not advance it to a newer clock.
+            if let Some(last) = self.last {
+                *position = last;
+            }
+            return;
+        };
+        if target <= 0 {
+            self.anchor = None;
+        } else if let Some(time) = self.project(target, update.state.speed_percent) {
+            *position = time;
+        } else {
+            // After a seek, rate change or timer reset, the first timed frame
+            // establishes the new mapping from its observed media position.
+            self.anchor = Some((target, *position));
+        }
+        self.last = Some(*position);
+    }
+
+    fn project(&self, target_ns: i64, speed_percent: u16) -> Option<Duration> {
+        let (start_ns, origin) = self.anchor?;
+        let elapsed_ns = u128::try_from(target_ns.checked_sub(start_ns)?).ok()?;
+        let media_ns = elapsed_ns * u128::from(speed_percent) / 100;
+        // Resolve independently scheduled streams on the same millisecond grid.
+        // Always project from the anchor, so rounding never accumulates.
+        let ns_per_ms = Duration::from_millis(1).as_nanos();
+        let ms = (media_ns + ns_per_ms / 2) / ns_per_ms;
+        origin.checked_add(Duration::from_millis(ms.try_into().ok()?))
+    }
+}
+
 impl Update {
     // A coalesced wakeup may cover several renders. Preserve their original
     // times even if a clock-only update came between them. Leave any evicted
@@ -29,12 +81,12 @@ impl Update {
         }
     }
 
-    /// Pictures in delivery order, including bursts between consumer wakeups.
-    pub fn pictures(&self) -> impl Iterator<Item = &Frame> {
+    /// Media positions and pictures in delivery order, including bursts.
+    pub fn pictures(&self) -> impl Iterator<Item = (Duration, &Frame)> {
         self.earlier
             .iter()
-            .map(|(_, frame)| frame)
-            .chain(self.frame.iter())
+            .map(|(time, frame)| (*time, frame))
+            .chain(self.frame_position.zip(self.frame.as_ref()))
     }
 }
 
@@ -151,6 +203,73 @@ mod tests {
             Some(Frame::Bgra { bgra, .. }) => Some(bgra[0]),
             _ => None,
         }
+    }
+
+    #[test]
+    fn a_late_master_clock_does_not_repeat_the_previous_deadline() {
+        let id = Session::default().begin().unwrap();
+        let ms = Duration::from_millis;
+        let mut clock = FrameClock::resume(1_000_000_000, ms(800));
+        let mut queue = FollowerFrames::new(id, ms(800), ms(1200));
+        queue.observe(&mut picture(id, 1350, 1));
+        queue.observe(&mut picture(id, 1400, 2));
+        let mut master = picture(id, 960, 0);
+        master.state.position = ms(960);
+        clock.stamp(&mut master, Some(1_160_000_000));
+        assert_eq!(
+            tag(queue.take_due(master.frame_position.unwrap(), 100, 100)),
+            Some(1)
+        );
+        clock.stamp(&mut master, Some(1_240_000_000));
+        assert_eq!(master.state.position, ms(960));
+        assert_eq!(master.frame_position, Some(ms(1040)));
+        assert_eq!(
+            tag(queue.take_due(master.frame_position.unwrap(), 100, 100)),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn adjacent_pictures_sharing_a_clock_notification_keep_distinct_deadlines() {
+        let id = Session::default().begin().unwrap();
+        let ms = Duration::from_millis;
+        let mut clock = FrameClock::resume(5_000_000_000, ms(1200));
+        let mut queue = FollowerFrames::new(id, ms(800), ms(1200));
+        for (target, tag) in [(5_100_000_200, 1), (5_149_999_800, 2)] {
+            let mut update = picture(id, 1350, tag);
+            update.state.position = ms(1350);
+            clock.stamp(&mut update, Some(target));
+            queue.observe(&mut update);
+        }
+        assert_eq!(tag(queue.take_due(ms(920), 100, 100)), Some(1));
+        assert_eq!(tag(queue.take_due(ms(960), 100, 100)), Some(2));
+    }
+
+    #[test]
+    fn redraws_and_clock_only_updates_do_not_move_a_picture_across_segments() {
+        let id = Session::default().begin().unwrap();
+        let ms = Duration::from_millis;
+        let mut clock = FrameClock::resume(1_000_000_000, ms(200));
+        let mut image = picture(id, 200, 1);
+        image.state.speed_percent = 200;
+        clock.stamp(&mut image, Some(1_025_000_000));
+        assert_eq!(image.frame_position, Some(ms(250)));
+        let mut tick = Update::empty(id);
+        clock.stamp(&mut tick, None);
+        assert!(tick.frame_position.is_none());
+        let mut redraw = picture(id, 300, 1);
+        clock.stamp(&mut redraw, None);
+        assert_eq!(redraw.frame_position, Some(ms(250)));
+
+        let mut clock = FrameClock::default();
+        let mut after_seek = picture(id, 100, 2);
+        clock.stamp(&mut after_seek, Some(2_000_000_000));
+        assert_eq!(after_seek.frame_position, Some(ms(100)));
+        clock.stamp(&mut after_seek, Some(2_040_000_000));
+        assert_eq!(after_seek.frame_position, Some(ms(140)));
+        let mut untimed = picture(id, 150, 3);
+        clock.stamp(&mut untimed, Some(0));
+        assert_eq!(untimed.frame_position, Some(ms(150)));
     }
 
     #[test]
