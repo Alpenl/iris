@@ -151,8 +151,25 @@ def run_previous(base: Path, assets: Path, prior: str, version: str) -> dict:
     }
 
 
+def _list_releases(repo: str) -> list[dict]:
+    releases: list[dict] = []
+    for page in range(1, 11):
+        rows = json.loads(subprocess.check_output(
+            ["gh", "api", f"repos/{repo}/releases?per_page=100&page={page}"]
+        ))
+        if not isinstance(rows, list) or len(rows) > 100:
+            raise ValueError(f"invalid GitHub releases page {page}")
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError(f"invalid GitHub release entry on page {page}")
+            releases.append(row)
+        if len(rows) < 100:
+            return releases
+    raise ValueError("GitHub releases list truncated after 1000 entries")
+
+
 def latest_pair(repo: str) -> tuple[str, str]:
-    releases = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/releases?per_page=30"]))
+    releases = _list_releases(repo)
     stable = set()
     for item in releases:
         tag = item["tag_name"]

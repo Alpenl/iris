@@ -931,6 +931,94 @@ class WindowsSigningTests(unittest.TestCase):
                     check_windows_installer.check(installer, signed=False, wait_timeout=0.05)
             self.assertTrue(waited, "Cleanup wait loop must still run before TemporaryDirectory teardown")
 
+    def test_installer_check_requires_pdf_worker_and_verifies_its_signature(self):
+        with tempfile.TemporaryDirectory() as directory:
+            installer = Path(directory) / "Iris-setup.exe"
+            installer.write_bytes(b"MZ")
+
+            def make_run_setup(*, include_worker=True, include_worker_sha=True):
+                def fake_run_setup(exe, *_args):
+                    if exe == installer:
+                        dest = Path(_args[0].removeprefix("/DIR="))
+                        dest.mkdir(parents=True, exist_ok=True)
+                        for rel in ("iris.exe", "iris-updater.exe", "unins000.exe",
+                                    check_windows_installer.THUMBNAILS.CONTROL,
+                                    check_windows_installer.THUMBNAILS.SERVER):
+                            p = dest / rel
+                            p.parent.mkdir(parents=True, exist_ok=True)
+                            p.write_bytes(b"MZ")
+                        if include_worker:
+                            (dest / "iris-pdf-worker.exe").write_bytes(b"MZ")
+                        if include_worker_sha:
+                            (dest / "iris-pdf-worker.sha256").write_text("0" * 64 + "\n", encoding="utf-8")
+                    else:
+                        shutil.rmtree(Path(exe).parent, ignore_errors=True)
+                return fake_run_setup
+
+            # Counterexample A: standalone check without --portable must reject missing PDF worker or digest.
+            for include_worker, include_worker_sha in ((False, True), (True, False)):
+                with self.subTest(include_worker=include_worker, include_worker_sha=include_worker_sha):
+                    with patch.object(check_windows_installer, "residue", return_value=[]), \
+                         patch.object(check_windows_installer, "value", return_value=None), \
+                         patch.object(check_windows_installer, "key_exists", return_value=True), \
+                         patch.object(check_windows_installer, "run_setup", side_effect=make_run_setup(
+                             include_worker=include_worker, include_worker_sha=include_worker_sha)):
+                        with self.assertRaisesRegex(RuntimeError, "Installation is incomplete"):
+                            check_windows_installer.check(installer, signed=False, wait_timeout=0.05)
+
+            # Counterexample B & control: --signed must invoke verify_signed on iris-pdf-worker.exe.
+            signed_paths = []
+
+            class FakeWinreg:
+                REG_SZ = 1
+
+            thumb_state = {"enabled": False}
+            dest_holder = {}
+
+            def fake_run_setup_full(exe, *_args):
+                if exe == installer:
+                    dest_holder["dest"] = Path(_args[0].removeprefix("/DIR="))
+                else:
+                    thumb_state["enabled"] = False
+                make_run_setup(include_worker=True, include_worker_sha=True)(exe, *_args)
+
+            def fake_check_output(cmd, **_kwargs):
+                action = cmd[1]
+                if action == "enable":
+                    thumb_state["enabled"] = True
+                    return "on\n"
+                return "on\n" if thumb_state["enabled"] else "off\n"
+
+            def fake_value(key, name=""):
+                if key in check_windows_installer.THUMB_KEYS:
+                    return ("{thumb}", 1) if thumb_state["enabled"] else None
+                if key == check_windows_installer.REGISTRATION and name == "Iris":
+                    return (check_windows_installer.CAPABILITIES, 1)
+                if key.endswith(r"\shell\open\command"):
+                    return (f'"{dest_holder["dest"] / "iris.exe"}" "%1"', 1)
+                if key == check_windows_installer.CAPABILITIES + r"\FileAssociations":
+                    return (check_windows_installer.PROGID, 1)
+                if name == check_windows_installer.PROGID:
+                    return ("", 1)
+                return None
+
+            def record_signed(path):
+                signed_paths.append(Path(path).name)
+
+            with patch.object(check_windows_installer, "winreg", FakeWinreg), \
+                 patch.object(check_windows_installer, "residue", return_value=[]), \
+                 patch.object(check_windows_installer, "value", side_effect=fake_value), \
+                 patch.object(check_windows_installer, "key_exists", return_value=True), \
+                 patch.object(check_windows_installer, "run_setup", side_effect=fake_run_setup_full), \
+                 patch.object(check_windows_installer.subprocess, "check_output", side_effect=fake_check_output), \
+                 patch.object(check_windows_installer, "verify_signed", side_effect=record_signed):
+                check_windows_installer.check(installer, signed=True, wait_timeout=0.05)
+
+            self.assertIn("iris-pdf-worker.exe", signed_paths)
+            self.assertIn("iris.exe", signed_paths)
+            self.assertIn("iris-updater.exe", signed_paths)
+            self.assertIn("unins000.exe", signed_paths)
+
 
 class NotarizationAndArchiveTests(unittest.TestCase):
     def test_notarize_separates_stderr_warnings_and_saves_rejected_evidence(self):
@@ -3779,6 +3867,157 @@ class DeltaUpdateScriptTests(unittest.TestCase):
                 zf.writestr("Iris/IRIS.exe", b"two")
             with self.assertRaisesRegex(ValueError, "Duplicate or case-colliding ZIP path"):
                 delta_mod._read_zip_tree(archive, "Iris")
+
+    def test_build_delta_rejects_entries_outside_root_dir_and_protects_all_uninstallers(self):
+        delta_mod = self._load("build-delta.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for label, extra_name in (
+                ("top-level-file", "stray.txt"),
+                ("other-root-file", "Other/extra.dll"),
+                ("other-root-dir", "Other/"),
+                ("windows-macosx-metadata", "__MACOSX/Iris/._iris.exe"),
+            ):
+                archive = root / f"{label}.zip"
+                with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+                    zf.writestr("Iris/iris.exe", b"MZ")
+                    zf.writestr(extra_name, b"" if extra_name.endswith("/") else b"stray")
+                with self.subTest(label=label), self.assertRaisesRegex(ValueError, "outside"):
+                    delta_mod._read_zip_tree(archive, "Iris")
+
+            # Normal control: macOS ditto ZIP may carry __MACOSX/ metadata alongside Iris.app/.
+            mac_zip = root / "Iris-0.0.1-macos-arm64.zip"
+            with zipfile.ZipFile(mac_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("Iris.app/Contents/MacOS/iris", b"macho")
+                zf.writestr("__MACOSX/Iris.app/Contents/MacOS/._iris", b"appledouble")
+            tree = delta_mod._read_zip_tree(mac_zip, "Iris.app")
+            self.assertEqual(set(tree), {"Contents/MacOS/iris"})
+
+            # Uninstaller protection covers unins[0-9]{3}.(exe|dat|msg) consistently.
+            old_zip = root / "old.zip"
+            new_zip_bad = root / "new-bad.zip"
+            new_zip_ok = root / "new-ok.zip"
+            with zipfile.ZipFile(old_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("Iris/iris.exe", b"MZ" + b"a" * 4096)
+                zf.writestr("Iris/unins000.msg", b"msg")
+                zf.writestr("Iris/unins002.exe", b"unins")
+            with zipfile.ZipFile(new_zip_bad, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("Iris/iris.exe", b"MZ" + b"a" * 4096)
+                zf.writestr("Iris/unins000.msg", b"msg")
+            with self.assertRaisesRegex(ValueError, "reserved uninstaller"):
+                delta_mod.build_delta_archive(
+                    old_zip, new_zip_bad, root / "bad.delta.zip", "0.0.1", "0.0.2", "windows-x86_64"
+                )
+            with zipfile.ZipFile(new_zip_ok, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("Iris/iris.exe", b"MZ" + b"a" * 4096)
+            out_delta = root / "ok.delta.zip"
+            delta_mod.build_delta_archive(
+                old_zip, new_zip_ok, out_delta, "0.0.1", "0.0.2", "windows-x86_64", max_ratio=10.0
+            )
+            with zipfile.ZipFile(out_delta, "r") as zf:
+                dm = json.loads(zf.read("delta-manifest.json").decode("utf-8"))
+                self.assertEqual(dm["deleted"], [])
+
+    def test_generate_release_deltas_fails_closed_and_paginates_releases(self):
+        delta_mod = self._load("build-delta.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            assets_dir = root / "assets"
+            assets_dir.mkdir()
+            sums_file = root / "SHA256SUMS.txt"
+            sums_file.write_text("", encoding="utf-8")
+            output_meta = root / "deltas.json"
+            pub_keys = root / "keys.pub"
+            pub_keys.write_text(base64.b64encode(b"\x01" * 32).decode("ascii") + "\n", encoding="utf-8")
+            empty_keys = root / "empty.pub"
+            empty_keys.write_text("# comment only\n", encoding="utf-8")
+
+            # 1. Missing public keys must fail closed (never exit 0 with []).
+            with self.assertRaisesRegex(RuntimeError, "public key"):
+                delta_mod.generate_release_deltas(
+                    "Alpenl/iris", "0.0.20", assets_dir, sums_file, output_meta, empty_keys
+                )
+
+            # 2. GitHub API query failure must fail closed.
+            with patch.object(delta_mod, "_gh_json", side_effect=RuntimeError("api down")):
+                with self.assertRaisesRegex(RuntimeError, "api down"):
+                    delta_mod.generate_release_deltas(
+                        "Alpenl/iris", "0.0.20", assets_dir, sums_file, output_meta, pub_keys
+                    )
+
+            # 3. Truncated release listing (>1000 entries) must fail closed.
+            full_page = [{"tag_name": f"media-sdk-v{i}", "draft": False, "prerelease": True} for i in range(100)]
+            with patch.object(delta_mod, "_gh_json", return_value=full_page):
+                with self.assertRaisesRegex(RuntimeError, "truncated"):
+                    delta_mod.generate_release_deltas(
+                        "Alpenl/iris", "0.0.20", assets_dir, sums_file, output_meta, pub_keys
+                    )
+
+            # 4. No prior stable release with retain_base set must fail closed; without retain_base returns [].
+            with patch.object(delta_mod, "_gh_json", return_value=[]):
+                with self.assertRaisesRegex(RuntimeError, "prior stable release"):
+                    delta_mod.generate_release_deltas(
+                        "Alpenl/iris", "0.0.20", assets_dir, sums_file, output_meta, pub_keys,
+                        retain_base=root / "base",
+                    )
+                self.assertEqual(
+                    delta_mod.generate_release_deltas(
+                        "Alpenl/iris", "0.0.20", assets_dir, sums_file, output_meta, pub_keys
+                    ),
+                    [],
+                )
+
+            # 5. Pagination reaches page 2 past 100 prereleases, and signature failure fails closed.
+            page2 = [{"tag_name": "v0.0.19", "draft": False, "prerelease": False}]
+            seen_urls = []
+
+            def fake_gh_json(args):
+                seen_urls.append(args[-1])
+                if args[-1].endswith("page=1"):
+                    return full_page
+                if args[-1].endswith("page=2"):
+                    return page2
+                raise AssertionError(f"unexpected gh api call: {args}")
+
+            def fake_dl_manifest(cmd, **_kwargs):
+                out_dir = Path(cmd[cmd.index("-D") + 1])
+                (out_dir / "latest.json").write_text('{"version":"0.0.19","tag":"v0.0.19","assets":[]}', encoding="utf-8")
+                (out_dir / "latest.json.sig").write_bytes(b"\x00" * 64)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            fake_sign = unittest.mock.MagicMock()
+            fake_sign.parse_public_keys.return_value = [b"\x00" * 32]
+            fake_sign.verify_manifest_signature.return_value = False
+
+            with patch.object(delta_mod, "_gh_json", side_effect=fake_gh_json), \
+                 patch.object(delta_mod, "_load_sign_module", return_value=fake_sign), \
+                 patch.object(delta_mod.subprocess, "run", side_effect=fake_dl_manifest):
+                with self.assertRaisesRegex(RuntimeError, "signature verification failed"):
+                    delta_mod.generate_release_deltas(
+                        "Alpenl/iris", "0.0.20", assets_dir, sums_file, output_meta, pub_keys,
+                        retain_base=root / "base-sig",
+                    )
+            self.assertEqual(
+                seen_urls,
+                [
+                    "repos/Alpenl/iris/releases?per_page=100&page=1",
+                    "repos/Alpenl/iris/releases?per_page=100&page=2",
+                ],
+            )
+            self.assertFalse((root / "base-sig").exists())
+
+            # 6. Failed download of prior latest.json / latest.json.sig must fail closed.
+            with patch.object(delta_mod, "_gh_json", return_value=page2), \
+                 patch.object(delta_mod, "_load_sign_module", return_value=fake_sign), \
+                 patch.object(
+                     delta_mod.subprocess,
+                     "run",
+                     return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="not found"),
+                 ):
+                with self.assertRaisesRegex(RuntimeError, "latest.json"):
+                    delta_mod.generate_release_deltas(
+                        "Alpenl/iris", "0.0.20", assets_dir, sums_file, output_meta, pub_keys
+                    )
 
     def test_check_inno_script_unchanged_normalizes_crlf_and_detects_real_edits(self):
         delta_mod = self._load("build-delta.py")

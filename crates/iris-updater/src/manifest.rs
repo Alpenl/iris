@@ -26,6 +26,7 @@ pub const DEFAULT_LATEST_JSON_URL: &str =
     "https://github.com/Alpenl/iris/releases/latest/download/latest.json";
 pub const DEFAULT_GITHUB_API_LATEST_URL: &str =
     "https://api.github.com/repos/Alpenl/iris/releases/latest";
+const OFFICIAL_RELEASE_TAG_PATH_PREFIX: &str = "/Alpenl/iris/releases/tag/";
 
 pub(super) const MANIFEST_MAX_BYTES: usize = 512 * 1024;
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(45);
@@ -158,6 +159,47 @@ pub(super) fn parse_trusted_update_url(raw: &str, allow_loopback_http: bool) -> 
     Ok(url)
 }
 
+/// Validates that a release page `html_url` points strictly to the official
+/// `https://github.com/Alpenl/iris/releases/tag/v<version>` page (or loopback HTTP in tests),
+/// preventing unsigned manifests or API responses from redirecting manual downloads elsewhere.
+fn parse_trusted_release_page_url(
+    raw: &str,
+    version: &str,
+    allow_loopback_http: bool,
+) -> Result<Url> {
+    let url = Url::parse(raw.trim()).context("invalid release page URL")?;
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("release page URL must not contain credentials");
+    }
+    if allow_loopback_http
+        && url.scheme() == "http"
+        && matches!(url.host(), Some(Host::Ipv4(v4)) if v4.is_loopback())
+        && url.port().is_some_and(|p| p >= 1024)
+    {
+        return Ok(url);
+    }
+    if url.scheme() != "https" {
+        bail!("release page URL must use HTTPS");
+    }
+    let Some(Host::Domain(host)) = url.host() else {
+        bail!("invalid release page URL host");
+    };
+    if !host.eq_ignore_ascii_case("github.com") {
+        bail!("untrusted release page host");
+    }
+    if url.port().is_some() {
+        bail!("release page URL must not specify a custom port");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        bail!("release page URL must not contain query or fragment");
+    }
+    let expected_path = format!("{OFFICIAL_RELEASE_TAG_PATH_PREFIX}v{version}");
+    if url.path() != expected_path {
+        bail!("release page URL must point to the official release tag");
+    }
+    Ok(url)
+}
+
 pub(super) fn normalize_sha256_hex(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed).trim();
@@ -237,7 +279,9 @@ fn parse_manifest_release_info(
         .or_else(|| parse_semver(&doc.tag))
         .context("invalid version in latest.json")?
         .to_string();
-    let html_url = parse_trusted_update_url(&doc.html_url, config.allow_loopback_http)?.to_string();
+    let html_url =
+        parse_trusted_release_page_url(&doc.html_url, &version, config.allow_loopback_http)?
+            .to_string();
 
     let verified_assets: Vec<_> = doc
         .assets
@@ -350,7 +394,9 @@ fn fetch_from_github_api(
     let semver = parse_semver(&rel.tag_name)
         .context("GitHub Release tag is not a stable semantic version")?;
     let version = semver.to_string();
-    let html_url = parse_trusted_update_url(&rel.html_url, config.allow_loopback_http)?.to_string();
+    let html_url =
+        parse_trusted_release_page_url(&rel.html_url, &version, config.allow_loopback_http)?
+            .to_string();
 
     // If the release includes both `latest.json` and `latest.json.sig` assets,
     // verify the Ed25519 signature over `latest.json` so CDN/redirect hiccups on
@@ -955,5 +1001,109 @@ mod tests {
             headers.get("User-Agent"),
             Some(&"Iris-Updater/0.0.48".to_owned())
         );
+    }
+
+    #[test]
+    fn release_page_html_url_must_bind_to_official_repo_and_version() {
+        let prod_cfg = UpdaterConfig {
+            allow_loopback_http: false,
+            ..config("https://github.com/Alpenl/iris/releases/latest/download")
+        };
+        let loop_cfg = config("http://127.0.0.1:18080");
+
+        let manifest_with_html = |html_url: &str| {
+            serde_json::to_vec(&super::LatestManifestDoc {
+                schema: 1,
+                version: "0.0.50".into(),
+                tag: "v0.0.50".into(),
+                html_url: html_url.into(),
+                published_at: None,
+                notes: "Release".into(),
+                assets: Vec::new(),
+                deltas: Vec::new(),
+            })
+            .unwrap()
+        };
+
+        for bad_url in [
+            "https://github.com/other/evil/releases/tag/v0.0.50",
+            "https://github.com/other/evil/releases/tag/v9.9.9",
+            "https://release-assets.githubusercontent.com/Alpenl/iris/releases/tag/v0.0.50",
+            "https://objects.githubusercontent.com/Alpenl/iris/releases/tag/v0.0.50",
+            "https://api.github.com/Alpenl/iris/releases/tag/v0.0.50",
+            "https://github.com/Alpenl/iris/releases/download/v0.0.50/Iris.dmg",
+            "https://github.com/Alpenl/iris/releases/tag/v9.9.9",
+            "https://github.com/Alpenl/iris/releases/tag/v0.0.50?next=evil",
+            "https://github.com/Alpenl/iris/releases/tag/v0.0.50#frag",
+            "https://github.com/Alpenl/iris/releases/tag/v0.0.50/../../evil",
+            "https://github.com./Alpenl/iris/releases/tag/v0.0.50",
+            "https://user:pass@github.com/Alpenl/iris/releases/tag/v0.0.50",
+            "http://github.com/Alpenl/iris/releases/tag/v0.0.50",
+        ] {
+            let raw = manifest_with_html(bad_url);
+            for (label, cfg) in [("prod", &prod_cfg), ("loopback", &loop_cfg)] {
+                for signed in [false, true] {
+                    assert!(
+                        super::parse_manifest_release_info(cfg, &raw, signed).is_err(),
+                        "must reject untrusted html_url={bad_url} ({label}, signed={signed})"
+                    );
+                }
+            }
+        }
+
+        // Loopback HTTP html_url is rejected in production mode, allowed only in test loopback mode.
+        let loop_html = manifest_with_html("http://127.0.0.1:18080/releases/v0.0.50");
+        assert!(super::parse_manifest_release_info(&prod_cfg, &loop_html, false).is_err());
+        let parsed_loop = super::parse_manifest_release_info(&loop_cfg, &loop_html, false).unwrap();
+        assert_eq!(
+            parsed_loop.html_url,
+            "http://127.0.0.1:18080/releases/v0.0.50"
+        );
+
+        // Official repository tag URL passes in both unsigned and signed flows.
+        let official = "https://github.com/Alpenl/iris/releases/tag/v0.0.50";
+        let good_raw = manifest_with_html(official);
+        let unsigned = super::parse_manifest_release_info(&prod_cfg, &good_raw, false).unwrap();
+        assert_eq!(unsigned.html_url, official);
+        assert!(unsigned.asset.is_none() && unsigned.delta.is_none());
+        let signed = super::parse_manifest_release_info(&prod_cfg, &good_raw, true).unwrap();
+        assert_eq!(signed.html_url, official);
+
+        // GitHub API fallback must apply the same strict release page URL binding.
+        for (api_html, expect_ok) in [
+            ("https://github.com/other/evil/releases/tag/v0.0.50", false),
+            (
+                "https://release-assets.githubusercontent.com/evil/payload.dmg",
+                false,
+            ),
+            (official, true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let mut api_cfg = config(&base);
+            api_cfg.latest_json_url.clear();
+            let body = serde_json::json!({
+                "tag_name": "v0.0.50",
+                "html_url": api_html,
+                "draft": false,
+                "prerelease": false,
+                "assets": []
+            })
+            .to_string();
+            let server = thread::spawn(move || {
+                write!(
+                    accept_request(&listener, "/api/latest?token=secret"),
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            });
+            let res = fetch_latest_release(&api_cfg, &HttpCancel::default());
+            server.join().unwrap();
+            assert_eq!(res.is_ok(), expect_ok, "GitHub API html_url={api_html}");
+            if expect_ok {
+                assert_eq!(res.unwrap().html_url, official);
+            }
+        }
     }
 }

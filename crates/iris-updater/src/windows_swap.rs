@@ -93,6 +93,26 @@ pub(crate) fn canonical_dir_compare_key(normalized_path: &str) -> String {
     clean
 }
 
+/// Returns `true` only when the HKCU Inno Setup uninstall key's `InstallLocation`
+/// is present, non-empty, and resolves to the same canonical directory as `dst_full`.
+/// Missing, blank, or non-`REG_SZ` values fail closed (`false`) so an unrelated copy
+/// containing `unins000.exe` never overwrites another installation's uninstall metadata.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn inno_install_location_matches(
+    install_location: Option<&str>,
+    dst_full: &str,
+    resolve_full: impl FnOnce(&str) -> String,
+) -> bool {
+    let Some(raw) = install_location.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let inst_full = resolve_full(raw);
+    if inst_full.trim().is_empty() {
+        return false;
+    }
+    canonical_dir_compare_key(&inst_full).eq_ignore_ascii_case(&canonical_dir_compare_key(dst_full))
+}
+
 /// Validates and formats silent Inno Setup arguments with a quoted `/DIR="..."` target,
 /// stripping safe `\\?\` / `\\?\UNC\` prefixes and trimming trailing `\` so `\"` never
 /// escapes the closing quote in Win32 command-line parsing.
@@ -416,8 +436,8 @@ mod win {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
     use super::{
-        AppliedDirSwap, SwapMode, SwapOp, SwapTxContext, SwapTxOps, canonical_dir_compare_key,
-        execute_swap_transaction, format_inno_arguments, is_fatal_ntstatus_exit,
+        AppliedDirSwap, SwapMode, SwapOp, SwapTxContext, SwapTxOps, execute_swap_transaction,
+        format_inno_arguments, inno_install_location_matches, is_fatal_ntstatus_exit,
         is_unsafe_cache_root, path_within_dir_ci, random_nonce_hex, strip_windows_verbatim_prefix,
         windows_volume_root,
     };
@@ -1019,15 +1039,10 @@ mod win {
         }
         let guard = OwnedRegKey(hkey);
 
-        let dst_key = canonical_dir_compare_key(dst_full_with_sep);
-        let loc_matches = match read_reg_sz(guard.0, "InstallLocation") {
-            Some(inst_loc) if !inst_loc.trim().is_empty() => {
-                let inst_full = full_path_string(Path::new(inst_loc.trim()));
-                canonical_dir_compare_key(&inst_full).eq_ignore_ascii_case(&dst_key)
-            }
-            _ => true,
-        };
-        if !loc_matches {
+        let inst_loc = read_reg_sz(guard.0, "InstallLocation");
+        if !inno_install_location_matches(inst_loc.as_deref(), dst_full_with_sep, |raw| {
+            full_path_string(Path::new(raw))
+        }) {
             return;
         }
         write_reg_sz(guard.0, "DisplayVersion", version);
@@ -2190,5 +2205,43 @@ mod tests {
         assert_eq!(SwapMode::Portable.as_str(), "portable");
         assert_eq!(SwapMode::DirDelta.as_str(), "dir_delta");
         assert!(SwapMode::parse("unknown").is_err());
+    }
+
+    #[test]
+    fn inno_install_location_match_fails_closed_when_missing_or_mismatched() {
+        let dst = r"\\?\C:\Users\Alice\AppData\Local\Programs\Iris\";
+        let identity = |raw: &str| raw.to_owned();
+
+        // Missing, blank, or non-matching InstallLocation must fail closed.
+        assert!(!inno_install_location_matches(None, dst, identity));
+        assert!(!inno_install_location_matches(Some(""), dst, identity));
+        assert!(!inno_install_location_matches(
+            Some("   \t\r\n "),
+            dst,
+            identity
+        ));
+        assert!(!inno_install_location_matches(
+            Some(r"D:\Portable\Iris"),
+            dst,
+            identity
+        ));
+        assert!(!inno_install_location_matches(
+            Some(r"C:\Users\Alice\AppData\Local\Programs\Iris"),
+            dst,
+            |_| String::new()
+        ));
+
+        // Exact, case-folded, trailing-slash, forward-slash, and verbatim-prefixed matches pass.
+        for matching in [
+            r"C:\Users\Alice\AppData\Local\Programs\Iris",
+            r"c:\users\alice\appdata\local\programs\iris\",
+            r"  \\?\C:\Users\Alice\AppData\Local\Programs\Iris\  ",
+            "C:/Users/Alice/AppData/Local/Programs/Iris/",
+        ] {
+            assert!(
+                inno_install_location_matches(Some(matching), dst, identity),
+                "expected match for {matching:?}"
+            );
+        }
     }
 }

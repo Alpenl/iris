@@ -470,6 +470,19 @@ struct StagedPayload {
     deleted_rel_paths: Vec<String>,
 }
 
+fn inspect_real_dir_if_present(path: &Path, label: &str) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if iris_base::fs_util::is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+                return Err(invalid_archive(format!("{label} must be a real directory")));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("failed to inspect {label}")),
+    }
+}
+
 /// Shared staging skeleton for both full-archive and incremental-delta updates:
 /// validates inputs, checks the `ready.json` cache fast path, downloads & verifies
 /// the archive, runs the payload-specific extractor/reconstructor, and commits `ready.json`.
@@ -491,8 +504,10 @@ fn stage_update_transaction(
     if !is_safe_single_filename(spec.file_name) {
         return Err(invalid_archive("invalid update asset filename"));
     }
+    inspect_real_dir_if_present(spec.updates_root, "update cache root")?;
     let stage_dir = spec.updates_root.join(format!("v{}", spec.version));
     let marker_path = stage_dir.join("ready.json");
+    inspect_real_dir_if_present(&stage_dir, "update staging directory")?;
 
     if let Some((existing_payload, marker)) = load_valid_ready_marker(
         &stage_dir,
@@ -514,10 +529,17 @@ fn stage_update_transaction(
         });
     }
 
-    if stage_dir.exists() {
-        let _ = fs::remove_dir_all(&stage_dir);
+    if inspect_real_dir_if_present(&stage_dir, "update staging directory")? {
+        fs::remove_dir_all(&stage_dir).context("failed to clear stale update staging directory")?;
     }
-    fs::create_dir_all(&stage_dir).context("failed to create update staging directory")?;
+    fs::create_dir_all(spec.updates_root).context("failed to create update cache root")?;
+    if !inspect_real_dir_if_present(spec.updates_root, "update cache root")? {
+        return Err(invalid_archive("update cache root is missing"));
+    }
+    fs::create_dir(&stage_dir).context("failed to create update staging directory")?;
+    if !inspect_real_dir_if_present(&stage_dir, "update staging directory")? {
+        return Err(invalid_archive("update staging directory is missing"));
+    }
 
     let archive_path = stage_dir.join(spec.file_name);
     let part_path = stage_dir.join(format!("{}.part", spec.file_name));
@@ -2534,5 +2556,185 @@ mod tests {
         std::fs::create_dir_all(&out_dir).unwrap();
         let err = super::extract_zip_pure_rust(&zip_path, &out_dir).unwrap_err();
         assert!(err.to_string().contains("4096"), "got: {err:#}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_update_transaction_rejects_symlink_stage_dir_and_updates_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload_bytes = b"MZ\x90\x00fake-setup-installer-bytes";
+        let payload_sha =
+            super::hex_encode(ring::digest::digest(&super::SHA256, payload_bytes).as_ref());
+
+        let serve_once = |body: Vec<u8>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let mut req = [0u8; 512];
+                            let _ = stream.read(&mut req);
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(hdr.as_bytes());
+                            let _ = stream.write_all(&body);
+                            return;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => return,
+                    }
+                }
+            });
+            (
+                format!("http://{addr}/Iris-0.0.99-windows-x86_64-setup.exe"),
+                handle,
+            )
+        };
+
+        let make_info_and_asset = |url: String| {
+            let asset = super::ReleaseAssetSpec {
+                name: "Iris-0.0.99-windows-x86_64-setup.exe".into(),
+                url,
+                sha256: payload_sha.clone(),
+                size: Some(payload_bytes.len() as u64),
+                kind: super::TargetAssetKind::WindowsSetupExe,
+            };
+            let info = super::ReleaseUpdateInfo {
+                version: "0.0.99".into(),
+                tag: "v0.0.99".into(),
+                html_url: "https://github.com/Alpenl/iris/releases/tag/v0.0.99".into(),
+                notes: String::new(),
+                published_at: None,
+                asset: Some(asset.clone()),
+                delta: None,
+            };
+            (info, asset)
+        };
+
+        let target = super::InstallTargetKind::WindowsInnoInstaller {
+            app_dir: dir.path().join("install"),
+            exe_path: dir.path().join("install/iris.exe"),
+        };
+
+        // Counterexample 1: stage_dir is a symlink to an external directory.
+        let updates_root = dir.path().join("updates-stage-link");
+        let outside = dir.path().join("outside-target");
+        std::fs::create_dir_all(&updates_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, updates_root.join("v0.0.99")).unwrap();
+        let (url, server) = serve_once(payload_bytes.to_vec());
+        let (info, asset) = make_info_and_asset(url);
+        let err = super::download_and_stage_update(
+            &updates_root,
+            &target,
+            &info,
+            &asset,
+            true,
+            &CancelToken::new(),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            super::classify_download_error(&err),
+            super::UpdaterErrorKind::InvalidArchive,
+            "symlink stage_dir must fail closed: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&outside).unwrap().count(),
+            0,
+            "symlink target directory must remain completely untouched"
+        );
+        let _ = server.join();
+
+        // Counterexample 2: dangling symlink at stage_dir.
+        let updates_dangling = dir.path().join("updates-dangling");
+        let dangling_target = dir.path().join("never-created");
+        std::fs::create_dir_all(&updates_dangling).unwrap();
+        std::os::unix::fs::symlink(&dangling_target, updates_dangling.join("v0.0.99")).unwrap();
+        let (info2, asset2) = make_info_and_asset("http://127.0.0.1:18080/unused.exe".into());
+        let err = super::download_and_stage_update(
+            &updates_dangling,
+            &target,
+            &info2,
+            &asset2,
+            true,
+            &CancelToken::new(),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            super::classify_download_error(&err),
+            super::UpdaterErrorKind::InvalidArchive
+        );
+        assert!(!dangling_target.exists());
+
+        // Counterexample 3: updates_root itself is a symlink.
+        let outside_root = dir.path().join("outside-root");
+        std::fs::create_dir_all(&outside_root).unwrap();
+        let root_link = dir.path().join("updates-root-link");
+        std::os::unix::fs::symlink(&outside_root, &root_link).unwrap();
+        let err = super::download_and_stage_update(
+            &root_link,
+            &target,
+            &info2,
+            &asset2,
+            true,
+            &CancelToken::new(),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            super::classify_download_error(&err),
+            super::UpdaterErrorKind::InvalidArchive
+        );
+        assert_eq!(std::fs::read_dir(&outside_root).unwrap().count(), 0);
+
+        // Counterexample 4: regular file occupying stage_dir path.
+        let updates_file = dir.path().join("updates-file");
+        std::fs::create_dir_all(&updates_file).unwrap();
+        std::fs::write(updates_file.join("v0.0.99"), b"keep-me").unwrap();
+        let err = super::download_and_stage_update(
+            &updates_file,
+            &target,
+            &info2,
+            &asset2,
+            true,
+            &CancelToken::new(),
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            super::classify_download_error(&err),
+            super::UpdaterErrorKind::InvalidArchive
+        );
+        assert_eq!(
+            std::fs::read(updates_file.join("v0.0.99")).unwrap(),
+            b"keep-me"
+        );
+
+        // Normal control: real directory stages cleanly.
+        let updates_clean = dir.path().join("updates-clean");
+        let (clean_url, clean_server) = serve_once(payload_bytes.to_vec());
+        let (clean_info, clean_asset) = make_info_and_asset(clean_url);
+        let staged = super::download_and_stage_update(
+            &updates_clean,
+            &target,
+            &clean_info,
+            &clean_asset,
+            true,
+            &CancelToken::new(),
+            &mut |_, _| {},
+        )
+        .expect("real directory staging must succeed");
+        clean_server.join().unwrap();
+        assert_eq!(staged.version, "0.0.99");
+        assert!(staged.staging_dir.join("ready.json").is_file());
     }
 }

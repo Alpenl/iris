@@ -752,6 +752,36 @@ class StaticCatalogTests(unittest.TestCase):
         self.record(2004, {1: self.author.capture(name="Repacked"), 2: self.author.capture(2)})
         self.assertFalse(self.scan().preview.new_findings)
 
+    def test_scan_and_stage_failure_fallback_retains_historical_snapshot_revocations(self):
+        second = self.author.capture(2, pid="second.reader")
+        self.record(2000, {1: self.first, 2: second})
+        staged = self.stage()
+        revoked_header = dict(
+            staged.header,
+            revocations=dict(self.policy["revocations"], versions={PID: ["0.0.1"]}),
+        )
+        revoked_snapshot = catalog.Snapshot(revoked_header, staged.preview)
+        sig = self.authority.sign(revoked_snapshot.statement)
+        catalog.switch(self.directory, revoked_snapshot, sig, self.policy, self.openssl)
+
+        # Corrupt capture so both `scan` and `stage` enter the INVALID fallback branch
+        # with a static policy that no longer repeats the historical revocation.
+        (self.capture / "capture.json").write_bytes(b"{broken")
+        bad_sig = self.root / "bad.sig"
+        bad_sig.write_bytes(b"\x00" * 64)
+
+        for argv in (
+            ["scan", "--policy", str(self.policy_path), "--directory", str(self.directory), "--capture", str(self.capture)],
+            ["stage", "--policy", str(self.policy_path), "--directory", str(self.directory), "--capture", str(self.capture), "--signature", str(bad_sig)],
+        ):
+            with self.subTest(command=argv[0]):
+                with redirect_stdout(io.StringIO()) as output, patch.object(catalog.time, "time", return_value=2010):
+                    self.assertEqual(catalog.main(argv, openssl=self.openssl), 1)
+                result = json.loads(output.getvalue())
+                self.assertEqual(result["status"], "unverified")
+                self.assertEqual(result["snapshot_sha256"], revoked_snapshot.digest)
+                self.assertEqual([row["entry"]["id"] for row in result["entries"]], ["second.reader"])
+
 
 if __name__ == "__main__":
     unittest.main()

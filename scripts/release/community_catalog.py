@@ -447,7 +447,12 @@ def main(argv=None, *, openssl="openssl"):
                     result.update(status="candidate", statement=snapshot.statement.decode())
             except INVALID as error:
                 retained = current(args.directory, policy, openssl)
-                result = report(retained, policy, policy["revocations"], now, failure=reason(error))
+                denied = (
+                    policy["revocations"]
+                    if retained is None
+                    else community.revocations(policy["revocations"], retained.header["revocations"])
+                )
+                result = report(retained, policy, denied, now, failure=reason(error))
         else:
             failure = None
             if args.command == "refresh":
