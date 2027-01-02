@@ -101,14 +101,14 @@ pub struct Installation {
     pub policy: Policy,
 }
 
-struct Layout {
-    executable: &'static str,
-    compliance: &'static str,
-    suffix: &'static str,
+pub(super) struct Layout {
+    pub(super) executable: &'static str,
+    pub(super) compliance: &'static str,
+    pub(super) suffix: &'static str,
 }
 
-fn layout() -> Result<Layout> {
-    let (executable, compliance, suffix) = match OS {
+pub(super) fn layout_for_platform(platform: &str) -> Result<Layout> {
+    let (executable, compliance, suffix) = match platform {
         "windows" => ("iris.exe", "compliance", ""),
         "macos" => (
             "Contents/MacOS/iris",
@@ -125,6 +125,10 @@ fn layout() -> Result<Layout> {
     })
 }
 
+fn layout() -> Result<Layout> {
+    layout_for_platform(OS)
+}
+
 const CHANNELS: [(&str, &str); 3] = [
     ("stable", "Iris Next"),
     ("preview", "Iris Next Preview"),
@@ -134,15 +138,50 @@ const OPEN_WITH: &[&str] = &[
     "mp4", "m4v", "mov", "mkv", "webm", "mp3", "wav", "jpg", "jpeg", "png", "gif",
 ];
 
-fn channel_name(channel: &str) -> Result<&'static str> {
+pub(super) fn channel_name(channel: &str) -> Result<&'static str> {
     CHANNELS
         .iter()
         .find_map(|&(scope, name)| (scope == channel).then_some(name))
         .ok_or(Failure::Trust)
 }
 
-fn root_name(channel: &str, layout: &Layout) -> Result<String> {
+pub(super) fn root_name(channel: &str, layout: &Layout) -> Result<String> {
     Ok(format!("{}{}", channel_name(channel)?, layout.suffix))
+}
+
+/// Package container and archive root contract derived from a pinned [`Target`],
+/// shared with `scripts/release/next_install_layout.py` and `redelivery.py`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum TargetPackageFormat {
+    /// Windows or macOS directory tree delivered via ZIP (`<root_dir>/...`) and
+    /// optional `IRIS-DELTA v1` `.delta.zip` (`doc.root_dir == root_dir`,
+    /// `doc.platform == platform_slug`).
+    ZipTree {
+        root_dir: String,
+        platform_slug: String,
+        compliance_rel: &'static str,
+    },
+    /// Linux Type-2 x86_64 `.AppImage` executable staged inside the program slot
+    /// as `<channel_name>.AppImage`.
+    LinuxAppImage { filename: String },
+}
+
+pub(super) fn target_package_format(target: &Target) -> Result<TargetPackageFormat> {
+    target.check(Mode::Offline)?;
+    let layout = layout_for_platform(&target.platform)?;
+    match (target.platform.as_str(), target.install_type.as_str()) {
+        ("windows", "windows-zip" | "windows-setup") | ("macos", "macos-app") => {
+            Ok(TargetPackageFormat::ZipTree {
+                root_dir: root_name(&target.channel, &layout)?,
+                platform_slug: format!("{}-{}", target.platform, target.arch),
+                compliance_rel: layout.compliance,
+            })
+        }
+        ("linux", "linux-appimage") => Ok(TargetPackageFormat::LinuxAppImage {
+            filename: format!("{}.AppImage", channel_name(&target.channel)?),
+        }),
+        _ => Err(Failure::Disabled),
+    }
 }
 
 fn hex(s: &str, len: usize) -> bool {
