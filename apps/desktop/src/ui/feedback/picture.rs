@@ -222,8 +222,12 @@ mod tests {
     #[test]
     fn replacing_the_picker_source_does_not_change_the_reviewed_zip_or_allow_overwrite() {
         use super::super::export::{Review, SaveError};
-        use iris_app::FeedbackPreview;
+        use iris_app::{
+            FeedbackPreview,
+            diagnostics::{Diagnostics, Scope},
+        };
         use std::fs;
+        let owner = Diagnostics::new(Scope::Normal);
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("private-synthetic-filename.png");
         let mut bytes = Vec::new();
@@ -234,7 +238,7 @@ mod tests {
         let token = CancelToken::new();
         let selected = read(&source, &token).unwrap().mount();
         fs::write(&source, b"invalid replacement").unwrap();
-        let report = FeedbackPreview::new("预览后的文字").unwrap();
+        let report = FeedbackPreview::new("预览后的文字", &owner).unwrap();
         let review = Review::new(report, Some(selected.png.clone()));
         review.save(dir.path(), &token).unwrap();
         let path = dir.path().join("iris-feedback.zip");
@@ -242,7 +246,7 @@ mod tests {
         selected.assert_export(&bytes, "预览后的文字");
         let name = b"private-synthetic-filename";
         assert!(!bytes.windows(name.len()).any(|part| part == name));
-        let changed = FeedbackPreview::new("另一个报告").unwrap();
+        let changed = FeedbackPreview::new("另一个报告", &owner).unwrap();
         assert_eq!(
             Review::new(changed, Some(selected.png.clone())).save(dir.path(), &token),
             Err(SaveError::Exists)
@@ -265,7 +269,7 @@ mod tests {
         let snapshot = decode(&bytes, &CancelToken::new()).unwrap();
         let mut owner = Diagnostics::new(Scope::Normal);
         owner.record_error(Fault::Open);
-        let mut report = FeedbackPreview::new("检查这张截图").unwrap();
+        let mut report = FeedbackPreview::new("检查这张截图", &owner).unwrap();
         assert!(report.include_errors(&owner));
         let review = Arc::new(Review::new(report, Some(snapshot.png)));
         let pending = review.for_picker(&owner).unwrap();

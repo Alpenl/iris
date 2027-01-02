@@ -196,6 +196,18 @@ pub(super) struct Feedback {
     buttons: Vec<(Command, FocusHandle)>,
 }
 
+impl Drop for Feedback {
+    fn drop(&mut self) {
+        self.work = None;
+        self.review = None;
+        #[cfg(feature = "devtools")]
+        {
+            self.trial = None;
+            self.rehearsal = None;
+        }
+    }
+}
+
 impl Feedback {
     fn storage(&self) -> Storage {
         if self.owner.profile.is_none() {
@@ -324,6 +336,7 @@ impl Feedback {
         let mut report = match FeedbackPreview::with_details(
             &field.draft.text,
             &self.details,
+            diagnostics,
             a.english(),
         ) {
             Ok(report) => report,
@@ -343,6 +356,9 @@ impl Feedback {
                 return;
             }
         };
+        if !report.live() {
+            return;
+        }
         if let Some(ticket) = &self.errors
             && (!diagnostics.current_local(ticket)
                 || !report.include_errors_localized(diagnostics, a.english()))
@@ -374,7 +390,7 @@ impl Feedback {
             input.draft.edit(None, body, false, None);
             input
         });
-        if field.read(cx).draft.error.is_some() || FeedbackPreview::new(body).is_err() {
+        if field.read(cx).draft.error.is_some() || FeedbackPreview::validate_draft(body).is_err() {
             self.status = a.label(
                 "无法恢复此草稿，当前文字未改变。",
                 "Cannot restore this draft. Your text is unchanged.",

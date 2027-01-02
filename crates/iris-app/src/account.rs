@@ -100,6 +100,7 @@ pub enum Retention {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VaultError {
     Unavailable,
+    SecretTooLong,
     ChangedOrUnreadable,
 }
 
@@ -410,7 +411,7 @@ impl Account {
     }
 
     /// The host compares and stores an already staged secure credential.
-    /// Unavailable vaults keep the adapter handle for this session only.
+    /// Unavailable or over-limit vaults keep the adapter handle for this session only.
     fn complete(
         &mut self,
         req: &Request,
@@ -461,7 +462,7 @@ impl Account {
         };
         let retention = match remember(slot) {
             Ok(()) => Retention::System,
-            Err(VaultError::Unavailable) => Retention::SessionOnly,
+            Err(VaultError::Unavailable | VaultError::SecretTooLong) => Retention::SessionOnly,
             Err(VaultError::ChangedOrUnreadable) => return Err(Error::VaultConflict),
         };
         let permission = Permission {

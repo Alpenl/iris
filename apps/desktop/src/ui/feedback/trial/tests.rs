@@ -27,7 +27,7 @@ fn screenshot() -> Arc<[u8]> {
 #[test]
 fn a_normal_fixture_and_exact_memory_selector_are_both_required() {
     let d = Diagnostics::new(Scope::Normal);
-    let text = Arc::new(FeedbackPreview::new("字幕丢失").unwrap());
+    let text = Arc::new(FeedbackPreview::new("字幕丢失", &d).unwrap());
     for (mode, fixture) in [
         (Mode::Normal, false),
         (Mode::Private, true),
@@ -92,7 +92,7 @@ fn staged_picture_and_summary_are_identical_to_export_and_a_lost_receipt_never_r
     let mut details = iris_app::feedback::FeedbackDetails::default();
     assert!(details.attach_email("reply@example.invalid"));
     details.environment = true;
-    let mut report = FeedbackPreview::with_details("画面空白", &details, false).unwrap();
+    let mut report = FeedbackPreview::with_details("画面空白", &details, &d, false).unwrap();
     assert_eq!(report.author(), "画面空白");
     assert!(report.text().contains("reply@example.invalid"));
     assert!(
@@ -146,11 +146,11 @@ fn both_ends_refuse_disabled_or_invalid_images_without_sending_partial_reports()
     let a = Appearance::default();
     let now = Instant::now();
     let image = Arc::new(
-        FeedbackPreview::new("缩放异常")
+        FeedbackPreview::new("缩放异常", &d)
             .unwrap()
             .with_screenshot(Some(screenshot())),
     );
-    let text = Arc::new(FeedbackPreview::new(image.author()).unwrap());
+    let text = Arc::new(FeedbackPreview::new(image.author(), &d).unwrap());
     let mut disabled = open(&image, &d, "memory");
     assert!(disabled.actions(&image).is_empty());
     assert!(disabled.perform(Confirm, &text, &d, now, a).is_none());
@@ -161,7 +161,7 @@ fn both_ends_refuse_disabled_or_invalid_images_without_sending_partial_reports()
     assert!(trial.inbox.snapshot().is_none());
     assert!(trial.perform(Confirm, &text, &d, now, a).is_none());
     let invalid = Arc::new(
-        FeedbackPreview::new("损坏")
+        FeedbackPreview::new("损坏", &d)
             .unwrap()
             .with_screenshot(Some(Arc::from(&b"bad"[..]))),
     );
@@ -180,14 +180,19 @@ fn the_same_receipt_number_cannot_authorize_a_second_window_or_restore_removed_p
     let a = Appearance::default();
     let now = Instant::now();
     let report = Arc::new(
-        FeedbackPreview::new("窗口切换")
+        FeedbackPreview::new("窗口切换", &d)
+            .unwrap()
+            .with_screenshot(Some(screenshot())),
+    );
+    let peer_report = Arc::new(
+        FeedbackPreview::new("窗口切换", &peer)
             .unwrap()
             .with_screenshot(Some(screenshot())),
     );
     let mut trial = open(&report, &d, "memory-png");
-    let mut other = open(&report, &peer, "memory-png");
+    let mut other = open(&peer_report, &peer, "memory-png");
     trial.perform(Confirm, &report, &d, now, a).unwrap();
-    other.perform(Confirm, &report, &peer, now, a).unwrap();
+    other.perform(Confirm, &peer_report, &peer, now, a).unwrap();
     assert_eq!(trial.delivery.state(), other.delivery.state());
     other
         .delivery
@@ -224,7 +229,7 @@ fn attachment_and_report_deadlines_are_independent_and_closing_cannot_extend_the
     let now = Instant::now();
     let day = |n: u64| now + Duration::from_secs(86_400 * n);
     let report = Arc::new(
-        FeedbackPreview::new("结案")
+        FeedbackPreview::new("结案", &d)
             .unwrap()
             .with_screenshot(Some(screenshot())),
     );
@@ -253,7 +258,7 @@ fn an_idle_receiver_cleanup_and_a_late_remove_never_report_the_wrong_outcome() {
     let now = Instant::now();
     let day = |n: u64| now + Duration::from_secs(86_400 * n);
     let report = Arc::new(
-        FeedbackPreview::new("到期")
+        FeedbackPreview::new("到期", &owner)
             .unwrap()
             .with_screenshot(Some(screenshot())),
     );

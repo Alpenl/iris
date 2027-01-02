@@ -1,12 +1,19 @@
 //! Linux Secret Service (`org.freedesktop.secrets`) backend via already-linked
-//! `zbus` (`async-io`, `internal_executor(false)`, driven via `futures::executor::block_on`).
-//! Fails closed immediately to `VaultError::Unavailable` whenever the session
-//! bus or Secret Service is absent, unowned, or locked; never writes plaintext files.
+//! `zbus` (`async-io`, `internal_executor(false)`, driven via `block_on_bounded`).
+//! Enforces a single total wall-clock timeout and cancellation boundary across
+//! connection setup, session open, item operation, and close; performs
+//! compare-and-delete in a single D-Bus session.
 
-use super::MAX_ENVELOPE_BYTES;
-use futures::{FutureExt, executor::block_on, pin_mut, select_biased};
-use iris_app::account::VaultError;
-use std::{collections::HashMap, future::Future, os::unix::fs::MetadataExt, time::Duration};
+use super::{MAX_ENVELOPE_BYTES, block_on_bounded, decode_envelope};
+use futures::{FutureExt, pin_mut, select_biased};
+use iris_app::account::{Id, VaultError};
+use iris_base::rt::CancelToken;
+use std::{
+    collections::HashMap,
+    future::Future,
+    os::unix::fs::MetadataExt,
+    time::{Duration, Instant},
+};
 use zbus::{
     Address, Connection, Proxy,
     address::{Transport, transport::UnixSocket},
@@ -16,6 +23,7 @@ use zbus::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(2);
+const CLOSE_GRACE: Duration = Duration::from_millis(250);
 const SECRETS_BUS: &str = "org.freedesktop.secrets";
 const SECRETS_SERVICE_PATH: &str = "/org/freedesktop/secrets";
 const SECRETS_SERVICE_IFACE: &str = "org.freedesktop.Secret.Service";
@@ -185,21 +193,37 @@ async fn search_items(
         .map_err(|_| VaultError::Unavailable)
 }
 
-fn with_session<T, F, Fut>(op: F) -> Result<T, VaultError>
+fn with_session<T, F, Fut>(cancel: Option<&CancelToken>, op: F) -> Result<T, VaultError>
 where
     F: FnOnce(Connection, OwnedObjectPath) -> Fut,
     Fut: Future<Output = Result<T, VaultError>>,
 {
-    block_on(async {
+    let deadline = Instant::now() + TIMEOUT;
+    block_on_bounded(TIMEOUT, cancel, async {
         let (conn, session_path) = open_unlocked_session().await?;
         let outcome = op(conn.clone(), session_path.clone()).await;
-        close_session(&conn, &session_path).await;
+        // Skip best-effort D-Bus close if the daemon already failed/hung so we
+        // never spend extra time waiting on an unresponsive service.
+        let responsive = matches!(outcome, Ok(_) | Err(VaultError::ChangedOrUnreadable));
+        if responsive
+            && !deadline
+                .saturating_duration_since(Instant::now())
+                .min(CLOSE_GRACE)
+                .is_zero()
+        {
+            close_session(&conn, &session_path).await;
+        }
         outcome
-    })
+    })?
 }
 
-pub(super) fn write_raw(namespace: &str, key: &str, payload: &[u8]) -> Result<(), VaultError> {
-    with_session(|conn, session_path| async move {
+pub(super) fn write_raw_cancellable(
+    namespace: &str,
+    key: &str,
+    payload: &[u8],
+    cancel: Option<&CancelToken>,
+) -> Result<(), VaultError> {
+    with_session(cancel, |conn, session_path| async move {
         let collection = default_collection(&conn).await?;
         let mut attrs = Dict::new(&Signature::Str, &Signature::Str);
         for (k, v) in [("application", namespace), ("slot", key)] {
@@ -228,8 +252,13 @@ pub(super) fn write_raw(namespace: &str, key: &str, payload: &[u8]) -> Result<()
     })
 }
 
+#[cfg(test)]
+pub(super) fn write_raw(namespace: &str, key: &str, payload: &[u8]) -> Result<(), VaultError> {
+    write_raw_cancellable(namespace, key, payload, None)
+}
+
 pub(super) fn read_raw(namespace: &str, key: &str) -> Result<Option<Vec<u8>>, VaultError> {
-    with_session(|conn, session_path| async move {
+    with_session(None, |conn, session_path| async move {
         let Some(item_path) = search_items(&conn, namespace, key)
             .await?
             .into_iter()
@@ -254,8 +283,56 @@ pub(super) fn read_raw(namespace: &str, key: &str) -> Result<Option<Vec<u8>>, Va
     })
 }
 
+pub(super) fn remove_if_matches(
+    namespace: &str,
+    key: &str,
+    expected: Id,
+) -> Result<bool, VaultError> {
+    with_session(None, |conn, session_path| async move {
+        let items = search_items(&conn, namespace, key).await?;
+        if items.is_empty() {
+            return Ok(false);
+        }
+        // Verify every matching item inside this single bounded D-Bus session
+        // before deleting so a stale revocation cannot erase a newer or corrupt entry.
+        let mut verified = Vec::with_capacity(items.len());
+        for item_path in items {
+            let item = item_proxy(&conn, item_path.as_str()).await?;
+            let locked: bool = drive(&conn, item.get_property("Locked"))
+                .await
+                .map_err(|_| VaultError::Unavailable)?;
+            if locked {
+                return Err(VaultError::Unavailable);
+            }
+            let (_, _, mut value, _): SecretTuple =
+                drive(&conn, item.call("GetSecret", &(&session_path,)))
+                    .await
+                    .map_err(|_| VaultError::Unavailable)?;
+            let decoded = decode_envelope(&value);
+            iris_base::text::zeroize_bytes(&mut value);
+            let (stored_credential, mut secret) = decoded?;
+            iris_base::text::zeroize_bytes(&mut secret);
+            if stored_credential != expected {
+                return Err(VaultError::ChangedOrUnreadable);
+            }
+            verified.push(item_path);
+        }
+        for item_path in verified {
+            let item = item_proxy(&conn, item_path.as_str()).await?;
+            let prompt: OwnedObjectPath = drive(&conn, item.call("Delete", &()))
+                .await
+                .map_err(|_| VaultError::Unavailable)?;
+            if prompt.as_str() != "/" {
+                return Err(VaultError::Unavailable);
+            }
+        }
+        Ok(true)
+    })
+}
+
+#[cfg(test)]
 pub(super) fn delete_raw(namespace: &str, key: &str) -> Result<bool, VaultError> {
-    with_session(|conn, _| async move {
+    with_session(None, |conn, _| async move {
         let items = search_items(&conn, namespace, key).await?;
         if items.is_empty() {
             return Ok(false);

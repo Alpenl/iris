@@ -2,7 +2,7 @@
 //! only the reviewed, re-encoded pixels, never the selected file or its path.
 mod delivery;
 mod details;
-use crate::diagnostics::{Diagnostics, LocalPreview};
+use crate::diagnostics::{Diagnostics, LocalPreview, WindowLive};
 pub use delivery::{Delivery, DeliveryState, Receipt, ReceiptKey, Reception};
 pub use details::FeedbackDetails;
 use std::sync::Arc;
@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub struct FeedbackPreview {
     text: String,
     author_bytes: usize,
+    window: WindowLive,
     local: Option<(usize, LocalPreview)>,
     screenshot: Option<Arc<[u8]>>,
 }
@@ -25,7 +26,7 @@ impl FeedbackPreview {
     pub const MAX_CHARS: usize = 4_000;
     pub const MAX_SCREENSHOT_BYTES: usize = 2 * 1024 * 1024;
 
-    pub fn new(draft: &str) -> Result<Self, FeedbackError> {
+    pub fn validate_draft(draft: &str) -> Result<(), FeedbackError> {
         if draft.chars().nth(Self::MAX_CHARS).is_some() {
             return Err(FeedbackError::TooLong);
         }
@@ -52,9 +53,15 @@ impl FeedbackPreview {
         {
             return Err(FeedbackError::PrivateDetails);
         }
+        Ok(())
+    }
+
+    pub fn new(draft: &str, diagnostics: &Diagnostics) -> Result<Self, FeedbackError> {
+        Self::validate_draft(draft)?;
         Ok(Self {
             text: draft.to_owned(),
             author_bytes: draft.len(),
+            window: diagnostics.window_live(),
             local: None,
             screenshot: None,
         })
@@ -69,9 +76,10 @@ impl FeedbackPreview {
     pub fn with_details(
         draft: &str,
         details: &FeedbackDetails,
+        diagnostics: &Diagnostics,
         english: bool,
     ) -> Result<Self, FeedbackError> {
-        let mut report = Self::new(draft)?;
+        let mut report = Self::new(draft, diagnostics)?;
         details.append_to(&mut report.text, english);
         Ok(report)
     }
@@ -108,7 +116,7 @@ impl FeedbackPreview {
     /// Localize only the fixed heading. The preview owns the reviewed text
     /// and exact counts for both copy and export.
     pub fn include_errors_localized(&mut self, diagnostics: &Diagnostics, english: bool) -> bool {
-        if self.local.is_some() {
+        if self.local.is_some() || !self.window.belongs_to(diagnostics) {
             return false;
         }
         let at = self.text.len();
@@ -126,38 +134,43 @@ impl FeedbackPreview {
     }
 
     pub fn current(&self, diagnostics: &Diagnostics) -> bool {
-        self.errors()
-            .is_none_or(|ticket| diagnostics.current_local(ticket))
+        self.window.belongs_to(diagnostics)
+            && self
+                .errors()
+                .is_none_or(|ticket| diagnostics.current_local(ticket))
     }
 
     pub fn live(&self) -> bool {
-        self.errors().is_none_or(LocalPreview::live)
+        self.window.live() && self.errors().is_none_or(LocalPreview::live)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics::{Diagnostics, Fault, Scope};
 
     #[test]
     fn preview_is_only_the_authored_text_even_if_the_draft_changes() {
+        let owner = Diagnostics::new(Scope::Normal);
         let mut draft = String::from("  暂停后字幕仍在更新 🎬  ");
-        let preview = FeedbackPreview::new(&draft).unwrap();
+        let preview = FeedbackPreview::new(&draft, &owner).unwrap();
         draft.clear();
         assert_eq!(preview.text(), "  暂停后字幕仍在更新 🎬  ");
     }
 
     #[test]
     fn empty_or_oversized_feedback_never_becomes_a_partial_report() {
+        let owner = Diagnostics::new(Scope::Normal);
         let body = "⭐".repeat(4_000);
-        assert_eq!(FeedbackPreview::new(&body).unwrap().text(), body);
+        assert_eq!(FeedbackPreview::new(&body, &owner).unwrap().text(), body);
         assert_eq!(
-            FeedbackPreview::new(&(body + "字")).err(),
+            FeedbackPreview::new(&(body + "字"), &owner).err(),
             Some(FeedbackError::TooLong)
         );
         for blank in ["", "   ", "　"] {
             assert_eq!(
-                FeedbackPreview::new(blank).err(),
+                FeedbackPreview::new(blank, &owner).err(),
                 Some(FeedbackError::Empty)
             );
         }
@@ -165,6 +178,7 @@ mod tests {
 
     #[test]
     fn accidental_paths_contacts_and_copied_secrets_require_an_edit() {
+        let owner = Diagnostics::new(Scope::Normal);
         for sample in [
             "打开 /tmp/synthetic/clip.mov",
             r"打开 C:\synthetic\clip.mov",
@@ -178,7 +192,7 @@ mod tests {
             "未预览的\n第二行",
         ] {
             assert_eq!(
-                FeedbackPreview::new(sample).err(),
+                FeedbackPreview::new(sample, &owner).err(),
                 Some(FeedbackError::PrivateDetails)
             );
         }
@@ -186,6 +200,7 @@ mod tests {
 
     #[test]
     fn local_keyboard_punctuation_cannot_bypass_review_of_pasted_credentials() {
+        let owner = Diagnostics::new(Scope::Normal);
         for sample in [
             "Authorization：synthetic",
             "API key = synthetic",
@@ -195,23 +210,23 @@ mod tests {
             "Token　： synthetic",
         ] {
             assert_eq!(
-                FeedbackPreview::new(sample).err(),
+                FeedbackPreview::new(sample, &owner).err(),
                 Some(FeedbackError::PrivateDetails)
             );
         }
         let plain = "反馈：API key 输入框为空。Token 按钮没有焦点。";
-        assert_eq!(FeedbackPreview::new(plain).unwrap().author(), plain);
+        assert_eq!(FeedbackPreview::new(plain, &owner).unwrap().author(), plain);
     }
 
     #[test]
     fn attaching_errors_is_explicit_and_clearing_or_replacing_the_owner_revokes_export() {
-        use crate::diagnostics::{Diagnostics, Fault, Scope};
         let mut local = Diagnostics::new(Scope::Normal);
         let mut other = Diagnostics::new(Scope::Normal);
         local.record_error(Fault::Open);
         other.record_error(Fault::Open);
-        let mut report = FeedbackPreview::new("暂停异常").unwrap();
+        let mut report = FeedbackPreview::new("暂停异常", &local).unwrap();
         assert_eq!(report.text(), "暂停异常");
+        assert!(!report.include_errors(&other));
         assert!(report.include_errors(&local));
         assert!(report.text().contains("player open 1"));
         assert_eq!(report.author(), "暂停异常");
@@ -224,12 +239,30 @@ mod tests {
     }
 
     #[test]
+    fn plain_text_preview_is_bound_to_owning_window_and_invalidated_on_close() {
+        for scope in [Scope::Normal, Scope::Safe, Scope::Private] {
+            let mut owner = Diagnostics::new(scope);
+            let peer = Diagnostics::new(scope);
+            let report = FeedbackPreview::new("纯文本不勾错误摘要", &owner).unwrap();
+            assert!(report.errors().is_none());
+            assert!(report.live());
+            assert!(report.current(&owner));
+            assert!(!report.current(&peer));
+            owner.close();
+            assert!(!report.live());
+            assert!(!report.current(&owner));
+            let closed = FeedbackPreview::new("已关闭窗口", &owner).unwrap();
+            assert!(!closed.live());
+            assert!(!closed.current(&owner));
+        }
+    }
+
+    #[test]
     fn heading_language_preserves_the_authored_line_and_revocable_counts() {
-        use crate::diagnostics::{Diagnostics, Fault, Scope};
         for (english, heading) in [(true, "Local error summary"), (false, "本机错误摘要")] {
             let mut d = Diagnostics::new(Scope::Normal);
             let author = "  本机错误摘要 · Local error summary ⭐  ";
-            let mut report = FeedbackPreview::new(author).unwrap();
+            let mut report = FeedbackPreview::new(author, &d).unwrap();
             assert!(!report.include_errors_localized(&d, english));
             assert_eq!(report.text(), author);
             d.record_error(Fault::Open);
@@ -247,14 +280,14 @@ mod tests {
 
     #[test]
     fn private_or_changed_diagnostics_never_join_a_draft() {
-        use crate::diagnostics::{Diagnostics, Fault, Scope};
-        let mut report = FeedbackPreview::new("仅文字").unwrap();
         let mut local = Diagnostics::new(Scope::Private);
         local.record_error(Fault::Open);
+        let mut report = FeedbackPreview::new("仅文字", &local).unwrap();
         assert!(!report.include_errors(&local));
         assert_eq!(report.text(), "仅文字");
         let mut normal = Diagnostics::new(Scope::Normal);
         normal.record_error(Fault::Audio);
+        let mut report = FeedbackPreview::new("仅文字", &normal).unwrap();
         assert!(report.include_errors(&normal));
         assert!(!report.include_errors(&normal));
         normal.record_error(Fault::Worker);

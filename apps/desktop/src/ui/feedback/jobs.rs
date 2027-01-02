@@ -2,7 +2,7 @@
 //! Native pickers and image work hold one cancelable dialog operation each.
 use super::{Command, Desktop, Feedback, Job, Page, Storage, export, picture};
 use gpui::{App, AsyncApp, Context, PathPromptOptions, Window};
-use iris_app::{FeedbackPreview, Phase};
+use iris_app::{FeedbackPreview, Phase, diagnostics::WindowLive};
 use iris_base::rt::CancelToken;
 use iris_data::{
     db::{Database, DbError},
@@ -112,7 +112,7 @@ enum Request {
 // A previously saved line must also fit the editor's AccessKit character
 // lengths. Do not offer destructive actions on a draft we cannot restore.
 fn editable(text: &str) -> bool {
-    FeedbackPreview::new(text).is_ok()
+    FeedbackPreview::validate_draft(text).is_ok()
         && text
             .graphemes(true)
             .all(|g| g.len() <= usize::from(u8::MAX))
@@ -125,13 +125,18 @@ impl Request {
         profile: u64,
         session: u64,
         guard: &CancelToken,
+        window_live: &WindowLive,
     ) -> Result<Draft, DbError> {
-        if guard.is_cancelled() || db.profile_id() != profile || db.session_id() != session {
+        let allowed = || !guard.is_cancelled() && window_live.live();
+        if !allowed() || db.profile_id() != profile || db.session_id() != session {
             return Err(DbError::Stale);
         }
         match self {
             Self::Read(expected) => {
                 let draft = feedback::load(db, profile, session)?;
+                if !allowed() {
+                    return Err(DbError::Stale);
+                }
                 if expected.is_some_and(|revision| draft.revision() != revision) {
                     return Err(DbError::Conflict);
                 }
@@ -144,7 +149,7 @@ impl Request {
                 if body.as_deref().is_some_and(|text| !editable(text)) {
                     return Err(DbError::Invalid);
                 }
-                feedback::replace(db, base, body.as_deref(), || !guard.is_cancelled())
+                feedback::replace(db, base, body.as_deref(), allowed)
             }
         }
     }
@@ -285,6 +290,7 @@ fn draft_changed(cx: &mut App, owner: (u64, u64), generation: u64) {
 impl Desktop {
     fn feedback_live(&self, token: &CancelToken) -> bool {
         self.player.phase() != Phase::Closed
+            && self.diagnostics.window_live().live()
             && !token.is_cancelled()
             && self.feedback.as_ref().is_some_and(|d| {
                 d.owner == self.feedback_owner()
@@ -327,9 +333,15 @@ impl Desktop {
         } else {
             a.label("正在检查本机草稿…", "Checking for a local draft…")
         };
+        let window_live = self.diagnostics.window_live();
+        if !window_live.live() {
+            return;
+        }
         let token = dialog.start(status, command);
         let guard = token.clone();
-        let Ok(pending) = client.submit(move |db| request.run(db, profile, session, &guard)) else {
+        let Ok(pending) =
+            client.submit(move |db| request.run(db, profile, session, &guard, &window_live))
+        else {
             dialog.work = None;
             dialog.status = a.label(
                 "资料队列暂不可用，可稍后重试或离线导出。",

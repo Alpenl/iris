@@ -940,7 +940,7 @@ mod tests {
         }
         for english in [false, true] {
             let author = "本机错误摘要 Local error summary player open abc extra";
-            let mut report = FeedbackPreview::new(author).unwrap();
+            let mut report = FeedbackPreview::new(author, &d).unwrap();
             assert!(report.errors().is_none());
             assert!(report.include_errors_localized(&d, english));
             assert_eq!(report.author(), author);

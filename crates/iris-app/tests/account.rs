@@ -573,27 +573,29 @@ fn reauthorizing_a_recipient_replaces_only_its_credential_revision() {
 fn unavailable_vault_does_not_persist_handles_or_fall_back_to_local_files() {
     let now = Instant::now();
     let report = isolated(|service| {
-        let mut client = Client::normal(101);
-        client.vault.failure = Some(VaultError::Unavailable);
-        assert_eq!(
-            client.perform(service, GOOGLE, now),
-            Ok(Retention::SessionOnly)
-        );
-        let lease = client.lease_iris(10, now).unwrap();
-        assert_eq!(lease.retention(), Retention::SessionOnly);
-        let external = [repository(), source()].map(|key| {
+        for degradable in [VaultError::Unavailable, VaultError::SecretTooLong] {
+            let mut client = Client::normal(101);
+            client.vault.failure = Some(degradable);
             assert_eq!(
-                client.perform(service, Action::Authorize(key), now),
+                client.perform(service, GOOGLE, now),
                 Ok(Retention::SessionOnly)
             );
-            let grant = client.lease_ext(key, now).unwrap();
-            assert_eq!(grant.retention(), Retention::SessionOnly);
-            grant
-        });
-        assert_eq!(client.vault.attempts, 3);
-        assert!(client.vault.retained.is_empty());
-        drop(client);
-        assert!(!lease.live(now) && external.iter().all(|g| !g.live(now)));
+            let lease = client.lease_iris(10, now).unwrap();
+            assert_eq!(lease.retention(), Retention::SessionOnly);
+            let external = [repository(), source()].map(|key| {
+                assert_eq!(
+                    client.perform(service, Action::Authorize(key), now),
+                    Ok(Retention::SessionOnly)
+                );
+                let grant = client.lease_ext(key, now).unwrap();
+                assert_eq!(grant.retention(), Retention::SessionOnly);
+                grant
+            });
+            assert_eq!(client.vault.attempts, 3);
+            assert!(client.vault.retained.is_empty());
+            drop(client);
+            assert!(!lease.live(now) && external.iter().all(|g| !g.live(now)));
+        }
         let mut next = Client::normal(101);
         assert!(next.account.identity(now).is_none());
         for key in [repository(), source()] {
@@ -606,7 +608,7 @@ fn unavailable_vault_does_not_persist_handles_or_fall_back_to_local_files() {
         );
         assert!(next.account.identity(now).is_none() && next.vault.retained.is_empty());
     });
-    assert_eq!(report.requests, 4);
+    assert_eq!(report.requests, 7);
     assert!(report.deliveries.is_empty());
 }
 

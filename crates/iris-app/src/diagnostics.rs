@@ -135,6 +135,25 @@ impl LocalPreview {
         self.0.strong_count() > 0
     }
 }
+
+/// Window lifetime guard shared with feedback previews and background draft/export
+/// jobs. Revoked immediately by [`Diagnostics::close`] in every scope (Normal,
+/// Safe, Private).
+#[derive(Clone, Debug, Default)]
+pub struct WindowLive(Weak<Scope>);
+
+impl WindowLive {
+    pub fn live(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    pub fn belongs_to(&self, owner: &Diagnostics) -> bool {
+        owner
+            .scope
+            .as_ref()
+            .is_some_and(|scope| Arc::downgrade(scope).ptr_eq(&self.0))
+    }
+}
 pub struct Preview(Pending);
 
 enum Pending {
@@ -184,6 +203,13 @@ impl Diagnostics {
     pub(crate) fn normal_window(&self) -> Option<Weak<Scope>> {
         let scope = self.scope.as_ref()?;
         (*scope.as_ref() == Scope::Normal).then(|| Arc::downgrade(scope))
+    }
+
+    /// Window lifetime guard revoked immediately by [`Self::close`] across all
+    /// scopes (Normal, Safe, Private) so plain-text feedback exports and drafts
+    /// cannot outlive window close.
+    pub fn window_live(&self) -> WindowLive {
+        WindowLive(self.scope.as_ref().map_or_else(Weak::new, Arc::downgrade))
     }
 
     /// Pause future local counts without discarding an inspected summary.

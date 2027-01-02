@@ -46,7 +46,7 @@ use iris_base::rt::CancelToken;
 use iris_plugin_host::webdav::{AuthError, Entry, Error, Folder, Target, WebDavAuth};
 use render::{AuthField, AuthFieldKind};
 use session::{Review, Session};
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 const PAGE: usize = 6;
 const RELATED_MAX_BYTES: usize = 16 * 1024 * 1024;
@@ -422,6 +422,10 @@ impl Panel {
     }
 
     fn disconnect(&mut self) {
+        self.disconnect_with_dispatcher(None);
+    }
+
+    fn disconnect_with_dispatcher(&mut self, dispatcher: Option<session::RevokeDispatcher>) {
         self.cancel_reading();
         if let Some(related) = self.related_selection.take() {
             related.cancel();
@@ -439,7 +443,11 @@ impl Panel {
             self.offline = None;
         }
         if let Some(mut session) = self.session.take() {
-            session.revoke();
+            if let Some(dispatcher) = dispatcher {
+                session.revoke_with_dispatcher(dispatcher);
+            } else {
+                session.revoke();
+            }
         }
         if let Some(provider) = self.provider.take() {
             provider.lifetime.0.cancel();
@@ -452,7 +460,11 @@ impl Panel {
     }
 
     fn disconnect_with_ui(&mut self, cx: &mut Context<Desktop>) {
-        self.disconnect();
+        let bg = cx.background_executor().clone();
+        let dispatcher: session::RevokeDispatcher = Arc::new(move |job| {
+            bg.spawn(async move { job() }).detach();
+        });
+        self.disconnect_with_dispatcher(Some(dispatcher));
         self.username
             .update(cx, |field, cx| field.clear_and_zero(cx));
         self.password
@@ -766,6 +778,15 @@ impl Desktop {
         self.sources = Some(panel);
     }
 
+    /// Synchronously cancels all WebDAV browsing/reading grants, zeroes auth
+    /// inputs, and dispatches OS credential vault cleanup onto GPUI's
+    /// background executor so window close never blocks the UI thread.
+    pub(super) fn stop_sources(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut panel) = self.sources.take() {
+            panel.disconnect_with_ui(cx);
+        }
+    }
+
     fn source_action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         if self.document.is_some() || self.viewer_picker.is_some() {
             return;
@@ -821,8 +842,7 @@ impl Desktop {
                 return;
             }
             Action::ManageSources => {
-                panel.disconnect_with_ui(cx);
-                self.sources = None;
+                self.stop_sources(cx);
                 self.begin_plugins(window, cx);
                 return;
             }

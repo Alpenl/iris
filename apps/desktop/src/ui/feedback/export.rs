@@ -140,8 +140,8 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn text(body: &str) -> Review {
-        Review::new(FeedbackPreview::new(body).unwrap(), None)
+    fn text(body: &str, owner: &Diagnostics) -> Review {
+        Review::new(FeedbackPreview::new(body, owner).unwrap(), None)
     }
 
     #[test]
@@ -226,7 +226,7 @@ mod tests {
         let retained = Arc::downgrade(&bytes);
         let mut owner = Diagnostics::new(Scope::Normal);
         owner.record_error(Fault::Open);
-        let mut report = FeedbackPreview::new("撤销").unwrap();
+        let mut report = FeedbackPreview::new("撤销", &owner).unwrap();
         assert!(report.include_errors(&owner));
         let review = Arc::new(Review::new(report, Some(bytes)));
         let pending = review.for_picker(&owner).unwrap();
@@ -246,7 +246,7 @@ mod tests {
         drop(review);
         assert!(pending.upgrade().is_none());
         assert!(retained.upgrade().is_none());
-        let plain = text("另一份文字");
+        let plain = text("另一份文字", &owner);
         assert_eq!(plain.prompt(english), "Create iris-feedback.txt");
         assert_eq!(
             plain.prompt(Appearance::default()),
@@ -257,9 +257,11 @@ mod tests {
 
     #[test]
     fn only_the_preview_reaches_a_new_file_and_the_second_save_cannot_replace_it() {
+        use iris_app::diagnostics::Scope;
+        let owner = Diagnostics::new(Scope::Normal);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("iris-feedback.txt");
-        let preview = text("  切换音轨后出现卡顿。  ");
+        let preview = text("  切换音轨后出现卡顿。  ", &owner);
         assert!(!path.exists());
         preview.save(dir.path(), &CancelToken::new()).unwrap();
         assert_eq!(fs::read(&path).unwrap(), preview.text().as_bytes());
@@ -268,7 +270,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
         }
-        let other = text("另一份");
+        let other = text("另一份", &owner);
         assert_eq!(
             other.save(dir.path(), &CancelToken::new()),
             Err(SaveError::Exists)
@@ -279,9 +281,11 @@ mod tests {
 
     #[test]
     fn invalid_selection_is_not_created_and_errors_are_path_free() {
+        use iris_app::diagnostics::Scope;
+        let owner = Diagnostics::new(Scope::Normal);
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("synthetic-missing");
-        let feedback = text("重试");
+        let feedback = text("重试", &owner);
         let child = dir.path().join("subfolder");
         fs::create_dir(&child).unwrap();
         for invalid in [missing.as_path(), &child.join(".."), Path::new("relative")] {
@@ -297,12 +301,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_at_the_destination_cannot_create_a_file_outside_the_chosen_folder() {
+        use iris_app::diagnostics::Scope;
+        let owner = Diagnostics::new(Scope::Normal);
         let dir = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let target = other.path().join("would-be-created");
         let path = dir.path().join("iris-feedback.txt");
         std::os::unix::fs::symlink(&target, &path).unwrap();
-        let feedback = text("播放");
+        let feedback = text("播放", &owner);
         assert!(feedback.save(dir.path(), &CancelToken::new()).is_err());
         assert!(!target.exists());
         assert!(path.is_symlink());
@@ -315,7 +321,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut d = Diagnostics::new(Scope::Normal);
         d.record_error(Fault::Open);
-        let mut report = FeedbackPreview::new("本机问题").unwrap();
+        let mut report = FeedbackPreview::new("本机问题", &d).unwrap();
         assert!(report.include_errors(&d));
         let review = Review::new(report, None);
         let stop = CancelToken::new();
@@ -327,5 +333,31 @@ mod tests {
             Err(SaveError::Cancelled)
         );
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn plain_feedback_without_error_summary_is_invalidated_immediately_on_window_close() {
+        use iris_app::diagnostics::{Diagnostics, Scope};
+        for scope in [Scope::Normal, Scope::Safe, Scope::Private] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut owner = Diagnostics::new(scope);
+            let peer = Diagnostics::new(scope);
+            let report = FeedbackPreview::new("不附带错误摘要的纯文本反馈", &owner).unwrap();
+            let review = Arc::new(Review::new(report, None));
+            assert!(review.live());
+            assert!(review.for_picker(&peer).is_none());
+            let pending = review.for_picker(&owner).unwrap();
+            owner.close();
+            assert!(!review.live());
+            assert!(review.for_picker(&owner).is_none());
+            assert_eq!(
+                pending
+                    .upgrade()
+                    .unwrap()
+                    .save(dir.path(), &CancelToken::new()),
+                Err(SaveError::Cancelled)
+            );
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
     }
 }

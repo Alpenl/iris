@@ -156,7 +156,7 @@ fn envelope_enforces_bounds_and_rejects_corruption() {
     assert_eq!(encode_envelope(id(1), b""), bad);
     assert_eq!(
         encode_envelope(id(1), &vec![0xAB; MAX_SECRET_BYTES + 1]),
-        bad
+        Err(VaultError::SecretTooLong)
     );
 
     let max_secret = vec![0x5A; MAX_SECRET_BYTES];
@@ -390,6 +390,24 @@ fn live_os_vault_roundtrip_crud_and_stale_delete_guard() {
     assert_eq!(vault.remove_if_matches(repo_v1), Ok(true));
     assert_eq!(vault.remove_if_matches(source_v1), Ok(true));
 
+    // 5b. Platform maximum boundary secret round-trips cleanly and +1 byte
+    //     explicitly reports `VaultError::SecretTooLong` (never `ChangedOrUnreadable`).
+    let boundary_slot = iris_slot(1, 3, 10, 5);
+    let max_secret = vec![0x5Au8; platform_max_secret_bytes()];
+    vault.store(boundary_slot, &max_secret).unwrap();
+    assert_eq!(vault.load(boundary_slot), Ok(Some((id(5), max_secret))));
+    assert_eq!(vault.remove_if_matches(boundary_slot), Ok(true));
+    let over_limit = vec![0xA5u8; platform_max_secret_bytes() + 1];
+    assert_eq!(
+        vault.store(boundary_slot, &over_limit),
+        Err(VaultError::SecretTooLong)
+    );
+    #[cfg(target_os = "windows")]
+    assert_eq!(
+        vault.store(boundary_slot, &vec![0xA5u8; MAX_SECRET_BYTES]),
+        Err(VaultError::SecretTooLong)
+    );
+
     // 6. Corrupt entry in live vault is never silently deleted by remove_if_matches.
     let corrupt_key = slot_key(iris_v2);
     backend::write_raw(&namespace, &corrupt_key, b"BAD!corrupt").unwrap();
@@ -408,4 +426,138 @@ fn live_os_vault_roundtrip_crud_and_stale_delete_guard() {
 
     // Confirm zero plaintext files created in scratch directory.
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn windows_blob_limit_and_error_mapping_degrade_over_limit_to_secret_too_long() {
+    assert_eq!(WINDOWS_MAX_ENVELOPE_BYTES, 2560);
+    assert_eq!(WINDOWS_MAX_SECRET_BYTES, 2544);
+    assert_eq!(
+        validate_windows_blob_len(0),
+        Err(VaultError::ChangedOrUnreadable)
+    );
+    let fit = encode_envelope(id(1), &vec![0x5Au8; WINDOWS_MAX_SECRET_BYTES]).unwrap();
+    assert_eq!(fit.len(), WINDOWS_MAX_ENVELOPE_BYTES);
+    assert_eq!(validate_windows_blob_len(fit.len()), Ok(()));
+
+    for secret_len in [WINDOWS_MAX_SECRET_BYTES + 1, MAX_SECRET_BYTES] {
+        let env = encode_envelope(id(1), &vec![0xABu8; secret_len]).unwrap();
+        assert_eq!(
+            validate_windows_blob_len(env.len()),
+            Err(VaultError::SecretTooLong)
+        );
+        assert_eq!(
+            map_windows_write_error(WINDOWS_ERROR_INVALID_PARAMETER, env.len()),
+            VaultError::SecretTooLong
+        );
+    }
+    assert_eq!(
+        map_windows_write_error(WINDOWS_ERROR_INVALID_PARAMETER, WINDOWS_MAX_ENVELOPE_BYTES),
+        VaultError::ChangedOrUnreadable
+    );
+    assert_eq!(
+        map_windows_write_error(5, WINDOWS_MAX_ENVELOPE_BYTES),
+        VaultError::Unavailable
+    );
+
+    // Over-limit secrets degrade to SessionOnly cleanly without writing plaintext files.
+    struct TooLongVault;
+    impl CredentialVault for TooLongVault {
+        fn store(&self, _: Slot, _: &[u8]) -> Result<(), VaultError> {
+            Err(VaultError::SecretTooLong)
+        }
+        fn load(&self, _: Slot) -> Result<Option<(Id, Vec<u8>)>, VaultError> {
+            Ok(None)
+        }
+        fn remove_if_matches(&self, _: Slot) -> Result<bool, VaultError> {
+            Ok(false)
+        }
+    }
+
+    let now = Instant::now();
+    let loc = local(1, 7, 3);
+    let mut account = Account::for_profile(ProfileMode::Normal, loc, id(1), Some(id(5)));
+    let req = account
+        .begin(
+            Action::Login(Provider::Google),
+            now,
+            now + Duration::from_secs(60),
+        )
+        .unwrap();
+    account
+        .accept_callback(&req, Provider::Google, now)
+        .unwrap();
+    let space = Space {
+        service: id(5),
+        account: id(10),
+        space: id(6),
+    };
+    let resp = account
+        .exchange(&req, now, |_| {
+            Ok(Reply {
+                device: loc.device,
+                expires_at: now + Duration::from_secs(300),
+                grant: Granted::Iris(Identity {
+                    space,
+                    methods: Methods::Only(Provider::Google),
+                }),
+                credential: id(1),
+            })
+        })
+        .unwrap();
+    let vault = TooLongVault;
+    let retention = account
+        .finish_response(&req, resp, now, |slot| {
+            vault.store(slot, &vec![0xAB; WINDOWS_MAX_SECRET_BYTES + 1])
+        })
+        .unwrap();
+    assert_eq!(retention, Retention::SessionOnly);
+}
+
+#[test]
+fn block_on_bounded_enforces_deadline_and_immediate_cancel() {
+    // 1. Ready future resolves immediately.
+    let val = block_on_bounded(Duration::from_secs(1), None, async { 42u32 }).unwrap();
+    assert_eq!(val, 42);
+
+    // 2. Hung future times out cleanly at the wall-clock deadline.
+    let started = Instant::now();
+    let res = block_on_bounded(
+        Duration::from_millis(60),
+        None,
+        std::future::pending::<()>(),
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(res, Err(VaultError::Unavailable));
+    assert!(
+        elapsed >= Duration::from_millis(45) && elapsed < Duration::from_secs(1),
+        "unexpected bounded wait duration: {elapsed:?}"
+    );
+
+    // 3. Cancellation wakes a hung future immediately without waiting for timeout.
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::park_timeout(Duration::from_millis(30));
+        trigger.cancel();
+    });
+    let started = Instant::now();
+    let res = block_on_bounded(
+        Duration::from_secs(5),
+        Some(&cancel),
+        std::future::pending::<()>(),
+    );
+    let elapsed = started.elapsed();
+    canceller.join().unwrap();
+    assert_eq!(res, Err(VaultError::Unavailable));
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "cancellation took too long: {elapsed:?}"
+    );
+
+    // 4. Pre-cancelled token rejects immediately without polling.
+    assert_eq!(
+        block_on_bounded(Duration::from_secs(5), Some(&cancel), async { 1u8 }),
+        Err(VaultError::Unavailable)
+    );
 }

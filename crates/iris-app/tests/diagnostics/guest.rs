@@ -191,9 +191,9 @@ fn offline_or_unconfirmed_text_is_not_sent_when_reconnected_or_forwarded_elsewhe
     let d = guest();
     let mut inbox = Inbox::default();
     let draft = "界".repeat(4_000);
-    let report = FeedbackPreview::new(&draft).unwrap();
+    let report = FeedbackPreview::new(&draft, &d).unwrap();
     assert_eq!(
-        FeedbackPreview::new(&(draft.clone() + "字")).err(),
+        FeedbackPreview::new(&(draft.clone() + "字"), &d).err(),
         Some(FeedbackError::TooLong)
     );
     assert_eq!(
@@ -226,7 +226,7 @@ fn optional_error_summary_is_bound_to_the_reviewed_window_and_revocation() {
     let mut d = guest();
     let mut inbox = online_inbox(false, None);
     d.record_open(&Err::<(), _>("synthetic://example.invalid/owner/clip.mov"));
-    let mut report = FeedbackPreview::new("播放失败").unwrap();
+    let mut report = FeedbackPreview::new("播放失败", &d).unwrap();
     assert_eq!(report.text(), report.author());
     assert!(report.include_errors(&d));
     assert_eq!(report.text(), "播放失败\n\n本机错误摘要\nplayer open 1\n");
@@ -241,7 +241,7 @@ fn optional_error_summary_is_bound_to_the_reviewed_window_and_revocation() {
         Err(Refused::NotConfirmed)
     );
     assert!(inbox.letters.is_empty());
-    let mut fresh = FeedbackPreview::new(report.author()).unwrap();
+    let mut fresh = FeedbackPreview::new(report.author(), &d).unwrap();
     assert!(fresh.include_errors(&d));
     let n = inbox.confirm(&d, &fresh, PRIVATE, None, FIRST).unwrap();
     assert_eq!(inbox.read(n, Some(FIRST)).unwrap().text, fresh.text());
@@ -255,7 +255,7 @@ fn optional_error_summary_is_bound_to_the_reviewed_window_and_revocation() {
 fn disabled_and_oversized_attachments_fail_without_sending_the_text_or_enabling_retries() {
     let d = guest();
     let mut inbox = online_inbox(false, None);
-    let report = FeedbackPreview::new("缩放异常").unwrap();
+    let report = FeedbackPreview::new("缩放异常", &d).unwrap();
     let pixels = vec![37; SCREENSHOT_BYTES + 1];
     let selected = &pixels[..SCREENSHOT_BYTES];
     assert_eq!(
@@ -307,7 +307,7 @@ fn disabled_and_oversized_attachments_fail_without_sending_the_text_or_enabling_
 fn timeout_before_commit_requires_a_receipt_check_and_a_new_choice_after_removal() {
     let d = guest();
     let mut inbox = online_inbox(true, Some(Disconnect::BeforeCommit));
-    let report = FeedbackPreview::new("准备重新提交").unwrap();
+    let report = FeedbackPreview::new("准备重新提交", &d).unwrap();
     let mut selected = Some(b"reviewed image".as_slice());
     assert_eq!(
         inbox.confirm(&d, &report, PRIVATE, selected, FIRST),
@@ -333,7 +333,7 @@ fn timeout_before_commit_requires_a_receipt_check_and_a_new_choice_after_removal
 #[test]
 fn uncertain_result_is_recovered_once_and_the_number_alone_never_grants_read_or_delete() {
     let d = guest();
-    let report = FeedbackPreview::new("被确认的文字").unwrap();
+    let report = FeedbackPreview::new("被确认的文字", &d).unwrap();
     for selected in [None, Some(b"reviewed synthetic pixels".as_slice())] {
         let mut inbox = online_inbox(true, Some(Disconnect::AfterCommit));
         assert_eq!(
@@ -372,7 +372,7 @@ fn uncertain_result_is_recovered_once_and_the_number_alone_never_grants_read_or_
 fn attachment_expiry_is_independent_and_closing_never_extends_the_original_ceiling() {
     let d = guest();
     let mut inbox = online_inbox(true, None);
-    let report = FeedbackPreview::new("耐久性测试").unwrap();
+    let report = FeedbackPreview::new("耐久性测试", &d).unwrap();
     let closed = inbox
         .confirm(&d, &report, PRIVATE, Some(b"pixels"), FIRST)
         .unwrap();

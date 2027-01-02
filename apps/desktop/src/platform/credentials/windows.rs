@@ -2,15 +2,18 @@
 //! loading (`LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`).
 //! Uses `CRED_TYPE_GENERIC` + `CRED_PERSIST_LOCAL_MACHINE` (per-user DPAPI, non-roaming).
 
-use super::MAX_ENVELOPE_BYTES;
-use iris_app::account::VaultError;
+use super::{
+    WINDOWS_ERROR_INVALID_PARAMETER, WINDOWS_MAX_ENVELOPE_BYTES, compare_and_delete_raw,
+    map_windows_write_error, validate_windows_blob_len,
+};
+use iris_app::account::{Id, VaultError};
+use iris_base::rt::CancelToken;
 use std::{ffi::c_void, ptr, slice};
 
 const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 const CRED_TYPE_GENERIC: u32 = 1;
 const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
 
-const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_NOT_FOUND: u32 = 1168;
 
 #[repr(C)]
@@ -136,18 +139,28 @@ impl Drop for CredGuard<'_> {
 }
 
 fn map_error(code: u32) -> VaultError {
-    if code == ERROR_INVALID_PARAMETER {
+    if code == WINDOWS_ERROR_INVALID_PARAMETER {
         VaultError::ChangedOrUnreadable
     } else {
         VaultError::Unavailable
     }
 }
 
-pub(super) fn write_raw(namespace: &str, key: &str, payload: &[u8]) -> Result<(), VaultError> {
+pub(super) fn write_raw_cancellable(
+    namespace: &str,
+    key: &str,
+    payload: &[u8],
+    cancel: Option<&CancelToken>,
+) -> Result<(), VaultError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(VaultError::Unavailable);
+    }
+    validate_windows_blob_len(payload.len())?;
     let api = Advapi::load()?;
     let mut target = target_name(namespace, key);
     let mut blob = payload.to_vec();
-    let blob_size = u32::try_from(blob.len()).map_err(|_| VaultError::ChangedOrUnreadable)?;
+    let blob_len = blob.len();
+    let blob_size = u32::try_from(blob_len).map_err(|_| VaultError::SecretTooLong)?;
     // SAFETY: `CredentialW` is a plain `#[repr(C)]` FFI struct; unused pointer/integer fields zero.
     let mut cred: CredentialW = unsafe { std::mem::zeroed() };
     cred.type_ = CRED_TYPE_GENERIC;
@@ -156,11 +169,24 @@ pub(super) fn write_raw(namespace: &str, key: &str, payload: &[u8]) -> Result<()
     cred.credential_blob = blob.as_mut_ptr();
     cred.persist = CRED_PERSIST_LOCAL_MACHINE;
     // SAFETY: `cred` and its pointed-to buffers stay alive for the duration of `CredWriteW`.
-    if unsafe { (api.cred_write)(&raw const cred, 0) } != 0 {
+    let ok = unsafe { (api.cred_write)(&raw const cred, 0) };
+    let code = if ok != 0 {
+        0
+    } else {
+        // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
+        unsafe { GetLastError() }
+    };
+    iris_base::text::zeroize_bytes(&mut blob);
+    if ok != 0 {
         Ok(())
     } else {
-        Err(map_error(unsafe { GetLastError() }))
+        Err(map_windows_write_error(code, blob_len))
     }
+}
+
+#[cfg(test)]
+pub(super) fn write_raw(namespace: &str, key: &str, payload: &[u8]) -> Result<(), VaultError> {
+    write_raw_cancellable(namespace, key, payload, None)
 }
 
 pub(super) fn read_raw(namespace: &str, key: &str) -> Result<Option<Vec<u8>>, VaultError> {
@@ -188,7 +214,7 @@ pub(super) fn read_raw(namespace: &str, key: &str) -> Result<Option<Vec<u8>>, Va
     // SAFETY: `guard.ptr` is non-null and owned until `guard` drops.
     let cred = unsafe { &*guard.ptr };
     let len = cred.credential_blob_size as usize;
-    if len == 0 || len > MAX_ENVELOPE_BYTES || cred.credential_blob.is_null() {
+    if len == 0 || len > WINDOWS_MAX_ENVELOPE_BYTES || cred.credential_blob.is_null() {
         return Err(VaultError::ChangedOrUnreadable);
     }
     // SAFETY: `credential_blob` is non-null and valid for `len` bytes until `CredFree`.
@@ -211,4 +237,12 @@ pub(super) fn delete_raw(namespace: &str, key: &str) -> Result<bool, VaultError>
     } else {
         Err(map_error(code))
     }
+}
+
+pub(super) fn remove_if_matches(
+    namespace: &str,
+    key: &str,
+    expected: Id,
+) -> Result<bool, VaultError> {
+    compare_and_delete_raw(namespace, key, expected, read_raw, delete_raw)
 }

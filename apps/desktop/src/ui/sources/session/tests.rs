@@ -1146,15 +1146,17 @@ fn authenticated_basic_digest_auto_webdav_vault_lifecycle_unknown_formats_and_ac
                 .err(),
             Some(Error::Denied)
         );
-        let mem_only = Review::with_auth(&server.dav_url(), auth_builder.clone())
-            .unwrap()
-            .approve_with_vault(7, Arc::new(TestFailingVault(VaultError::Unavailable)))
-            .unwrap();
-        assert!(mem_only.is_authenticated());
-        assert_eq!(mem_only.retention(), Some(Retention::SessionOnly));
-        assert!(mem_only.vault_slot().is_none());
-        assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
-        drop(mem_only);
+        for degradable in [VaultError::Unavailable, VaultError::SecretTooLong] {
+            let mem_only = Review::with_auth(&server.dav_url(), auth_builder.clone())
+                .unwrap()
+                .approve_with_vault(7, Arc::new(TestFailingVault(degradable)))
+                .unwrap();
+            assert!(mem_only.is_authenticated());
+            assert_eq!(mem_only.retention(), Some(Retention::SessionOnly));
+            assert!(mem_only.vault_slot().is_none());
+            assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+            drop(mem_only);
+        }
 
         // 3. System vault integration stores opaque External::Source envelope (zero creds in key).
         let vault = Arc::new(TestMemoryVault::default());
@@ -1348,4 +1350,152 @@ fn authenticated_webdav_dual_window_pdf_pages_3_and_80_isolated_and_revoked_on_d
         Some(DocumentError::Read(ReadError::Revoked))
     );
     assert_eq!(server.request_count(), requests_at_disconnect);
+}
+
+#[test]
+fn authenticated_session_drop_dispatches_vault_cleanup_without_blocking_caller() {
+    use auth_loopback::{AuthWebDavServer, ServerAuthMode};
+    use std::sync::{Mutex, atomic::AtomicBool, mpsc};
+
+    struct BlockingRevokeVault {
+        entered: mpsc::Sender<()>,
+        gate: Mutex<Option<mpsc::Receiver<()>>>,
+        removed: Arc<AtomicBool>,
+    }
+
+    impl CredentialVault for BlockingRevokeVault {
+        fn store(&self, _slot: Slot, _secret: &[u8]) -> Result<(), VaultError> {
+            Ok(())
+        }
+        fn load(&self, _slot: Slot) -> Result<Option<(Id, Vec<u8>)>, VaultError> {
+            Ok(None)
+        }
+        fn remove_if_matches(&self, _slot: Slot) -> Result<bool, VaultError> {
+            let _ = self.entered.send(());
+            if let Some(gate) = self.gate.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                gate.recv_timeout(Duration::from_secs(5))
+                    .expect("release signal after caller returned from drop");
+            }
+            self.removed.store(true, Ordering::Release);
+            Ok(true)
+        }
+    }
+
+    let server = AuthWebDavServer::start(
+        ServerAuthMode::Basic,
+        &[("alice", "secret-pw")],
+        &[("clip.mp4", b"DATA", "\"v1\"")],
+    );
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let removed = Arc::new(AtomicBool::new(false));
+    let vault = Arc::new(BlockingRevokeVault {
+        entered: entered_tx,
+        gate: Mutex::new(Some(release_rx)),
+        removed: removed.clone(),
+    });
+    let handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> = Arc::default();
+    let handles_bg = Arc::clone(&handles);
+    let dispatcher: RevokeDispatcher = Arc::new(move |job| {
+        let handle = std::thread::spawn(job);
+        handles_bg
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(handle);
+    });
+    let session = Review::with_auth(
+        &server.dav_url(),
+        WebDavAuth::basic("alice", "secret-pw").unwrap(),
+    )
+    .unwrap()
+    .approve_with_vault_and_dispatcher(7, vault, Some(dispatcher))
+    .unwrap();
+    let cancel = session.cancellation();
+    // If drop(session) ran remove_if_matches synchronously, this would deadlock
+    // because release_tx is only sent AFTER drop(session) returns.
+    drop(session);
+    assert!(
+        cancel.is_cancelled(),
+        "session grants must be cancelled synchronously on drop"
+    );
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("background vault removal must start promptly");
+    assert!(!removed.load(Ordering::Acquire));
+    release_tx.send(()).unwrap();
+    for handle in handles.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+        handle.join().unwrap();
+    }
+    assert!(
+        removed.load(Ordering::Acquire),
+        "background vault revocation must complete remove_if_matches"
+    );
+}
+
+#[test]
+fn cancelled_connect_after_vault_store_removes_slot_before_returning() {
+    use auth_loopback::{AuthWebDavServer, ServerAuthMode};
+
+    struct CancelOnStoreVault {
+        inner: TestMemoryVault,
+        to_cancel: CancelToken,
+    }
+
+    impl CredentialVault for CancelOnStoreVault {
+        fn store(&self, slot: Slot, secret: &[u8]) -> Result<(), VaultError> {
+            self.inner.store(slot, secret)?;
+            self.to_cancel.cancel();
+            Ok(())
+        }
+        fn load(&self, slot: Slot) -> Result<Option<(Id, Vec<u8>)>, VaultError> {
+            self.inner.load(slot)
+        }
+        fn remove_if_matches(&self, slot: Slot) -> Result<bool, VaultError> {
+            self.inner.remove_if_matches(slot)
+        }
+    }
+
+    let server = AuthWebDavServer::start(
+        ServerAuthMode::Basic,
+        &[("alice", "secret-pw")],
+        &[("clip.mp4", b"DATA", "\"v1\"")],
+    );
+    let lifetime = Arc::new(SourceLifetime(CancelToken::new()));
+    let vault = Arc::new(CancelOnStoreVault {
+        inner: TestMemoryVault::default(),
+        to_cancel: lifetime.0.clone(),
+    });
+    let review = Review::with_auth(
+        &server.dav_url(),
+        WebDavAuth::basic("alice", "secret-pw").unwrap(),
+    )
+    .unwrap();
+    let query = Query::try_from(serde_json::json!({
+        "method":"PROPFIND", "depth":1,
+        "properties":["displayname","resourcetype","getcontentlength","getetag"]
+    }))
+    .unwrap();
+    let pending = PendingConnection {
+        review,
+        connection: Connection {
+            profile: 7,
+            installation: Id::new(1).unwrap(),
+            lifetime,
+            expires: Instant::now() + Duration::from_secs(600),
+            query,
+        },
+    };
+    assert_eq!(
+        pending.connect(vault.clone(), None).err(),
+        Some(Error::Cancelled)
+    );
+    assert!(
+        vault
+            .inner
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty(),
+        "vault slot stored just before cancellation must be cleaned up"
+    );
 }

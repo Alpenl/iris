@@ -64,7 +64,7 @@ fn clearing_revokes_the_review_and_preserves_running_or_paused_counting() {
             let mut d = Diagnostics::new(scope);
             d.record_error(Fault::Audio);
             d.set_local_recording(recording);
-            let mut feedback = FeedbackPreview::new("合成示例").unwrap();
+            let mut feedback = FeedbackPreview::new("合成示例", &d).unwrap();
             assert!(feedback.include_errors(&d));
             let (_, selected) = inspect(mode, &d, |s| assert_eq!(s, "player audio 1\n"));
             let receipt = clear_reviewed(mode, &mut d, selected, Appearance::default());

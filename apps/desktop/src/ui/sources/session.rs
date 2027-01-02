@@ -296,24 +296,34 @@ impl Review {
         )
     }
 
+    pub(super) fn prepare_connect(
+        self,
+        lease: &SourceLease,
+        query: Query,
+    ) -> Result<PendingConnection, Error> {
+        let (endpoint, account) = self.target();
+        let profile = lease.approved(endpoint, account).ok_or(Error::Denied)?;
+        let installation = Id::new(lease.installation).ok_or(Error::Denied)?;
+        Ok(PendingConnection {
+            review: self,
+            connection: Connection {
+                profile,
+                installation,
+                lifetime: lease.lifetime.clone(),
+                expires: lease.expires,
+                query,
+            },
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn connect(
         self,
         lease: &SourceLease,
         query: Query,
         vault: Arc<dyn CredentialVault + Send + Sync>,
     ) -> Result<Session, Error> {
-        let (endpoint, account) = self.target();
-        let profile = lease.approved(endpoint, account).ok_or(Error::Denied)?;
-        self.open_connection(
-            Connection {
-                profile,
-                installation: Id::new(lease.installation).ok_or(Error::Denied)?,
-                lifetime: lease.lifetime.clone(),
-                expires: lease.expires,
-                query,
-            },
-            vault,
-        )
+        self.prepare_connect(lease, query)?.connect(vault, None)
     }
 
     // Protocol-only fixtures use a synthetic grant and never enter desktop dispatch.
@@ -327,6 +337,16 @@ impl Review {
         self,
         profile: u64,
         vault: Arc<dyn CredentialVault + Send + Sync>,
+    ) -> Result<Session, Error> {
+        self.approve_with_vault_and_dispatcher(profile, vault, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn approve_with_vault_and_dispatcher(
+        self,
+        profile: u64,
+        vault: Arc<dyn CredentialVault + Send + Sync>,
+        dispatcher: Option<RevokeDispatcher>,
     ) -> Result<Session, Error> {
         let query = Query::try_from(serde_json::json!({
             "method":"PROPFIND", "depth":1,
@@ -342,18 +362,21 @@ impl Review {
                 query,
             },
             vault,
+            dispatcher,
         )
     }
 
     /// Approve the session against an explicit `CredentialVault`.
     /// Anonymous sessions perform zero vault calls. Authenticated sessions
     /// store an opaque envelope under `Authority::External(External::Source { .. })`
-    /// and fall back to session-only memory ONLY when the OS vault reports
-    /// `VaultError::Unavailable` (never writing plaintext files to disk).
+    /// and fall back to session-only memory when the OS vault reports
+    /// `VaultError::Unavailable` or `VaultError::SecretTooLong` (never writing
+    /// plaintext files to disk).
     fn open_connection(
         self,
         connection: Connection,
         vault: Arc<dyn CredentialVault + Send + Sync>,
+        dispatcher: Option<RevokeDispatcher>,
     ) -> Result<Session, Error> {
         let Connection {
             profile,
@@ -382,12 +405,29 @@ impl Review {
             )
             .ok_or(Error::Denied)?;
             if let Some(mut payload) = encode_auth_payload(&self.auth) {
-                let stored = vault.store(slot, &payload);
-                payload.fill(0);
-                payload.clear();
+                let stored = vault.store_cancellable(slot, &payload, &browsing);
+                iris_base::text::zeroize_bytes(&mut payload);
                 match stored {
-                    Ok(()) => (Some(Retention::System), Some(VaultBinding { vault, slot })),
-                    Err(VaultError::Unavailable) => (Some(Retention::SessionOnly), None),
+                    Ok(()) => {
+                        if browsing.is_cancelled() || Instant::now() >= expires {
+                            let _ = vault.remove_if_matches(slot);
+                            return Err(Error::Cancelled);
+                        }
+                        (
+                            Some(Retention::System),
+                            Some(VaultBinding {
+                                vault,
+                                slot,
+                                dispatcher,
+                            }),
+                        )
+                    }
+                    Err(VaultError::Unavailable | VaultError::SecretTooLong) => {
+                        if browsing.is_cancelled() || Instant::now() >= expires {
+                            return Err(Error::Cancelled);
+                        }
+                        (Some(Retention::SessionOnly), None)
+                    }
                     Err(VaultError::ChangedOrUnreadable) => return Err(Error::Denied),
                 }
             } else {
@@ -417,6 +457,24 @@ impl Review {
     }
 }
 
+/// Pure UI-validated connection parameters handed off to a background worker so
+/// OS credential vault writes never execute on the GPUI main thread.
+pub(super) struct PendingConnection {
+    review: Review,
+    connection: Connection,
+}
+
+impl PendingConnection {
+    pub(super) fn connect(
+        self,
+        vault: Arc<dyn CredentialVault + Send + Sync>,
+        dispatcher: Option<RevokeDispatcher>,
+    ) -> Result<Session, Error> {
+        self.review
+            .open_connection(self.connection, vault, dispatcher)
+    }
+}
+
 struct Connection {
     profile: u64,
     installation: Id,
@@ -425,9 +483,30 @@ struct Connection {
     query: Query,
 }
 
+pub(super) type RevokeDispatcher = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
+
 struct VaultBinding {
     vault: Arc<dyn CredentialVault + Send + Sync>,
     slot: Slot,
+    dispatcher: Option<RevokeDispatcher>,
+}
+
+impl VaultBinding {
+    fn remove(self) {
+        let Self {
+            vault,
+            slot,
+            dispatcher,
+        } = self;
+        let cleanup = move || {
+            let _ = vault.remove_if_matches(slot);
+        };
+        if let Some(dispatch) = dispatcher {
+            dispatch(Box::new(cleanup));
+        } else {
+            cleanup();
+        }
+    }
 }
 
 pub(in crate::ui) struct Session {
@@ -550,15 +629,26 @@ impl SelectionKey {
 
 impl Session {
     /// Immediately cancel all active grants/readers, zero in-memory `SecretString`,
-    /// clear auth state, and compare-and-delete this session's OS vault entry.
+    /// clear auth state, and compare-and-delete this session's OS vault entry
+    /// (asynchronously via the configured background dispatcher when present).
     pub fn revoke(&mut self) {
+        self.browsing.cancel();
         self.lifetime.0.cancel();
         self.auth = WebDavAuth::Anonymous;
         self.account = 0;
         self.retention = None;
         if let Some(binding) = self.vault_binding.take() {
-            let _ = binding.vault.remove_if_matches(binding.slot);
+            binding.remove();
         }
+    }
+
+    pub(super) fn revoke_with_dispatcher(&mut self, dispatcher: RevokeDispatcher) {
+        if let Some(binding) = self.vault_binding.as_mut()
+            && binding.dispatcher.is_none()
+        {
+            binding.dispatcher = Some(dispatcher);
+        }
+        self.revoke();
     }
 
     pub(super) fn selection_key(&self, row: usize) -> SelectionKey {

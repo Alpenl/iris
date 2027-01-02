@@ -170,7 +170,7 @@ mod tests {
             assert_eq!(recording, Some(true));
             assert!(preview.is_none());
             d.record_error(Fault::Decoder);
-            let mut report = FeedbackPreview::new("合成示例").unwrap();
+            let mut report = FeedbackPreview::new("合成示例", &d).unwrap();
             assert!(report.include_errors(&d));
             assert!(
                 change_recording(mode, &mut d, false, Appearance::default()).contains("已暂停")
