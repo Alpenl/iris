@@ -121,6 +121,25 @@ class TransportTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.verify_payload({**original, "samples": [{**first, **changes}, *rest]})
 
+    def test_reject_paced_throughput_below_target(self):
+        original = self.archive["transport"]
+        first = original["samples"][0]
+        stalled = {
+            **original,
+            "samples": [first],
+            "total_bytes": first["bytes"],
+            "paced_bytes_per_second": first["bytes"] / original["elapsed_seconds"],
+        }
+        with self.assertRaisesRegex(ValueError, "paced"):
+            self.verify_payload(stalled)
+        log = self.log.replace(self.marker, "IRIS_V2_TRANSPORT_RECEIPT=" + json.dumps(stalled))
+        self.assertEqual(
+            transport.verify_transport(
+                log, self.archive["fixture"], True, 600.29, require_paced_budget=False
+            ),
+            stalled,
+        )
+
     def verify_payload(self, payload):
         self.verify(self.log.replace(self.marker, "IRIS_V2_TRANSPORT_RECEIPT=" + json.dumps(payload)))
 

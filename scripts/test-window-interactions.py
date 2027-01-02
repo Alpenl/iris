@@ -31,6 +31,7 @@ import time
 
 SCRIPTS = Path(__file__).resolve().parent
 ui = runpy.run_path(str(SCRIPTS / "plugin-ui-harness.py"))
+legacy_snapshot = runpy.run_path(str(SCRIPTS / "legacy_snapshot.py"))
 subtitle_fixtures = runpy.run_path(str(SCRIPTS / "tests" / "subtitle_fixtures.py"))
 IrisHarnessSession = ui["IrisHarnessSession"]
 MOD = "cmd" if sys.platform == "darwin" else "ctrl"
@@ -62,15 +63,7 @@ def reply(session, command):
 
 def require_frozen_checkout(tool, *, replacement="dev.py test photo or dev.py test playback --session ..."):
     """Fail closed when a frozen 0.0.67 harness script runs on an Iris Next tree."""
-    root = SCRIPTS.parent
-    if not (root / "crates/iris/Cargo.toml").is_file():
-        baseline = json.loads((SCRIPTS / "fixtures/iris-next-baseline.json").read_text(encoding="utf-8"))
-        source = baseline["source"]
-        hint = f" On Iris Next, use {replacement}." if replacement else ""
-        raise ValueError(
-            f"{tool} targets the frozen 0.0.67 checkout ({source}); "
-            f"Iris Next removed IRIS_CONTROL/IRIS_SETTINGS/--version and crates/iris/Cargo.toml.{hint}"
-        )
+    legacy_snapshot["require_frozen_checkout"](SCRIPTS.parent, tool, replacement=replacement)
 
 
 def close_last_window(session, case, *, timeout=12, shortcut=None):

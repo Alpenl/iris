@@ -310,7 +310,7 @@ def _verify(target: Path, meta: dict, raw) -> dict:
             or type(rss) is not int or rss <= 0):
         raise ValueError("transport fixture mismatch")
     measured = TRANSPORT["verify_transport"](raw["output"], fixture, meta["build_mode"] == "debug",
-                                              meta["elapsed_seconds"])
+                                              meta["elapsed_seconds"], require_paced_budget=False)
     if measured != raw["transport"]:
         raise ValueError("transport log mismatch")
     paced, budget = measured["paced_bytes_per_second"], measured["target_bytes_per_second"]

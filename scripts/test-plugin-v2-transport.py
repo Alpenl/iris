@@ -28,7 +28,7 @@ def finite(value):
     return type(value) in (float, int) and math.isfinite(value)
 
 
-def verify_transport(log, fixture, debug, run_seconds):
+def verify_transport(log, fixture, debug, run_seconds, *, require_paced_budget=True):
     receipt = json.loads(measurement(log, TRANSPORT_TEST, 'IRIS_V2_TRANSPORT_RECEIPT='))
     if not isinstance(receipt, dict):
         raise ValueError('invalid transport receipt')
@@ -49,6 +49,10 @@ def verify_transport(log, fixture, debug, run_seconds):
             or not finite(receipt.get('paced_bytes_per_second'))
             or not math.isclose(receipt['paced_bytes_per_second'], total / elapsed)):
         raise ValueError('transport totals do not match this fixture and run')
+    if (require_paced_budget
+            and receipt['paced_bytes_per_second'] < target
+            and not math.isclose(receipt['paced_bytes_per_second'], target)):
+        raise ValueError('paced transport throughput below target')
     if type(receipt.get('deadline_misses')) is not int or receipt['deadline_misses'] != 0:
         raise ValueError('expected zero transport deadline misses')
     for index, row in enumerate(samples):
@@ -72,16 +76,15 @@ def main():
     tools = {args.ffmpeg.resolve(), args.ffprobe.resolve()}
     if tools.intersection({args.output.resolve(), evidence_path(args.output).resolve()}):
         parser.error('--output must be separate from the media tools')
-    if (ROOT / "Cargo.toml").is_file() or (ROOT / "apps/desktop/Cargo.toml").is_file():
-        try:
-            require_frozen_checkout(
-                ROOT,
-                "test-plugin-v2-transport.py",
-                required=("crates/iris-app/tests/player_scoped_plugin.rs",),
-                replacement="dev.py test playback",
-            )
-        except ValueError as error:
-            parser.error(str(error))
+    try:
+        require_frozen_checkout(
+            ROOT,
+            "test-plugin-v2-transport.py",
+            required=("crates/iris-app/tests/player_scoped_plugin.rs",),
+            replacement="dev.py test playback",
+        )
+    except ValueError as error:
+        parser.error(str(error))
     with record_receipt(ROOT, args.output, 'transport-receipt', release=args.release) as (result, evidence):
         run(args, result, evidence)
 

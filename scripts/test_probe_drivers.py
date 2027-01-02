@@ -23,6 +23,7 @@ DELEGATED_SUITES = {
 EXPECTED_DISCOVERED = {
     "audio_output/test_run.py",
     "capture/test_run.py",
+    "community/test_signed_matrix.py",
     "feed/test_uia.py",
     "gallery_faults/test_run.py",
     "learning/test_run.py",
@@ -34,6 +35,7 @@ EXPECTED_DISCOVERED = {
     "mpris/test_run.py",
     "platform/test_run.py",
     "visual_replay/test_run.py",
+    "webdav_viewer/test_replay.py",
     "webview/test_run.py",
 }
 
@@ -96,6 +98,20 @@ class ProbeDrivers(unittest.TestCase):
                 if rel == "learning/test_run.py":
                     self.assertIn("ObservationTests", report)
                     self.assertIn("SessionTests", report)
+
+    def test_macos_thumbnail_probe_offline(self):
+        script = ROOT / "scripts" / "probes" / "macos_thumbnail" / "test_run.py"
+        run = subprocess.run(
+            [sys.executable, "-B", str(script)],
+            capture_output=True,
+            timeout=60,
+            text=True,
+            errors="replace",
+        )
+        report = run.stdout + run.stderr
+        self.assertEqual(run.returncode, 0, report)
+        self.assertRegex(report, r"(?m)^Ran [1-9][0-9]* tests? in ", report)
+        self.assertEqual(report.strip().splitlines()[-1], "OK", report)
 
     def test_legacy_profile_verify_import_offline(self):
         folder = PROBES / "legacy_profile"
