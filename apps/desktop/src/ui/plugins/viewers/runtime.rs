@@ -12,8 +12,34 @@ use std::time::{Instant, SystemTime};
 
 const DENIED: &str = "本次文件授权或安装记录已失效。请返回来源重新选择。";
 const FAILED: &str = "查看器未能打开此项。请检查所选格式和读取权限，或返回原列表。";
+/// Lowercase hex encoding of the mandatory 5-byte `%PDF-` header.
+const PDF_MAGIC_HEX: &str = "255044462d";
+
+/// Returns `true` only when `magic_hex` is a valid lowercase hex prefix of at
+/// least 5 bytes starting with `b"%PDF-"` (`"255044462d"`), accepting exact
+/// `%PDF-` and longer PDF version magics (e.g. `%PDF-1.`) while rejecting
+/// shorter `%`-prefix non-PDF magics (e.g. `"25"` for PostScript) and
+/// extension-only declarations.
+fn is_pdf_magic_hex(magic_hex: Option<&str>) -> bool {
+    let Some(hex) = magic_hex else {
+        return false;
+    };
+    hex.len() >= PDF_MAGIC_HEX.len()
+        && hex.len() <= 64
+        && hex.len().is_multiple_of(2)
+        && hex.starts_with(PDF_MAGIC_HEX)
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
 
 impl PluginCenter {
+    pub(in crate::ui::plugins) fn is_pdf_offer(offer: &Offer) -> bool {
+        offer.viewer().is_some_and(|spec| {
+            spec.validate().is_ok() && is_pdf_magic_hex(spec.magic_hex.as_deref())
+        })
+    }
+
     pub(in crate::ui::plugins) fn reserve_viewer(&mut self, profile: (u64, u64)) -> Option<u64> {
         self.scan_request(profile)?;
         self.next_view = self.next_view.checked_add(1)?;
@@ -116,9 +142,7 @@ impl PluginCenter {
         let (_, selected, _) = self.installation(profile, &lease.owner).ok_or(DENIED)?;
         if offer.owner() != &lease.owner
             || offer.capability() != Capability::ReadSelectedResource
-            || !offer
-                .viewer()
-                .is_some_and(|spec| spec.matches(None, b"%PDF-"))
+            || !Self::is_pdf_offer(offer)
         {
             return Err(DENIED);
         }
@@ -164,7 +188,9 @@ impl PluginCenter {
                 })
             || !self.index.get(&lease.owner).is_some_and(|m| {
                 iris_plugin_host::manifest::supports_viewer(m)
-                    && m.viewer.as_ref().is_some_and(|s| s.matches(None, b"%PDF-"))
+                    && m.viewer.as_ref().is_some_and(|s| {
+                        s.validate().is_ok() && is_pdf_magic_hex(s.magic_hex.as_deref())
+                    })
             })
         {
             return false;

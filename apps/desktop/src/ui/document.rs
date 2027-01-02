@@ -25,7 +25,7 @@ impl gpui::Global for PdfEngine {}
 
 pub(super) struct Document {
     engine: Option<PdfEngine>,
-    lease: PluginLease,
+    lease: Option<PluginLease>,
     profile: Option<(u64, u64)>,
     owner: CancelToken,
     prior: WeakFocusHandle,
@@ -40,8 +40,8 @@ pub(super) struct Document {
     opening: Option<Task<()>>,
     _visibility: Subscription,
     _guard: Option<Task<()>>,
-    _installation: Subscription,
-    _plugin: Subscription,
+    _installation: Option<Subscription>,
+    _plugin: Option<Subscription>,
     _source_revoke: Option<CancelCallbackRegistration>,
 }
 
@@ -132,6 +132,14 @@ fn message(error: DocumentError) -> &'static str {
     }
 }
 
+pub(in crate::ui) fn lease_requires_revoke(
+    lease: Option<&PluginLease>,
+    profile: Option<(u64, u64)>,
+    center: &super::plugins::PluginCenter,
+) -> bool {
+    lease.is_some_and(|lease| profile != Some(lease.profile) || !center.viewer_lease_current(lease))
+}
+
 impl Drop for Document {
     fn drop(&mut self) {
         self.owner.cancel();
@@ -155,9 +163,12 @@ impl Document {
         }
     }
 
-    fn retire_runtime(&mut self, mut window: Option<&mut Window>) {
+    #[must_use]
+    fn retire_runtime(&mut self, mut window: Option<&mut Window>) -> Option<PluginLease> {
         self.engine = None;
         self._guard = None;
+        self._installation = None;
+        self._plugin = None;
         self._source_revoke = None;
         self.owner.cancel();
         self.opening = None;
@@ -167,13 +178,7 @@ impl Document {
                 pane.release_image(w);
             }
         }
-    }
-
-    fn clear(&mut self, window: &mut Window, reason: &'static str, cx: &mut Context<Desktop>) {
-        self.retire_runtime(Some(window));
-        self.message = Some(reason.into());
-        window.focus(&self.close, cx);
-        cx.notify();
+        self.lease.take()
     }
 
     fn start(&mut self, request: Open, window: &mut Window, cx: &mut Context<Desktop>) {
@@ -350,6 +355,27 @@ impl Desktop {
         }
     }
 
+    fn clear_document(
+        &mut self,
+        window: &mut Window,
+        reason: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let lease = {
+            let Some(doc) = &mut self.document else {
+                return;
+            };
+            let lease = doc.retire_runtime(Some(window));
+            doc.message = Some(reason.into());
+            window.focus(&doc.close, cx);
+            cx.notify();
+            lease
+        };
+        if let Some(lease) = lease {
+            self.release_plugin_lease(&lease, cx);
+        }
+    }
+
     fn tear_down_document(
         &mut self,
         mut window: Option<&mut Window>,
@@ -359,8 +385,9 @@ impl Desktop {
         let Some(mut doc) = self.document.take() else {
             return;
         };
-        doc.retire_runtime(window.as_deref_mut());
-        self.release_plugin_lease(&doc.lease, cx);
+        if let Some(lease) = doc.retire_runtime(window.as_deref_mut()) {
+            self.release_plugin_lease(&lease, cx);
+        }
         if let Some(window) = window {
             window.focus(
                 &doc.prior.upgrade().unwrap_or_else(|| self.focus.clone()),
@@ -486,33 +513,38 @@ impl Desktop {
                 {
                     return;
                 }
-                if !host
-                    .document
-                    .as_ref()
-                    .is_some_and(|d| host.plugin_center.read(cx).viewer_lease_current(&d.lease))
-                {
+                if !host.document.as_ref().is_some_and(|d| {
+                    d.lease
+                        .as_ref()
+                        .is_some_and(|l| host.plugin_center.read(cx).viewer_lease_current(l))
+                }) {
                     return host.revoke_document(policy::PLUGIN_REVOKED, window, cx);
                 }
-                if let Some(doc) = &mut host.document
-                    && let Some(eng) = &doc.engine
-                {
-                    let reason = if !eng.available() {
+                let reason = host.document.as_ref().and_then(|doc| {
+                    let eng = doc.engine.as_ref()?;
+                    Some(if !eng.available() {
                         policy::COMPONENT_CHANGED
                     } else if token.is_cancelled() {
                         message(ReadError::Revoked.into())
                     } else {
                         message(ReadError::Expired.into())
-                    };
-                    doc.clear(window, reason, cx);
+                    })
+                });
+                if let Some(reason) = reason {
+                    host.clear_document(window, reason, cx);
                 }
             });
         }));
-        let _installation = cx.observe_global_in::<PdfEngine>(window, |host, window, cx| {
-            host.active_document(window, cx);
-        });
-        let _plugin = cx.observe_in(&self.plugin_center, window, |host, _, window, cx| {
-            host.check_document_lease(window, cx);
-        });
+        let _installation = Some(
+            cx.observe_global_in::<PdfEngine>(window, |host, window, cx| {
+                host.active_document(window, cx);
+            }),
+        );
+        let _plugin = Some(
+            cx.observe_in(&self.plugin_center, window, |host, _, window, cx| {
+                host.check_document_lease(window, cx);
+            }),
+        );
         let _visibility = cx.observe_window_visibility(window, |host, vis, _, cx| {
             if !vis.is_visible()
                 && let Some(doc) = &mut host.document
@@ -526,7 +558,7 @@ impl Desktop {
         });
         let mut doc = Document {
             engine: Some(engine),
-            lease,
+            lease: Some(lease),
             profile: self.document_profile(),
             owner,
             prior,
@@ -552,10 +584,12 @@ impl Desktop {
 
     fn check_document_lease(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let profile = self.document_profile();
-        if self.document.as_ref().is_some_and(|doc| {
-            profile != Some(doc.lease.profile)
-                || !self.plugin_center.read(cx).viewer_lease_current(&doc.lease)
-        }) {
+        let center = self.plugin_center.read(cx);
+        if self
+            .document
+            .as_ref()
+            .is_some_and(|doc| lease_requires_revoke(doc.lease.as_ref(), profile, center))
+        {
             self.revoke_document(policy::PLUGIN_REVOKED, window, cx);
         }
     }
@@ -576,13 +610,15 @@ impl Desktop {
     ) -> Option<&mut Document> {
         self.check_document_lease(window, cx);
         let profile = self.document_profile();
-        let doc = self.document.as_mut()?;
-        doc.engine.as_ref()?;
-        if let Some(reason) = doc.blocked(profile, cx) {
-            doc.clear(window, reason, cx);
+        let blocked = self.document.as_ref().and_then(|doc| {
+            doc.engine.as_ref()?;
+            doc.blocked(profile, cx)
+        });
+        if let Some(reason) = blocked {
+            self.clear_document(window, reason, cx);
             return None;
         }
-        Some(doc)
+        self.document.as_mut().filter(|doc| doc.engine.is_some())
     }
 
     fn document_loaded(
@@ -613,7 +649,7 @@ impl Desktop {
                     message(error)
                 };
                 if doc.input.is_none() || invalid_authority(error) {
-                    doc.clear(window, reason, cx);
+                    self.clear_document(window, reason, cx);
                 } else {
                     doc.message = Some(reason.into());
                     cx.notify();
@@ -710,7 +746,10 @@ impl Desktop {
             }
             Ok(None) => pane.schedule(window, cx),
             Err(DocumentError::PageNumber) => return,
-            Err(error) => doc.clear(window, message(error), cx),
+            Err(error) => {
+                self.clear_document(window, message(error), cx);
+                return;
+            }
         }
         cx.notify();
     }
@@ -742,7 +781,10 @@ impl Desktop {
                 pane.schedule(window, cx);
             }
             Err(DocumentError::Stale) => return,
-            Err(error) if invalid_authority(error) => doc.clear(window, message(error), cx),
+            Err(error) if invalid_authority(error) => {
+                self.clear_document(window, message(error), cx);
+                return;
+            }
             Err(error) => pane.failure = Some((page, message(error))),
         }
         cx.notify();
@@ -855,5 +897,13 @@ mod tests {
         ] {
             assert_eq!(focus_after_commit(ctrl, page, fail), expected);
         }
+    }
+
+    #[test]
+    fn cleared_document_without_lease_never_triggers_plugin_revoke() {
+        let mut env = crate::ui::plugins::test_package::SignedScriptEnv::new();
+        assert!(!lease_requires_revoke(None, None, &env.center));
+        assert!(!lease_requires_revoke(None, Some((7, 9)), &env.center));
+        env.center.take_runner().shutdown().unwrap();
     }
 }

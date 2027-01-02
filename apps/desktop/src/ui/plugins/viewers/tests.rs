@@ -517,11 +517,7 @@ pub(super) fn open_pdf_via_viewer(
         origin,
         window,
         Instant::now() + Duration::from_secs(60),
-        |offers| {
-            offers
-                .iter()
-                .position(|o| o.viewer().is_some_and(|s| s.matches(None, b"%PDF-")))
-        },
+        |offers| offers.iter().position(PluginCenter::is_pdf_offer),
     )?;
     assert!(matches!(displayed, ViewerResult::Display { .. }));
     let plugin_lease = center.take_pdf_lease(KEY, &lease, &list.offers[list.row])?;
@@ -914,4 +910,242 @@ fn direct_single_extensionless_pdf_open_refuses_without_plugins_and_opens_with_v
     )
     .unwrap();
     assert!(!script_manifest.supports_viewer() && supports_viewer(&script_manifest));
+}
+
+#[test]
+fn pdf_handoff_rejects_short_percent_prefix_viewers_and_accepts_extended_pdf_magic() {
+    use crate::ui::plugins::test_package::{KEY as PKG_KEY, SignedScriptEnv, stored_zip};
+
+    let make_viewer_zip = |id: &str, name: &str, ext: &str, magic_hex: Option<&str>| {
+        let viewer = match magic_hex {
+            Some(hex) => serde_json::json!({
+                "experiment": 1,
+                "extensions": [ext],
+                "magic_hex": hex
+            }),
+            None => serde_json::json!({
+                "experiment": 1,
+                "extensions": [ext]
+            }),
+        };
+        let manifest = serde_json::json!({
+            "id": id,
+            "version": "0.0.1",
+            "name": name,
+            "api_version": "0.0.10",
+            "protocol": 2,
+            "abi": 2,
+            "entry": "plugin.js",
+            "permissions": ["read_selected_resource"],
+            "viewer": viewer
+        });
+        let script = br#"export async function open(view) {
+  const raw = await view.resource.readText({ maxBytes: 128 });
+  return view.ui.text(raw.trim() || "ok");
+}
+"#;
+        stored_zip(&[
+            ("plugin.json", manifest.to_string().as_bytes()),
+            ("plugin.js", script),
+        ])
+    };
+
+    let mut env = SignedScriptEnv::new();
+    // Counterexamples: 1-byte "%", 4-byte "%PDF", and extension-only ["pdf"] MUST NOT match PDF handoff.
+    env.install_archive(
+        "vendor.ps-viewer",
+        "0.0.1",
+        &make_viewer_zip("vendor.ps-viewer", "PS Viewer", "ps", Some("25")),
+    );
+    env.install_archive(
+        "vendor.prefix4-viewer",
+        "0.0.1",
+        &make_viewer_zip(
+            "vendor.prefix4-viewer",
+            "Prefix4 Viewer",
+            "p4",
+            Some("25504446"),
+        ),
+    );
+    env.install_archive(
+        "vendor.ext-only-pdf",
+        "0.0.1",
+        &make_viewer_zip("vendor.ext-only-pdf", "Ext Only PDF", "pdf", None),
+    );
+    // Controls + extended magic counterexample: exact 5-byte "%PDF-" and 7-byte "%PDF-1.".
+    env.install_archive(
+        "vendor.pdf5-viewer",
+        "0.0.1",
+        &make_viewer_zip(
+            "vendor.pdf5-viewer",
+            "PDF5 Viewer",
+            "pdf",
+            Some("255044462d"),
+        ),
+    );
+    env.install_archive(
+        "vendor.pdf1-viewer",
+        "0.0.1",
+        &make_viewer_zip(
+            "vendor.pdf1-viewer",
+            "PDF1 Viewer",
+            "pdf",
+            Some("255044462d312e"),
+        ),
+    );
+
+    // 1. Opening a PostScript file with the 1-byte "25" viewer MUST NOT trigger PDF handoff or lease.
+    let ps_path = env.root.join("sample.ps");
+    fs::write(&ps_path, b"%!PS-Adobe-3.0\nshowpage\n").unwrap();
+    let (ps_list, ps_lease, ps_page) = execution::tests::run_viewer_display(
+        &mut env.center,
+        PKG_KEY,
+        Origin::Local(ps_path),
+        601,
+        Instant::now() + Duration::from_secs(60),
+        |offers| {
+            offers
+                .iter()
+                .position(|o| o.owner().id() == "vendor.ps-viewer")
+        },
+    )
+    .unwrap();
+    assert!(matches!(ps_page, ViewerResult::Display { .. }));
+    assert!(!PluginCenter::is_pdf_offer(&ps_list.offers[ps_list.row]));
+    assert!(
+        env.center
+            .take_pdf_lease(PKG_KEY, &ps_lease, &ps_list.offers[ps_list.row])
+            .is_err(),
+        "IR-018: 1-byte `25` non-PDF viewer must NOT be granted a native PDF PluginLease"
+    );
+    assert!(env.center.release_activation(&ps_lease.id));
+
+    // 2. Opening a %PDF-1.7 file: 4-byte "%PDF" & extension-only viewers are rejected by
+    //    `is_pdf_offer`/`take_pdf_lease`, while both 5-byte "%PDF-" and 7-byte "%PDF-1." succeed.
+    let pdf_path = env.root.join("sample.pdf");
+    fs::write(&pdf_path, b"%PDF-1.7\n1 0 obj<<>>endobj\n%%EOF\n").unwrap();
+    for (win, rejected_id) in [
+        (602u64, "vendor.prefix4-viewer"),
+        (603, "vendor.ext-only-pdf"),
+    ] {
+        let (list, lease, page) = execution::tests::run_viewer_display(
+            &mut env.center,
+            PKG_KEY,
+            Origin::Local(pdf_path.clone()),
+            win,
+            Instant::now() + Duration::from_secs(60),
+            |offers| offers.iter().position(|o| o.owner().id() == rejected_id),
+        )
+        .unwrap();
+        assert!(matches!(page, ViewerResult::Display { .. }));
+        assert!(
+            !PluginCenter::is_pdf_offer(&list.offers[list.row]),
+            "{rejected_id} must not qualify for native PDF handoff"
+        );
+        assert!(
+            env.center
+                .take_pdf_lease(PKG_KEY, &lease, &list.offers[list.row])
+                .is_err(),
+            "{rejected_id} must not receive a native PDF PluginLease"
+        );
+        assert!(env.center.release_activation(&lease.id));
+    }
+
+    for (win, accepted_id) in [(604u64, "vendor.pdf5-viewer"), (605, "vendor.pdf1-viewer")] {
+        let (pdf_list, pdf_lease, pdf_page) = execution::tests::run_viewer_display(
+            &mut env.center,
+            PKG_KEY,
+            Origin::Local(pdf_path.clone()),
+            win,
+            Instant::now() + Duration::from_secs(60),
+            |offers| offers.iter().position(|o| o.owner().id() == accepted_id),
+        )
+        .unwrap();
+        assert!(matches!(pdf_page, ViewerResult::Display { .. }));
+        assert!(
+            PluginCenter::is_pdf_offer(&pdf_list.offers[pdf_list.row]),
+            "{accepted_id} must qualify for native PDF handoff"
+        );
+        let handed = env
+            .center
+            .take_pdf_lease(PKG_KEY, &pdf_lease, &pdf_list.offers[pdf_list.row])
+            .unwrap_or_else(|e| panic!("{accepted_id} must receive a PDF PluginLease: {e}"));
+        assert!(env.center.viewer_lease_current(&handed));
+        assert!(env.center.release_viewer_lease(&handed));
+        assert!(!env.center.viewer_lease_current(&handed));
+    }
+    env.center.take_runner().shutdown().unwrap();
+}
+
+#[test]
+fn s4_webdav_pdf_clear_releases_plugin_lease_and_preserves_error_modal() {
+    use crate::ui::{document::lease_requires_revoke, plugins::catalog::Change};
+    use iris_plugin_host::Capability;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let trust = LocalTrust::default();
+    install_pdf_v1(&root, &trust).unwrap();
+    let mut center = PluginCenter::with_trust(ProfileMode::Normal, trust);
+    scan(&mut center, &root);
+
+    let pdf = crate::platform::pdf::fixture::sample(2);
+    let source = webdav_pdf_source(&pdf, 1);
+    let (lease, authorized, _, _) = open_pdf_via_viewer(
+        &mut center,
+        Origin::Authorized(source, "remote.pdf".into()),
+        610,
+    )
+    .unwrap();
+
+    // Active document holds a live lease -> does not require revoke while plugin is enabled.
+    let mut lease_slot = Some(lease);
+    assert!(center.viewer_lease_current(lease_slot.as_ref().unwrap()));
+    assert_eq!(center.inspect(|_, s| s.len()), Some(1));
+    assert!(!lease_requires_revoke(
+        lease_slot.as_ref(),
+        Some(KEY),
+        &center
+    ));
+    assert!(lease_requires_revoke(
+        lease_slot.as_ref(),
+        Some((999, 999)),
+        &center
+    ));
+
+    // S4 WebDAV source revocation triggers Document::clear_document -> takes & releases lease
+    // immediately while leaving the error dialog visible until user closes it.
+    authorized.revoke_all();
+    let retired = lease_slot.take().expect("active document owns lease");
+    assert!(center.release_viewer_lease(&retired));
+    assert!(!center.viewer_lease_current(&retired));
+    assert_eq!(center.inspect(|_, s| s.len()), Some(0));
+    // Once cleared (`lease_slot == None`), `check_document_lease` must NOT misclassify
+    // the remaining error dialog as PLUGIN_REVOKED (which would clobber the real error).
+    assert!(!lease_requires_revoke(
+        lease_slot.as_ref(),
+        Some(KEY),
+        &center
+    ));
+    // Subsequent tear_down_document (user clicks Close) sees `None` and is idempotent.
+    assert!(lease_slot.take().is_none());
+
+    // Normal control: revoking the PDF viewer plugin on an active document STILL triggers revoke.
+    let source2 = webdav_pdf_source(&pdf, 2);
+    let (lease2, authorized2, _, _) = open_pdf_via_viewer(
+        &mut center,
+        Origin::Authorized(source2, "remote2.pdf".into()),
+        611,
+    )
+    .unwrap();
+    let snap = center.snapshot(ProfileMode::Normal, Filters::default(), Some(&lease2.owner));
+    assert!(center.apply(
+        ProfileMode::Normal,
+        &snap,
+        Change::Revoke(Capability::ReadSelectedResource)
+    ));
+    assert!(lease_requires_revoke(Some(&lease2), Some(KEY), &center));
+    authorized2.revoke_all();
+    let _ = center.release_viewer_lease(&lease2);
+    center.take_runner().shutdown().unwrap();
 }
