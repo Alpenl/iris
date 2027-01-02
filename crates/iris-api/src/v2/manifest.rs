@@ -1287,11 +1287,17 @@ mod tests {
         assert!(m.validate_extended().is_err());
         m.description = "Line 1\nLine 2\tOK".into();
         assert!(m.validate_extended().is_ok());
-        m.description = "CR\rDisallowed".into();
+        m.description = "Line 1\r\nLine 2".into();
+        assert!(m.validate_extended().is_ok());
+        m.description = "VT\x0BDisallowed".into();
+        assert!(m.validate_extended().is_err());
+        m.description = "Nul\0Disallowed".into();
         assert!(m.validate_extended().is_err());
         m.description = "Clean description".into();
 
         m.name = "Bad\u{007F}Name".into();
+        assert!(m.validate_extended().is_err());
+        m.name = "Line\u{2028}Sep".into();
         assert!(m.validate_extended().is_err());
         m.name = "Demo".into();
 

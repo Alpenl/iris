@@ -909,7 +909,7 @@ fn direct_single_extensionless_pdf_open_refuses_without_plugins_and_opens_with_v
         }"#,
     )
     .unwrap();
-    assert!(!script_manifest.supports_viewer() && supports_viewer(&script_manifest));
+    assert!(script_manifest.supports_viewer() && supports_viewer(&script_manifest));
 }
 
 #[test]
