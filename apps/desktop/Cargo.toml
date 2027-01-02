@@ -65,7 +65,7 @@ windows-sys = { workspace = true, features = [
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform_linux = { workspace = true, features = ["wayland", "x11"] }
-zbus = { version = "=5.19.0", default-features = false, features = ["async-io"] }
+zbus = { version = "=5.19.3", default-features = false, features = ["async-io"] }
 
 [dev-dependencies]
 iris-media = { path = "../../crates/iris-media", features = ["test-audio-clock"] }
