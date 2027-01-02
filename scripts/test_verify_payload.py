@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -722,7 +723,10 @@ class VerifyPayload(unittest.TestCase):
         expected = set(tracked) - {""}
         self.assertTrue(expected)
         packed = {file.relative_to(root).as_posix() for file in package._application_input_paths()}
-        verified = payload.source_manifest(root)
+        # Compare file-walk coverage on the live checkout even before local edits are committed;
+        # clean-checkout enforcement is verified separately on isolated Git repositories.
+        with patch.object(payload, "source_state", return_value=("0" * 40, False)):
+            verified = payload.source_manifest(root)
         required = payload.required_inputs(tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8")))
         for name, files in (("package", packed), ("verifier", verified), ("cold rebuild", required)):
             with self.subTest(inventory=name):
@@ -757,16 +761,19 @@ class VerifyPayload(unittest.TestCase):
         import package
 
         root = Path(__file__).resolve().parents[1]
-        expected = payload.source_manifest(root)
-        payload.require_same("source", expected, package.application_inputs())
-        encoded = json.dumps(expected, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")
-        self.assertEqual(package._next_sources(), hashlib.sha256(encoded).hexdigest())
-        for missing in ("Cargo.lock", "tests/probes/media/timeline.mkv", "scripts/iris-plugin.py",
-                        "apps/desktop/Cargo.toml", "third_party/gpui_renderer_d3d11/Cargo.toml"):
-            index = b"".join(name.encode() + b"\0" for name in expected if name != missing)
-            with self.subTest(missing=missing), patch.object(payload.subprocess, "check_output", return_value=index):
-                with self.assertRaisesRegex(ValueError, f"required source inputs.*{missing}"):
-                    payload.source_manifest(root)
+        # Compare file-walk coverage on the live checkout even before local edits are committed;
+        # clean-checkout enforcement is verified separately on isolated Git repositories.
+        with patch.object(payload, "source_state", return_value=("0" * 40, False)):
+            expected = payload.source_manifest(root)
+            payload.require_same("source", expected, package.application_inputs())
+            encoded = json.dumps(expected, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+            self.assertEqual(package._next_sources(), hashlib.sha256(encoded).hexdigest())
+            for missing in ("Cargo.lock", "tests/probes/media/timeline.mkv", "scripts/iris-plugin.py",
+                            "apps/desktop/Cargo.toml", "third_party/gpui_renderer_d3d11/Cargo.toml"):
+                index = b"".join(name.encode() + b"\0" for name in expected if name != missing)
+                with self.subTest(missing=missing), patch.object(payload.subprocess, "check_output", return_value=index):
+                    with self.assertRaisesRegex(ValueError, f"required source inputs.*{missing}"):
+                        payload.source_manifest(root)
         for name in ("CHANGELOG.md", "examples/registry.json", "tests/fixtures/preview/right.dng",
                      "tests/probes/media/timeline.mkv", "tests/probes/media/generate.py", "scripts/iris-plugin.py"):
             changed = dict(expected)
@@ -775,13 +782,22 @@ class VerifyPayload(unittest.TestCase):
                 payload.require_same("source", expected, changed)
 
     @contextmanager
-    def synthetic_index(self, root):
+    def synthetic_index(self, root, *, commit=True, gitignore=True):
         # Keep the synthetic index separate even when invoked from a Git hook.
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_OPTIONAL_LOCKS="0")
         with patch.dict(os.environ, env, clear=True):
+            if gitignore and not (root / ".gitignore").exists():
+                (root / ".gitignore").write_text("node_modules/\ntarget/\n__pycache__/\nout/\n", encoding="utf-8")
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
             subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+            if commit:
+                subprocess.run(
+                    ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                     "commit", "-qm", "fixture"],
+                    cwd=root,
+                    check=True,
+                )
             yield
 
     def test_build_inputs_outside_cargo_members_survive_and_omissions_fail(self):
@@ -1104,6 +1120,320 @@ class VerifyPayload(unittest.TestCase):
         rust.write_bytes(b"else")
         with self.assertRaisesRegex(ValueError, "changed=.*rust-corresponding"):
             payload.verify_sources(self.root, stem, expected, b"lock")
+
+    def test_source_manifest_rejects_dirty_uncommitted_wrong_head_and_non_git_checkouts(self):
+        import package
+
+        root = (self.root / "repo").resolve()
+        root.mkdir()
+        manifest = ('[workspace]\nmembers = ["apps/desktop"]\n'
+                    '[workspace.package]\nversion = "0.0.67"\n')
+        for name in payload.required_inputs(tomllib.loads(manifest)):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture")
+        (root / "Cargo.toml").write_text(manifest, encoding="utf-8")
+        (root / "apps/desktop/Cargo.toml").write_text('[package]\nname="iris"\nversion="0.0.67"\n', encoding="utf-8")
+        (root / "scripts/release/sources.lock.json").write_bytes(
+            Path(rebuild.__file__).with_name("sources.lock.json").read_bytes()
+        )
+
+        # Counterexample 1: non-Git directory fails closed.
+        with self.assertRaisesRegex(ValueError, "clean Git commit"):
+            payload.source_manifest(root)
+
+        # Counterexample 2: git init + git add without a commit (unborn HEAD) fails closed.
+        with self.synthetic_index(root, commit=False):
+            with self.assertRaisesRegex(ValueError, "clean Git commit"):
+                payload.source_manifest(root)
+            subprocess.run(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-qm", "initial"],
+                cwd=root,
+                check=True,
+            )
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+
+            # Normal control: clean checkout at HEAD passes (with and without explicit commit pin).
+            clean = payload.source_manifest(root)
+            self.assertEqual(payload.source_manifest(root, commit=head), clean)
+            with patch.object(package, "ROOT", root):
+                self.assertEqual(package._require_clean_checkout(), head)
+                self.assertEqual(package._require_clean_checkout(head, required=True), head)
+
+            # Counterexample 3: wrong commit pin fails closed.
+            other = "0" * 39 + ("1" if not head.endswith("1") else "2")
+            with self.assertRaisesRegex(ValueError, f"expected {other}"):
+                payload.source_manifest(root, commit=other)
+            with patch.object(package, "ROOT", root), self.assertRaisesRegex(RuntimeError, "requested commit"):
+                package._require_clean_checkout(other, required=True)
+
+            # Counterexample 4: modified tracked file (mixed-commit worktree contamination) fails closed.
+            tracked_file = root / "apps/desktop/src/main.rs"
+            original = tracked_file.read_bytes()
+            tracked_file.write_bytes(original + b"\n// foreign commit edit\n")
+            with self.assertRaisesRegex(ValueError, "clean Git commit"):
+                payload.source_manifest(root)
+            with patch.object(package, "ROOT", root), self.assertRaisesRegex(RuntimeError, "clean"):
+                package._require_clean_checkout()
+            # Staged uncommitted change also fails closed.
+            subprocess.run(["git", "add", "apps/desktop/src/main.rs"], cwd=root, check=True)
+            with self.assertRaisesRegex(ValueError, "clean Git commit"):
+                payload.source_manifest(root)
+            tracked_file.write_bytes(original)
+            subprocess.run(["git", "add", "apps/desktop/src/main.rs"], cwd=root, check=True)
+            self.assertEqual(payload.source_manifest(root), clean)
+
+            # Counterexample 5: untracked non-ignored file fails closed.
+            stray = root / "apps/desktop/src/stray.rs"
+            stray.write_text("pub fn stray() {}\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "clean Git commit"):
+                payload.source_manifest(root)
+            stray.unlink()
+            self.assertEqual(payload.source_manifest(root), clean)
+
+            # Counterexample 6: TOCTOU dirtying during hashing fails closed.
+            real_sha = payload.sha256
+            dirtied = False
+
+            def dirty_mid_scan(path):
+                nonlocal dirtied
+                if not dirtied and path.name == "Cargo.toml":
+                    dirtied = True
+                    tracked_file.write_bytes(original + b"\n// mid-scan contamination\n")
+                return real_sha(path)
+
+            with patch.object(payload, "sha256", side_effect=dirty_mid_scan):
+                with self.assertRaisesRegex(ValueError, "clean Git commit"):
+                    payload.source_manifest(root)
+            tracked_file.write_bytes(original)
+
+            # Counterexample 7: nested non-Git extracted directory inside a Git repo cannot borrow parent HEAD.
+            nested = root / "out/extracted"
+            nested.mkdir(parents=True)
+            (nested / "Cargo.toml").write_text(manifest, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "clean Git commit"):
+                payload.source_manifest(nested)
+
+    def test_verify_payload_cli_distinguishes_repo_git_mode_from_standalone_offline_archive(self):
+        import package
+
+        tree = (self.root / "source-tree").resolve()
+        tree.mkdir()
+        vendor, lock = vendor_fixture(self.root)
+        manifest = ('[workspace]\nmembers = ["apps/desktop"]\n'
+                    '[workspace.package]\nversion = "0.0.67"\n')
+        for name in payload.required_inputs(tomllib.loads(manifest)):
+            path = tree / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture")
+        (tree / "Cargo.toml").write_text(manifest, encoding="utf-8")
+        (tree / "apps/desktop/Cargo.toml").write_text('[package]\nname="iris"\nversion="0.0.67"\n', encoding="utf-8")
+        (tree / "Cargo.lock").write_bytes(lock)
+        (tree / "LICENSE-MIT").write_bytes(b"MIT terms")
+        media_lock = Path(rebuild.__file__).with_name("sources.lock.json").read_bytes()
+        (tree / "scripts/release/sources.lock.json").write_bytes(media_lock)
+        (tree / "Resources/Fonts/IBMPlexMono-OFL.txt").write_bytes(b"IBM Plex OFL")
+        (tree / "Resources/Fonts/SpaceGrotesk-OFL.txt").write_bytes(b"Space Grotesk OFL")
+
+        dist = self.root / "dist"
+        dist.mkdir()
+        stem = "Iris-0.0.67-windows-x86_64"
+        media = dist / f"{stem}.corresponding-source.tar.gz"
+        rust = dist / f"{stem}.rust-corresponding-source.tar.gz"
+        app = dist / f"{stem}.iris-corresponding-source.tar.gz"
+        media.write_bytes(b"media")
+        package.source_archive(vendor, rust, 0)
+        package.source_archive(tree, app, 0)
+        trusted_copy = self.root / "trusted-iris-source.tar.gz"
+        trusted_copy.write_bytes(app.read_bytes())
+        trusted_sha = payload.sha256(trusted_copy)
+
+        record = dict(name="libsqlite3-sys", version="0.40.0", license="MIT", license_file=None,
+                      notice_basis="upstream-files", notices=["LICENSE"])
+        prefix = "Iris/compliance/"
+        refs = "".join(f"{payload.sha256(p)}  {p.name}\n" for p in (media, rust, app))
+        with zipfile.ZipFile(dist / (stem + ".zip"), "w") as z:
+            z.writestr(prefix + "sources.lock.json", media_lock)
+            z.writestr(prefix + "CORRESPONDING-SOURCE.txt", refs)
+            z.writestr(prefix + "cargo-vendor-config.toml", rebuild.VENDOR_CONFIG)
+            z.writestr(prefix + "rust-license-manifest.json", json.dumps([record]))
+            z.writestr(prefix + "rust-licenses/libsqlite3-sys-0.40.0/LICENSE", b"fixture MIT notice")
+            z.writestr(prefix + "LICENSE-MIT", b"MIT terms")
+            z.writestr(prefix + "font-licenses/IBMPlexMono-OFL.txt", b"IBM Plex OFL")
+            z.writestr(prefix + "font-licenses/SpaceGrotesk-OFL.txt", b"Space Grotesk OFL")
+
+        # Standalone offline verification outside any Git checkout works with explicit SHA-256 pin.
+        payload.main([
+            "--dist", str(dist), "--version", "0.0.67", "--target", "windows-x86_64",
+            "--iris-source", str(trusted_copy), "--iris-sha256", trusted_sha,
+        ])
+        # Counterexample: mismatched pin or missing companion flag fails closed.
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            payload.main([
+                "--dist", str(dist), "--version", "0.0.67", "--target", "windows-x86_64",
+                "--iris-source", str(trusted_copy), "--iris-sha256", "0" * 64,
+            ])
+        for bad_cli in (
+            ["--dist", str(dist), "--version", "0.0.67", "--target", "windows-x86_64",
+             "--iris-source", str(trusted_copy)],
+            ["--dist", str(dist), "--version", "0.0.67", "--target", "windows-x86_64",
+             "--iris-source", str(trusted_copy), "--iris-sha256", trusted_sha, "--commit", "a" * 40],
+        ):
+            with self.subTest(bad_cli=bad_cli), patch.object(sys, "stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    payload.main(bad_cli)
+                self.assertEqual(ctx.exception.code, 2)
+
+    def test_traditional_package_rejects_dirty_git_checkout_and_wrong_commit_pin(self):
+        import package
+
+        repo = (self.root / "pkg-repo").resolve()
+        repo.mkdir()
+        manifest = ('[workspace]\nmembers = ["apps/desktop"]\n'
+                    '[workspace.package]\nversion = "0.0.67"\n')
+        for name in payload.required_inputs(tomllib.loads(manifest)):
+            path = repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture")
+        (repo / "Cargo.toml").write_text(manifest, encoding="utf-8")
+        (repo / "apps/desktop/Cargo.toml").write_text('[package]\nname="iris"\nversion="0.0.67"\n', encoding="utf-8")
+        (repo / "Cargo.lock").write_text(
+            'version = 4\n\n[[package]]\nname = "demo"\nversion = "0.1.0"\n'
+            f'source = "{rebuild.REGISTRY}"\nchecksum = "{"a" * 64}"\n',
+            encoding="utf-8",
+        )
+        lock_path = repo / "scripts/release/sources.lock.json"
+        lock_path.write_bytes(Path(rebuild.__file__).with_name("sources.lock.json").read_bytes())
+
+        with self.synthetic_index(repo):
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            tracked = repo / "apps/desktop/src/main.rs"
+            original = tracked.read_bytes()
+            tracked.write_bytes(original + b"\n// dirty traditional build\n")
+            out_dirty = self.root / "rust-out-dirty"
+            with (patch.object(package, "ROOT", repo),
+                  patch.object(package._media, "LOCK", lock_path),
+                  patch.object(sys, "argv", [
+                      "package.py", "--output", str(out_dirty), "--version", "0.0.67",
+                      "--mode", "release", "--prepare-rust-only",
+                  ]),
+                  patch.object(package, "run") as run_mock):
+                with self.assertRaisesRegex(RuntimeError, "clean"):
+                    package.main()
+                run_mock.assert_not_called()
+                self.assertFalse(out_dirty.exists())
+
+            # Clean tree with wrong --commit pin fails closed before running cargo-deny.
+            tracked.write_bytes(original)
+            wrong = "a" * 39 + ("b" if not head.endswith("b") else "c")
+            out_wrong = self.root / "rust-out-wrong"
+            with (patch.object(package, "ROOT", repo),
+                  patch.object(package._media, "LOCK", lock_path),
+                  patch.object(sys, "argv", [
+                      "package.py", "--output", str(out_wrong), "--version", "0.0.67",
+                      "--mode", "release", "--prepare-rust-only", "--commit", wrong,
+                  ]),
+                  patch.object(package, "run") as run_mock):
+                with self.assertRaisesRegex(RuntimeError, "requested commit"):
+                    package.main()
+                run_mock.assert_not_called()
+                self.assertFalse(out_wrong.exists())
+
+            # Normal control: clean Git checkout succeeds, records commit in checkpoint identity,
+            # and catches mid-run dirtying before marking prepared.
+            vendor_src, vendor_lock = vendor_fixture(self.root / "pkg-vendor-fixture")
+            (repo / "Cargo.lock").write_bytes(vendor_lock)
+            subprocess.run(["git", "add", "Cargo.lock"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-qm", "lock"],
+                cwd=repo,
+                check=True,
+            )
+            head2 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            def fake_rust_notices(notices, env, checkpoint, state):
+                shutil.copytree(vendor_src, notices / "rust-vendor")
+                (notices / "cargo-vendor-config.toml").write_text(rebuild.VENDOR_CONFIG, encoding="utf-8")
+                (notices / "rust-license-manifest.json").write_text(
+                    json.dumps([dict(name="libsqlite3-sys", version="0.40.0", license="MIT",
+                                     license_file=None, notice_basis="upstream-files", notices=["LICENSE"])]),
+                    encoding="utf-8",
+                )
+                lic = notices / "rust-licenses/libsqlite3-sys-0.40.0/LICENSE"
+                lic.parent.mkdir(parents=True, exist_ok=True)
+                lic.write_bytes(b"fixture MIT notice")
+                (notices / "LICENSE-MIT").write_bytes((repo / "LICENSE-MIT").read_bytes())
+                state["rust_notices"] = True
+                package.save_checkpoint(checkpoint, state)
+
+            out_clean = self.root / "rust-out-clean"
+            with (patch.object(package, "ROOT", repo),
+                  patch.object(package._media, "LOCK", lock_path),
+                  patch.object(package, "run", return_value=""),
+                  patch.object(package, "rust_notices", side_effect=fake_rust_notices),
+                  patch.object(sys, "argv", [
+                      "package.py", "--output", str(out_clean), "--version", "0.0.67",
+                      "--mode", "release", "--prepare-rust-only", "--commit", head2,
+                  ])):
+                package.main()
+            cp = json.loads((out_clean / "package-checkpoint.json").read_text(encoding="utf-8"))
+            self.assertEqual(cp["identity"]["commit"], head2)
+            self.assertTrue(cp.get("prepared"))
+
+            # Mid-run dirtying during prepare_rust_only fails closed before setting prepared.
+            def dirty_during_notices(notices, env, checkpoint, state):
+                fake_rust_notices(notices, env, checkpoint, state)
+                tracked.write_bytes(original + b"\n// mid-build contamination\n")
+
+            out_mid = self.root / "rust-out-mid-dirty"
+            with (patch.object(package, "ROOT", repo),
+                  patch.object(package._media, "LOCK", lock_path),
+                  patch.object(package, "run", return_value=""),
+                  patch.object(package, "rust_notices", side_effect=dirty_during_notices),
+                  patch.object(sys, "argv", [
+                      "package.py", "--output", str(out_mid), "--version", "0.0.67",
+                      "--mode", "release", "--prepare-rust-only",
+                  ])):
+                with self.assertRaisesRegex(RuntimeError, "changed during Rust source preparation"):
+                    package.main()
+            cp_mid = json.loads((out_mid / "package-checkpoint.json").read_text(encoding="utf-8"))
+            self.assertNotIn("prepared", cp_mid)
+            tracked.write_bytes(original)
+
+            # Traditional --prepare-only distribution phase also rejects a dirty Git checkout
+            # before compiling or writing a checkpoint.
+            sdk = self.root / "fake-sdk"
+            comp = sdk / "compliance"
+            (sdk / "prefix").mkdir(parents=True)
+            comp.mkdir(parents=True)
+            media_src = comp / "corresponding-source.tar.gz"
+            media_src.write_bytes(b"media")
+            (comp / "sources.lock.json").write_bytes(lock_path.read_bytes())
+            lock_doc = json.loads(lock_path.read_text(encoding="utf-8"))
+            (comp / "build-manifest.json").write_text(
+                json.dumps({"target": "macos-arm64", "sources": lock_doc["sources"],
+                            "source_archive": media_src.name,
+                            "source_sha256": payload.sha256(media_src),
+                            "source_date_epoch": lock_doc["source_date_epoch"], "files": {}}),
+                encoding="utf-8",
+            )
+            tracked.write_bytes(original + b"\n// dirty prepare-only\n")
+            out_prep_dirty = self.root / "dist-dirty"
+            with (patch.object(package, "ROOT", repo),
+                  patch.object(package._media, "LOCK", lock_path),
+                  patch.object(package.sys, "platform", "darwin"),
+                  patch.object(sys, "argv", [
+                      "package.py", "--sdk", str(sdk), "--output", str(out_prep_dirty),
+                      "--version", "0.0.67", "--mode", "local", "--prepare-only",
+                  ]),
+                  patch.object(package, "run") as run_mock):
+                with self.assertRaisesRegex(RuntimeError, "clean"):
+                    package.main()
+                run_mock.assert_not_called()
+                self.assertFalse(out_prep_dirty.exists())
+            tracked.write_bytes(original)
 
 
 if __name__ == "__main__":

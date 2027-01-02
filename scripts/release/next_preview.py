@@ -15,9 +15,12 @@ import tomllib
 if __package__:
     from . import next_install as install
     from . import rebuild
+    from ..run_evidence import source_state
 else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import next_install as install
     import rebuild
+    from run_evidence import source_state
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -56,7 +59,7 @@ def build(output, target, commit, number, version):
     def read(*command):
         return subprocess.check_output(command, cwd=ROOT, text=True).strip()
 
-    install.require(read("git", "rev-parse", "HEAD") == commit, "source checkout is not the selected commit")
+    install.require(source_state(ROOT) == (commit, False), "expected a clean checkout at the selected commit")
     install.require(not output.exists() and not output.is_symlink(), "use a fresh preview directory")
     host = HOSTS[target][1]
     install.require(f"host: {host}" in read("rustc", "-vV").splitlines(), "native Rust host required")
@@ -81,9 +84,9 @@ def build(output, target, commit, number, version):
         subprocess.run(args, cwd=ROOT, check=True, env=prepare_cargo(target, scratch))
 
 
-def source_digest():
+def source_digest(commit=None):
     verifier = runpy.run_path(str(HERE / "verify_payload.py"))
-    inventory = verifier["source_manifest"](ROOT)
+    inventory = verifier["source_manifest"](ROOT, commit=commit)
     data = json.dumps(inventory, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")
     return hashlib.sha256(data).hexdigest()
 
@@ -153,7 +156,7 @@ def verify(folder, target, commit, number, version, source_sha256, receipt_sha25
     return artifacts
 
 
-def main():
+def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     sub = cli.add_subparsers(dest="command", required=True)
     sub.add_parser("matrix")
@@ -166,7 +169,9 @@ def main():
         if action == "verify":
             parser.add_argument("--dev-build-sha256", required=True,
                                 help="Receipt SHA-256 retained separately from this run's artifacts")
-    args = cli.parse_args()
+            parser.add_argument("--source-tree-sha256",
+                                help="Standalone offline verification outside Git: independent source tree SHA-256")
+    args = cli.parse_args(argv)
     if args.command == "matrix":
         print(json.dumps(matrix(), separators=(",", ":")))
         return
@@ -177,7 +182,13 @@ def main():
     if args.command == "build":
         build(*inputs)
     else:
-        for name, record in sorted(verify(*inputs, source_digest(), args.dev_build_sha256).items()):
+        if args.source_tree_sha256 is not None:
+            if not install.DIGEST.fullmatch(args.source_tree_sha256):
+                cli.error("expected a 64-character lowercase SHA-256 for --source-tree-sha256")
+            source_sha256 = args.source_tree_sha256
+        else:
+            source_sha256 = source_digest(args.commit)
+        for name, record in sorted(verify(*inputs, source_sha256, args.dev_build_sha256).items()):
             print(record["sha256"], " " + name)
 
 

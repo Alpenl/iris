@@ -13,9 +13,10 @@ import tempfile
 import tomllib
 import zipfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
 import macos_identity
 import rebuild
+from run_evidence import COMMIT, source_state
 import thumbnails
 
 
@@ -248,13 +249,37 @@ def required_inputs(manifest: dict) -> set[str]:
     return required
 
 
-def source_manifest(root: Path) -> dict:
-    """Build the verifier's inventory from Git, independently of the packager's file walk."""
+def _git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+        env.pop(key, None)
+    return env
+
+
+def require_clean_checkout(root: Path, commit: str | None = None) -> str:
+    """Require a clean Git checkout at `root`, optionally pinned to `commit`."""
+    if commit is not None and not COMMIT.fullmatch(commit):
+        raise ValueError("expected a full Git commit SHA")
+    head, dirty = source_state(root)
+    if head is None or dirty is not False:
+        raise ValueError("source checkout must be a clean Git commit without uncommitted or untracked changes")
+    if commit is not None and head != commit:
+        raise ValueError(f"source checkout is at {head}, expected {commit}")
+    return head
+
+
+def source_manifest(root: Path, *, commit: str | None = None) -> dict:
+    """Build the verifier's inventory from a clean Git checkout, independently of the packager's file walk."""
+    head = require_clean_checkout(root, commit)
     manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
     required = required_inputs(manifest)
     members = manifest["workspace"]["members"]
     paths = required | set(members) | {f":(icase){d}" for d in SOURCE_DIRECTORIES}
-    tracked = subprocess.check_output(["git", "ls-files", "--cached", "-z", "--", *sorted(paths)], cwd=root)
+    tracked = subprocess.check_output(
+        ["git", "--no-optional-locks", "ls-files", "--cached", "-z", "--", *sorted(paths)],
+        cwd=root,
+        env=_git_env(),
+    )
     names = set(tracked.decode("utf-8").split("\0")) - {""}
     for directory in SOURCE_DIRECTORIES:
         prefix = directory + "/"
@@ -263,12 +288,45 @@ def source_manifest(root: Path) -> dict:
     if missing := required - names:
         raise ValueError(f"missing required source inputs in Git: {sorted(missing)}")
     expected = {}
+    resolved_root = root.resolve()
     for name in sorted(names):
         path = root / name
-        if path.resolve() != root.resolve() / name or not path.is_file():
+        if path.resolve() != resolved_root / name or not path.is_file():
             raise ValueError(f"missing or redirected source input: {name}")
         expected[name] = sha256(path)
+    require_clean_checkout(root, head)
     return expected
+
+
+def archive_source_manifest(archive: Path, digest: str) -> tuple[dict[str, str], bytes]:
+    """Build the verifier's inventory from a SHA-256-pinned Iris source archive, without Git."""
+    expected: dict[str, str] = {}
+    cargo_toml = b""
+    media_lock = b""
+    with rebuild._checked_file(archive, digest) as trusted:
+        for name, stream in rebuild.archive_files(trusted):
+            if name == "Cargo.toml":
+                cargo_toml = stream.read()
+                expected[name] = hashlib.sha256(cargo_toml).hexdigest()
+            elif name == "scripts/release/sources.lock.json":
+                media_lock = stream.read()
+                expected[name] = hashlib.sha256(media_lock).hexdigest()
+            else:
+                expected[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    if not cargo_toml:
+        raise ValueError("Iris source archive has no Cargo.toml")
+    if not media_lock:
+        raise ValueError("Iris source archive has no scripts/release/sources.lock.json")
+    manifest = tomllib.loads(cargo_toml.decode("utf-8"))
+    required = required_inputs(manifest)
+    names = set(expected)
+    for directory in SOURCE_DIRECTORIES:
+        prefix = directory + "/"
+        if any(n.casefold().startswith(prefix.casefold()) and not n.startswith(prefix) for n in names):
+            raise ValueError(f"Wrong case in source archive, expected {prefix}")
+    if missing := required - names:
+        raise ValueError(f"missing required source inputs in archive: {sorted(missing)}")
+    return expected, media_lock
 
 
 def verify_app_source(archive: Path, expected: dict) -> bytes:
@@ -328,17 +386,35 @@ def verify_sources(dist: Path, stem: str, expected: dict, media_lock: bytes) -> 
     })
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--dist", type=Path, required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--target", choices=("macos-arm64", "macos-x86_64", "windows-x86_64"), required=True)
-    args = parser.parse_args()
+    parser.add_argument("--commit", help="Require the clean Git checkout HEAD to match this full commit SHA")
+    parser.add_argument("--iris-source", type=Path,
+                        help="Standalone offline verification outside Git: trusted iris-corresponding-source.tar.gz")
+    parser.add_argument("--iris-sha256",
+                        help="Independent SHA-256 of --iris-source for standalone offline verification")
+    args = parser.parse_args(argv)
     if not re.fullmatch(r"0\.0\.[0-9]+", args.version):
         parser.error("expected release version 0.0.x")
+    if (args.iris_source is None) != (args.iris_sha256 is None):
+        parser.error("--iris-source and --iris-sha256 must be supplied together")
+    if args.iris_source is not None and args.commit is not None:
+        parser.error("--commit cannot be combined with standalone --iris-source verification")
+    if args.commit is not None and not COMMIT.fullmatch(args.commit):
+        parser.error("expected a full Git commit SHA for --commit")
     stem = f"Iris-{args.version}-{args.target}"
-    verify_sources(args.dist, stem, source_manifest(Path(__file__).resolve().parents[2]),
-                   Path(__file__).with_name("sources.lock.json").read_bytes())
+    if args.iris_source is not None:
+        expected, media_lock = archive_source_manifest(args.iris_source, args.iris_sha256)
+    else:
+        root = Path(__file__).resolve().parents[2]
+        expected = source_manifest(root, commit=args.commit)
+        media_lock = (root / "scripts/release/sources.lock.json").read_bytes()
+        if hashlib.sha256(media_lock).hexdigest() != expected["scripts/release/sources.lock.json"]:
+            raise ValueError("media lock changed during verification")
+    verify_sources(args.dist, stem, expected, media_lock)
     if args.target.startswith("macos-"):
         verify_dmg(args.dist / (stem + ".dmg"), args.dist / (stem + ".zip"))
 

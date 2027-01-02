@@ -839,6 +839,34 @@ def reuse_rust(prior, state, notices, archive_dir, *, source_date_epoch=None):
     state.update(license_gate=True, rust_notices=True, rust_source=sha(archive))
 
 
+def _require_clean_checkout(commit=None, *, required=False, message=None):
+    """Enforce a clean Git checkout when running from a repo checkout (or when explicitly required).
+
+    Outside a Git checkout (e.g., an extracted corresponding-source tree), returns None
+    unless a Git commit check is explicitly required.
+    """
+    if not required and commit is None and not os.path.lexists(ROOT / ".git"):
+        return None
+    head, dirty = source_state(ROOT)
+    if head is None or dirty is not False or (commit is not None and head != commit):
+        if message is not None:
+            raise RuntimeError(message)
+        if commit is not None:
+            raise RuntimeError("Expected a clean checkout at the requested commit")
+        raise RuntimeError("Expected a clean Git checkout without uncommitted or untracked changes")
+    return head
+
+
+def _verified_application_inputs(checkout_commit):
+    inputs = application_inputs()
+    if checkout_commit is not None:
+        from verify_payload import require_same, source_manifest
+
+        expected = source_manifest(ROOT, commit=checkout_commit)
+        require_same("Iris source inputs", expected, inputs)
+    return inputs
+
+
 def prepare_iris_only(output, commit):
     from verify_payload import require_same, source_manifest, verify_app_source
 
@@ -846,9 +874,8 @@ def prepare_iris_only(output, commit):
         raise ValueError("Use a fresh application source output directory")
     if any(os.environ.get(key) for key in SIGNING_ENV):
         raise RuntimeError("Source preparation must not receive signing credentials")
-    if source_state(ROOT) != (commit, False):
-        raise RuntimeError("Expected a clean checkout at the requested commit")
-    expected = source_manifest(ROOT)
+    _require_clean_checkout(commit, required=True)
+    expected = source_manifest(ROOT, commit=commit)
     require_same("Iris source inputs", expected, application_inputs())
     lock = json.loads((ROOT / "scripts/release/sources.lock.json").read_bytes())
     _media.validate_lock(lock)
@@ -858,8 +885,11 @@ def prepare_iris_only(output, commit):
         archive = work / "iris-corresponding-source.tar.gz"
         source_archive(work / "iris-source", archive, lock["source_date_epoch"])
         verify_app_source(archive, expected)
-        if source_state(ROOT) != (commit, False):
-            raise RuntimeError("Checkout must remain clean at the requested commit during preparation")
+        _require_clean_checkout(
+            commit,
+            required=True,
+            message="Checkout must remain clean at the requested commit during preparation",
+        )
         output.mkdir(parents=True)
         destination = output / archive.name
         with archive.open("rb") as src, destination.open("xb") as dst:
@@ -871,7 +901,8 @@ def prepare_iris_only(output, commit):
         print(f"{digest}  {archive.name}")
 
 
-def prepare_rust_only(output, version, mode, resume, parser):
+def prepare_rust_only(output, version, mode, resume, parser, commit=None):
+    checkout_commit = _require_clean_checkout(commit, required=commit is not None)
     lock = json.loads(_media.LOCK.read_text(encoding="utf-8"))
     _media.validate_lock(lock)
     epoch = lock["source_date_epoch"]
@@ -881,11 +912,13 @@ def prepare_rust_only(output, version, mode, resume, parser):
         parser.error("Use a fresh output directory or --resume")
     checkpoint = output / "package-checkpoint.json"
     identity = {
-        "application": application_inputs(),
+        "application": _verified_application_inputs(checkout_commit),
         "version": version,
         "target": "rust-source",
         "source_date_epoch": epoch,
     }
+    if checkout_commit is not None:
+        identity["commit"] = checkout_commit
     if mode is not None:
         identity["mode"] = mode
     state = {"identity": identity}
@@ -923,6 +956,14 @@ def prepare_rust_only(output, version, mode, resume, parser):
             raise RuntimeError("Completed corresponding source archive changed: rust-corresponding-source.tar.gz")
         if vendor_dir.exists():
             shutil.rmtree(vendor_dir)
+        if checkout_commit is not None:
+            _require_clean_checkout(
+                checkout_commit,
+                required=True,
+                message="Checkout changed during Rust source preparation",
+            )
+            if _verified_application_inputs(checkout_commit) != identity["application"]:
+                raise RuntimeError("Checkout source inputs changed during Rust source preparation")
         state["prepared"] = tree_hashes(prepared)
         save_checkpoint(checkpoint, state)
     elif tree_hashes(prepared) != state["prepared"]:
@@ -1402,10 +1443,10 @@ def release_build_command(target, prefix, env, *, native=False, next_dev=None):
     return cmd
 
 
-def _next_sources():
+def _next_sources(commit=None):
     from verify_payload import require_same, source_manifest
 
-    expected = source_manifest(ROOT)
+    expected = source_manifest(ROOT, commit=commit)
     require_same("Next Dev source inputs", expected, application_inputs())
     return source_tree_sha256(expected)
 
@@ -1446,7 +1487,7 @@ def _next_dev(args, parser):
     manifest = checked_sdk(ROOT, args.target, sdk, args.sdk_manifest_sha256) if sdk else None
     if runtime:
         _check_appimage_runtime(runtime, args.appimage_runtime_sha256)
-    sources = _next_sources()
+    sources = _next_sources(args.commit)
     env = os.environ.copy()
     for key in ("CARGO_BUILD_TARGET", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"):
         env.pop(key, None)
@@ -1513,7 +1554,7 @@ def _next_dev(args, parser):
                 receipt["artifacts"].update(_next_export(staging, index, args, artifacts, native))
                 if install.verify(staging, pin) != index:
                     raise RuntimeError("Next Dev assembly changed during packaging")
-        if source_state(ROOT) != (args.commit, False) or _next_sources() != sources:
+        if source_state(ROOT) != (args.commit, False) or _next_sources(args.commit) != sources:
             raise RuntimeError("Checkout changed during Next Dev packaging")
         install._inventory(artifacts, receipt["artifacts"])
         install._write(work / "dev-build.json", install.encode(receipt))
@@ -1730,7 +1771,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--version", required=True, help="Must match the authorized 0.0.x workspace version")
     parser.add_argument("--mode", choices=["local", "release"], help="Distribution signing mode (required for distribution phases)")
-    parser.add_argument("--commit", help="Full trusted commit for --prepare-iris-only or --next-dev")
+    parser.add_argument("--commit", help="Full trusted commit SHA (required for --prepare-iris-only/--next-dev, optional pin for distribution phases)")
     parser.add_argument("--target", choices=RUST_TARGETS, help="Next Dev build target")
     parser.add_argument("--build", type=int, help="Next Dev build number, 1 through 65535")
     parser.add_argument("--sdk-manifest-sha256", help="Independent pin of the Next Dev media SDK manifest")
@@ -1786,16 +1827,17 @@ def main():
         if (not COMMIT.fullmatch(args.commit or "") or args.mode == "release" or args.sdk is not None
                 or args.resume or args.reuse_rust is not None):
             parser.error("--prepare-iris-only requires --commit and cannot sign, use an SDK or resume")
-    elif args.commit is not None:
-        parser.error("--commit is only for --prepare-iris-only")
-    elif args.prepare_rust_only:
-        if args.reuse_rust is not None:
-            parser.error("--reuse-rust cannot be combined with --prepare-rust-only")
     else:
-        if args.sdk is None:
-            parser.error("--sdk is required for distribution phases")
-        if args.mode is None:
-            parser.error("--mode is required for distribution phases")
+        if args.commit is not None and not COMMIT.fullmatch(args.commit):
+            parser.error("expected a full commit SHA for --commit")
+        if args.prepare_rust_only:
+            if args.reuse_rust is not None:
+                parser.error("--reuse-rust cannot be combined with --prepare-rust-only")
+        else:
+            if args.sdk is None:
+                parser.error("--sdk is required for distribution phases")
+            if args.mode is None:
+                parser.error("--mode is required for distribution phases")
     if args.verify_media_only:
         if not args.resume:
             parser.error("--verify-media-only requires --resume")
@@ -1813,7 +1855,7 @@ def main():
         return
     output = args.output.resolve()
     if args.prepare_rust_only:
-        prepare_rust_only(output, args.version, args.mode, args.resume, parser)
+        prepare_rust_only(output, args.version, args.mode, args.resume, parser, commit=args.commit)
         return
     if args.verify_media_only or args.finalize_unsigned:
         present_signing = [name for name in SIGNING_ENV if os.environ.get(name)]
@@ -1833,6 +1875,7 @@ def main():
         parser.error("Package on the target OS (Windows MSVC or native macOS)")
     if output.exists() and not args.resume:
         parser.error("Use a fresh output directory or --resume")
+    checkout_commit = _require_clean_checkout(args.commit, required=args.commit is not None)
     if args.warm_cache_only:
         verify_sdk_inputs(prefix, manifest)
         env = {key: value for key, value in os.environ.items() if key not in SIGNING_ENV}
@@ -1841,11 +1884,16 @@ def main():
         env["CARGO_TARGET_DIR"] = str(cargo_target)
         build_cmd = release_build_command(target, prefix, env)
         run(build_cmd, ROOT, env)
+        if checkout_commit is not None:
+            _require_clean_checkout(checkout_commit, required=True, message="Checkout changed during cache warm build")
         return
     checkpoint = output / "package-checkpoint.json"
-    identity = {"application": application_inputs(), "sdk_manifest": sha(compliance / "build-manifest.json"),
+    identity = {"application": _verified_application_inputs(checkout_commit),
+                "sdk_manifest": sha(compliance / "build-manifest.json"),
                 "mode": args.mode, "version": args.version, "target": manifest["target"],
                 "media_source": media_digest}
+    if checkout_commit is not None:
+        identity["commit"] = checkout_commit
     state = {"identity": identity}
     if checkpoint.exists():
         state = json.loads(checkpoint.read_text(encoding="utf-8"))
@@ -2041,6 +2089,14 @@ def main():
                 raise RuntimeError("Completed corresponding source archive changed: " + archive)
             if (notices / directory).exists():
                 shutil.rmtree(notices / directory)
+        if checkout_commit is not None:
+            _require_clean_checkout(
+                checkout_commit,
+                required=True,
+                message="Checkout changed during package preparation",
+            )
+            if _verified_application_inputs(checkout_commit) != identity["application"]:
+                raise RuntimeError("Checkout source inputs changed during package preparation")
         state["prepared"] = tree_hashes(prepared)
         save_checkpoint(checkpoint, state)
     elif tree_hashes(prepared) != state["prepared"]:
@@ -2164,6 +2220,14 @@ def main():
         (output / (binary.name + ".build-manifest.json")).write_text(
             json.dumps(bundle, indent=2) + "\n", encoding="utf-8", newline="\n"
         )
+    if checkout_commit is not None:
+        _require_clean_checkout(
+            checkout_commit,
+            required=True,
+            message="Checkout changed during packaging",
+        )
+        if _verified_application_inputs(checkout_commit) != identity["application"]:
+            raise RuntimeError("Checkout source inputs changed during packaging")
     distributed = sorted(p for p in output.glob(artifact + "*") if p.is_file())
     distributed_digests = _hash_files(distributed)
     (output / "SHA256SUMS").write_text(
