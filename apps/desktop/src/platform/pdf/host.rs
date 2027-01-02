@@ -239,13 +239,153 @@ fn launch_isolated(host: &InstalledPdfHost, channel: WorkerEndpoint) -> io::Resu
     Ok(WorkerProcess::from_child(child))
 }
 
+#[cfg(any(target_os = "linux", test))]
+mod linux_sandbox {
+    use std::io;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Probes {
+        pub(super) arch_supported: bool,
+        /// Return value of `landlock_create_ruleset(NULL, 0, VERSION)`, or `Err(errno)`.
+        pub(super) landlock_abi: Result<isize, i32>,
+        /// Return value of `seccomp(SECCOMP_GET_ACTION_AVAIL, 0, &SECCOMP_RET_KILL_PROCESS)`.
+        pub(super) seccomp_kill_avail: Result<(), i32>,
+        /// Return value of `seccomp(SECCOMP_GET_ACTION_AVAIL, 0, &SECCOMP_RET_ERRNO)`.
+        pub(super) seccomp_errno_avail: Result<(), i32>,
+    }
+
+    /// Fails closed whenever the Linux kernel cannot enforce BOTH Landlock LSM
+    /// and seccomp-bpf (`SECCOMP_RET_KILL_PROCESS` + `SECCOMP_RET_ERRNO`),
+    /// including `ENOSYS` / `EOPNOTSUPP`. Never falls back to unisolated execution.
+    pub(super) fn admit(probes: Probes) -> io::Result<u32> {
+        if !probes.arch_supported {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Linux PDF isolation requires x86_64 or aarch64",
+            ));
+        }
+        let abi = match probes.landlock_abi {
+            Ok(v) if v >= 1 => u32::try_from(v).unwrap_or(u32::MAX),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Linux Landlock LSM unavailable (ABI < 1); refusing unisolated PDF worker",
+                ));
+            }
+            Err(errno) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Linux Landlock LSM unavailable (errno {errno}); refusing unisolated PDF worker"
+                    ),
+                ));
+            }
+        };
+        if let Err(errno) = probes.seccomp_kill_avail {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Linux seccomp-bpf KILL_PROCESS unavailable (errno {errno}); refusing unisolated PDF worker"
+                ),
+            ));
+        }
+        if let Err(errno) = probes.seccomp_errno_avail {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Linux seccomp-bpf ERRNO unavailable (errno {errno}); refusing unisolated PDF worker"
+                ),
+            ));
+        }
+        Ok(abi)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn verify_host_support() -> io::Result<u32> {
+        use std::{
+            ffi::{c_long, c_void},
+            ptr::null,
+        };
+
+        unsafe extern "C" {
+            fn syscall(num: c_long, ...) -> c_long;
+        }
+
+        const SYS_LANDLOCK_CREATE_RULESET: c_long = 444;
+        const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+        const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
+        const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+
+        #[cfg(target_arch = "x86_64")]
+        const SYS_SECCOMP: Option<c_long> = Some(317);
+        #[cfg(target_arch = "aarch64")]
+        const SYS_SECCOMP: Option<c_long> = Some(277);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        const SYS_SECCOMP: Option<c_long> = None;
+
+        let Some(sys_seccomp) = SYS_SECCOMP else {
+            return admit(Probes {
+                arch_supported: false,
+                landlock_abi: Err(0),
+                seccomp_kill_avail: Err(0),
+                seccomp_errno_avail: Err(0),
+            });
+        };
+
+        // SAFETY: read-only kernel ABI query (null attr, size 0, VERSION flag).
+        let raw_abi = unsafe {
+            syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                null::<c_void>(),
+                0usize,
+                LANDLOCK_CREATE_RULESET_VERSION,
+            )
+        };
+        let landlock_abi = if raw_abi < 0 {
+            Err(io::Error::last_os_error().raw_os_error().unwrap_or(0))
+        } else {
+            Ok(raw_abi as isize)
+        };
+
+        let probe_seccomp_action = |action: u32| -> Result<(), i32> {
+            // SAFETY: read-only kernel query checking seccomp action support.
+            let rc = unsafe {
+                syscall(
+                    sys_seccomp,
+                    SECCOMP_GET_ACTION_AVAIL,
+                    0u32,
+                    (&raw const action).cast::<c_void>(),
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error().raw_os_error().unwrap_or(0))
+            }
+        };
+
+        admit(Probes {
+            arch_supported: true,
+            landlock_abi,
+            seccomp_kill_avail: probe_seccomp_action(SECCOMP_RET_KILL_PROCESS),
+            seccomp_errno_avail: probe_seccomp_action(SECCOMP_RET_ERRNO),
+        })
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn launch_isolated(host: &InstalledPdfHost, channel: WorkerEndpoint) -> io::Result<WorkerProcess> {
     use std::process::{Command, Stdio};
 
+    // Fail closed BEFORE spawning a worker if this Linux kernel cannot enforce
+    // both Landlock LSM and seccomp-bpf (including ENOSYS / EOPNOTSUPP).
+    let _landlock_abi = linux_sandbox::verify_host_support()?;
+
     // On Linux, `iris-pdf-worker` preloads Poppler/Cairo and then immediately
-    // self-seals with Landlock (empty ruleset) + PR_SET_NO_NEW_PRIVS + seccomp-bpf
-    // + setrlimit, verifying denials BEFORE emitting READY or reading any PDF bytes.
+    // self-seals with mandatory Landlock (empty ruleset), `PR_SET_NO_NEW_PRIVS`,
+    // strict allowlist seccomp-bpf (blocking x32 ABI + `io_uring`), and
+    // `setrlimit`, verifying denials BEFORE emitting READY or reading PDF bytes.
     let worker = host.worker_path.canonicalize()?;
     let (stdin, stdout) = channel.into_stdio()?;
     let child = Command::new(&worker)
@@ -1050,6 +1190,171 @@ mod tests {
             symlink(&real, root.join(WORKER_NAME)).unwrap();
             fs::write(root.join(DIGEST_NAME), format!("{digest}\n")).unwrap();
             assert!(verify_sibling(&exe).is_none());
+        }
+    }
+
+    #[test]
+    fn linux_isolation_preflight_fails_closed_when_landlock_or_seccomp_unavailable() {
+        use linux_sandbox::{Probes, admit};
+
+        // Counterexamples: Landlock ENOSYS (38), EOPNOTSUPP (95), EPERM (1), ABI 0.
+        for bad_landlock in [Err(38), Err(95), Err(1), Ok(0), Ok(-1)] {
+            let err = admit(Probes {
+                arch_supported: true,
+                landlock_abi: bad_landlock,
+                seccomp_kill_avail: Ok(()),
+                seccomp_errno_avail: Ok(()),
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        // Counterexamples: seccomp KILL_PROCESS or ERRNO unavailable (ENOSYS/EOPNOTSUPP/EINVAL).
+        for errno in [38, 95, 22, 1] {
+            let err_kill = admit(Probes {
+                arch_supported: true,
+                landlock_abi: Ok(4),
+                seccomp_kill_avail: Err(errno),
+                seccomp_errno_avail: Ok(()),
+            })
+            .unwrap_err();
+            assert_eq!(err_kill.kind(), io::ErrorKind::PermissionDenied);
+
+            let err_errno = admit(Probes {
+                arch_supported: true,
+                landlock_abi: Ok(4),
+                seccomp_kill_avail: Ok(()),
+                seccomp_errno_avail: Err(errno),
+            })
+            .unwrap_err();
+            assert_eq!(err_errno.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        // Counterexample: unsupported architecture fails closed.
+        let err_arch = admit(Probes {
+            arch_supported: false,
+            landlock_abi: Ok(4),
+            seccomp_kill_avail: Ok(()),
+            seccomp_errno_avail: Ok(()),
+        })
+        .unwrap_err();
+        assert_eq!(err_arch.kind(), io::ErrorKind::Unsupported);
+
+        // Normal controls: Landlock ABI v1..v6 + seccomp KILL_PROCESS/ERRNO available.
+        for abi in [1isize, 3, 4, 6] {
+            assert_eq!(
+                admit(Probes {
+                    arch_supported: true,
+                    landlock_abi: Ok(abi),
+                    seccomp_kill_avail: Ok(()),
+                    seccomp_errno_avail: Ok(()),
+                })
+                .unwrap(),
+                abi as u32
+            );
+        }
+    }
+
+    #[test]
+    fn isolation_refusal_and_pre_ready_sandbox_exit_fail_closed_without_sending_pdf() {
+        use iris_app::{
+            document::{DocumentError, DocumentView, PageTarget},
+            resources::{ReadPurpose, ReadSource, ResourceId},
+        };
+        use std::time::{Duration, Instant};
+
+        let make_view = || {
+            let bytes = b"%PDF-1.7\n1 0 obj<<>>endobj\n%%EOF".to_vec();
+            let size = bytes.len() as u64;
+            let id = ResourceId {
+                profile: 1,
+                account: 0,
+                source: 1,
+                object: 1,
+                revision: 1,
+                representation: 0,
+            };
+            let src = ReadSource::from_bytes(id, bytes.into());
+            let grant = src
+                .grant(
+                    ReadPurpose::Open,
+                    0..size,
+                    Instant::now() + Duration::from_secs(60),
+                )
+                .unwrap();
+            (src, DocumentView::open(grant).unwrap())
+        };
+
+        // 1. Host-side Landlock ENOSYS preflight refusal propagates to DocumentError::Render
+        //    without launching any child process.
+        struct RefusedLinuxHost(CancelToken);
+        impl ApprovedPdfHost for RefusedLinuxHost {
+            fn revocation(&self) -> &CancelToken {
+                &self.0
+            }
+            fn launch(&self, _: WorkerEndpoint, _: Deadline) -> io::Result<WorkerProcess> {
+                linux_sandbox::admit(linux_sandbox::Probes {
+                    arch_supported: true,
+                    landlock_abi: Err(38), // ENOSYS
+                    seccomp_kill_avail: Ok(()),
+                    seccomp_errno_avail: Ok(()),
+                })?;
+                unreachable!("must fail closed before spawn")
+            }
+        }
+        let (_src, mut view) = make_view();
+        let req = view.request(PageTarget::First).unwrap();
+        let engine = PdfEngine::from(
+            Arc::new(RefusedLinuxHost(CancelToken::new())) as Arc<dyn ApprovedPdfHost>
+        );
+        assert_eq!(engine.render(&req).err(), Some(DocumentError::Render));
+
+        // 2. Pre-READY worker sandbox exits (13=io_uring denial failed,
+        //    20=NO_NEW_PRIVS, 22=Landlock unavailable, 23/24=Landlock error,
+        //    25=seccomp failed) fail closed with DocumentError::Render.
+        #[cfg(unix)]
+        {
+            use std::process::{Command, Stdio};
+            struct PreReadyExitHost {
+                code: u8,
+                revoke: CancelToken,
+            }
+            impl ApprovedPdfHost for PreReadyExitHost {
+                fn revocation(&self) -> &CancelToken {
+                    &self.revoke
+                }
+                fn launch(
+                    &self,
+                    channel: WorkerEndpoint,
+                    _: Deadline,
+                ) -> io::Result<WorkerProcess> {
+                    let (stdin, stdout) = channel.into_stdio()?;
+                    // Exit immediately before writing IRISPDF1 READY.
+                    let child = Command::new("/bin/sh")
+                        .arg("-c")
+                        .arg(format!("exit {}", self.code))
+                        .stdin(stdin)
+                        .stdout(stdout)
+                        .stderr(Stdio::null())
+                        .spawn()?;
+                    Ok(WorkerProcess::from_child(child))
+                }
+            }
+            for code in [13u8, 20, 22, 23, 24, 25] {
+                let (_src, mut view) = make_view();
+                let req = view.request(PageTarget::First).unwrap();
+                let host = Arc::new(PreReadyExitHost {
+                    code,
+                    revoke: CancelToken::new(),
+                });
+                let engine = PdfEngine::from(host as Arc<dyn ApprovedPdfHost>);
+                assert_eq!(
+                    engine.render(&req).err(),
+                    Some(DocumentError::Render),
+                    "pre-READY sandbox exit {code} must fail closed"
+                );
+                assert!(view.page().is_none());
+            }
         }
     }
 

@@ -4,7 +4,7 @@
 mod protocol;
 mod text;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 mod linux;
 #[cfg(target_os = "linux")]
 use linux::Backend;
