@@ -114,12 +114,35 @@ class PathPolicyTests(unittest.TestCase):
                 self.assertEqual(changes.classify([path], self.crates)[:3], PLATFORMS)
 
     def test_release_documents_run_the_tests_that_read_them(self):
-        for path in ("README.md", "README.zh-CN.md", "docs/DECISIONS.md", "docs/GOVERNANCE.md", "CHANGELOG.md",
+        for path in ("README.md", "README.zh-CN.md", "SECURITY.md", "docs/ARCHITECTURE.md",
+                     "docs/DECISIONS.md", "docs/GOVERNANCE.md", "docs/PRODUCT.md", "CHANGELOG.md",
                      "scripts/release/release_notes.py"):
             with self.subTest(path=path):
                 self.assertEqual(changes.classify([path], self.crates)[:3], SCRIPTS)
                 self.assertEqual(changes.classify(["docs/TESTING.md", path], self.crates)[:3], SCRIPTS)
+                self.assertEqual(changes.classify(["docs/TASKS.md", path], self.crates)[:3], SCRIPTS)
                 self.assertEqual(changes.classify([path, "apps/desktop/src/ui/mod.rs"], self.crates)[:3], PLATFORMS)
+                self.assertEqual(changes.classify([path, "Cargo.lock"], self.crates)[:3], REBUILD)
+
+    def test_component_sandbox_probe_requires_platform_jobs_including_linux_native(self):
+        for path in (
+            "tests/probes/component/worker.rs",
+            "scripts/test_component_probe.py",
+            "scripts/probe_component_windows.py",
+        ):
+            with self.subTest(path=path):
+                for mixed in ([path], ["docs/ARCHITECTURE.md", path], ["scripts/test_ci_changes.py", path]):
+                    selected = changes.classify(mixed, self.crates)
+                    self.assertEqual(selected[:3], PLATFORMS)
+                    self.assertFalse(selected.docs_only or selected.scripts_only)
+                self.assertEqual(changes.classify([path, "Cargo.lock"], self.crates)[:3], REBUILD)
+        # Normal controls: portable unit suites remain scripts_only; ordinary docs remain docs_only.
+        for path in ("scripts/test_ci_changes.py", "scripts/test_arch_rules.py", "scripts/test_official_packages.py"):
+            with self.subTest(portable_suite=path):
+                self.assertEqual(changes.classify([path], self.crates)[:3], SCRIPTS)
+        for path in ("docs/TASKS.md", "CONTRIBUTING.md", "docs/FEATURES.md"):
+            with self.subTest(ordinary_doc=path):
+                self.assertEqual(changes.classify([path], self.crates)[:3], DOCS)
 
     def test_sdk_reference_inputs_cannot_skip_the_offline_consumer(self):
         # Documentation CI alone does not run scripts/test_sdk_reference.py.
@@ -324,7 +347,12 @@ class GitChangesTests(unittest.TestCase):
 
     def test_live_inputs_select_the_same_checks_locally_on_commits_and_on_pr_merges(self):
         cases = (
+            ("docs/ARCHITECTURE.md", SCRIPTS),
+            ("docs/PRODUCT.md", SCRIPTS),
+            ("SECURITY.md", SCRIPTS),
             ("docs/PLUGIN_PLAYBACK.md", SCRIPTS),
+            ("scripts/test_component_probe.py", PLATFORMS),
+            ("tests/probes/component/worker.rs", PLATFORMS),
             ("scripts/probe_profile_maintenance.py", PLATFORMS),
             ("tests/probes/media/timeline.mkv", PLATFORMS),
             ("scripts/release/next_install_layout.py", REBUILD),
