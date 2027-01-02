@@ -266,6 +266,7 @@ impl Viewer<'_> {
             id: self.id,
             state: self.state,
             video: None,
+            earlier: Default::default(),
             frame_position: None,
             frame,
             receipts,

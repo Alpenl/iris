@@ -115,7 +115,7 @@ impl Video {
         assert!(self.session.observe(update.id, update.state));
         self.stats = update.stats;
         if let Some(follower) = &mut self.follower {
-            if let Some(frame) = &update.frame {
+            for frame in update.pictures() {
                 self.received.push(inspect(frame, true).unwrap().time_ms);
             }
             follower.observe(&mut update);

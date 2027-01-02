@@ -12,6 +12,32 @@ pub const FOLLOWER_PREROLL: Duration = Duration::from_millis(200);
 // 200 ms at 60 Hz. Retain only software output, never native surface leases.
 const CAPACITY: usize = 12;
 
+impl Update {
+    // A coalesced wakeup may cover several renders. Preserve their original
+    // times even if a clock-only update came between them. Leave any evicted
+    // image in the old delivery so its buffer is freed outside the slot lock.
+    pub(super) fn retain_follower_frames(&mut self, previous: &mut Self) {
+        self.earlier = std::mem::take(&mut previous.earlier);
+        if self.frame.is_some()
+            && let Some(time) = previous.frame_position
+            && let Some(frame) = previous.frame.take()
+        {
+            if self.earlier.len() == CAPACITY - 1 {
+                previous.frame = self.earlier.pop_front().map(|(_, frame)| frame);
+            }
+            self.earlier.push_back((time, frame));
+        }
+    }
+
+    /// Pictures in delivery order, including bursts between consumer wakeups.
+    pub fn pictures(&self) -> impl Iterator<Item = &Frame> {
+        self.earlier
+            .iter()
+            .map(|(_, frame)| frame)
+            .chain(self.frame.iter())
+    }
+}
+
 pub struct FollowerFrames {
     owner: LoadId,
     master: Duration,
@@ -45,6 +71,13 @@ impl FollowerFrames {
             return;
         };
         update.frame_position = None;
+        for (earlier, image) in update.earlier.drain(..) {
+            self.enqueue(earlier, image);
+        }
+        self.enqueue(position, frame);
+    }
+
+    fn enqueue(&mut self, position: Duration, frame: Frame) {
         if self.presented.is_some_and(|last| position <= last) {
             return;
         }
@@ -118,6 +151,54 @@ mod tests {
             Some(Frame::Bgra { bgra, .. }) => Some(bgra[0]),
             _ => None,
         }
+    }
+
+    #[test]
+    fn a_burst_between_wakeups_preserves_the_due_picture_only_for_followers() {
+        use crate::{PlaybackInput, Shared, VideoOutput};
+        let id = Session::default().begin().unwrap();
+        let ms = Duration::from_millis;
+        for input in [PlaybackInput::File, PlaybackInput::SilentFollower] {
+            let shared = Shared {
+                input,
+                ..Shared::new(VideoOutput::Software)
+            };
+            shared.publish(Ok(picture(id, 1250, 1)));
+            shared.publish(Ok(picture(id, 1300, 2)));
+            shared.publish(Ok(Update::empty(id)));
+            shared.publish(Ok(picture(id, 1350, 3)));
+            let mut update = shared.take().unwrap().unwrap();
+            if matches!(shared.input, PlaybackInput::File) {
+                assert_eq!(update.pictures().count(), 1);
+                assert_eq!(tag(update.frame), Some(3));
+            } else {
+                assert_eq!(update.pictures().count(), 3);
+                let mut queue = FollowerFrames::new(id, ms(800), ms(1200));
+                queue.observe(&mut update);
+                assert_eq!(tag(queue.take_due(ms(880), 100, 100)), Some(1));
+                assert_eq!(tag(queue.take_due(ms(920), 100, 100)), Some(2));
+                assert_eq!(tag(queue.take_due(ms(960), 100, 100)), Some(3));
+            }
+        }
+    }
+
+    #[test]
+    fn a_stalled_consumer_cannot_grow_the_delivery_slot_without_bound() {
+        let id = Session::default().begin().unwrap();
+        let shared = crate::Shared {
+            input: crate::PlaybackInput::SilentFollower,
+            ..crate::Shared::new(crate::VideoOutput::Software)
+        };
+        for i in 1..=100 {
+            shared.publish(Ok(picture(id, i, i as u8)));
+        }
+        let update = shared.take().unwrap().unwrap();
+        assert_eq!(update.pictures().count(), CAPACITY);
+        assert_eq!(
+            update.earlier.front().unwrap().0,
+            Duration::from_millis(101 - CAPACITY as u64)
+        );
+        assert_eq!(tag(update.frame), Some(100));
     }
 
     #[test]

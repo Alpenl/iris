@@ -307,6 +307,7 @@ impl Observed {
             subtitles: self.subtitles.snapshot(self.state.position),
             stats,
             video,
+            earlier: Default::default(),
             frame_position: frame.as_ref().map(|_| self.state.position),
             frame,
             receipts: std::mem::take(finished),

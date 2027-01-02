@@ -148,6 +148,8 @@ pub struct Update {
     /// Session position observed with the rendered video, unaffected by
     /// subsequent state-only updates in the single delivery slot.
     pub frame_position: Option<std::time::Duration>,
+    // Only an explicit follower retains pictures displaced before take().
+    earlier: std::collections::VecDeque<(std::time::Duration, Frame)>,
     /// Geometry belongs to this frame. Stills and cover art have none.
     pub video: Option<VideoLayout>,
     /// Completion order is independent of the coalesced frame and clock.
@@ -254,6 +256,9 @@ impl Shared {
         // A clock tick may supersede state but must never erase an undrawn
         // image. Release the displaced buffer outside the critical section.
         if let (Ok(latest), Some(Ok(previous))) = (&mut delivery, slot.as_mut()) {
+            if matches!(self.input, PlaybackInput::SilentFollower) && previous.id == latest.id {
+                latest.retain_follower_frames(previous);
+            }
             if latest.frame.is_none() {
                 latest.frame = previous.frame.take();
                 latest.frame_position = previous.frame_position;
@@ -511,6 +516,7 @@ impl Update {
             stats: PlaybackStats::default(),
             frame: None,
             frame_position: None,
+            earlier: Default::default(),
             video: None,
             receipts: Vec::new(),
         }
