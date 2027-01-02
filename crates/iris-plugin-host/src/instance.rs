@@ -75,9 +75,10 @@ impl Instance {
         generation: iris_api::v2::Generation,
         read: Option<Id>,
         queue_revision: Option<u64>,
+        user_initiated: bool,
     ) {
         if let Some(services) = self.store.data_mut().services.as_mut() {
-            services.on_event(generation, read, queue_revision);
+            services.on_event(generation, read, queue_revision, user_initiated);
         }
     }
     pub(crate) fn adopt_blob(&mut self, id: Id, blob: DetachedBlob) -> Result<(), ErrorCode> {
