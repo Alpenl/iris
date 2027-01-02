@@ -787,6 +787,11 @@ pub enum HostCommand {
     CopyToClipboard {
         text: String,
     },
+    /// Copies PNG/JPEG/WebP image bytes from an owned Blob to the native image clipboard.
+    /// This is accepted only during a user-initiated event turn.
+    CopyImageToClipboard {
+        image: Id,
+    },
     /// Updates a declared workbench `ViewNode::Region` with strictly non-interactive vector decor.
     SetWorkbenchRegion {
         region_id: String,
@@ -962,6 +967,7 @@ impl HostCommand {
             | Self::DeliverText { .. }
             | Self::ResolveDelivery { .. }
             | Self::CopyToClipboard { .. }
+            | Self::CopyImageToClipboard { .. }
             | Self::Log { .. }
             | Self::SetPreset { .. }
             | Self::ActivatePreset { .. }
@@ -980,6 +986,7 @@ impl HostCommand {
         use super::stream::StreamSource;
         let mut out = Vec::new();
         match self {
+            Self::CopyImageToClipboard { image } => out.push(*image),
             Self::ResolveStream { media, .. } => match &media.stream.source {
                 StreamSource::DirectHttp { identity, .. } => {
                     if let Some(identity) = identity {
