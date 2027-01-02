@@ -191,6 +191,21 @@ fn decode_rgba(bytes: &[u8], format: image::ImageFormat) -> Option<DynamicImage>
     Some(image)
 }
 
+/// Decode an image supplied by a plugin under a strict size, format, dimension, and allocation cap.
+pub(crate) fn decode_clipboard_image(bytes: &[u8]) -> Option<RgbaImage> {
+    if bytes.is_empty() || bytes.len() > 8 << 20 {
+        return None;
+    }
+    let format = image::guess_format(bytes).ok()?;
+    if !matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP) {
+        return None;
+    }
+    let (mut image, orientation) =
+        super::decode_image_bytes(bytes, format, 4096, 64 << 20, |_| true)?;
+    image.apply_orientation(orientation);
+    Some(image.into_rgba8())
+}
+
 /// Safely reads and decodes a freshly saved mpv screenshot (PNG, JPEG, or WebP)
 /// without following symlinks/reparse points and honoring cancellation.
 pub(crate) fn decode_saved_screenshot(path: &Path, cancelled: &AtomicBool) -> Option<RgbaImage> {
