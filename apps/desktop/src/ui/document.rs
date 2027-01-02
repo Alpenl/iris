@@ -135,9 +135,9 @@ fn message(error: DocumentError) -> &'static str {
 pub(in crate::ui) fn lease_requires_revoke(
     lease: Option<&PluginLease>,
     profile: Option<(u64, u64)>,
-    center: &super::plugins::PluginCenter,
+    lease_current: impl FnOnce(&PluginLease) -> bool,
 ) -> bool {
-    lease.is_some_and(|lease| profile != Some(lease.profile) || !center.viewer_lease_current(lease))
+    lease.is_some_and(|lease| profile != Some(lease.profile) || !lease_current(lease))
 }
 
 impl Drop for Document {
@@ -585,11 +585,11 @@ impl Desktop {
     fn check_document_lease(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let profile = self.document_profile();
         let center = self.plugin_center.read(cx);
-        if self
-            .document
-            .as_ref()
-            .is_some_and(|doc| lease_requires_revoke(doc.lease.as_ref(), profile, center))
-        {
+        if self.document.as_ref().is_some_and(|doc| {
+            lease_requires_revoke(doc.lease.as_ref(), profile, |l| {
+                center.viewer_lease_current(l)
+            })
+        }) {
             self.revoke_document(policy::PLUGIN_REVOKED, window, cx);
         }
     }
@@ -901,9 +901,7 @@ mod tests {
 
     #[test]
     fn cleared_document_without_lease_never_triggers_plugin_revoke() {
-        let mut env = crate::ui::plugins::test_package::SignedScriptEnv::new();
-        assert!(!lease_requires_revoke(None, None, &env.center));
-        assert!(!lease_requires_revoke(None, Some((7, 9)), &env.center));
-        env.center.take_runner().shutdown().unwrap();
+        assert!(!lease_requires_revoke(None, None, |_| false));
+        assert!(!lease_requires_revoke(None, Some((7, 9)), |_| false));
     }
 }

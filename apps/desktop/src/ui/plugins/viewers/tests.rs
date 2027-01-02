@@ -1105,12 +1105,12 @@ fn s4_webdav_pdf_clear_releases_plugin_lease_and_preserves_error_modal() {
     assert!(!lease_requires_revoke(
         lease_slot.as_ref(),
         Some(KEY),
-        &center
+        |l| center.viewer_lease_current(l),
     ));
     assert!(lease_requires_revoke(
         lease_slot.as_ref(),
         Some((999, 999)),
-        &center
+        |l| center.viewer_lease_current(l),
     ));
 
     // S4 WebDAV source revocation triggers Document::clear_document -> takes & releases lease
@@ -1125,7 +1125,7 @@ fn s4_webdav_pdf_clear_releases_plugin_lease_and_preserves_error_modal() {
     assert!(!lease_requires_revoke(
         lease_slot.as_ref(),
         Some(KEY),
-        &center
+        |l| center.viewer_lease_current(l),
     ));
     // Subsequent tear_down_document (user clicks Close) sees `None` and is idempotent.
     assert!(lease_slot.take().is_none());
@@ -1144,7 +1144,9 @@ fn s4_webdav_pdf_clear_releases_plugin_lease_and_preserves_error_modal() {
         &snap,
         Change::Revoke(Capability::ReadSelectedResource)
     ));
-    assert!(lease_requires_revoke(Some(&lease2), Some(KEY), &center));
+    assert!(lease_requires_revoke(Some(&lease2), Some(KEY), |l| {
+        center.viewer_lease_current(l)
+    }));
     authorized2.revoke_all();
     let _ = center.release_viewer_lease(&lease2);
     center.take_runner().shutdown().unwrap();
