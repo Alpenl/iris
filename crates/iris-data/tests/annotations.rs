@@ -1201,3 +1201,99 @@ fn ir040_counterexample_before_commit_rechecks_work_file_stamps_for_save_and_app
     assert_eq!(reloaded.revision(), append_ok);
     assert!(reloaded.markdown().contains("clean append"));
 }
+
+#[test]
+fn ir046_prepared_picture_and_staged_export_run_off_writer_and_honor_cancel_and_staleness() {
+    use iris_base::rt::CancelToken;
+    use iris_data::annotations::{PreparedExport, PreparedPicture, StagedExport};
+    use std::cell::Cell;
+
+    fn assert_send<T: Send>() {}
+    assert_send::<PreparedPicture>();
+    assert_send::<PreparedExport>();
+    assert_send::<StagedExport>();
+
+    let (_tmp, profile) = temp_profile();
+    let mut db = Database::open(&profile).unwrap();
+    let (jpeg, digest) = sample_jpeg();
+    let body = format!("note body\n\n![frame](attachment:{digest})\n");
+    let mut draft = new_draft(&db, NoteTarget::General, &body);
+    draft.attach(&db, &digest, &jpeg).unwrap();
+
+    // 1. PreparedPicture: prepare on writer, decode off-writer with CancelToken.
+    let prepared_pic = draft.prepare_picture(&db, &digest).unwrap();
+    let cancelled_pic = draft.prepare_picture(&db, &digest).unwrap();
+    let missing_pic = draft.prepare_picture(&db, &sha(b"absent")).unwrap();
+    let saved = draft.save(&mut db).unwrap();
+
+    // Decode succeeds with active token; missing returns Ok(None); cancelled returns Stale.
+    let live = CancelToken::new();
+    let img = prepared_pic.decode(&live).unwrap().unwrap();
+    assert!(img.width() > 0 && img.height() > 0);
+    assert!(missing_pic.decode(&live).unwrap().is_none());
+    let revoked = CancelToken::new();
+    revoked.cancel();
+    assert_eq!(cancelled_pic.decode(&revoked).err(), Some(DbError::Stale));
+
+    // 2. PreparedExport -> StagedExport -> publish:
+    //    (a) Cancel mid-stage leaves zero temp files and zero destination ZIP.
+    let out_dir = tempfile::tempdir().unwrap();
+    let out_root = out_dir.path().canonicalize().unwrap();
+    let cancel_zip = out_root.join("cancelled.zip");
+    let prepared_cancel = saved.prepare_export(&db, &cancel_zip).unwrap();
+    let calls = Cell::new(0usize);
+    assert_eq!(
+        prepared_cancel
+            .stage(|| {
+                let n = calls.get();
+                calls.set(n + 1);
+                n == 0
+            })
+            .err(),
+        Some(DbError::Stale)
+    );
+    assert_eq!(fs::read_dir(&out_root).unwrap().count(), 0);
+
+    //    (b) Dropping StagedExport without publish cleans up scratch file cleanly.
+    let dropped_zip = out_root.join("dropped.zip");
+    let staged_drop = saved
+        .prepare_export(&db, &dropped_zip)
+        .unwrap()
+        .stage(|| true)
+        .unwrap();
+    drop(staged_drop);
+    assert_eq!(fs::read_dir(&out_root).unwrap().count(), 0);
+
+    //    (c) Normal off-writer stage + publish writes exact valid ZIP with frame attachment.
+    let ok_zip = out_root.join("ok.zip");
+    let prepared_ok = saved.prepare_export(&db, &ok_zip).unwrap();
+    let staged_ok = prepared_ok.stage(|| true).unwrap();
+    let issues = staged_ok.publish(&db, || true).unwrap();
+    assert!(issues.is_empty());
+    let mut archive = zip::ZipArchive::new(Cursor::new(fs::read(&ok_zip).unwrap())).unwrap();
+    let mut original = String::new();
+    archive
+        .by_name("original.md")
+        .unwrap()
+        .read_to_string(&mut original)
+        .unwrap();
+    assert_eq!(original, body);
+    assert!(
+        archive
+            .by_name(&format!("attachments/{digest}.jpg"))
+            .is_ok()
+    );
+
+    //    (d) Stale revision between stage and publish fails with Conflict and leaves no ZIP.
+    let stale_zip = out_root.join("stale.zip");
+    let staged_stale = saved
+        .prepare_export(&db, &stale_zip)
+        .unwrap()
+        .stage(|| true)
+        .unwrap();
+    let mut edit = saved.edit().unwrap();
+    edit.markdown = "updated revision".to_owned();
+    edit.save(&mut db).unwrap();
+    assert_eq!(staged_stale.publish(&db, || true), Err(DbError::Conflict));
+    assert!(!stale_zip.exists());
+}

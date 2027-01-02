@@ -7,6 +7,7 @@ use crate::{
 };
 use iris_base::{
     bounded_json, fs_util,
+    rt::CancelToken,
     text::{CaseInsensitiveNeedle, has_control_or_bidi, hex_encode},
 };
 use iris_core::{
@@ -573,7 +574,7 @@ impl Card {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
     card: Card,
@@ -819,14 +820,16 @@ impl Note {
     }
 
     fn verify(&self, db: &Database<'_>) -> Result<()> {
-        check_session(db, self.session)?;
-        let cur = db.note(self.id())?;
-        (cur.revision == self.revision
-            && cur.doc.card == self.doc.card
-            && cur.doc.digest == self.doc.digest)
-            .then_some(())
-            .ok_or(DbError::Conflict)
+        verify_note_ref(db, self.session, self.revision, &self.doc)
     }
+}
+
+fn verify_note_ref(db: &Database<'_>, session: u64, revision: u64, doc: &Document) -> Result<()> {
+    check_session(db, session)?;
+    let cur = db.note(doc.card.id)?;
+    (cur.revision == revision && cur.doc.card == doc.card && cur.doc.digest == doc.digest)
+        .then_some(())
+        .ok_or(DbError::Conflict)
 }
 
 pub struct Draft {
@@ -1178,12 +1181,50 @@ impl Draft {
         .map(drop)
     }
 
+    /// Validate session, digest and works root on the profile writer, returning
+    /// an off-writer token that reads and decodes the JPEG cooperatively.
+    pub fn prepare_picture(&self, db: &Database<'_>, digest: &str) -> Result<PreparedPicture> {
+        check_session(db, self.session)?;
+        valid_digest(digest).then_some(()).ok_or(DbError::Invalid)?;
+        Ok(PreparedPicture {
+            root: db.profile().works_dir()?,
+            card: self.card.clone(),
+            digest: digest.to_owned(),
+        })
+    }
+
     /// The editor can hold a newer text than this draft, so the digest need
     /// not be referenced here. Only this note's own pictures can be selected.
     pub fn picture(&self, db: &Database<'_>, digest: &str) -> Result<Option<image::RgbaImage>> {
-        check_session(db, self.session)?;
-        valid_digest(digest).then_some(()).ok_or(DbError::Invalid)?;
-        decode_picture(db, &self.card, digest)
+        self.prepare_picture(db, digest)?
+            .decode(&CancelToken::new())
+    }
+}
+
+/// Verified off-writer handle to read and decode one note attachment without
+/// holding the profile writer thread.
+pub struct PreparedPicture {
+    root: PathBuf,
+    card: Card,
+    digest: String,
+}
+
+impl PreparedPicture {
+    pub fn decode(self, cancel: &CancelToken) -> Result<Option<image::RgbaImage>> {
+        (!cancel.is_cancelled())
+            .then_some(())
+            .ok_or(DbError::Stale)?;
+        let Some(bytes) = read_frame_bytes(&self.root, &self.card, &self.digest)? else {
+            return Ok(None);
+        };
+        (!cancel.is_cancelled())
+            .then_some(())
+            .ok_or(DbError::Stale)?;
+        let image = decode_frame(&self.digest, &bytes)?.into_rgba8();
+        (!cancel.is_cancelled())
+            .then_some(())
+            .ok_or(DbError::Stale)?;
+        Ok(Some(image))
     }
 }
 
@@ -1639,11 +1680,7 @@ pub enum FrameIssue {
     Damaged(String),
 }
 
-fn read_frame(
-    root: &Path,
-    card: &Card,
-    digest: &str,
-) -> Result<Option<(Vec<u8>, image::DynamicImage)>> {
+fn read_frame_bytes(root: &Path, card: &Card, digest: &str) -> Result<Option<Vec<u8>>> {
     let path = root.join(card.frame_name(digest));
     if crate::profile::single_file(&path)
         .map_err(|_| DbError::Corrupt)?
@@ -1651,12 +1688,18 @@ fn read_frame(
     {
         return Ok(None);
     }
-    let Some(bytes) =
-        fs_util::read_regular_file_bounded(&path, IMAGE_LIMIT).map_err(|err| match err.kind() {
-            io::ErrorKind::InvalidInput | io::ErrorKind::IsADirectory => DbError::Corrupt,
-            _ => DbError::from(err),
-        })?
-    else {
+    fs_util::read_regular_file_bounded(&path, IMAGE_LIMIT).map_err(|err| match err.kind() {
+        io::ErrorKind::InvalidInput | io::ErrorKind::IsADirectory => DbError::Corrupt,
+        _ => DbError::from(err),
+    })
+}
+
+fn read_frame(
+    root: &Path,
+    card: &Card,
+    digest: &str,
+) -> Result<Option<(Vec<u8>, image::DynamicImage)>> {
+    let Some(bytes) = read_frame_bytes(root, card, digest)? else {
         return Ok(None);
     };
     let pixels = decode_frame(digest, &bytes)?;
@@ -1689,21 +1732,39 @@ fn export_destination(db: &Database<'_>, path: &Path) -> Result<PathBuf> {
     }
 }
 
-impl Note {
-    /// The owning desktop window can lose its selection while the archive
-    /// is being assembled. Revocation drops the staging file. Recheck the
-    /// exact note, destination and caller after syncing, before publication.
-    pub fn export_checked(
-        &self,
-        db: &Database<'_>,
-        path: &Path,
-        mut active: impl FnMut() -> bool,
-    ) -> Result<Vec<FrameIssue>> {
+/// Verified snapshot of a note export assembled on the profile writer so
+/// heavy frame reads, ZIP writing, and `sync_all` can run off-writer.
+pub struct PreparedExport {
+    session: u64,
+    revision: u64,
+    doc: Document,
+    markdown: String,
+    own_media: Option<String>,
+    path: PathBuf,
+    target: PathBuf,
+    root: PathBuf,
+}
+
+/// A fully written, synced temporary ZIP archive ready for final revision
+/// verification and non-clobbering publication on the profile writer.
+/// Dropping without publishing safely cleans up only our own scratch file.
+pub struct StagedExport {
+    session: u64,
+    revision: u64,
+    doc: Document,
+    path: PathBuf,
+    target: PathBuf,
+    root: PathBuf,
+    staged: Staged,
+    issues: Vec<FrameIssue>,
+}
+
+impl PreparedExport {
+    /// Assemble and sync the ZIP archive off the profile writer, checking
+    /// `active()` before each attachment so cancellation aborts promptly.
+    pub fn stage(self, mut active: impl FnMut() -> bool) -> Result<StagedExport> {
         active().then_some(()).ok_or(DbError::Stale)?;
-        self.verify(db)?;
-        let (target, root) = (export_destination(db, path)?, db.profile().works_dir()?);
-        active().then_some(()).ok_or(DbError::Stale)?;
-        let mut staged = Staged::new(target.parent().ok_or(DbError::Invalid)?)?;
+        let mut staged = Staged::new(self.target.parent().ok_or(DbError::Invalid)?)?;
         let mut zip = ZipWriter::new(staged.file()?);
         let options = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Stored)
@@ -1715,19 +1776,7 @@ impl Note {
         };
         let refs = References::read(&self.markdown);
         let has_bare_times = refs.times.iter().any(|link| link.media.is_none());
-        // Use only the exact indexed revision. A same-name replacement at
-        // its old path is neither its content identity nor a file grant.
-        let own_media =
-            match self.target() {
-                NoteTarget::Media(key) if has_bare_times => LibraryIndex::entry(db, key)
-                    .ok()
-                    .and_then(|entry| match entry.location {
-                        Location::Local(file) => Some(hex_encode(&file.digest)),
-                        Location::Remote { .. } => None,
-                    }),
-                _ => None,
-            };
-        let unresolved_time_lines = if has_bare_times && own_media.is_none() {
+        let unresolved_time_lines = if has_bare_times && self.own_media.is_none() {
             References::timed_lines(&self.markdown)
                 .into_iter()
                 .filter_map(|(row, time)| time.media.is_none().then_some(row + 1))
@@ -1736,12 +1785,15 @@ impl Note {
             BTreeSet::new()
         };
         add("original.md", self.markdown.as_bytes())?;
-        add("note.md", refs.portable(own_media.as_deref()).as_bytes())?;
+        add(
+            "note.md",
+            refs.portable(self.own_media.as_deref()).as_bytes(),
+        )?;
         let (mut issues, mut available, frames) =
             (Vec::new(), FRAME_BUDGET, refs.frames().collect::<Vec<_>>());
         for &digest in &frames {
             active().then_some(()).ok_or(DbError::Stale)?;
-            match read_frame(&root, &self.doc.card, digest) {
+            match read_frame(&self.root, &self.doc.card, digest) {
                 Ok(None) => issues.push(FrameIssue::Missing(digest.to_owned())),
                 Err(DbError::Corrupt) => issues.push(FrameIssue::Damaged(digest.to_owned())),
                 Err(err) => return Err(err),
@@ -1770,16 +1822,87 @@ impl Note {
         };
         add("note.json", &encode(&summary)?)?;
         zip.finish().map_err(|_| DbError::Storage)?;
+        staged.file()?.sync_all()?;
+        active().then_some(()).ok_or(DbError::Stale)?;
+        Ok(StagedExport {
+            session: self.session,
+            revision: self.revision,
+            doc: self.doc,
+            path: self.path,
+            target: self.target,
+            root: self.root,
+            staged,
+            issues,
+        })
+    }
+}
+
+impl StagedExport {
+    /// Revalidate the exact note revision, works directory, destination path,
+    /// and caller activity under the profile publish guard before renaming.
+    pub fn publish(
+        self,
+        db: &Database<'_>,
+        mut active: impl FnMut() -> bool,
+    ) -> Result<Vec<FrameIssue>> {
         let _guard = db.profile().publish_guard()?;
-        staged.publish(&target, || {
-            self.verify(db)?;
-            (db.profile().works_dir()? == root
-                && export_destination(db, path)? == target
+        self.staged.publish(&self.target, || {
+            verify_note_ref(db, self.session, self.revision, &self.doc)?;
+            (db.profile().works_dir()? == self.root
+                && export_destination(db, &self.path)? == self.target
                 && active())
             .then_some(())
             .ok_or(DbError::Stale)
         })?;
-        Ok(issues)
+        Ok(self.issues)
+    }
+}
+
+impl Note {
+    /// Validate this note revision, export destination, and any media digest
+    /// binding on the profile writer so archive assembly can run off-writer.
+    pub fn prepare_export(&self, db: &Database<'_>, path: &Path) -> Result<PreparedExport> {
+        self.verify(db)?;
+        let (target, root) = (export_destination(db, path)?, db.profile().works_dir()?);
+        let refs = References::read(&self.markdown);
+        let has_bare_times = refs.times.iter().any(|link| link.media.is_none());
+        // Use only the exact indexed revision. A same-name replacement at
+        // its old path is neither its content identity nor a file grant.
+        let own_media =
+            match self.target() {
+                NoteTarget::Media(key) if has_bare_times => LibraryIndex::entry(db, key)
+                    .ok()
+                    .and_then(|entry| match entry.location {
+                        Location::Local(file) => Some(hex_encode(&file.digest)),
+                        Location::Remote { .. } => None,
+                    }),
+                _ => None,
+            };
+        Ok(PreparedExport {
+            session: self.session,
+            revision: self.revision,
+            doc: self.doc.clone(),
+            markdown: self.markdown.clone(),
+            own_media,
+            path: path.to_owned(),
+            target,
+            root,
+        })
+    }
+
+    /// The owning desktop window can lose its selection while the archive
+    /// is being assembled. Revocation drops the staging file. Recheck the
+    /// exact note, destination and caller after syncing, before publication.
+    pub fn export_checked(
+        &self,
+        db: &Database<'_>,
+        path: &Path,
+        mut active: impl FnMut() -> bool,
+    ) -> Result<Vec<FrameIssue>> {
+        active().then_some(()).ok_or(DbError::Stale)?;
+        let prepared = self.prepare_export(db, path)?;
+        let staged = prepared.stage(&mut active)?;
+        staged.publish(db, active)
     }
 }
 
