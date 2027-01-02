@@ -5,6 +5,7 @@ mod player;
 
 use super::{
     Event, Key, Publication,
+    listener::Backend,
     remote::{Remote, SendEvent},
 };
 use gpui::{App, Window};
@@ -13,7 +14,6 @@ use std::sync::Arc;
 
 pub(super) struct Controls {
     send: SendEvent,
-    selected: Option<(LoadId, Arc<Remote>)>,
     changes: async_channel::Sender<Option<Arc<Remote>>>,
 }
 
@@ -39,51 +39,74 @@ impl Controls {
         .detach();
         Self {
             send: Arc::new(send),
-            selected: None,
             changes,
         }
     }
+}
 
-    pub(super) fn active(&self) -> bool {
-        !self.changes.is_closed() && self.selected.as_ref().is_some_and(|(_, r)| r.active())
+impl Backend for Controls {
+    type Target = ();
+    type Session = (LoadId, Arc<Remote>);
+    type ActiveHandle = Arc<Remote>;
+
+    fn extract_target(_: &Window) -> Option<Self::Target> {
+        Some(())
     }
 
-    pub(super) fn close(&mut self) {
-        if let Some((_, input)) = self.selected.take() {
-            input.retire();
-            let _ = self.changes.force_send(None);
-        }
+    fn session_load((id, _): &Self::Session) -> LoadId {
+        *id
     }
 
-    pub(super) fn revoke(&mut self, next: LoadId) {
-        if let Some((id, current)) = &self.selected {
-            if *id != next {
-                self.close();
-            } else {
-                current.suspend();
-            }
-        }
+    fn session_matches((old, _): &Self::Session, (): Self::Target, load: LoadId) -> bool {
+        *old == load
     }
 
-    pub(super) fn publish(&mut self, _: &Window, id: LoadId, state: Publication) {
+    fn open(&self, (): Self::Target, load: LoadId, state: Publication) -> Option<Self::Session> {
+        (!self.changes.is_closed())
+            .then(|| (load, Arc::new(Remote::new(state, Arc::clone(&self.send)))))
+    }
+
+    fn publish(
+        &self,
+        (_, remote): &mut Self::Session,
+        state: Publication,
+    ) -> Result<Option<Self::ActiveHandle>, ()> {
         if state.playing.is_none() || self.changes.is_closed() {
-            self.close();
-            return;
+            return Err(());
         }
-        if self.selected.as_ref().is_some_and(|(old, _)| *old != id) {
-            self.close();
+        remote.update(state);
+        let _ = self.changes.force_send(Some(Arc::clone(remote)));
+        Ok(Some(Arc::clone(remote)))
+    }
+
+    fn revoke_handle(
+        &self,
+        old_load: LoadId,
+        remote: Self::ActiveHandle,
+        next: Option<LoadId>,
+    ) -> Option<Self::ActiveHandle> {
+        if next != Some(old_load) {
+            remote.retire();
+            let _ = self.changes.force_send(None);
+            None
+        } else {
+            remote.suspend();
+            Some(remote)
         }
-        let (_, input) = self
-            .selected
-            .get_or_insert_with(|| (id, Arc::new(Remote::new(state, Arc::clone(&self.send)))));
-        input.update(state);
-        let _ = self.changes.force_send(Some(Arc::clone(input)));
+    }
+
+    fn close_session(&self, (_, remote): Self::Session) {
+        remote.retire();
+        let _ = self.changes.force_send(None);
+    }
+
+    fn is_active(&self, active: Option<&Self::ActiveHandle>) -> bool {
+        !self.changes.is_closed() && active.is_some_and(|r| r.active())
     }
 }
 
 impl Drop for Controls {
     fn drop(&mut self) {
-        self.close();
         self.changes.close();
     }
 }

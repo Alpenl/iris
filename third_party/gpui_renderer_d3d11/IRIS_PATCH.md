@@ -9,27 +9,14 @@ This directory holds a minimal vendored copy of `gpui_renderer_d3d11` wired via 
 - **Upstream repository:** `https://github.com/zed-industries/gpui`
 - **Introduced in Iris commit:** `8c7481ae` (`fix(player): compose Windows media and controls in one window`)
 
-## Exact Delta (1 line)
+## Exact Deltas
 
-Only a single boolean argument in `src/directx_renderer.rs` differs from upstream `gpui_renderer_d3d11 0.3.0`:
+1. **DirectComposition upper-layer target (`src/directx_renderer.rs`)**:
+   Switches `CreateTargetForHwnd(hwnd, false)` to `CreateTargetForHwnd(hwnd, true)` so GPUI composites above Iris's lower native media target on the same `HWND`.
+2. **Device-lost recovery safety (`src/directx_devices.rs`, `src/directx_renderer.rs`)**:
+   Stores `disable_direct_composition` immutably inside `directx_devices::recovery::RecoveryState` so a transient failure on the first recovery attempt after releasing old targets never permanently disables DirectComposition (`topmost = true`) on subsequent retries; keeps `skip_draws = true` (refusing `mark_drawable()` while GPU resources are absent) and converts `.expect`/`.unwrap` in `pre_draw`/`present`/`DirectComposition::new` to fallible `Result` errors so failed recovery never panics on later frames.
 
-```diff
---- a/src/directx_renderer.rs
-+++ b/src/directx_renderer.rs
-@@ -1082,7 +1082,9 @@
- impl DirectComposition {
-     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
-         let comp_device = get_comp_device(dxgi_device)?;
--        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
-+        // Iris modification: keep the lower target free for native media.
-+        // This orders the two visual trees inside one HWND, not on the desktop.
-+        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
-         let comp_visual = unsafe { comp_device.CreateVisual() }?;
-
-         Ok(Self {
-```
-
-All other files (`Cargo.toml`, `build.rs`, `src/gpui_renderer_d3d11.rs`, `src/directx_atlas.rs`, `src/directx_devices.rs`, `src/shaders.hlsl`, `LICENSE-APACHE`, `NOTICE`) are unmodified from upstream `gpui_renderer_d3d11 0.3.0`.
+All other files (`Cargo.toml`, `build.rs`, `src/gpui_renderer_d3d11.rs`, `src/directx_atlas.rs`, `src/shaders.hlsl`, `LICENSE-APACHE`, `NOTICE`) are unmodified from upstream `gpui_renderer_d3d11 0.3.0`.
 
 ## Why This Patch Is Required
 

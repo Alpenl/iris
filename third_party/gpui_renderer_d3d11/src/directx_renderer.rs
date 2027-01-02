@@ -65,7 +65,8 @@ use windows::{
 
 use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
-use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
+use crate::directx_devices::DirectXDevices;
+use crate::directx_devices::recovery::{DrawGate, RecoveryState};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -86,11 +87,10 @@ pub struct D3D11Renderer {
     width: u32,
     height: u32,
 
-    /// Whether we want to skip drwaing due to device lost events.
-    ///
-    /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
-    /// meaning we lost all the allocated gpu textures and scene resources.
-    skip_draws: bool,
+    /// Tracks immutable DirectComposition configuration and draw readiness
+    /// across device-lost recovery attempts so retries never flip composition
+    /// mode and failed recovery never panics on subsequent frames.
+    recovery: RecoveryState,
 }
 
 /// Direct3D objects
@@ -214,8 +214,12 @@ impl D3D11Renderer {
         let direct_composition = if disable_direct_composition {
             None
         } else {
-            let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), hwnd)
-                .context("Creating DirectComposition")?;
+            let dxgi_device = devices
+                .dxgi_device
+                .as_ref()
+                .context("DXGI device missing for DirectComposition")?;
+            let composition =
+                DirectComposition::new(dxgi_device, hwnd).context("Creating DirectComposition")?;
             composition
                 .set_swap_chain(&resources.swap_chain)
                 .context("Setting swap chain for DirectComposition")?;
@@ -234,7 +238,7 @@ impl D3D11Renderer {
             invalidate_devices,
             width: 1,
             height: 1,
-            skip_draws: false,
+            recovery: RecoveryState::new(disable_direct_composition),
         })
     }
 
@@ -244,11 +248,11 @@ impl D3D11Renderer {
     }
 
     fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
-        let resources = self.resources.as_ref().expect("resources missing");
+        let resources = self.resources.as_ref().context("resources missing")?;
         let device_context = &self
             .devices
             .as_ref()
-            .expect("devices missing")
+            .context("devices missing")?
             .device_context;
         let FontRenderingParams {
             gamma_ratios,
@@ -258,7 +262,10 @@ impl D3D11Renderer {
         } = self.font_rendering_params;
         update_buffer(
             device_context,
-            self.globals.global_params_buffer.as_ref().unwrap(),
+            self.globals
+                .global_params_buffer
+                .as_ref()
+                .context("global params buffer missing")?,
             &[GlobalParams {
                 gamma_ratios,
                 viewport_size: [resources.viewport.Width, resources.viewport.Height],
@@ -313,7 +320,7 @@ impl D3D11Renderer {
         let result = unsafe {
             self.resources
                 .as_ref()
-                .expect("resources missing")
+                .context("resources missing")?
                 .swap_chain
                 .Present(0, DXGI_PRESENT(0))
         };
@@ -321,78 +328,37 @@ impl D3D11Renderer {
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        try_to_recover_from_device_lost(|| {
-            self.handle_device_lost_impl(directx_devices)
-                .context("D3D11Renderer handling device lost")
-        })
-    }
+        let hwnd = self.hwnd;
+        let width = self.width;
+        let height = self.height;
+        let atlas = &self.atlas;
+        let devices_slot = &mut self.devices;
+        let resources_slot = &mut self.resources;
+        let globals_slot = &mut self.globals;
+        let pipelines_slot = &mut self.pipelines;
+        let direct_composition_slot = &mut self.direct_composition;
 
-    fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        let disable_direct_composition = self.direct_composition.is_none();
-
-        unsafe {
-            #[cfg(debug_assertions)]
-            if let Some(devices) = &self.devices {
-                report_live_objects(&devices.device)
-                    .context("Failed to report live objects after device lost")
-                    .log_err();
-            }
-
-            self.resources.take();
-            if let Some(devices) = &self.devices {
-                devices.device_context.OMSetRenderTargets(None, None);
-                devices.device_context.ClearState();
-                devices.device_context.Flush();
-                #[cfg(debug_assertions)]
-                report_live_objects(&devices.device)
-                    .context("Failed to report live objects after device lost")
-                    .log_err();
-            }
-
-            self.direct_composition.take();
-            self.devices.take();
-        }
-
-        let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
-            .context("Recreating DirectX devices")?;
-        let resources = DirectXResources::new(
-            &devices,
-            self.width,
-            self.height,
-            self.hwnd,
-            disable_direct_composition,
-        )
-        .context("Creating DirectX resources")?;
-        let globals = DirectXGlobalElements::new(&devices.device)
-            .context("Creating DirectXGlobalElements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
-            .context("Creating DirectXRenderPipelines")?;
-
-        let direct_composition = if disable_direct_composition {
-            None
-        } else {
-            let composition =
-                DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), self.hwnd)?;
-            composition.set_swap_chain(&resources.swap_chain)?;
-            Some(composition)
-        };
-
-        self.atlas
-            .handle_device_lost(&devices.device, &devices.device_context);
-
-        unsafe {
-            devices.device_context.OMSetRenderTargets(
-                Some(slice::from_ref(&resources.render_target_view)),
-                resources.depth_stencil_view.as_ref(),
-            );
-        }
-        self.devices = Some(devices);
-        self.resources = Some(resources);
-        self.globals = globals;
-        self.pipelines = pipelines;
-        self.direct_composition = direct_composition;
-        self.skip_draws = true;
-        Ok(())
+        self.recovery
+            .recover(
+                |disable_direct_composition| {
+                    rebuild_after_device_lost(
+                        hwnd,
+                        width,
+                        height,
+                        atlas,
+                        directx_devices,
+                        disable_direct_composition,
+                        devices_slot,
+                        resources_slot,
+                        globals_slot,
+                        pipelines_slot,
+                        direct_composition_slot,
+                    )
+                    .context("D3D11Renderer handling device lost")
+                },
+                std::thread::sleep,
+            )
+            .context("Failed to recover from lost DirectX device after multiple attempts")
     }
 
     /// Renders and presents a scene unless drawing is paused after device recovery.
@@ -401,9 +367,9 @@ impl D3D11Renderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
-        if self.skip_draws {
-            // skip drawing this frame, we just recovered from a device lost event
-            // and so likely do not have the textures anymore that are required for drawing
+        if self.recovery.draw_gate() == DrawGate::Skip {
+            // Skip drawing this frame while recovering from device loss or when
+            // recovery failed and GPU resources remain absent.
             return Ok(());
         }
         self.render(scene, background_appearance)?;
@@ -524,7 +490,7 @@ impl D3D11Renderer {
         // tile references from the previous device; drawing before the forced
         // re-render rebuilds them panics in `DirectXAtlasTextures::texture`.
         anyhow::ensure!(
-            !self.skip_draws,
+            self.recovery.draw_gate() == DrawGate::Render,
             "render_to_image unavailable while recovering from a lost device"
         );
         self.render(scene, background_appearance)?;
@@ -944,8 +910,82 @@ impl D3D11Renderer {
 
     /// Resumes drawing after the scene has been rebuilt with the recovered device.
     pub fn mark_drawable(&mut self) {
-        self.skip_draws = false;
+        self.recovery.mark_drawable();
     }
+}
+
+fn rebuild_after_device_lost(
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+    atlas: &Arc<DirectXAtlas>,
+    directx_devices: &DirectXDevices,
+    disable_direct_composition: bool,
+    devices_slot: &mut Option<DirectXRendererDevices>,
+    resources_slot: &mut Option<DirectXResources>,
+    globals_slot: &mut DirectXGlobalElements,
+    pipelines_slot: &mut DirectXRenderPipelines,
+    direct_composition_slot: &mut Option<DirectComposition>,
+) -> Result<()> {
+    unsafe {
+        #[cfg(debug_assertions)]
+        if let Some(devices) = devices_slot.as_ref() {
+            report_live_objects(&devices.device)
+                .context("Failed to report live objects after device lost")
+                .log_err();
+        }
+
+        resources_slot.take();
+        if let Some(devices) = devices_slot.as_ref() {
+            devices.device_context.OMSetRenderTargets(None, None);
+            devices.device_context.ClearState();
+            devices.device_context.Flush();
+            #[cfg(debug_assertions)]
+            report_live_objects(&devices.device)
+                .context("Failed to report live objects after device lost")
+                .log_err();
+        }
+
+        direct_composition_slot.take();
+        devices_slot.take();
+    }
+
+    let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
+        .context("Recreating DirectX devices")?;
+    let resources =
+        DirectXResources::new(&devices, width, height, hwnd, disable_direct_composition)
+            .context("Creating DirectX resources")?;
+    let globals =
+        DirectXGlobalElements::new(&devices.device).context("Creating DirectXGlobalElements")?;
+    let pipelines =
+        DirectXRenderPipelines::new(&devices.device).context("Creating DirectXRenderPipelines")?;
+
+    let direct_composition = if disable_direct_composition {
+        None
+    } else {
+        let dxgi_device = devices
+            .dxgi_device
+            .as_ref()
+            .context("DXGI device missing for DirectComposition")?;
+        let composition = DirectComposition::new(dxgi_device, hwnd)?;
+        composition.set_swap_chain(&resources.swap_chain)?;
+        Some(composition)
+    };
+
+    atlas.handle_device_lost(&devices.device, &devices.device_context);
+
+    unsafe {
+        devices.device_context.OMSetRenderTargets(
+            Some(slice::from_ref(&resources.render_target_view)),
+            resources.depth_stencil_view.as_ref(),
+        );
+    }
+    *devices_slot = Some(devices);
+    *resources_slot = Some(resources);
+    *globals_slot = globals;
+    *pipelines_slot = pipelines;
+    *direct_composition_slot = direct_composition;
+    Ok(())
 }
 
 impl DirectXResources {

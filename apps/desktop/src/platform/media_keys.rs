@@ -5,7 +5,7 @@ mod buttons;
 mod gate;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 mod listener;
 #[cfg(target_os = "macos")]
 mod macos;
