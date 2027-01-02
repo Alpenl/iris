@@ -1,4 +1,4 @@
-use super::super::{Motion, ab_loop::Request};
+use super::super::{Motion, PendingReply, ab_loop::Request};
 use super::*;
 use iris_core::AbLoop;
 
@@ -52,7 +52,8 @@ fn request_clock(
 ) {
     assert!(r.ready());
     r.chapter_command(action, c);
-    r.pending = Some(action);
+    let id = r.alloc_id();
+    r.pending = Some(PendingReply { id, action });
     r.motion = Motion::begin(action, c.state.position, now);
     r.chapter_event(&Event::Seek);
     r.motion.as_mut().unwrap().observe(&Event::Seek);

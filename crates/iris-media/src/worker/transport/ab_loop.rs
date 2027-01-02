@@ -37,6 +37,7 @@ pub(super) struct Change {
     action: Action,
     target: AbLoop,
     step: Step,
+    serial: u64,
     deadline: Instant,
 }
 
@@ -65,12 +66,13 @@ fn plan(from: AbLoop, to: AbLoop) -> Option<(Request, Step)> {
 impl Receipts {
     fn send_loop(
         &mut self,
-        change: Change,
+        mut change: Change,
         request: Request,
         issue: impl FnOnce(u64, Request) -> bool,
     ) -> bool {
-        self.last = self.next_id();
-        issue(self.last, request) && {
+        let id = self.alloc_id();
+        issue(id, request) && {
+            change.serial = id;
             self.loop_change = Some(change);
             true
         }
@@ -98,6 +100,7 @@ impl Receipts {
             action,
             target: AbLoop::Off,
             step,
+            serial: 0,
             deadline: Instant::now() + Duration::from_secs(3),
         };
         (!self.send_loop(change, write, issue)).then_some(action)
@@ -162,7 +165,7 @@ impl Receipts {
             else {
                 return Ok(None);
             };
-            if *id != self.last {
+            if *id != change.serial {
                 return Ok(None);
             }
             self.loop_change = None;
@@ -186,7 +189,7 @@ impl Receipts {
         let Event::CommandReply { id, error } = *event else {
             return Ok(None);
         };
-        if id != self.last {
+        if id != change.serial {
             return Ok(None);
         }
         self.loop_change = None;

@@ -4,8 +4,8 @@
 //! seekable range at the actual frame, then present that frame from the
 //! filled range. Only the subsequent sub-seek can satisfy the user input.
 use super::{
-    Action, BUSY_WAIT, Duration, Error, Event, Format, Instant, Motion, Mpv, Observed, Receipts,
-    Request, SubtitleAction, Value, Waiting,
+    Action, BUSY_WAIT, Duration, Error, Event, Format, Instant, Motion, Mpv, Observed,
+    PendingReply, Receipts, Request, SubtitleAction, Value, Waiting,
 };
 
 // In mpv's prune_old_packets, zero disables borrowing. One byte
@@ -38,6 +38,7 @@ pub(super) struct Preparation {
     frame: Duration,
     deadline: Instant,
     phase: Phase,
+    serial: u64,
     reply: Option<bool>,
 }
 
@@ -66,23 +67,18 @@ impl Preparation {
         )
     }
 
-    fn new(request: SubtitleAction, frame: Duration, now: Instant) -> Self {
+    fn new(request: SubtitleAction, frame: Duration, serial: u64, now: Instant) -> Self {
         Self {
             request,
             frame,
             deadline: now + Duration::from_secs(3),
             phase: Phase::Preroll,
+            serial,
             reply: None,
         }
     }
 
-    pub(super) fn observe(
-        &mut self,
-        last: u64,
-        current: &mut Observed,
-        event: &Event,
-        now: Instant,
-    ) {
+    pub(super) fn observe(&mut self, current: &mut Observed, event: &Event, now: Instant) {
         if let Phase::Refresh { retry_at } | Phase::Filling { retry_at } = &mut self.phase {
             if let Event::GetPropertyReply {
                 id,
@@ -90,7 +86,7 @@ impl Preparation {
                 value,
                 error,
             } = event
-                && *id == last
+                && *id == self.serial
                 && retry_at.is_none()
                 && self.reply.is_none()
             {
@@ -106,7 +102,7 @@ impl Preparation {
             return;
         }
         if let Event::CommandReply { id, error } = event
-            && *id == last
+            && *id == self.serial
         {
             self.reply = Some(*error == 0);
         }
@@ -120,8 +116,9 @@ impl Preparation {
         }
     }
 
-    fn restore(&mut self, proceed: bool, now: Instant) -> Next {
+    fn restore(&mut self, proceed: bool, serial: u64, now: Instant) -> Next {
         let until = now + Duration::from_secs(3);
+        self.serial = serial;
         self.reply = None;
         if matches!(
             self.phase,
@@ -161,9 +158,10 @@ impl Preparation {
                 // The second seek must be inside the newly filled range,
                 // not at the preroll's earlier keyframe boundary.
                 if !proceed || !valid {
-                    return Ok(self.restore(false, now));
+                    return Ok(self.restore(false, serial, now));
                 }
                 self.phase = Phase::Filling { retry_at: None };
+                self.serial = serial;
                 self.reply = None;
                 Next::ReadIdle
             } else if current.state.paused && current.state.position != self.frame {
@@ -173,6 +171,7 @@ impl Preparation {
                 self.phase = Phase::Recover(
                     Motion::begin(Action::Seek(self.frame), current.state.position, now).unwrap(),
                 );
+                self.serial = serial;
                 self.reply = None;
                 Next::Seek(self.frame)
             } else if proceed && valid && current.state.position == self.frame {
@@ -196,7 +195,7 @@ impl Preparation {
                 return Err(Error::Decoder);
             }
         } else if !valid || self.reply == Some(false) {
-            return Ok(self.restore(false, now));
+            return Ok(self.restore(false, serial, now));
         }
         // mpv's handle_update_cache can stop scheduling MP_EVENT_CACHE_UPDATE
         // on a paused frame while its last observed idle value is still false.
@@ -205,6 +204,7 @@ impl Preparation {
             && retry_at.is_some_and(|at| now >= at)
         {
             *retry_at = None;
+            self.serial = serial;
             return Ok(Next::ReadIdle);
         }
         if self.reply.is_none() {
@@ -213,6 +213,7 @@ impl Preparation {
         match &mut self.phase {
             Phase::Refresh { .. } => {
                 self.phase = Phase::Enabling;
+                self.serial = serial;
                 self.reply = None;
                 Ok(Next::Enable)
             }
@@ -230,6 +231,7 @@ impl Preparation {
                 } else {
                     Phase::Decode(motion)
                 };
+                self.serial = serial;
                 self.reply = None;
                 Ok(Next::Seek(self.frame))
             }
@@ -242,11 +244,12 @@ impl Preparation {
                         return if matches!(self.phase, Phase::Recover(_)) {
                             Err(Error::Decoder)
                         } else {
-                            Ok(self.restore(false, now))
+                            Ok(self.restore(false, serial, now))
                         };
                     }
                     Waiting::Settled if !current.seeking => {
                         motion.waiting = Waiting::CheckingClock(serial);
+                        self.serial = serial;
                         return Ok(Next::ReadClock);
                     }
                     Waiting::Confirmed if !current.seeking => {}
@@ -262,10 +265,11 @@ impl Preparation {
                 let proceed = valid && current.state.position == self.frame;
                 if matches!(self.phase, Phase::Prime(_)) && proceed {
                     self.phase = Phase::Refresh { retry_at: None };
+                    self.serial = serial;
                     self.reply = None;
                     return Ok(Next::ReadIdle);
                 }
-                Ok(self.restore(proceed, now))
+                Ok(self.restore(proceed, serial, now))
             }
             Phase::Restore { .. } | Phase::RestorePreroll { .. } => unreachable!(),
         }
@@ -288,7 +292,7 @@ impl Receipts {
             return Some(Action::Subtitle(request));
         }
         self.last = serial;
-        self.line = Some(Preparation::new(request, frame, Instant::now()));
+        self.line = Some(Preparation::new(request, frame, serial, Instant::now()));
         None
     }
 
@@ -342,30 +346,31 @@ impl Receipts {
                 {
                     return Ok(Some(action));
                 }
-                self.pending = Some(action);
+                self.last = serial;
+                self.pending = Some(PendingReply { id: serial, action });
                 self.motion = Some(Motion {
                     action,
                     origin: line.frame,
                     deadline: line.deadline,
                     waiting: Waiting::Seek,
                 });
-                self.last = serial;
                 return Ok(None);
             }
         };
+        self.last = serial;
         if result.is_err() {
             if matches!(next, Next::Restore | Next::RestorePreroll)
                 || matches!(line.phase, Phase::Recover(_))
             {
                 return Err(Error::Decoder);
             }
-            match line.restore(false, now) {
-                Next::RestorePreroll => Request::Restore.send(client, serial),
-                _ => client.command_with_reply(serial, &["set", BACK_BYTES, "0"]),
+            let restore_serial = self.alloc_id();
+            match line.restore(false, restore_serial, now) {
+                Next::RestorePreroll => Request::Restore.send(client, restore_serial),
+                _ => client.command_with_reply(restore_serial, &["set", BACK_BYTES, "0"]),
             }
             .map_err(|_| Error::Decoder)?;
         }
-        self.last = serial;
         self.line = Some(line);
         Ok(None)
     }
@@ -396,7 +401,7 @@ mod tests {
             .snapshot(frame)
             .seek_line(true, current.state.duration)
             .unwrap();
-        (Preparation::new(request, frame, now), current)
+        (Preparation::new(request, frame, 1, now), current)
     }
 
     fn reply(id: u64) -> Event {
@@ -413,12 +418,12 @@ mod tests {
     }
 
     fn frame(line: &mut Preparation, current: &mut Observed, id: u64, now: Instant) {
-        line.observe(id, current, &reply(id), now);
-        line.observe(id, current, &Event::PlaybackRestart, now);
+        line.observe(current, &reply(id), now);
+        line.observe(current, &Event::PlaybackRestart, now);
         assert_eq!(line.poll(current, id + 1, now), Ok(Next::Wait));
-        line.observe(id, current, &Event::Seek, now);
+        line.observe(current, &Event::Seek, now);
         assert_eq!(line.poll(current, id + 1, now), Ok(Next::Wait));
-        line.observe(id, current, &Event::PlaybackRestart, now);
+        line.observe(current, &Event::PlaybackRestart, now);
         assert_eq!(line.poll(current, id + 1, now), Ok(Next::ReadClock));
         let clock = |id| Event::GetPropertyReply {
             id,
@@ -426,9 +431,9 @@ mod tests {
             value: Value::Double(1.4),
             error: 0,
         };
-        line.observe(id + 1, current, &clock(id), now);
+        line.observe(current, &clock(id), now);
         assert_eq!(line.poll(current, id + 2, now), Ok(Next::Wait));
-        line.observe(id + 1, current, &clock(id + 1), now);
+        line.observe(current, &clock(id + 1), now);
     }
 
     #[test]
@@ -436,8 +441,9 @@ mod tests {
         let now = Instant::now();
         let (mut line, mut current) = paused(now);
         line.phase = Phase::Filling { retry_at: None };
+        line.serial = 6;
         let ordinary = Receipts::default().idle_wait();
-        line.observe(6, &mut current, &idle(6, false), now);
+        line.observe(&mut current, &idle(6, false), now);
         let mut receipts = Receipts {
             line: Some(line),
             ..Receipts::default()
@@ -446,7 +452,7 @@ mod tests {
         let line = receipts.line.as_mut().unwrap();
         let due = now + BUSY_WAIT;
         for _ in 0..100 {
-            line.observe(6, &mut current, &idle(6, true), now);
+            line.observe(&mut current, &idle(6, true), now);
             assert_eq!(
                 line.poll(&current, 7, due - Duration::from_nanos(1)),
                 Ok(Next::Wait)
@@ -456,9 +462,9 @@ mod tests {
         assert_eq!(receipts.idle_wait(), ordinary);
         let line = receipts.line.as_mut().unwrap();
         let later = due + BUSY_WAIT;
-        line.observe(7, &mut current, &idle(6, true), later);
+        line.observe(&mut current, &idle(6, true), later);
         assert_eq!(line.poll(&current, 8, later), Ok(Next::Wait));
-        line.observe(7, &mut current, &idle(7, true), later);
+        line.observe(&mut current, &idle(7, true), later);
         assert_eq!(line.poll(&current, 8, later), Ok(Next::Seek(line.frame)));
     }
 
@@ -476,16 +482,17 @@ mod tests {
         ] {
             let (mut line, mut current) = paused(now);
             line.phase = Phase::Filling { retry_at: None };
-            line.observe(6, &mut current, &event, now);
+            line.serial = 6;
+            line.observe(&mut current, &event, now);
             let at = if line.awaiting_cache_read() {
                 line.deadline
             } else {
                 now
             };
             assert_eq!(line.poll(&current, 7, at), Ok(Next::Restore));
-            line.observe(7, &mut current, &idle(6, true), at);
+            line.observe(&mut current, &idle(6, true), at);
             assert_eq!(line.poll(&current, 8, at), Ok(Next::Wait));
-            line.observe(7, &mut current, &reply(7), at);
+            line.observe(&mut current, &reply(7), at);
             assert_eq!(line.poll(&current, 8, at), Ok(Next::Reject));
         }
     }
@@ -495,25 +502,25 @@ mod tests {
         let now = Instant::now();
         let (mut line, mut current) = paused(now);
         assert!(matches!(line.phase, Phase::Preroll));
-        line.observe(1, &mut current, &reply(0), now);
+        line.observe(&mut current, &reply(0), now);
         assert_eq!(line.poll(&current, 2, now), Ok(Next::Wait));
-        line.observe(1, &mut current, &reply(1), now);
+        line.observe(&mut current, &reply(1), now);
         assert_eq!(line.poll(&current, 2, now), Ok(Next::Seek(line.frame)));
         frame(&mut line, &mut current, 2, now);
         assert_eq!(line.poll(&current, 4, now), Ok(Next::ReadIdle));
-        line.observe(4, &mut current, &idle(4, false), now);
+        line.observe(&mut current, &idle(4, false), now);
         assert_eq!(line.poll(&current, 5, now), Ok(Next::Wait));
         let now = now + BUSY_WAIT;
         assert_eq!(line.poll(&current, 5, now), Ok(Next::ReadIdle));
-        line.observe(5, &mut current, &idle(4, true), now);
+        line.observe(&mut current, &idle(4, true), now);
         assert_eq!(line.poll(&current, 6, now), Ok(Next::Wait));
-        line.observe(5, &mut current, &idle(5, true), now);
+        line.observe(&mut current, &idle(5, true), now);
         assert_eq!(line.poll(&current, 6, now), Ok(Next::Enable));
-        line.observe(6, &mut current, &reply(6), now);
+        line.observe(&mut current, &reply(6), now);
         assert_eq!(line.poll(&current, 7, now), Ok(Next::Seek(line.frame)));
         frame(&mut line, &mut current, 7, now);
         assert_eq!(line.poll(&current, 9, now), Ok(Next::RestorePreroll));
-        line.observe(9, &mut current, &reply(9), now);
+        line.observe(&mut current, &reply(9), now);
         assert_eq!(line.poll(&current, 10, now), Ok(Next::ReadIdle));
         for event in [
             idle(9, true),
@@ -524,16 +531,16 @@ mod tests {
             },
             Event::PlaybackRestart,
         ] {
-            line.observe(10, &mut current, &event, now);
+            line.observe(&mut current, &event, now);
             assert_eq!(line.poll(&current, 11, now), Ok(Next::Wait));
         }
-        line.observe(10, &mut current, &idle(10, true), now);
+        line.observe(&mut current, &idle(10, true), now);
         assert_eq!(line.poll(&current, 11, now), Ok(Next::Seek(line.frame)));
         frame(&mut line, &mut current, 11, now);
         assert_eq!(line.poll(&current, 13, now), Ok(Next::Restore));
-        line.observe(13, &mut current, &reply(10), now);
+        line.observe(&mut current, &reply(10), now);
         assert_eq!(line.poll(&current, 14, now), Ok(Next::Wait));
-        line.observe(13, &mut current, &reply(13), now);
+        line.observe(&mut current, &reply(13), now);
         assert_eq!(line.poll(&current, 14, now), Ok(Next::Submit));
         current.subtitles.embedded_selected(None);
         current.subtitles.embedded_selected(Some(1));
@@ -545,27 +552,22 @@ mod tests {
         let now = Instant::now();
         for fail_seek in [true, false] {
             let (mut line, mut current) = paused(now);
-            line.observe(1, &mut current, &reply(1), now);
+            line.observe(&mut current, &reply(1), now);
             assert_eq!(line.poll(&current, 2, now), Ok(Next::Seek(line.frame)));
             let serial = if fail_seek {
-                line.observe(
-                    2,
-                    &mut current,
-                    &Event::CommandReply { id: 2, error: -1 },
-                    now,
-                );
+                line.observe(&mut current, &Event::CommandReply { id: 2, error: -1 }, now);
                 3
             } else {
                 frame(&mut line, &mut current, 2, now);
                 assert_eq!(line.poll(&current, 4, now), Ok(Next::ReadIdle));
                 current.subtitles.embedded_selected(None);
-                line.observe(4, &mut current, &idle(4, true), now);
+                line.observe(&mut current, &idle(4, true), now);
                 5
             };
             assert_eq!(line.poll(&current, serial, now), Ok(Next::RestorePreroll));
-            line.observe(serial, &mut current, &reply(serial), now);
+            line.observe(&mut current, &reply(serial), now);
             assert_eq!(line.poll(&current, serial + 1, now), Ok(Next::Restore));
-            line.observe(serial + 1, &mut current, &reply(serial + 1), now);
+            line.observe(&mut current, &reply(serial + 1), now);
             assert_eq!(line.poll(&current, serial + 2, now), Ok(Next::Reject));
         }
     }
@@ -580,12 +582,13 @@ mod tests {
         ] {
             let (mut line, mut current) = paused(now);
             line.phase = Phase::Refresh { retry_at: None };
-            line.observe(1, &mut current, &idle(1, true), now);
+            line.serial = 1;
+            line.observe(&mut current, &idle(1, true), now);
             assert_eq!(line.poll(&current, 2, now), Ok(Next::Enable));
             let at = match event {
                 None => line.deadline,
                 Some(event) => {
-                    line.observe(2, &mut current, &event, now);
+                    line.observe(&mut current, &event, now);
                     if line.reply == Some(true) {
                         current.subtitles.embedded_selected(None);
                     }
@@ -598,9 +601,9 @@ mod tests {
                 line.poll(&current, 4, at + Duration::from_secs(3)),
                 Err(Error::Decoder)
             );
-            line.observe(3, &mut current, &reply(3), at);
+            line.observe(&mut current, &reply(3), at);
             assert_eq!(line.poll(&current, 4, at), Ok(Next::Restore));
-            line.observe(4, &mut current, &reply(4), at);
+            line.observe(&mut current, &reply(4), at);
             assert_eq!(line.poll(&current, 5, at), Ok(Next::Reject));
         }
     }
@@ -611,11 +614,12 @@ mod tests {
         for phase in [Phase::Prime, Phase::Buffer, Phase::Decode] {
             let (mut line, mut current) = paused(now);
             line.phase = phase(Motion::begin(Action::Seek(line.frame), line.frame, now).unwrap());
-            line.observe(6, &mut current, &reply(6), now);
-            line.observe(6, &mut current, &Event::PlaybackRestart, now);
+            line.serial = 6;
+            line.observe(&mut current, &reply(6), now);
+            line.observe(&mut current, &Event::PlaybackRestart, now);
             assert!(!current.seeking);
             assert_eq!(line.poll(&current, 7, line.deadline), Err(Error::Decoder));
-            line.observe(6, &mut current, &Event::Seek, now);
+            line.observe(&mut current, &Event::Seek, now);
             current.seeking = true;
             assert_eq!(line.poll(&current, 7, line.deadline), Err(Error::Decoder));
         }
@@ -627,17 +631,17 @@ mod tests {
         let (mut line, mut current) = paused(now);
         line.phase =
             Phase::Decode(Motion::begin(Action::Seek(line.frame), line.frame, now).unwrap());
+        line.serial = 6;
         current.subtitles.embedded_selected(None);
-        line.observe(6, &mut current, &reply(6), now);
+        line.observe(&mut current, &reply(6), now);
         assert_eq!(line.poll(&current, 7, now), Ok(Next::Wait));
-        line.observe(6, &mut current, &Event::Seek, now);
+        line.observe(&mut current, &Event::Seek, now);
         current.seeking = true;
         assert_eq!(line.poll(&current, 7, now), Ok(Next::Wait));
-        line.observe(6, &mut current, &Event::PlaybackRestart, now);
+        line.observe(&mut current, &Event::PlaybackRestart, now);
         current.seeking = false;
         assert_eq!(line.poll(&current, 7, now), Ok(Next::ReadClock));
         line.observe(
-            7,
             &mut current,
             &Event::GetPropertyReply {
                 id: 7,
@@ -648,7 +652,7 @@ mod tests {
             now,
         );
         assert_eq!(line.poll(&current, 8, now), Ok(Next::Restore));
-        line.observe(8, &mut current, &reply(8), now);
+        line.observe(&mut current, &reply(8), now);
         current.seeking = true;
         assert_eq!(line.poll(&current, 9, now), Ok(Next::Wait));
         current.seeking = false;
@@ -670,9 +674,9 @@ mod tests {
         line.reply = Some(true);
         current.state.position = Duration::from_secs(3);
         assert_eq!(line.poll(&current, 7, now), Ok(Next::RestorePreroll));
-        line.observe(7, &mut current, &reply(7), now);
+        line.observe(&mut current, &reply(7), now);
         assert_eq!(line.poll(&current, 8, now), Ok(Next::Restore));
-        line.observe(8, &mut current, &reply(8), now);
+        line.observe(&mut current, &reply(8), now);
         assert_eq!(
             line.poll(&current, 9, now),
             Ok(Next::Seek(Duration::from_millis(1400)))

@@ -28,12 +28,15 @@ const BUSY_WAIT: Duration = Duration::from_millis(10);
 pub(super) struct Receipts {
     // mpv request IDs belong to individual writes. A user command can
     // span multiple writes, retries or a later resume-clock check.
+    // `last` is strictly the monotonic request-ID allocator; each in-flight
+    // operation tracks its own expected reply ID.
     active: Option<Command>,
     deferred: Option<Command>,
     pub(super) finished: Vec<Receipt>,
     pub(super) output: AudioOutput,
     last: u64,
-    pending: Option<Action>,
+    pending: Option<PendingReply>,
+    pause: Option<PauseChange>,
     switching: Option<Switch>,
     resume_clock: Option<ResumeClock>,
     motion: Option<Motion>,
@@ -41,9 +44,53 @@ pub(super) struct Receipts {
     paused_chapter: Option<chapter::Paused>,
     loop_change: Option<ab_loop::Change>,
     levels: Option<Change>,
-    subtitle: Option<(super::subtitles::Edit, Instant)>,
-    decoding: Option<decoder::Change>,
-    adjustment: Option<adjustment::Change>,
+    subtitle: Option<SubtitleWrite>,
+    decoding: Option<(decoder::Change, u64)>,
+    adjustment: Option<(adjustment::Change, u64)>,
+}
+
+struct PendingReply {
+    id: u64,
+    action: Action,
+}
+
+/// Pause changes fence subsequent commands until both the command reply
+/// and the corresponding `PropertyChange("pause")` observation arrive, so
+/// queued motions/line seeks never dispatch against a stale paused state.
+struct PauseChange {
+    action: Action,
+    target: bool,
+    observed: bool,
+    deadline: Instant,
+}
+
+impl PauseChange {
+    fn new(action: Action, target: bool, observed: bool, now: Instant) -> Self {
+        Self {
+            action,
+            target,
+            observed,
+            deadline: now + Duration::from_secs(3),
+        }
+    }
+
+    fn observe(&mut self, event: &Event) {
+        if let Event::PropertyChange {
+            name,
+            value: Value::Flag(paused),
+            ..
+        } = event
+            && name == "pause"
+        {
+            self.observed = *paused == self.target;
+        }
+    }
+}
+
+struct SubtitleWrite {
+    action: Action,
+    edit: super::subtitles::Edit,
+    deadline: Instant,
 }
 
 /// mpv can merge consecutive backsteps and a seek clears the native
@@ -274,6 +321,9 @@ impl Receipts {
 
     fn restoring(&self) -> bool {
         self.switching.as_ref().is_some_and(Switch::restoring)
+            || self.subtitle.as_ref().is_some_and(|write| {
+                matches!(write.edit, super::subtitles::Edit::DisableRevokedTrack)
+            })
     }
 
     pub(super) fn observe(
@@ -294,17 +344,20 @@ impl Receipts {
             }
         }
         if let Some(line) = &mut self.line {
-            line.observe(self.last, current, event, now);
+            line.observe(current, event, now);
+        }
+        if let Some(pause) = &mut self.pause {
+            pause.observe(event);
         }
         self.chapter_event(event);
         self.output.observe(event, now);
         self.audio_event(event, current, now);
-        if let Some(change) = &mut self.adjustment {
-            change.observe(self.last, event);
+        if let Some((change, serial)) = &mut self.adjustment {
+            change.observe(*serial, event);
             return Ok(None);
         }
-        if let Some(change) = &mut self.decoding {
-            change.observe(self.last, event);
+        if let Some((change, serial)) = &mut self.decoding {
+            change.observe(*serial, event);
             return Ok(None);
         }
         if self.loop_change.is_some() {
@@ -318,16 +371,23 @@ impl Receipts {
             match self.reply(id, error) {
                 Reply::Retire => return Err(Error::Decoder),
                 Reply::Rejected(action) => return Ok(Some(action)),
-                Reply::Resume => return Ok(self.set_paused(client, false)),
+                Reply::Resume => return Ok(self.set_paused(client, false, current)),
                 Reply::Done | Reply::Stale => {}
             }
+        }
+        if self
+            .pause
+            .as_ref()
+            .is_some_and(|pause| self.pending.is_none() && pause.observed && now < pause.deadline)
+        {
+            self.pause = None;
         }
         Ok(None)
     }
 
     fn audio_event(&mut self, event: &Event, current: &mut Observed, now: Instant) {
         if let Some(change) = self.switching.as_mut() {
-            change.observe(self.last, event, current, now);
+            change.observe(event, current, now);
         }
         if let Some(clock) = self.resume_clock.as_mut() {
             clock.observe(event, now);
@@ -363,7 +423,7 @@ impl Receipts {
             }));
         }
         if self.switching.is_some() || self.resume_clock.is_some() {
-            let restoring = self.restoring();
+            let restoring = self.switching.as_ref().is_some_and(Switch::restoring);
             let resuming = self.resume_clock.is_some();
             let failure = self.poll_switch(current, Instant::now(), |serial, request| {
                 request.send(client, serial).is_ok()
@@ -382,6 +442,9 @@ impl Receipts {
         }
         if self.line.is_some() {
             return self.poll_line(client, current, Instant::now());
+        }
+        if let Some(failed) = self.poll_pause(current, Instant::now()) {
+            return Ok(Some(failed));
         }
         let serial = self.next_id();
         if self.pending.is_none()
@@ -441,7 +504,9 @@ impl Receipts {
             if failed == Action::FrameForward {
                 // The user still receives the original rejected action if
                 // the backend cannot enqueue the recovery command.
-                self.set_paused(client, true);
+                self.set_paused(client, true, current);
+            } else if failed == Action::Replay {
+                self.pause = None;
             }
             return Ok(Some(failed));
         }
@@ -451,34 +516,12 @@ impl Receipts {
         {
             return Ok(Some(failed));
         }
-        if let Some((edit, deadline)) = self.subtitle.take() {
-            if Instant::now() >= deadline {
-                self.pending = None;
-                return Ok(self.active.map(Command::action));
-            }
-            if self.pending.is_none() && current.subtitles.revoked(&edit) {
-                // The native write succeeded, but its sid may now refer to
-                // a different track. Disable it before admitting another
-                // command and reject the original choice, even on success.
-                let serial = self.next_id();
-                if client
-                    .command_with_reply(serial, &["set", "sid", "no"])
-                    .is_err()
-                {
-                    return Ok(self.active.map(Command::action));
-                }
-                self.last = serial;
-                self.pending = self.active.map(Command::action);
-                self.subtitle = Some((super::subtitles::Edit::DisableRevokedTrack, deadline));
-                return Ok(None);
-            }
-            if self.pending.is_some() || !current.subtitles.confirmed(&edit) {
-                self.subtitle = Some((edit, deadline));
-                return Ok(None);
-            }
-            if !current.subtitles.commit(edit) {
-                return Ok(self.active.map(Command::action));
-            }
+        if self.subtitle.is_some()
+            && let Some(failed) = self.poll_subtitle(current, Instant::now(), |id, args| {
+                client.command_with_reply(id, args).is_ok()
+            })?
+        {
+            return Ok(Some(failed));
         }
         if self.ready() {
             self.settle(None);
@@ -486,6 +529,70 @@ impl Receipts {
                 self.active = Some(command);
                 return Ok(self.submit(client, command, current));
             }
+        }
+        Ok(None)
+    }
+
+    fn poll_pause(&mut self, current: &Observed, now: Instant) -> Option<Action> {
+        let pause = self.pause.as_ref()?;
+        if now >= pause.deadline {
+            let action = self.pause.take().unwrap().action;
+            self.pending = None;
+            if self
+                .motion
+                .as_ref()
+                .is_some_and(|motion| motion.action == Action::Replay)
+            {
+                self.motion = None;
+            }
+            return Some(action);
+        }
+        if self.pending.is_none() && (pause.observed || current.state.paused == pause.target) {
+            self.pause = None;
+        }
+        None
+    }
+
+    fn poll_subtitle(
+        &mut self,
+        current: &mut Observed,
+        now: Instant,
+        issue: impl FnOnce(u64, &[&str]) -> bool,
+    ) -> Result<Option<Action>, Error> {
+        let Some(write) = self.subtitle.take() else {
+            return Ok(None);
+        };
+        if now >= write.deadline {
+            // A timed-out native subtitle write may still execute later in
+            // mpv, leaving sid or sub-delay diverged from the host model.
+            self.pending = None;
+            return Err(Error::Decoder);
+        }
+        if self.pending.is_none() && current.subtitles.revoked(&write.edit) {
+            // The native write succeeded, but its sid may now refer to
+            // a different track. Disable it with a fresh budget before
+            // admitting another command, and retire if cleanup fails.
+            let serial = self.alloc_id();
+            if !issue(serial, &["set", "sid", "no"]) {
+                return Err(Error::Decoder);
+            }
+            self.pending = Some(PendingReply {
+                id: serial,
+                action: write.action,
+            });
+            self.subtitle = Some(SubtitleWrite {
+                action: write.action,
+                edit: super::subtitles::Edit::DisableRevokedTrack,
+                deadline: now + Duration::from_secs(3),
+            });
+            return Ok(None);
+        }
+        if self.pending.is_some() || !current.subtitles.confirmed(&write.edit) {
+            self.subtitle = Some(write);
+            return Ok(None);
+        }
+        if !current.subtitles.commit(write.edit) {
+            return Ok(Some(write.action));
         }
         Ok(None)
     }
@@ -513,6 +620,7 @@ impl Receipts {
     fn ready(&self) -> bool {
         !self.output.busy()
             && self.pending.is_none()
+            && self.pause.is_none()
             && self.switching.is_none()
             && self.motion.is_none()
             && self.line.is_none()
@@ -530,11 +638,11 @@ impl Receipts {
     pub(super) fn adjustment_redraw(&self) -> bool {
         self.adjustment
             .as_ref()
-            .is_some_and(adjustment::Change::redraw)
+            .is_some_and(|(change, _)| change.redraw())
     }
 
     pub(super) fn adjustment_presented(&mut self, now: Instant) -> bool {
-        let Some(change) = self.adjustment.take_if(|c| c.presented(now)) else {
+        let Some((change, _)) = self.adjustment.take_if(|(change, _)| change.presented(now)) else {
             return false;
         };
         self.settle(change.restoring().then(|| change.action()));
@@ -549,12 +657,13 @@ impl Receipts {
     ) -> Option<Action> {
         loop {
             let serial = self.next_id();
-            let change = self.adjustment.as_mut()?;
+            let (change, expected) = self.adjustment.as_mut()?;
             match change.poll(current, now) {
                 adjustment::Progress::Send(request) => {
                     let sent = request.send(client, serial);
                     change.sent(request, sent);
                     if sent {
+                        *expected = serial;
                         self.last = serial;
                         return None;
                     }
@@ -569,11 +678,11 @@ impl Receipts {
                 adjustment::Progress::Reject => break,
             }
         }
-        self.adjustment.take().map(|change| change.action())
+        self.adjustment.take().map(|(change, _)| change.action())
     }
 
     pub(super) fn decoder_action(&self) -> Option<Action> {
-        self.decoding.as_ref().map(|change| change.action)
+        self.decoding.as_ref().map(|(change, _)| change.action)
     }
 
     fn poll_decoder(
@@ -583,7 +692,7 @@ impl Receipts {
         issue: impl FnOnce(u64, decoder::Request) -> bool,
     ) -> Option<Action> {
         let id = self.next_id();
-        let change = self.decoding.as_mut()?;
+        let (change, expected) = self.decoding.as_mut()?;
         match change.poll(current, now) {
             decoder::Progress::Wait => return None,
             decoder::Progress::Applied => {
@@ -591,12 +700,13 @@ impl Receipts {
                 return None;
             }
             decoder::Progress::Send(request) if issue(id, request) => {
+                *expected = id;
                 self.last = id;
                 return None;
             }
             decoder::Progress::Rejected | decoder::Progress::Send(_) => {}
         }
-        self.decoding.take().map(|change| change.action)
+        self.decoding.take().map(|(change, _)| change.action)
     }
 
     fn poll_motion(&mut self, current: &Observed, now: Instant) -> Result<Option<Action>, Error> {
@@ -659,13 +769,8 @@ impl Receipts {
                 change.poll(current, self.pending.is_some(), now),
             )
         } else {
-            // A resumed clock query has its own receipt. Never displace a
-            // control awaiting its command reply from the same player.
             let clock = self.resume_clock.as_mut()?;
-            (
-                clock.action,
-                clock.poll(current, now, self.pending.is_none().then_some(serial)),
-            )
+            (clock.action, clock.poll(current, now, serial))
         };
         match progress {
             Progress::Wait => return None,
@@ -681,9 +786,12 @@ impl Receipts {
             }
             Progress::Send(request) => {
                 self.last = serial;
-                if issue(self.last, request) {
+                if issue(serial, request) {
+                    if let Some(change) = self.switching.as_mut() {
+                        change.sent(serial);
+                    }
                     if !matches!(request, Request::SampleRate | Request::Clock) {
-                        self.pending = Some(action);
+                        self.pending = Some(PendingReply { id: serial, action });
                     }
                     return None;
                 }
@@ -714,7 +822,10 @@ impl Receipts {
             }
             levels::Progress::Send(write) if issue(id, write) => {
                 self.last = id;
-                self.pending = Some(change.action);
+                self.pending = Some(PendingReply {
+                    id,
+                    action: change.action,
+                });
                 return None;
             }
             levels::Progress::Send(_) | levels::Progress::Reject => {}
@@ -728,18 +839,23 @@ impl Receipts {
         self.last.wrapping_add(1).max(2)
     }
 
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id();
+        self.last = id;
+        id
+    }
+
     fn reply(&mut self, id: u64, error: i32) -> Reply {
-        if id != self.last {
+        if self.pending.as_ref().is_none_or(|pending| pending.id != id) {
             return Reply::Stale;
         }
-        let Some(action) = self.pending.take() else {
-            return Reply::Stale;
-        };
+        let action = self.pending.take().unwrap().action;
         if error < 0 {
+            let restoring = self.restoring();
             self.motion = None;
             self.levels = None;
             self.subtitle = None;
-            let restoring = self.restoring();
+            self.pause = None;
             self.switching = None;
             return if restoring {
                 Reply::Retire
@@ -754,9 +870,9 @@ impl Receipts {
         }
     }
 
-    fn set_paused(&mut self, client: &Mpv, paused: bool) -> Option<Action> {
-        // Replay resumes after the seek reply. Keep later input fenced
-        // until both the restart event and this new reply have arrived.
+    fn set_paused(&mut self, client: &Mpv, paused: bool, current: &Observed) -> Option<Action> {
+        // Replay resumes after the seek reply. Keep later input fenced until
+        // the restart event, pause observation, and this reply have arrived.
         debug_assert!(self.pending.is_none() && self.switching.is_none());
         let id = self.next_id();
         let value = if paused { "yes" } else { "no" };
@@ -765,10 +881,20 @@ impl Receipts {
             .is_err()
         {
             self.motion = None;
+            self.pause = None;
             return Some(Action::Toggle);
         }
         self.last = id;
-        self.pending = Some(Action::Toggle);
+        self.pending = Some(PendingReply {
+            id,
+            action: Action::Toggle,
+        });
+        self.pause = Some(PauseChange::new(
+            Action::Toggle,
+            paused,
+            current.state.paused == paused,
+            Instant::now(),
+        ));
         None
     }
 
@@ -795,7 +921,15 @@ impl Receipts {
             action
         };
         let queued = match seek_at_dispatch(resolved, observed) {
-            Action::Toggle => client.command_with_reply(id, &["cycle", "pause"]),
+            Action::Toggle => {
+                let target = !observed.state.paused;
+                let value = if target { "yes" } else { "no" };
+                let queued = client.command_with_reply(id, &["set", "pause", value]);
+                if queued.is_ok() {
+                    self.pause = Some(PauseChange::new(action, target, false, Instant::now()));
+                }
+                queued
+            }
             Action::Replay => client.command_with_reply(id, &["seek", "0", "absolute+exact"]),
             Action::Seek(at) => client.command_with_reply(
                 id,
@@ -867,7 +1001,11 @@ impl Receipts {
                 };
                 let queued = client.command_with_reply(id, &write.each_ref().map(String::as_str));
                 if queued.is_ok() {
-                    self.subtitle = Some((edit, Instant::now() + Duration::from_secs(3)));
+                    self.subtitle = Some(SubtitleWrite {
+                        action,
+                        edit,
+                        deadline: Instant::now() + Duration::from_secs(3),
+                    });
                 }
                 queued
             }
@@ -876,7 +1014,7 @@ impl Receipts {
                 let Some(change) = adjustment::Change::new(target, observed, now) else {
                     return Some(action);
                 };
-                self.adjustment = Some(change);
+                self.adjustment = Some((change, 0));
                 return self.poll_adjustment(client, observed, now);
             }
             Action::Hwdec(_) | Action::Deinterlace(_) => {
@@ -884,7 +1022,7 @@ impl Receipts {
                 let Some(change) = decoder::Change::new(action, observed, now) else {
                     return Some(action);
                 };
-                self.decoding = Some(change);
+                self.decoding = Some((change, 0));
                 return self.poll_decoder(observed, now, |id, request| {
                     request.send(client, id).is_ok()
                 });
@@ -937,7 +1075,7 @@ impl Receipts {
             return Some(action);
         }
         self.last = id;
-        self.pending = Some(action);
+        self.pending = Some(PendingReply { id, action });
         self.motion = Motion::begin(resolved, observed.state.position, Instant::now());
         None
     }
@@ -949,9 +1087,9 @@ mod tests {
 
     fn started(receipts: &mut Receipts, action: Action) -> u64 {
         assert!(receipts.ready());
-        receipts.last = receipts.next_id();
-        receipts.pending = Some(action);
-        receipts.last
+        let id = receipts.alloc_id();
+        receipts.pending = Some(PendingReply { id, action });
+        id
     }
 
     fn set_tracks(c: &mut Observed, ids: &[u32], active: &str) {
@@ -1188,7 +1326,7 @@ mod tests {
             let command = session.command(action).unwrap();
             assert!(r.ready());
             r.active = Some(command);
-            r.decoding = decoder::Change::new(action, &c, now);
+            r.decoding = decoder::Change::new(action, &c, now).map(|change| (change, 0));
             assert_eq!(r.decoder_action(), Some(action));
             let mut failed = r.poll_decoder(&mut c, now, |_, req| {
                 assert_eq!(req, decoder::Request::Set("deinterlace", "yes"));
@@ -1197,7 +1335,7 @@ mod tests {
             if queued {
                 let write = r.last;
                 assert!(write > old);
-                r.decoding.as_mut().unwrap().observe(
+                r.decoding.as_mut().unwrap().0.observe(
                     write,
                     &Event::CommandReply {
                         id: write,
@@ -1215,11 +1353,11 @@ mod tests {
                 let read = r.last;
                 assert!(read > write);
                 let reply = |id| answer(id, "deinterlace", Value::Str("yes".into()));
-                r.decoding.as_mut().unwrap().observe(read, &reply(old));
+                r.decoding.as_mut().unwrap().0.observe(read, &reply(old));
                 assert_eq!(r.poll_decoder(&mut c, now, |_, _| panic!()), None);
                 r.settle(None);
                 assert!(r.finished.is_empty());
-                r.decoding.as_mut().unwrap().observe(read, &reply(read));
+                r.decoding.as_mut().unwrap().0.observe(read, &reply(read));
                 let when = now
                     + if complete {
                         Duration::ZERO
@@ -2081,6 +2219,485 @@ mod tests {
             assert!(r.poll_motion(&cur, now).unwrap().is_none() && !r.ready());
             cur.seeking = false;
             assert!(r.poll_motion(&cur, now).unwrap().is_none() && r.ready());
+        }
+    }
+
+    fn paused_video_with_embedded_subtitles(now: Instant) -> (Receipts, Observed, SubtitleAction) {
+        let (r, mut c) = paused_without_clock(now);
+        c.loaded = true;
+        c.state.duration = Some(Duration::from_secs(30));
+        c.state.position = Duration::from_millis(1400);
+        c.state.can_step_frames = true;
+        c.subtitles.embedded_tracks(&[iris_mpv::Track {
+            kind: iris_mpv::TrackKind::Subtitle,
+            id: 1,
+            language: "en".into(),
+            title: String::new(),
+        }]);
+        c.subtitles.embedded_selected(Some(1));
+        let seek_line = c
+            .subtitles
+            .snapshot(c.state.position)
+            .seek_line(true, c.state.duration)
+            .unwrap();
+        (r, c, seek_line)
+    }
+
+    #[test]
+    fn ir052_toggle_waits_for_pause_observation_before_dispatching_queued_commands() {
+        let now = Instant::now();
+        let (mut r, mut c, seek_line) = paused_video_with_embedded_subtitles(now);
+        let client = super::super::open(0.into()).unwrap();
+        let session = session_for(c.state);
+        let toggle = session.command(Action::Toggle).unwrap();
+        let line_cmd = session.command(Action::Subtitle(seek_line)).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        tx.send(toggle).unwrap();
+        tx.send(line_cmd).unwrap();
+
+        // Dispatch Toggle while paused.
+        assert_eq!(r.dispatch(&client, &mut c, &rx), Ok(None));
+        assert_eq!(r.active, Some(toggle));
+        let toggle_id = r.last;
+
+        // CommandReply(ok) arrives BEFORE PropertyChange("pause", false).
+        assert_eq!(
+            r.observe(
+                &client,
+                &mut c,
+                &Event::CommandReply {
+                    id: toggle_id,
+                    error: 0,
+                },
+            ),
+            Ok(None)
+        );
+        // Must remain not-ready until PropertyChange("pause", false) confirms unpause.
+        assert!(
+            !r.ready(),
+            "IR-052: Toggle cleared ready() before PropertyChange(\"pause\", false)"
+        );
+        assert_eq!(r.dispatch(&client, &mut c, &rx), Ok(None));
+        assert_eq!(
+            r.active,
+            Some(toggle),
+            "IR-052: queued SeekLine dispatched against stale paused=true"
+        );
+        assert!(r.line.is_none());
+
+        // Now PropertyChange("pause", false) arrives -> Toggle finishes and SeekLine
+        // dispatches directly in playing mode (no paused line::Preparation).
+        let unpause = Event::PropertyChange {
+            id: 1,
+            name: "pause".into(),
+            value: Value::Flag(false),
+        };
+        assert_eq!(r.observe(&client, &mut c, &unpause), Ok(None));
+        r.settle(None);
+        c.event(unpause).unwrap();
+        assert!(r.ready() && !c.state.paused);
+        assert_eq!(r.finished, [Receipt::Applied(toggle)]);
+        assert_eq!(r.dispatch(&client, &mut c, &rx), Ok(None));
+        assert_eq!(r.active, Some(line_cmd));
+        assert!(
+            r.line.is_none() && r.motion.is_some(),
+            "SeekLine after confirmed unpause should issue sub-seek directly"
+        );
+    }
+
+    #[test]
+    fn ir007_resume_clock_probe_cannot_clobber_active_line_preparation_reply_id() {
+        let now = Instant::now();
+        let (mut r, mut c, seek_line) = paused_video_with_embedded_subtitles(now);
+        let client = super::super::open(0.into()).unwrap();
+        let session = session_for(c.state);
+        let audio_cmd = session.command(Action::CycleAudio).unwrap();
+        let line_cmd = session.command(Action::Subtitle(seek_line)).unwrap();
+        r.deferred = Some(audio_cmd);
+        r.active = Some(line_cmd);
+        assert_eq!(r.submit(&client, line_cmd, &mut c), None);
+        assert!(r.line.is_some());
+
+        // Spontaneous unpause while line::Preparation is active:
+        // line transitions to RestorePreroll and awaits its own CommandReply.
+        c.property("pause", Value::Flag(false));
+        assert_eq!(r.poll_line(&client, &c, now), Ok(None));
+        let restore_preroll_id = r.last;
+
+        // ResumeClock polls and sends Request::Clock, advancing r.last.
+        let clock_id = request(&mut r, &c, now, Request::Clock);
+        assert_ne!(clock_id, restore_preroll_id);
+
+        // RestorePreroll's CommandReply arrives; line must match its own serial
+        // instead of dropping it against the clobbered r.last.
+        assert_eq!(
+            r.observe(
+                &client,
+                &mut c,
+                &Event::CommandReply {
+                    id: restore_preroll_id,
+                    error: 0,
+                },
+            ),
+            Ok(None)
+        );
+        // Must advance to Next::Restore (set demuxer-max-back-bytes 0) immediately,
+        // not drop restore_preroll_id and stall into 3s Err(Decoder).
+        assert_eq!(
+            r.poll_line(&client, &c, now + Duration::from_millis(100)),
+            Ok(None)
+        );
+        let restore_back_id = r.last;
+        assert_ne!(restore_back_id, restore_preroll_id);
+        assert_ne!(restore_back_id, clock_id);
+        assert_eq!(
+            r.observe(
+                &client,
+                &mut c,
+                &Event::CommandReply {
+                    id: restore_back_id,
+                    error: 0,
+                },
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            r.poll_line(&client, &c, now + Duration::from_millis(200)),
+            Ok(Some(Action::Subtitle(seek_line)))
+        );
+        r.settle(Some(Action::Subtitle(seek_line)));
+
+        // Meanwhile ResumeClock still accepts its own clock_id and settles deferred CycleAudio.
+        let pts = answer(clock_id, PTS, Value::Double(1.5));
+        assert_eq!(r.observe(&client, &mut c, &pts), Ok(None));
+        let (_, rx) = std::sync::mpsc::sync_channel(1);
+        assert_eq!(r.dispatch(&client, &mut c, &rx), Ok(None));
+        assert_eq!(
+            r.finished,
+            [Receipt::Rejected(line_cmd), Receipt::Applied(audio_cmd)]
+        );
+
+        // ResumeClock polling while a foreground PendingReply is in flight must also keep
+        // the foreground reply ID intact.
+        let (mut r2, mut c2) = paused_without_clock(now);
+        c2.property("pause", Value::Flag(false));
+        let speed_id = started(&mut r2, Action::SpeedPercent(125));
+        let probe_id = request(&mut r2, &c2, now, Request::Clock);
+        assert_ne!(probe_id, speed_id);
+        assert_eq!(r2.reply(speed_id, 0), Reply::Done);
+    }
+
+    #[test]
+    fn ir051_subtitle_write_timeout_and_revoked_cleanup_fail_closed() {
+        use super::super::subtitles::{SubtitleInput, SubtitleTrack, Subtitles};
+        use iris_core::SubtitleSlot::Primary;
+        let session = session_for(iris_core::State::default());
+        let command = |change| session.command(Action::Subtitle(change)).unwrap();
+        let attach = command(SubtitleAction::Attach(Primary));
+        let input = SubtitleInput::default();
+        let track = SubtitleTrack::parse("lrc", "[00:00]opening").unwrap();
+        input.enqueue(attach, track, || Ok(())).unwrap();
+        let mut current = Observed {
+            subtitles: Subtitles::new(attach.id(), input),
+            ..Observed::default()
+        };
+        current.subtitles.embedded_tracks(&[iris_mpv::Track {
+            kind: iris_mpv::TrackKind::Subtitle,
+            id: 3,
+            language: "es".into(),
+            title: String::new(),
+        }]);
+        assert!(current.subtitles.apply(attach));
+        let before = current.subtitles.snapshot(Duration::ZERO);
+        let client = super::super::open(0.into()).unwrap();
+        let now = Instant::now();
+
+        // (a) & (b): Timeout on set sid or set sub-delay must retire the uncertain mpv client.
+        for change in [
+            before.select_embedded(Some(3)),
+            SubtitleAction::DelayByMs(200),
+        ] {
+            let mut r = Receipts::default();
+            let cmd = command(change);
+            r.active = Some(cmd);
+            assert_eq!(r.submit(&client, cmd, &mut current), None);
+            let deadline = r.subtitle.as_ref().unwrap().deadline;
+            assert_eq!(
+                r.poll_subtitle(&mut current, deadline, |_, _| panic!()),
+                Err(Error::Decoder),
+                "IR-051: timed-out subtitle write soft-rejected instead of retiring client"
+            );
+            assert!(r.pending.is_none());
+        }
+
+        // (c): DisableRevokedTrack gets a fresh 3s budget and survives past the original deadline.
+        let mut r = Receipts::default();
+        let cmd = command(before.select_embedded(Some(3)));
+        r.active = Some(cmd);
+        assert_eq!(r.submit(&client, cmd, &mut current), None);
+        let old_id = r.last;
+        let old_deadline = now + Duration::from_secs(3);
+        r.subtitle.as_mut().unwrap().deadline = old_deadline;
+        current.subtitles.embedded_tracks(&[iris_mpv::Track {
+            kind: iris_mpv::TrackKind::Subtitle,
+            id: 3,
+            language: "ja".into(),
+            title: String::new(),
+        }]);
+        current.subtitles.embedded_selected(Some(3));
+        assert_eq!(r.reply(old_id, 0), Reply::Done);
+        let at_revoked = now + Duration::from_millis(2900);
+        let mut issued = None;
+        assert_eq!(
+            r.poll_subtitle(&mut current, at_revoked, |id, args| {
+                assert_eq!(args, ["set", "sid", "no"]);
+                issued = Some(id);
+                true
+            }),
+            Ok(None)
+        );
+        let cleanup_id = issued.unwrap();
+        assert_ne!(cleanup_id, old_id);
+        // Past old_deadline (3.0s), fresh budget (5.9s) must still wait and complete cleanly.
+        assert_eq!(
+            r.poll_subtitle(&mut current, now + Duration::from_millis(3500), |_, _| {
+                panic!()
+            }),
+            Ok(None)
+        );
+        assert_eq!(r.reply(cleanup_id, 0), Reply::Done);
+        current.subtitles.embedded_selected(None);
+        assert_eq!(
+            r.poll_subtitle(&mut current, now + Duration::from_millis(3600), |_, _| {
+                panic!()
+            }),
+            Ok(Some(cmd.action()))
+        );
+        assert!(r.ready());
+
+        // (d): DisableRevokedTrack enqueue failure, negative reply, and fresh-budget timeout all retire.
+        for mode in ["enqueue_err", "reply_err", "timeout"] {
+            let before = current.subtitles.snapshot(Duration::ZERO);
+            let mut r = Receipts::default();
+            let cmd = command(before.select_embedded(Some(3)));
+            r.active = Some(cmd);
+            assert_eq!(r.submit(&client, cmd, &mut current), None);
+            let old_id = r.last;
+            current.subtitles.embedded_tracks(&[iris_mpv::Track {
+                kind: iris_mpv::TrackKind::Subtitle,
+                id: 3,
+                language: if mode == "enqueue_err" {
+                    "fr"
+                } else if mode == "reply_err" {
+                    "de"
+                } else {
+                    "ko"
+                }
+                .into(),
+                title: String::new(),
+            }]);
+            current.subtitles.embedded_selected(Some(3));
+            assert_eq!(r.reply(old_id, 0), Reply::Done);
+            let at = now + Duration::from_millis(2900);
+            if mode == "enqueue_err" {
+                assert_eq!(
+                    r.poll_subtitle(&mut current, at, |_, _| false),
+                    Err(Error::Decoder)
+                );
+            } else {
+                assert_eq!(r.poll_subtitle(&mut current, at, |_, _| true), Ok(None));
+                if mode == "reply_err" {
+                    assert_eq!(r.reply(r.last, -1), Reply::Retire);
+                } else {
+                    assert_eq!(
+                        r.poll_subtitle(&mut current, at + Duration::from_secs(3), |_, _| {
+                            panic!()
+                        }),
+                        Err(Error::Decoder)
+                    );
+                }
+            }
+            // Reset embedded track back to unselected before next subcase.
+            current.subtitles.embedded_selected(None);
+        }
+    }
+
+    #[test]
+    fn ir052_toggle_controls_replay_pause_confirmation_and_timeouts() {
+        let now = Instant::now();
+        let client = super::super::open(0.into()).unwrap();
+
+        // 1. Playing -> Toggle (pause) -> SeekBy waits for PropertyChange("pause", true)
+        //    so SeekBy resolves in paused absolute mode instead of playing relative mode.
+        let mut c = Observed {
+            loaded: true,
+            has_frame: true,
+            ..Observed::default()
+        };
+        c.state.paused = false;
+        c.state.position = Duration::from_secs(10);
+        c.state.duration = Some(Duration::from_secs(60));
+        let session = session_for(c.state);
+        let toggle = session.command(Action::Toggle).unwrap();
+        let seek_by = session.command(Action::SeekBy(5)).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        tx.send(toggle).unwrap();
+        tx.send(seek_by).unwrap();
+        let mut r = Receipts::default();
+        assert_eq!(r.dispatch(&client, &mut c, &rx), Ok(None));
+        let toggle_id = r.last;
+        assert_eq!(
+            r.observe(
+                &client,
+                &mut c,
+                &Event::CommandReply {
+                    id: toggle_id,
+                    error: 0,
+                },
+            ),
+            Ok(None)
+        );
+        assert!(!r.ready());
+        assert_eq!(r.dispatch(&client, &mut c, &rx), Ok(None));
+        assert_eq!(r.active, Some(toggle));
+        let paused_ev = Event::PropertyChange {
+            id: 1,
+            name: "pause".into(),
+            value: Value::Flag(true),
+        };
+        assert_eq!(r.observe(&client, &mut c, &paused_ev), Ok(None));
+        r.settle(None);
+        c.event(paused_ev).unwrap();
+        assert!(r.ready() && c.state.paused);
+        assert_eq!(r.finished, [Receipt::Applied(toggle)]);
+        assert_eq!(
+            seek_at_dispatch(Action::SeekBy(5), &c),
+            Action::Seek(Duration::from_secs(15))
+        );
+
+        // 2. PropertyChange("pause") arriving BEFORE CommandReply(ok) still holds ready() until
+        //    CommandReply arrives, then completes immediately without waiting for another event.
+        let mut r = Receipts::default();
+        let cmd = session.command(Action::Toggle).unwrap();
+        r.active = Some(cmd);
+        assert_eq!(r.submit(&client, cmd, &mut c), None);
+        let id = r.last;
+        let unpause_ev = Event::PropertyChange {
+            id: 1,
+            name: "pause".into(),
+            value: Value::Flag(false),
+        };
+        assert_eq!(r.observe(&client, &mut c, &unpause_ev), Ok(None));
+        c.event(unpause_ev).unwrap();
+        assert!(
+            !r.ready(),
+            "Toggle must wait for CommandReply even after PropertyChange"
+        );
+        assert_eq!(
+            r.observe(&client, &mut c, &Event::CommandReply { id, error: 0 }),
+            Ok(None)
+        );
+        r.settle(None);
+        assert!(r.ready() && !c.state.paused);
+        assert_eq!(r.finished, [Receipt::Applied(cmd)]);
+
+        // 3. Toggle negative CommandReply rejects cleanly; 3s timeout without PropertyChange rejects cleanly.
+        let mut r = Receipts::default();
+        let cmd = session.command(Action::Toggle).unwrap();
+        r.active = Some(cmd);
+        assert_eq!(r.submit(&client, cmd, &mut c), None);
+        assert_eq!(
+            r.observe(
+                &client,
+                &mut c,
+                &Event::CommandReply {
+                    id: r.last,
+                    error: -1
+                }
+            ),
+            Ok(Some(Action::Toggle))
+        );
+        assert!(r.ready());
+
+        let mut r = Receipts::default();
+        let cmd = session.command(Action::Toggle).unwrap();
+        r.active = Some(cmd);
+        assert_eq!(r.submit(&client, cmd, &mut c), None);
+        let id = r.last;
+        let deadline = r.pause.as_ref().unwrap().deadline;
+        assert_eq!(
+            r.observe(&client, &mut c, &Event::CommandReply { id, error: 0 }),
+            Ok(None)
+        );
+        assert!(!r.ready());
+        assert_eq!(r.poll_pause(&c, deadline), Some(Action::Toggle));
+        assert!(r.ready());
+
+        // 4. Replay from paused waits for PropertyChange("pause", false);
+        //    normal control: Replay while already playing confirms on CommandReply without hanging.
+        for was_paused in [true, false] {
+            let mut c = Observed {
+                loaded: true,
+                has_frame: true,
+                ..Observed::default()
+            };
+            c.state.paused = was_paused;
+            c.state.duration = Some(Duration::from_secs(30));
+            let session = session_for(c.state);
+            let replay = session.command(Action::Replay).unwrap();
+            let mut r = Receipts {
+                active: Some(replay),
+                ..Receipts::default()
+            };
+            assert_eq!(r.submit(&client, replay, &mut c), None);
+            let seek_id = r.last;
+            // Seek completes and triggers set_paused(false).
+            assert_eq!(
+                r.observe(
+                    &client,
+                    &mut c,
+                    &Event::CommandReply {
+                        id: seek_id,
+                        error: 0
+                    }
+                ),
+                Ok(None)
+            );
+            let unpause_id = r.last;
+            assert_ne!(unpause_id, seek_id);
+            r.motion.as_mut().unwrap().observe(&Event::Seek);
+            r.motion.as_mut().unwrap().observe(&Event::PlaybackRestart);
+            assert_eq!(
+                r.observe(
+                    &client,
+                    &mut c,
+                    &Event::CommandReply {
+                        id: unpause_id,
+                        error: 0,
+                    },
+                ),
+                Ok(None)
+            );
+            assert_eq!(r.poll_motion(&c, now), Ok(None));
+            if was_paused {
+                assert!(
+                    !r.ready(),
+                    "Paused Replay must wait for PropertyChange(\"pause\", false)"
+                );
+                let ev = Event::PropertyChange {
+                    id: 1,
+                    name: "pause".into(),
+                    value: Value::Flag(false),
+                };
+                assert_eq!(r.observe(&client, &mut c, &ev), Ok(None));
+                c.event(ev).unwrap();
+                assert!(r.ready());
+            } else {
+                assert!(
+                    r.ready(),
+                    "Playing Replay must not hang waiting for redundant pause event"
+                );
+            }
         }
     }
 }
