@@ -23,6 +23,7 @@ pub(crate) struct Bridge {
     pub(super) read: Option<Id>,
     pub(super) window: Option<Id>,
     pub(super) request_cancel: Option<HttpCancel>,
+    pub(super) user_initiated: bool,
 }
 
 impl Bridge {
@@ -39,10 +40,12 @@ impl Bridge {
         generation: Generation,
         read: Option<Id>,
         queue_revision: Option<u64>,
+        user_initiated: bool,
     ) {
         self.queue_revision = queue_revision;
         self.generation = generation;
         self.read = read;
+        self.user_initiated = user_initiated;
     }
 
     pub(crate) fn submit(
@@ -118,6 +121,7 @@ impl Bridge {
         let read = self.read;
         let window = self.window;
         let request_cancel = self.request_cancel.clone();
+        let user_initiated = self.user_initiated;
         if cancel.is_cancelled() {
             // `TaskLease::drop` owns removing `id` from `operations`, releasing
             // reservations, and decrementing `shared.outstanding` exactly once.
@@ -140,6 +144,7 @@ impl Bridge {
                     shared.complete(Message::Completed {
                         queue_revision,
                         operation: id,
+                        user_initiated,
                         result,
                         generation,
                         read,
@@ -197,8 +202,14 @@ impl HostCallbacks for Bridge {
         Self::on_window(self, window);
     }
 
-    fn on_event(&mut self, generation: Generation, read: Option<Id>, queue_revision: Option<u64>) {
-        Self::on_event(self, generation, read, queue_revision);
+    fn on_event(
+        &mut self,
+        generation: Generation,
+        read: Option<Id>,
+        queue_revision: Option<u64>,
+        user_initiated: bool,
+    ) {
+        Self::on_event(self, generation, read, queue_revision, user_initiated);
     }
 
     fn submit(&mut self, task: Task, blobs: &BTreeMap<u64, Arc<Blob>>) -> Result<u64, ErrorCode> {
