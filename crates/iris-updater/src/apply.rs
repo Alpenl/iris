@@ -2567,56 +2567,25 @@ mod tests {
         let payload_sha =
             super::hex_encode(ring::digest::digest(&super::SHA256, payload_bytes).as_ref());
 
-        let serve_once = |body: Vec<u8>| {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let handle = thread::spawn(move || {
-                listener.set_nonblocking(true).unwrap();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                while std::time::Instant::now() < deadline {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let mut req = [0u8; 512];
-                            let _ = stream.read(&mut req);
-                            let hdr = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            let _ = stream.write_all(hdr.as_bytes());
-                            let _ = stream.write_all(&body);
-                            return;
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(std::time::Duration::from_millis(10));
-                        }
-                        Err(_) => return,
-                    }
-                }
-            });
-            (
-                format!("http://{addr}/Iris-0.0.99-windows-x86_64-setup.exe"),
-                handle,
-            )
-        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/Iris-0.0.99-windows-x86_64-setup.exe");
 
-        let make_info_and_asset = |url: String| {
-            let asset = super::ReleaseAssetSpec {
-                name: "Iris-0.0.99-windows-x86_64-setup.exe".into(),
-                url,
-                sha256: payload_sha.clone(),
-                size: Some(payload_bytes.len() as u64),
-                kind: super::TargetAssetKind::WindowsSetupExe,
-            };
-            let info = super::ReleaseUpdateInfo {
-                version: "0.0.99".into(),
-                tag: "v0.0.99".into(),
-                html_url: "https://github.com/Alpenl/iris/releases/tag/v0.0.99".into(),
-                notes: String::new(),
-                published_at: None,
-                asset: Some(asset.clone()),
-                delta: None,
-            };
-            (info, asset)
+        let asset = super::ReleaseAssetSpec {
+            name: "Iris-0.0.99-windows-x86_64-setup.exe".into(),
+            url,
+            sha256: payload_sha,
+            size: Some(payload_bytes.len() as u64),
+            kind: super::TargetAssetKind::WindowsSetupExe,
+        };
+        let info = super::ReleaseUpdateInfo {
+            version: "0.0.99".into(),
+            tag: "v0.0.99".into(),
+            html_url: "https://github.com/Alpenl/iris/releases/tag/v0.0.99".into(),
+            notes: String::new(),
+            published_at: None,
+            asset: Some(asset.clone()),
+            delta: None,
         };
 
         let target = super::InstallTargetKind::WindowsInnoInstaller {
@@ -2630,8 +2599,6 @@ mod tests {
         std::fs::create_dir_all(&updates_root).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, updates_root.join("v0.0.99")).unwrap();
-        let (url, server) = serve_once(payload_bytes.to_vec());
-        let (info, asset) = make_info_and_asset(url);
         let err = super::download_and_stage_update(
             &updates_root,
             &target,
@@ -2652,19 +2619,17 @@ mod tests {
             0,
             "symlink target directory must remain completely untouched"
         );
-        let _ = server.join();
 
         // Counterexample 2: dangling symlink at stage_dir.
         let updates_dangling = dir.path().join("updates-dangling");
         let dangling_target = dir.path().join("never-created");
         std::fs::create_dir_all(&updates_dangling).unwrap();
         std::os::unix::fs::symlink(&dangling_target, updates_dangling.join("v0.0.99")).unwrap();
-        let (info2, asset2) = make_info_and_asset("http://127.0.0.1:18080/unused.exe".into());
         let err = super::download_and_stage_update(
             &updates_dangling,
             &target,
-            &info2,
-            &asset2,
+            &info,
+            &asset,
             true,
             &CancelToken::new(),
             &mut |_, _| {},
@@ -2684,8 +2649,8 @@ mod tests {
         let err = super::download_and_stage_update(
             &root_link,
             &target,
-            &info2,
-            &asset2,
+            &info,
+            &asset,
             true,
             &CancelToken::new(),
             &mut |_, _| {},
@@ -2704,8 +2669,8 @@ mod tests {
         let err = super::download_and_stage_update(
             &updates_file,
             &target,
-            &info2,
-            &asset2,
+            &info,
+            &asset,
             true,
             &CancelToken::new(),
             &mut |_, _| {},
@@ -2722,13 +2687,43 @@ mod tests {
 
         // Normal control: real directory stages cleanly.
         let updates_clean = dir.path().join("updates-clean");
-        let (clean_url, clean_server) = serve_once(payload_bytes.to_vec());
-        let (clean_info, clean_asset) = make_info_and_asset(clean_url);
+        // None of the invalid paths should have reached the network.
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        // Darwin inherits O_NONBLOCK on accept. Respond only after the entire
+        // request has arrived, even if the client writes its headers in parts.
+        listener.set_nonblocking(false).unwrap();
+        let clean_server = thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut lines = BufReader::new(&stream).lines();
+            assert!(
+                lines
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .starts_with("GET /Iris-0.0.99-")
+            );
+            assert!(lines.any(|line| line.unwrap().is_empty()));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload_bytes.len()
+            )
+            .unwrap();
+            stream.write_all(payload_bytes).unwrap();
+        });
         let staged = super::download_and_stage_update(
             &updates_clean,
             &target,
-            &clean_info,
-            &clean_asset,
+            &info,
+            &asset,
             true,
             &CancelToken::new(),
             &mut |_, _| {},
