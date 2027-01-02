@@ -285,22 +285,62 @@ mod tests {
             disable_failed_extension: Box::new(|| Err(Failure::OptionalExtension)),
         };
         local.bind_host(checks(false));
+        let synthetic_appimage = |tag: &[u8]| -> Vec<u8> {
+            let mut img = vec![0u8; 64 + 96 + tag.len()];
+            img[0..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            img[8..11].copy_from_slice(b"AI\x02");
+            img[16..18].copy_from_slice(&2u16.to_le_bytes());
+            img[18..20].copy_from_slice(&62u16.to_le_bytes());
+            img[20..24].copy_from_slice(&1u32.to_le_bytes());
+            img[64..68].copy_from_slice(b"hsqs");
+            img[64 + 28..64 + 30].copy_from_slice(&4u16.to_le_bytes());
+            img[64 + 30..64 + 32].copy_from_slice(&0u16.to_le_bytes());
+            img[64 + 40..64 + 48].copy_from_slice(&(96u64 + tag.len() as u64).to_le_bytes());
+            img[64 + 96..].copy_from_slice(tag);
+            img
+        };
+
+        let (v1_name, v1_bytes, v2_name, v2_bytes, full_name, full_path) =
+            if install_type == "linux-appimage" {
+                let v1 = synthetic_appimage(b"v1-player");
+                let v2 = synthetic_appimage(b"v2-player");
+                let path = root.join("v8-full.AppImage");
+                std::fs::write(&path, &v2).unwrap();
+                (
+                    "Iris Next Dev.AppImage",
+                    v1,
+                    "Iris Next Dev.AppImage",
+                    v2,
+                    "v8-full.AppImage",
+                    path,
+                )
+            } else {
+                let path = root.join("v8-full.zip");
+                LocalLauncher::build_full_zip(&target, &path, &[("iris", b"v2-player")]).unwrap();
+                (
+                    "iris",
+                    b"v1-player".to_vec(),
+                    "iris",
+                    b"v2-player".to_vec(),
+                    "v8-full.zip",
+                    path,
+                )
+            };
+
         let pair1 = Pair {
-            program: local.seed_program(4, &[("iris", b"v1-player")]).unwrap(),
+            program: local.seed_program(4, &[(v1_name, &v1_bytes)]).unwrap(),
             data: local
                 .seed_profile(10, 1, 1, &[("bookmarks.tsv", b"saved")])
                 .unwrap(),
         };
 
-        let v2_zip = root.join("v8-full.zip");
-        LocalLauncher::build_full_zip(&v2_zip, &[("iris", b"v2-player")]).unwrap();
         let td = tempfile::tempdir().unwrap();
         let dir = td.path().canonicalize().unwrap();
-        std::fs::write(dir.join("iris"), b"v2-player").unwrap();
+        std::fs::write(dir.join(v2_name), &v2_bytes).unwrap();
         let v2_tree = LocalLauncher::measure_program_tree(&dir).unwrap();
-        let full_url = FEED_URL.replace("feed.json", "v8-full.zip");
-        let full_pkg: Package = LocalLauncher::file_package(&full_url, &v2_zip).unwrap();
-        local.register_package(&full_url, v2_zip);
+        let full_url = FEED_URL.replace("feed.json", full_name);
+        let full_pkg: Package = LocalLauncher::file_package(&full_url, &full_path).unwrap();
+        local.register_package(&full_url, full_path);
 
         let control_dir = local.control_dir();
         let control = Control {
