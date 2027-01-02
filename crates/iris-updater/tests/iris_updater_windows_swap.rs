@@ -134,6 +134,7 @@ impl WindowsSwapFixture {
             payload_sha256: "0".repeat(64),
             used_delta: false,
             deleted_rel_paths: Vec::new(),
+            macos_signing_requirement: None,
         };
         Self {
             _dir: dir,
@@ -598,5 +599,87 @@ fn windows_spawn_helper_fails_closed_when_helper_exe_missing_or_corrupt() {
             err.downcast_ref::<RelaunchError>(),
             Some(RelaunchError::SpawnWindowsHelperFailed(_))
         ));
+    }
+}
+
+#[test]
+fn windows_portable_relaunch_failure_rolls_back_to_previous_version_and_restores_staging() {
+    let _serial = lock_windows_swap_tests();
+    let mut fixture = WindowsSwapFixture::new(false);
+    let old_files = [
+        ("iris.exe", "old-exe"),
+        ("old.dll", "old-dll"),
+        ("Resources/Plugins/guide.wasm", "old-wasm"),
+    ];
+    let new_files = [
+        ("iris.exe", "new-exe"),
+        ("new.dll", "new-dll"),
+        ("Resources/Plugins/guide.wasm", "new-wasm"),
+    ];
+    write_tree(&fixture.app, &old_files);
+    write_tree(&fixture.staged.payload_path, &new_files);
+    // Point relaunch target to a nonexistent executable so `ShellExecuteExW` fails.
+    fixture.relaunch = fixture.app.join("missing-relaunch-target.exe");
+
+    let out = fixture.run_expect("portable", 999_999_999, 1);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Update relaunch failed"), "{stderr}");
+    assert_tree(&fixture.app, &old_files);
+    assert!(!fixture.app.join("new.dll").exists());
+    assert!(fixture.staged.staging_dir.join("ready.json").is_file());
+    assert_tree(&fixture.staged.payload_path, &new_files);
+
+    let updates_root = fixture.staged.staging_dir.parent().unwrap();
+    for entry in fs::read_dir(updates_root).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(".iris-backup-") && !name.starts_with(".iris-stage-"),
+            "unexpected leftover recovery directory: {name}"
+        );
+    }
+}
+
+#[test]
+fn windows_dir_delta_relaunch_failure_rolls_back_deletions_and_restores_staging() {
+    let _serial = lock_windows_swap_tests();
+    let mut fixture = WindowsSwapFixture::new(false);
+    let old_files = [
+        ("iris.exe", "old-exe"),
+        ("unins000.exe", "uninstaller"),
+        ("compliance/rust-licenses/old-crate/LICENSE", "old-license"),
+        ("compliance/rust-licenses/keep-crate/LICENSE", "old-keep"),
+    ];
+    let new_files = [
+        ("iris.exe", "new-exe"),
+        ("compliance/rust-licenses/keep-crate/LICENSE", "new-keep"),
+        ("compliance/rust-licenses/new-crate/LICENSE", "new-license"),
+    ];
+    write_tree(&fixture.app, &old_files);
+    write_tree(&fixture.staged.payload_path, &new_files);
+    fixture.set_deletions(&["compliance/rust-licenses/old-crate/LICENSE"]);
+    // Corrupt non-PE exe causes `ShellExecuteExW` to fail launching the updated binary.
+    fixture.relaunch = fixture.app.join("iris.exe");
+
+    let out = fixture.run_expect("dir_delta", 999_999_999, 1);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Update relaunch failed"), "{stderr}");
+    assert_tree(&fixture.app, &old_files);
+    assert!(
+        !fixture
+            .app
+            .join("compliance/rust-licenses/new-crate/LICENSE")
+            .exists()
+    );
+    assert!(fixture.staged.staging_dir.join("ready.json").is_file());
+    assert!(fixture.staged.staging_dir.join("delete-list.txt").is_file());
+    assert_tree(&fixture.staged.payload_path, &new_files);
+
+    let updates_root = fixture.staged.staging_dir.parent().unwrap();
+    for entry in fs::read_dir(updates_root).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(".iris-backup-") && !name.starts_with(".iris-stage-"),
+            "unexpected leftover recovery directory: {name}"
+        );
     }
 }

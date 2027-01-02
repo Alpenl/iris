@@ -185,13 +185,17 @@ pub struct StagedUpdate {
     /// Extracted `Iris.app` (macOS), extracted `Iris` dir (Windows portable/delta), or verified `*-setup.exe`.
     pub payload_path: PathBuf,
     /// Expected SHA-256 hex digest of the staged payload (installer file SHA-256 for
-    /// `WindowsSetupExe`, canonical tree SHA-256 for Windows directory payloads, or
-    /// verified package/tree digest for macOS bundles).
+    /// `WindowsSetupExe`, canonical tree SHA-256 for extracted Windows directory payloads
+    /// and macOS `.app` bundles).
     pub payload_sha256: String,
     /// True when this payload was reconstructed from a signed incremental `.delta.zip`.
     pub used_delta: bool,
     /// Validated relative POSIX paths to remove during Windows in-place directory delta swaps.
     pub deleted_rel_paths: Vec<String>,
+    /// Verified macOS code-signing requirement enforced during handoff and replacement
+    /// (the installed bundle's certificate-backed designated requirement when present,
+    /// or the canonical Iris bundle identifier requirement otherwise). `None` for non-macOS payloads.
+    pub macos_signing_requirement: Option<String>,
 }
 
 /// Structured reason explaining why in-place update replacement is unavailable.
@@ -823,6 +827,7 @@ fn run_download_job(
 
     match apply::download_and_stage_update(
         updates_root,
+        &config.install_target,
         &info,
         asset,
         config.allow_loopback_http,

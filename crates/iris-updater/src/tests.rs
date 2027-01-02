@@ -764,10 +764,18 @@ fn macos_swap_aborts_without_touching_files_when_old_process_lives() {
             .spawn()
             .unwrap(),
     );
-    let output =
-        super::apply::macos_swap_command(child.0.id(), &target, &payload, &stage, false, 3)
-            .output()
-            .unwrap();
+    let output = super::apply::macos_swap_command(
+        child.0.id(),
+        &target,
+        &payload,
+        &stage,
+        false,
+        3,
+        &"a".repeat(64),
+        super::apply::MACOS_DEFAULT_SIGNING_REQUIREMENT,
+    )
+    .output()
+    .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "{stderr}");
     for s in [
@@ -804,6 +812,8 @@ fn macos_swap_helper_writes_stderr_to_truncated_swap_log() {
         &stage.join("missing.app"),
         &stage,
         false,
+        &"a".repeat(64),
+        super::apply::MACOS_DEFAULT_SIGNING_REQUIREMENT,
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1395,6 +1405,8 @@ fn macos_delta_cache_revalidates_the_signed_resources() {
     let stage = dir.join("v0.0.5");
     let payload = stage.join("extracted/Iris.app");
     sign_mock_mac_bundle(&payload);
+    let tree_sha =
+        super::delta::compute_dir_canonical_tree_sha256_with_symlinks(&payload, true).unwrap();
     let info = stub_info("0.0.5");
     let delta = ReleaseDeltaSpec {
         from_version: "0.0.4".into(),
@@ -1406,7 +1418,7 @@ fn macos_delta_cache_revalidates_the_signed_resources() {
         sha256: "b".repeat(64),
         size: 256,
         full_size: Some(2048),
-        target_tree_sha256: "a".repeat(64),
+        target_tree_sha256: tree_sha,
     };
     let marker = serde_json::json!({
         "version": info.version, "kind": TargetAssetKind::MacAppZip, "used_delta": true,
@@ -1461,9 +1473,18 @@ fn outcome_handoff_macos_swap_rejects_resource_damage_after_staging() {
     handoff::build_probe(&dir, &exe, "0.0.4");
     let original = std::fs::read(&exe).unwrap();
     sign_mock_mac_bundle(&payload);
+    let tree_sha =
+        super::delta::compute_dir_canonical_tree_sha256_with_symlinks(&payload, true).unwrap();
     std::fs::write(payload.join("Contents/Resources/version"), "corrupt").unwrap();
     let report = dir.join("relaunched");
-    let output = handoff::mac_swap(&target, &payload, &stage, Some(&report));
+    let output = handoff::mac_swap(
+        &target,
+        &payload,
+        &stage,
+        Some(&report),
+        &tree_sha,
+        super::apply::MACOS_DEFAULT_SIGNING_REQUIREMENT,
+    );
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("signature invalid"));
     assert!(!report.exists());
@@ -1495,8 +1516,17 @@ fn macos_swap_helper_bumps_replaced_bundle_mtime() {
         assert!(status.success());
     }
     let staged_mtime = std::fs::metadata(&payload).unwrap().modified().unwrap();
+    let tree_sha =
+        super::delta::compute_dir_canonical_tree_sha256_with_symlinks(&payload, true).unwrap();
 
-    let output = handoff::mac_swap(&target, &payload, &stage, None);
+    let output = handoff::mac_swap(
+        &target,
+        &payload,
+        &stage,
+        None,
+        &tree_sha,
+        super::apply::MACOS_DEFAULT_SIGNING_REQUIREMENT,
+    );
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -1528,7 +1558,10 @@ fn macos_swap_preserves_recoverable_bundles_on_replacement_relaunch_and_rollback
     };
     // These file-move fault fixtures use shell stubs. Real signed bundles are exercised separately.
     let script = super::apply::MACOS_SWAP_SCRIPT
-        .replace("/usr/bin/codesign --verify --deep --strict", "true")
+        .replace(
+            "/usr/bin/codesign --verify --deep --strict -R \"=$SIGNING_REQ\"",
+            "true",
+        )
         .replace("/usr/bin/open -n ", "open -n ")
         .replace("if [ -x \"$LSREGISTER\" ]; then", "if false; then");
     assert!(!script.contains("/usr/bin/open"));
@@ -1580,12 +1613,19 @@ exec /bin/mv "$@"
 "#,
         );
         let relaunch = !matches!(case, "replace" | "no-relaunch");
+        let payload_sha =
+            super::delta::compute_dir_canonical_tree_sha256_with_symlinks(&payload, true).unwrap();
         let output = Command::new("/bin/sh")
             .args(["-c", &script, "iris-swap-test", "999999999"])
             .arg(&target)
             .arg(&payload)
             .arg(&stage)
-            .args([if relaunch { "open" } else { "none" }, "3"])
+            .args([
+                if relaunch { "open" } else { "none" },
+                "3",
+                &payload_sha,
+                super::apply::MACOS_DEFAULT_SIGNING_REQUIREMENT,
+            ])
             .env(
                 "PATH",
                 std::env::join_paths([&*dir, std::path::Path::new("/bin")]).unwrap(),
@@ -1655,7 +1695,9 @@ fn macos_swap_script_enforces_safety_invariants() {
     let ditto_pos = pos("/usr/bin/ditto \"$STAGED_APP\" \"$STAGE_LOCAL\"");
     let cp_pos = pos("cp -Rp \"$STAGED_APP\" \"$STAGE_LOCAL\"");
     let exec_check_pos = pos("[ -x \"$STAGE_LOCAL/Contents/MacOS/iris\" ]");
-    let signature_check_pos = pos("/usr/bin/codesign --verify --deep --strict");
+    let signature_check_pos =
+        pos("/usr/bin/codesign --verify --deep --strict -R \"=$SIGNING_REQ\" \"$STAGE_LOCAL\"");
+    let sha_check_pos = pos("verify_payload_tree_sha256 \"$STAGE_LOCAL\" \"$PAYLOAD_SHA256\"");
     let backup_move_pos = pos("mv \"$TARGET_APP\" \"$BACKUP_APP\"");
     let swap_move_pos = pos("if mv \"$STAGE_LOCAL\" \"$TARGET_APP\"");
 
@@ -1664,7 +1706,8 @@ fn macos_swap_script_enforces_safety_invariants() {
     assert!(
         cp_pos < exec_check_pos
             && exec_check_pos < signature_check_pos
-            && signature_check_pos < backup_move_pos
+            && signature_check_pos < sha_check_pos
+            && sha_check_pos < backup_move_pos
     );
     assert!(
         mac[backup_move_pos..swap_move_pos].contains("rollback")
@@ -1684,9 +1727,18 @@ fn macos_swap_aborts_before_touching_target_when_staged_binary_missing() {
     std::fs::write(target.join("ver"), "old").unwrap();
     std::fs::write(payload.join("ver"), "broken").unwrap();
 
-    let output = super::apply::macos_swap_command(999_999_999, &target, &payload, &stage, false, 3)
-        .output()
-        .unwrap();
+    let output = super::apply::macos_swap_command(
+        999_999_999,
+        &target,
+        &payload,
+        &stage,
+        false,
+        3,
+        &"a".repeat(64),
+        super::apply::MACOS_DEFAULT_SIGNING_REQUIREMENT,
+    )
+    .output()
+    .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(std::fs::read_to_string(target.join("ver")).unwrap(), "old");
     for entry in std::fs::read_dir(&*dir).unwrap() {
@@ -2071,6 +2123,9 @@ fn direct_download_rejects_noncanonical_release_versions_before_staging() {
     };
     let err = download_and_stage_update(
         &updates_root,
+        &InstallTargetKind::MacAppBundle {
+            app_bundle: dir.join("Iris.app"),
+        },
         &info,
         &asset,
         true,
@@ -2405,4 +2460,501 @@ fn streaming_delta_patch_reconstructs_multi_chunk_payload_and_cleans_up_on_strea
     );
     assert!(reconstruct_from_delta_zip(&bad_zip, &base_dir, &out_bad, &expect).is_err());
     assert!(!out_bad.join("Iris/iris.exe").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ir025_counterexample_macos_cache_handoff_and_swap_reject_adhoc_resigned_tampering_and_wrong_id()
+{
+    use super::{DeltaTargetKind, ReleaseDeltaSpec, StagedUpdate, UpdaterErrorKind};
+    use iris_base::rt::CancelToken;
+    use std::process::Command;
+
+    let dir = TestDir::new("ir025-repro");
+    let stage = dir.join("v0.0.5");
+    let payload = stage.join("extracted/Iris.app");
+    sign_mock_mac_bundle(&payload);
+    let real_tree_sha =
+        super::delta::compute_dir_canonical_tree_sha256_with_symlinks(&payload, true).unwrap();
+
+    // 1. Bogus payload_sha256 in ready.json must NOT hit cache.
+    let info = stub_info("0.0.5");
+    let bogus_sha = "a".repeat(64);
+    let delta = ReleaseDeltaSpec {
+        from_version: "0.0.4".into(),
+        platform: "macos-arm64".into(),
+        target_kind: DeltaTargetKind::MacAppZip,
+        inno_compatible: false,
+        name: "macos.delta.zip".into(),
+        url: "http://127.0.0.1:1/unreachable.delta.zip".into(),
+        sha256: "b".repeat(64),
+        size: 256,
+        full_size: Some(2048),
+        target_tree_sha256: bogus_sha.clone(),
+    };
+    let marker = serde_json::json!({
+        "version": info.version,
+        "kind": TargetAssetKind::MacAppZip,
+        "used_delta": true,
+        "sha256": bogus_sha,
+        "payload_sha256": bogus_sha,
+        "payload_rel": "extracted/Iris.app",
+    });
+    std::fs::write(
+        stage.join("ready.json"),
+        serde_json::to_vec(&marker).unwrap(),
+    )
+    .unwrap();
+    let cache_res = super::apply::download_and_stage_delta_update(
+        &super::apply::DeltaStageRequest {
+            updates_root: &dir,
+            install_target: &InstallTargetKind::MacAppBundle {
+                app_bundle: dir.join("Installed.app"),
+            },
+            current_version: "0.0.4",
+            info: &info,
+            delta: &delta,
+            allow_loopback_http: true,
+        },
+        &CancelToken::new(),
+        &mut |_, _| {},
+    );
+    assert!(
+        cache_res.is_err(),
+        "IR-025: cache hit accepted bogus payload_sha256"
+    );
+
+    // 2. Tampering a resource and ad-hoc re-signing must be rejected by cache hit, handoff, AND swap script.
+    let stage2 = dir.join("v0.0.6");
+    let payload2 = stage2.join("extracted/Iris.app");
+    sign_mock_mac_bundle(&payload2);
+    let good_tree_sha2 =
+        super::delta::compute_dir_canonical_tree_sha256_with_symlinks(&payload2, true).unwrap();
+    let staged_good2 = StagedUpdate {
+        version: "0.0.6".into(),
+        kind: TargetAssetKind::MacAppZip,
+        staging_dir: stage2.clone(),
+        payload_path: payload2.clone(),
+        payload_sha256: good_tree_sha2.clone(),
+        used_delta: true,
+        deleted_rel_paths: Vec::new(),
+        macos_signing_requirement: Some(super::apply::MACOS_DEFAULT_SIGNING_REQUIREMENT.into()),
+    };
+    // Valid control passes before tampering.
+    staged_good2.verify_for_handoff().unwrap();
+
+    std::fs::write(payload2.join("Contents/Resources/version"), "tampered").unwrap();
+    let resign = Command::new("/usr/bin/codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(&payload2)
+        .status()
+        .unwrap();
+    assert!(resign.success());
+    assert_eq!(
+        staged_good2.verify_for_handoff().unwrap_err().0,
+        UpdaterErrorKind::Sha256Mismatch,
+        "IR-025: verify_for_handoff accepted ad-hoc re-signed tampered bundle"
+    );
+
+    // MACOS_SWAP_SCRIPT must also reject the ad-hoc re-signed tampered bundle and preserve the target app.
+    let target = dir.join("Target.app");
+    let target_exe = target.join("Contents/MacOS/iris");
+    std::fs::create_dir_all(target_exe.parent().unwrap()).unwrap();
+    handoff::build_probe(&dir, &target_exe, "0.0.4");
+    let report = dir.join("tampered-relaunch");
+    let swap_out = handoff::mac_swap(
+        &target,
+        &payload2,
+        &stage2,
+        Some(&report),
+        &good_tree_sha2,
+        super::apply::MACOS_DEFAULT_SIGNING_REQUIREMENT,
+    );
+    assert_eq!(swap_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&swap_out.stderr).contains("SHA-256 mismatch"),
+        "stderr={}",
+        String::from_utf8_lossy(&swap_out.stderr)
+    );
+    assert!(!report.exists());
+    assert_eq!(
+        handoff::launch(&target_exe, &dir.join("still-old")),
+        "0.0.4"
+    );
+
+    // 3. Wrong CFBundleIdentifier bundle (ad-hoc signed, even with matching tree sha256!) must be rejected.
+    let stage3 = dir.join("v0.0.7");
+    let payload3 = stage3.join("extracted/Iris.app");
+    sign_mock_mac_bundle(&payload3);
+    let evil_plist = MOCK_INFO_PLIST.replace("io.github.alpenl.iris", "com.attacker.other");
+    std::fs::write(payload3.join("Contents/Info.plist"), evil_plist).unwrap();
+    let resign_evil = Command::new("/usr/bin/codesign")
+        .args(["--force", "--deep", "--sign", "-"])
+        .arg(&payload3)
+        .status()
+        .unwrap();
+    assert!(resign_evil.success());
+    let evil_tree_sha =
+        super::delta::compute_dir_canonical_tree_sha256_with_symlinks(&payload3, true).unwrap();
+    let staged_wrong_id = StagedUpdate {
+        version: "0.0.7".into(),
+        kind: TargetAssetKind::MacAppZip,
+        staging_dir: stage3.clone(),
+        payload_path: payload3.clone(),
+        payload_sha256: evil_tree_sha.clone(),
+        used_delta: false,
+        deleted_rel_paths: Vec::new(),
+        macos_signing_requirement: Some(super::apply::MACOS_DEFAULT_SIGNING_REQUIREMENT.into()),
+    };
+    assert_eq!(
+        staged_wrong_id.verify_for_handoff().unwrap_err().0,
+        UpdaterErrorKind::CodeSignatureInvalid,
+        "IR-025: verify_for_handoff accepted wrong CFBundleIdentifier bundle"
+    );
+    let wrong_id_swap = handoff::mac_swap(
+        &target,
+        &payload3,
+        &stage3,
+        Some(&dir.join("wrong-id-relaunch")),
+        &evil_tree_sha,
+        super::apply::MACOS_DEFAULT_SIGNING_REQUIREMENT,
+    );
+    assert_eq!(wrong_id_swap.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&wrong_id_swap.stderr).contains("signature invalid"),
+        "stderr={}",
+        String::from_utf8_lossy(&wrong_id_swap.stderr)
+    );
+    assert_ne!(real_tree_sha, evil_tree_sha);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_continuity_cert_rejects_adhoc_resign_and_accepts_same_identity_update() {
+    use super::{DeltaTargetKind, ReleaseDeltaSpec, StagedUpdate, UpdaterErrorKind};
+    use iris_base::rt::CancelToken;
+    use std::process::Command;
+
+    let dir = TestDir::new("ir025-continuity-cert");
+    let cert_cfg = dir.join("cert.cnf");
+    std::fs::write(
+        &cert_cfg,
+        "[req]\ndistinguished_name = dn\nx509_extensions = v3_ext\nprompt = no\n\
+         [dn]\nCN = Iris Updater Continuity Test\n\
+         [v3_ext]\nbasicConstraints = critical,CA:FALSE\n\
+         keyUsage = critical,digitalSignature\n\
+         extendedKeyUsage = critical,codeSigning\n",
+    )
+    .unwrap();
+    let key_pem = dir.join("key.pem");
+    let cert_pem = dir.join("cert.pem");
+    let p12 = dir.join("id.p12");
+    let status = Command::new("/usr/bin/openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-keyout",
+        ])
+        .arg(&key_pem)
+        .arg("-out")
+        .arg(&cert_pem)
+        .arg("-config")
+        .arg(&cert_cfg)
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "openssl req failed");
+    let status = Command::new("/usr/bin/openssl")
+        .args(["pkcs12", "-export", "-passout", "pass:testpass", "-out"])
+        .arg(&p12)
+        .arg("-inkey")
+        .arg(&key_pem)
+        .arg("-in")
+        .arg(&cert_pem)
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "openssl pkcs12 failed");
+    let der = Command::new("/usr/bin/openssl")
+        .args(["x509", "-outform", "DER", "-in"])
+        .arg(&cert_pem)
+        .output()
+        .unwrap();
+    assert!(der.status.success());
+    let sha1_out = Command::new("/usr/bin/openssl")
+        .args(["x509", "-noout", "-fingerprint", "-sha1", "-in"])
+        .arg(&cert_pem)
+        .output()
+        .unwrap();
+    assert!(sha1_out.status.success());
+    let sha1_str = String::from_utf8_lossy(&sha1_out.stdout)
+        .split('=')
+        .nth(1)
+        .unwrap()
+        .trim()
+        .replace(':', "")
+        .to_ascii_lowercase();
+    assert_eq!(sha1_str.len(), 40);
+
+    struct KeychainGuard(PathBuf);
+    impl Drop for KeychainGuard {
+        fn drop(&mut self) {
+            let _ = Command::new("/usr/bin/security")
+                .args(["delete-keychain"])
+                .arg(&self.0)
+                .output();
+        }
+    }
+    let kc = KeychainGuard(dir.join("continuity.keychain-db"));
+    assert!(
+        Command::new("/usr/bin/security")
+            .args(["create-keychain", "-p", "kcpw"])
+            .arg(&kc.0)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("/usr/bin/security")
+            .args([
+                "import",
+                p12.to_str().unwrap(),
+                "-k",
+                kc.0.to_str().unwrap(),
+                "-P",
+                "testpass",
+                "-T",
+                "/usr/bin/codesign",
+                "-f",
+                "pkcs12",
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        Command::new("/usr/bin/security")
+            .args([
+                "set-key-partition-list",
+                "-S",
+                "apple-tool:,apple:,codesign:",
+                "-s",
+                "-k",
+                "kcpw",
+            ])
+            .arg(&kc.0)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let current_kcs = Command::new("/usr/bin/security")
+        .args(["list-keychains", "-d", "user"])
+        .output()
+        .unwrap();
+    assert!(current_kcs.status.success());
+    let mut kc_args: Vec<String> = String::from_utf8_lossy(&current_kcs.stdout)
+        .lines()
+        .map(|l| l.trim().trim_matches('"').to_owned())
+        .filter(|l| !l.is_empty())
+        .collect();
+    kc_args.push(kc.0.to_string_lossy().into_owned());
+    assert!(
+        Command::new("/usr/bin/security")
+            .args(["list-keychains", "-d", "user", "-s"])
+            .args(&kc_args)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let build_bundle = |app: &std::path::Path, version: &str, cert_sha1: Option<&str>| {
+        let src_root = app.parent().unwrap();
+        std::fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(app.join("Contents/Resources/version"), version).unwrap();
+        std::fs::write(
+            app.join("Contents/Info.plist"),
+            MOCK_INFO_PLIST.replace("0.0.5", version),
+        )
+        .unwrap();
+        handoff::build_probe(src_root, &app.join("Contents/MacOS/iris"), version);
+        let mut cmd = Command::new("/usr/bin/codesign");
+        cmd.arg("--force");
+        if let Some(id) = cert_sha1 {
+            cmd.args(["--keychain"])
+                .arg(&kc.0)
+                .args(["--timestamp=none", "-s", id]);
+        } else {
+            cmd.args(["--sign", "-"]);
+        }
+        let out = cmd.arg(app).output().unwrap();
+        assert!(
+            out.status.success(),
+            "codesign failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let installed = dir.join("Installed.app");
+    build_bundle(&installed, "0.0.4", Some(&sha1_str));
+
+    let install_target = InstallTargetKind::MacAppBundle {
+        app_bundle: installed.clone(),
+    };
+    let expected_req = super::apply::resolve_macos_signing_requirement(&install_target).unwrap();
+    assert_eq!(
+        expected_req,
+        format!("identifier \"io.github.alpenl.iris\" and certificate leaf = H\"{sha1_str}\"")
+    );
+
+    // Counterexample: ad-hoc re-signed bundle (even with matching ready.json payload_sha256!)
+    // MUST be rejected on cache hit, handoff, AND swap script against the cert-signed install.
+    let adhoc_root = dir.join("updates-adhoc");
+    let adhoc_stage = adhoc_root.join("v0.0.5");
+    let adhoc_payload = adhoc_stage.join("extracted/Iris.app");
+    build_bundle(&adhoc_payload, "0.0.5", None);
+    let adhoc_tree =
+        super::delta::compute_dir_canonical_tree_sha256_with_symlinks(&adhoc_payload, true)
+            .unwrap();
+    let adhoc_marker = serde_json::json!({
+        "version": "0.0.5",
+        "kind": TargetAssetKind::MacAppZip,
+        "used_delta": true,
+        "sha256": adhoc_tree,
+        "payload_sha256": adhoc_tree,
+        "payload_rel": "extracted/Iris.app",
+    });
+    std::fs::write(
+        adhoc_stage.join("ready.json"),
+        serde_json::to_vec(&adhoc_marker).unwrap(),
+    )
+    .unwrap();
+    let adhoc_delta = ReleaseDeltaSpec {
+        from_version: "0.0.4".into(),
+        platform: "macos-arm64".into(),
+        target_kind: DeltaTargetKind::MacAppZip,
+        inno_compatible: false,
+        name: "macos.delta.zip".into(),
+        url: "http://127.0.0.1:1/unreachable.delta.zip".into(),
+        sha256: "b".repeat(64),
+        size: 256,
+        full_size: Some(2048),
+        target_tree_sha256: adhoc_tree.clone(),
+    };
+    let staged_adhoc = StagedUpdate {
+        version: "0.0.5".into(),
+        kind: TargetAssetKind::MacAppZip,
+        staging_dir: adhoc_stage.clone(),
+        payload_path: adhoc_payload.clone(),
+        payload_sha256: adhoc_tree.clone(),
+        used_delta: true,
+        deleted_rel_paths: Vec::new(),
+        macos_signing_requirement: Some(expected_req.clone()),
+    };
+    assert_eq!(
+        staged_adhoc.verify_for_handoff().unwrap_err().0,
+        UpdaterErrorKind::CodeSignatureInvalid
+    );
+    let info = stub_info("0.0.5");
+    assert!(
+        super::apply::download_and_stage_delta_update(
+            &super::apply::DeltaStageRequest {
+                updates_root: &adhoc_root,
+                install_target: &install_target,
+                current_version: "0.0.4",
+                info: &info,
+                delta: &adhoc_delta,
+                allow_loopback_http: true,
+            },
+            &CancelToken::new(),
+            &mut |_, _| {},
+        )
+        .is_err(),
+        "ad-hoc re-signed bundle must be rejected on cache hit against continuity-cert install"
+    );
+    // Rebuild adhoc_payload (cache-miss cleanup deleted adhoc_stage) and verify swap script rejects it.
+    std::fs::create_dir_all(&adhoc_stage).unwrap();
+    build_bundle(&adhoc_payload, "0.0.5", None);
+    let adhoc_tree2 =
+        super::delta::compute_dir_canonical_tree_sha256_with_symlinks(&adhoc_payload, true)
+            .unwrap();
+    let adhoc_swap = handoff::mac_swap(
+        &installed,
+        &adhoc_payload,
+        &adhoc_stage,
+        Some(&dir.join("adhoc-relaunch")),
+        &adhoc_tree2,
+        &expected_req,
+    );
+    assert_eq!(adhoc_swap.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&adhoc_swap.stderr).contains("signature invalid"),
+        "stderr={}",
+        String::from_utf8_lossy(&adhoc_swap.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(installed.join("Contents/Resources/version")).unwrap(),
+        "0.0.4"
+    );
+
+    // Valid control: new v0.0.5 bundle signed by the SAME continuity cert passes cache hit,
+    // handoff, and full swap script replacement!
+    let good_root = dir.join("updates-good");
+    let good_stage = good_root.join("v0.0.5");
+    let good_payload = good_stage.join("extracted/Iris.app");
+    build_bundle(&good_payload, "0.0.5", Some(&sha1_str));
+    let good_tree =
+        super::delta::compute_dir_canonical_tree_sha256_with_symlinks(&good_payload, true).unwrap();
+    let good_marker = serde_json::json!({
+        "version": "0.0.5",
+        "kind": TargetAssetKind::MacAppZip,
+        "used_delta": true,
+        "sha256": good_tree,
+        "payload_sha256": good_tree,
+        "payload_rel": "extracted/Iris.app",
+    });
+    std::fs::write(
+        good_stage.join("ready.json"),
+        serde_json::to_vec(&good_marker).unwrap(),
+    )
+    .unwrap();
+    let good_delta = ReleaseDeltaSpec {
+        target_tree_sha256: good_tree.clone(),
+        ..adhoc_delta
+    };
+    let staged_good = super::apply::download_and_stage_delta_update(
+        &super::apply::DeltaStageRequest {
+            updates_root: &good_root,
+            install_target: &install_target,
+            current_version: "0.0.4",
+            info: &info,
+            delta: &good_delta,
+            allow_loopback_http: true,
+        },
+        &CancelToken::new(),
+        &mut |_, _| {},
+    )
+    .expect("same continuity cert must hit cache");
+    assert_eq!(
+        staged_good.macos_signing_requirement.as_deref(),
+        Some(expected_req.as_str())
+    );
+    staged_good.verify_for_handoff().unwrap();
+    let good_report = dir.join("good-relaunch");
+    let good_swap = handoff::mac_swap(
+        &installed,
+        &staged_good.payload_path,
+        &staged_good.staging_dir,
+        Some(&good_report),
+        &staged_good.payload_sha256,
+        &expected_req,
+    );
+    assert_eq!(
+        good_swap.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&good_swap.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(installed.join("Contents/Resources/version")).unwrap(),
+        "0.0.5"
+    );
 }

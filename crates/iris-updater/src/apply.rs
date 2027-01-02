@@ -16,10 +16,10 @@ use serde::{Deserialize, Serialize};
 
 use super::delta::{
     DeltaReconstructExpectation, apply_unix_mode, check_no_file_or_symlink_ancestors,
-    compute_dir_canonical_tree_sha256, create_validated_symlink, ensure_no_symlink_ancestors,
-    fold_rel_path_key, hash_regular_file_bounded, hex_encode, open_zip_archive,
-    read_chunk_cancellable, reconstruct_from_delta_zip_with_cancel, sanitize_delete_rel_path,
-    validate_symlink_chains,
+    compute_dir_canonical_tree_sha256, compute_dir_canonical_tree_sha256_with_symlinks,
+    create_validated_symlink, ensure_no_symlink_ancestors, fold_rel_path_key,
+    hash_regular_file_bounded, hex_encode, open_zip_archive, read_chunk_cancellable,
+    reconstruct_from_delta_zip_with_cancel, sanitize_delete_rel_path, validate_symlink_chains,
 };
 use super::manifest::{HttpRequestError, normalize_sha256_hex, parse_trusted_update_url};
 #[cfg(target_os = "windows")]
@@ -45,6 +45,7 @@ const DOWNLOAD_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 const MACOS_WAIT_TICKS: u32 = 150; // 150 x 100 ms = 15 seconds.
 #[cfg(target_os = "windows")]
 const WINDOWS_WAIT_TICKS: u32 = 200; // 200 x 100 ms = 20 seconds.
+pub(super) const MACOS_DEFAULT_SIGNING_REQUIREMENT: &str = r#"identifier "io.github.alpenl.iris""#;
 
 pub(super) const MACOS_SWAP_SCRIPT: &str = r#"set -eu
 PID="$1"
@@ -53,6 +54,64 @@ STAGED_APP="$3"
 STAGE_DIR="$4"
 RELAUNCH_MODE="$5"
 WAIT_TICKS="$6"
+PAYLOAD_SHA256="$7"
+SIGNING_REQ="$8"
+
+if [ -z "$PAYLOAD_SHA256" ] || [ -z "$SIGNING_REQ" ]; then
+  echo "Update aborted: missing payload digest or signing requirement" >&2
+  exit 1
+fi
+
+verify_payload_tree_sha256() {
+  /usr/bin/perl -e '
+    use strict;
+    use warnings;
+    use Digest::SHA ();
+    use Fcntl qw(O_RDONLY O_NOFOLLOW);
+    use File::Find ();
+    my ($root, $expected) = @ARGV;
+    exit 1 unless defined $root && defined $expected && $expected =~ /\A[0-9a-f]{64}\z/;
+    exit 1 if -l $root || !-d $root;
+    $root =~ s{/*\z}{};
+    my $prefix = "$root/";
+    my @rows;
+    File::Find::find({
+      no_chdir => 1,
+      wanted => sub {
+        my $p = $File::Find::name;
+        return if $p eq $root;
+        die "outside\n" unless index($p, $prefix) == 0;
+        my $rel = substr($p, length($prefix));
+        die "unsafe\n" if $rel eq "" || $rel =~ /[\0\r\n\t\\]/;
+        lstat($p) or die "lstat\n";
+        if (-l _) {
+          my $t = readlink($p);
+          die "link\n" unless defined $t && $t ne "" && substr($t, 0, 1) ne "/" && $t !~ /[\0\r\n]/;
+          push @rows, [$rel, "L\t$rel\t$t\n"];
+        } elsif (-d _) {
+          return;
+        } elsif (-f _) {
+          sysopen(my $fh, $p, O_RDONLY | O_NOFOLLOW) or die "open\n";
+          binmode($fh);
+          my $sha = Digest::SHA->new(256);
+          my ($buf, $n, $total) = ("", 0, 0);
+          while (($n = sysread($fh, $buf, 65536)) > 0) {
+            $total += $n;
+            $sha->add($buf);
+          }
+          die "read\n" unless defined $n;
+          close($fh);
+          push @rows, [$rel, "F\t$rel\t$total\t" . $sha->hexdigest . "\n"];
+        } else {
+          die "entry\n";
+        }
+      },
+    }, $root);
+    my $tree = Digest::SHA->new(256);
+    $tree->add($_->[1]) for sort { $a->[0] cmp $b->[0] } @rows;
+    exit($tree->hexdigest eq $expected ? 0 : 1);
+  ' -- "$1" "$2"
+}
 
 i=0
 MAX_STEPS=$((WAIT_TICKS * 2))
@@ -146,8 +205,12 @@ clear_update_cache() {
 }
 
 # Verify the final local copy after the old process has quit, including cross-volume copies.
-if [ -L "$STAGE_LOCAL" ] || ! /usr/bin/codesign --verify --deep --strict "$STAGE_LOCAL"; then
+if [ -L "$STAGE_LOCAL" ] || ! /usr/bin/codesign --verify --deep --strict -R "=$SIGNING_REQ" "$STAGE_LOCAL"; then
   echo "Update aborted: staged bundle signature invalid, original application unchanged" >&2
+  rollback
+fi
+if ! verify_payload_tree_sha256 "$STAGE_LOCAL" "$PAYLOAD_SHA256"; then
+  echo "Update aborted: staged bundle SHA-256 mismatch, original application unchanged" >&2
   rollback
 fi
 
@@ -398,6 +461,7 @@ struct StageTransactionSpec<'a> {
     staged_kind: TargetAssetKind,
     used_delta: bool,
     allow_loopback_http: bool,
+    macos_signing_requirement: Option<&'a str>,
 }
 
 struct StagedPayload {
@@ -436,6 +500,7 @@ fn stage_update_transaction(
         spec.marker_sha256,
         spec.staged_kind,
         spec.used_delta,
+        spec.macos_signing_requirement,
     ) {
         return Ok(StagedUpdate {
             version: spec.version.to_owned(),
@@ -445,6 +510,7 @@ fn stage_update_transaction(
             payload_sha256: marker.payload_sha256,
             used_delta: marker.used_delta,
             deleted_rel_paths: marker.deleted_rel_paths,
+            macos_signing_requirement: spec.macos_signing_requirement.map(str::to_owned),
         });
     }
 
@@ -509,11 +575,13 @@ fn stage_update_transaction(
         payload_sha256,
         used_delta: spec.used_delta,
         deleted_rel_paths,
+        macos_signing_requirement: spec.macos_signing_requirement.map(str::to_owned),
     })
 }
 
 pub(super) fn download_and_stage_update(
     updates_root: &Path,
+    install_target: &InstallTargetKind,
     info: &ReleaseUpdateInfo,
     asset: &ReleaseAssetSpec,
     allow_loopback_http: bool,
@@ -523,6 +591,9 @@ pub(super) fn download_and_stage_update(
     let expected_sha = normalize_sha256_hex(&asset.sha256).ok_or_else(|| {
         StageError::InvalidArchive("update asset missing valid SHA-256 digest".into())
     })?;
+    let macos_signing_requirement = (asset.kind == TargetAssetKind::MacAppZip)
+        .then(|| resolve_macos_signing_requirement(install_target))
+        .transpose()?;
     stage_update_transaction(
         &StageTransactionSpec {
             updates_root,
@@ -535,6 +606,7 @@ pub(super) fn download_and_stage_update(
             staged_kind: asset.kind,
             used_delta: false,
             allow_loopback_http,
+            macos_signing_requirement: macos_signing_requirement.as_deref(),
         },
         cancel,
         on_progress,
@@ -547,8 +619,15 @@ pub(super) fn download_and_stage_update(
                 fs::create_dir_all(&extract_dir)
                     .context("failed to create extraction directory")?;
                 let res = if asset.kind == TargetAssetKind::MacAppZip {
-                    stage_macos_zip(archive_path, &extract_dir, cancel)?;
-                    ("extracted/Iris.app".to_owned(), expected_sha.clone())
+                    let signing_req = macos_signing_requirement
+                        .as_deref()
+                        .unwrap_or(MACOS_DEFAULT_SIGNING_REQUIREMENT);
+                    stage_macos_zip(archive_path, &extract_dir, signing_req, cancel)?;
+                    let tree_sha = compute_dir_canonical_tree_sha256_with_symlinks(
+                        &extract_dir.join("Iris.app"),
+                        true,
+                    )?;
+                    ("extracted/Iris.app".to_owned(), tree_sha)
                 } else {
                     let rel = stage_windows_portable_zip(archive_path, &extract_dir, cancel)?;
                     let tree_sha = compute_dir_canonical_tree_sha256(&stage_dir.join(&rel))?;
@@ -622,6 +701,10 @@ pub(super) fn download_and_stage_delta_update(
         }
     };
 
+    let macos_signing_requirement = (staged_kind == TargetAssetKind::MacAppZip)
+        .then(|| resolve_macos_signing_requirement(install_target))
+        .transpose()?;
+
     stage_update_transaction(
         &StageTransactionSpec {
             updates_root,
@@ -634,6 +717,7 @@ pub(super) fn download_and_stage_delta_update(
             staged_kind,
             used_delta: true,
             allow_loopback_http,
+            macos_signing_requirement: macos_signing_requirement.as_deref(),
         },
         cancel,
         on_progress,
@@ -659,7 +743,19 @@ pub(super) fn download_and_stage_delta_update(
             let payload_path = stage_dir.join(payload_rel);
             match staged_kind {
                 TargetAssetKind::MacAppZip => {
-                    prepare_staged_macos_bundle(&payload_path)?;
+                    let signing_req = macos_signing_requirement
+                        .as_deref()
+                        .unwrap_or(MACOS_DEFAULT_SIGNING_REQUIREMENT);
+                    prepare_staged_macos_bundle(&payload_path, signing_req)?;
+                    let actual_tree =
+                        compute_dir_canonical_tree_sha256_with_symlinks(&payload_path, true)?;
+                    if actual_tree != expected_tree_sha {
+                        return Err(StageError::Sha256Mismatch {
+                            expected: expected_tree_sha.clone(),
+                            actual: actual_tree,
+                        }
+                        .into());
+                    }
                 }
                 TargetAssetKind::WindowsDirDelta => {
                     let exe = payload_path.join("iris.exe");
@@ -1100,19 +1196,132 @@ fn run_silent_cmd(bin: &str, args: &[&str], target: &Path) -> io::Result<std::pr
         .status()
 }
 
-fn stage_macos_zip(archive_path: &Path, extract_dir: &Path, cancel: &CancelToken) -> Result<()> {
-    extract_zip_pure_rust_with_root_cancel(archive_path, extract_dir, true, cancel)?;
-    prepare_staged_macos_bundle(&extract_dir.join("Iris.app"))
+fn is_certificate_backed_requirement(req: &str) -> bool {
+    req.contains("certificate ") || req.contains("anchor ")
 }
 
-fn prepare_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
+pub(super) fn is_valid_macos_signing_requirement(req: &str) -> bool {
+    !req.is_empty()
+        && req.len() <= 2048
+        && !req.chars().any(char::is_control)
+        && req.contains("identifier \"")
+        && !req.contains("cdhash")
+}
+
+/// Parses an explicit, certificate-backed designated requirement from `codesign -dr-`
+/// stdout (e.g. Developer ID or Keychain-continuity self-signed certificate).
+/// Commented ad-hoc `# designated => cdhash ...` lines return `None`.
+pub(super) fn parse_macos_designated_requirement(codesign_dr_stdout: &str) -> Option<String> {
+    for line in codesign_dr_stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(expr) = trimmed.strip_prefix("designated => ") {
+            let expr = expr.trim();
+            if is_valid_macos_signing_requirement(expr) && is_certificate_backed_requirement(expr) {
+                return Some(expr.to_owned());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_adhoc_designated_output(codesign_dr_stdout: &str) -> bool {
+    codesign_dr_stdout
+        .lines()
+        .any(|line| line.trim().starts_with("# designated => "))
+}
+
+/// Resolves the macOS code-signing requirement that staged updates must satisfy:
+/// - If the installed `.app` bundle has a certificate-backed designated requirement
+///   (Developer ID or pinned self-signed continuity certificate), require that exact
+///   designated requirement so local ad-hoc re-signing cannot bypass verification.
+/// - If the installed `.app` is ad-hoc signed (local dev/test builds or first-time
+///   transition to a continuity certificate), require the canonical Iris bundle identifier.
+/// - If a signed installed `.app` (`Contents/_CodeSignature` present) fails `codesign -dr-`
+///   or yields an unrecognized requirement, fail closed instead of downgrading.
+pub(super) fn resolve_macos_signing_requirement(
+    install_target: &InstallTargetKind,
+) -> Result<String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = install_target;
+        Ok(MACOS_DEFAULT_SIGNING_REQUIREMENT.to_owned())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let InstallTargetKind::MacAppBundle { app_bundle } = install_target else {
+            return Ok(MACOS_DEFAULT_SIGNING_REQUIREMENT.to_owned());
+        };
+        if !app_bundle.join("Contents/_CodeSignature").exists() {
+            return Ok(MACOS_DEFAULT_SIGNING_REQUIREMENT.to_owned());
+        }
+        let output = Command::new("/usr/bin/codesign")
+            .arg("-dr-")
+            .arg(app_bundle)
+            .stdin(Stdio::null())
+            .output()
+            .context("failed to inspect installed macOS bundle signing requirement")?;
+        if !output.status.success() {
+            return Err(StageError::CodeSignatureInvalid.into());
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(designated) = parse_macos_designated_requirement(&stdout) {
+            return Ok(designated);
+        }
+        if is_adhoc_designated_output(&stdout) {
+            return Ok(MACOS_DEFAULT_SIGNING_REQUIREMENT.to_owned());
+        }
+        Err(StageError::CodeSignatureInvalid.into())
+    }
+}
+
+pub(super) fn resolve_macos_signing_requirement_for_handoff(
+    app_bundle: &Path,
+    staged_req: Option<&str>,
+) -> Result<String> {
+    let target_req = resolve_macos_signing_requirement(&InstallTargetKind::MacAppBundle {
+        app_bundle: app_bundle.to_path_buf(),
+    })?;
+    match staged_req {
+        None => Ok(target_req),
+        Some(req) => {
+            if !is_valid_macos_signing_requirement(req) {
+                return Err(StageError::CodeSignatureInvalid.into());
+            }
+            if is_certificate_backed_requirement(&target_req) {
+                if is_certificate_backed_requirement(req) && req != target_req {
+                    return Err(StageError::CodeSignatureInvalid.into());
+                }
+                Ok(target_req)
+            } else {
+                Ok(req.to_owned())
+            }
+        }
+    }
+}
+
+fn stage_macos_zip(
+    archive_path: &Path,
+    extract_dir: &Path,
+    signing_requirement: &str,
+    cancel: &CancelToken,
+) -> Result<()> {
+    extract_zip_pure_rust_with_root_cancel(archive_path, extract_dir, true, cancel)?;
+    prepare_staged_macos_bundle(&extract_dir.join("Iris.app"), signing_requirement)
+}
+
+fn prepare_staged_macos_bundle(app_bundle: &Path, signing_requirement: &str) -> Result<()> {
     if cfg!(target_os = "macos") {
         let _ = run_silent_cmd("/usr/bin/xattr", &["-crs"], app_bundle);
     }
-    verify_staged_macos_bundle(app_bundle)
+    verify_staged_macos_bundle(app_bundle, signing_requirement)
 }
 
-fn verify_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
+fn verify_staged_macos_bundle(app_bundle: &Path, signing_requirement: &str) -> Result<()> {
+    if !is_valid_macos_signing_requirement(signing_requirement) {
+        return Err(StageError::CodeSignatureInvalid.into());
+    }
     ensure_no_symlink_ancestors(app_bundle, Path::new("Contents/MacOS/iris"))?;
     let macos_bin = app_bundle.join("Contents/MacOS/iris");
     require_regular_or_dir(
@@ -1122,23 +1331,32 @@ fn verify_staged_macos_bundle(app_bundle: &Path) -> Result<()> {
         "updated macOS executable must be a regular file",
     )?;
     verify_macho_executable(&macos_bin)?;
-    if cfg!(target_os = "macos")
-        && !run_silent_cmd(
+    if cfg!(target_os = "macos") {
+        let requirement_arg = format!("={signing_requirement}");
+        if !run_silent_cmd(
             "/usr/bin/codesign",
-            &["--verify", "--deep", "--strict"],
+            &["--verify", "--deep", "--strict", "-R", &requirement_arg],
             app_bundle,
         )
         .context("failed to run codesign on updated app bundle")?
         .success()
-    {
-        return Err(StageError::CodeSignatureInvalid.into());
+        {
+            return Err(StageError::CodeSignatureInvalid.into());
+        }
     }
     Ok(())
 }
 
-/// The location is part of the cache contract, including when a user has
-/// left the app running for some time after a download finished.
-fn verify_cached_macos_bundle(stage_dir: &Path, payload: &Path) -> Result<()> {
+/// The location, code-signing requirement, and canonical tree digest are all part of
+/// the macOS cache and handoff contract, preventing local ad-hoc re-signing bypasses.
+fn verify_cached_macos_bundle(
+    stage_dir: &Path,
+    payload: &Path,
+    expected_payload_sha256: &str,
+    signing_requirement: &str,
+) -> Result<()> {
+    let expected_sha = normalize_sha256_hex(expected_payload_sha256)
+        .ok_or_else(|| invalid_archive("staged macOS update missing valid SHA-256 digest"))?;
     let rel = Path::new("extracted/Iris.app");
     if fs::symlink_metadata(stage_dir)
         .is_ok_and(|meta| iris_base::fs_util::is_symlink_or_reparse(&meta))
@@ -1147,7 +1365,22 @@ fn verify_cached_macos_bundle(stage_dir: &Path, payload: &Path) -> Result<()> {
         return Err(invalid_archive("unexpected staged app location"));
     }
     ensure_no_symlink_ancestors(stage_dir, rel)?;
-    verify_staged_macos_bundle(payload)
+    require_regular_or_dir(
+        payload,
+        true,
+        "missing staged macOS app bundle",
+        "staged macOS app path is not a directory",
+    )?;
+    verify_staged_macos_bundle(payload, signing_requirement)?;
+    let actual_tree = compute_dir_canonical_tree_sha256_with_symlinks(payload, true)?;
+    if actual_tree != expected_sha {
+        return Err(StageError::Sha256Mismatch {
+            expected: expected_sha,
+            actual: actual_tree,
+        }
+        .into());
+    }
+    Ok(())
 }
 
 fn verify_file_sha256_bounded(path: &Path, expected_sha256: &str, max_bytes: u64) -> Result<()> {
@@ -1286,7 +1519,16 @@ impl StagedUpdate {
     pub fn verify_for_handoff(&self) -> Result<(), (UpdaterErrorKind, String)> {
         let result = (|| {
             if self.kind == TargetAssetKind::MacAppZip {
-                return verify_cached_macos_bundle(&self.staging_dir, &self.payload_path);
+                let signing_req = self
+                    .macos_signing_requirement
+                    .as_deref()
+                    .unwrap_or(MACOS_DEFAULT_SIGNING_REQUIREMENT);
+                return verify_cached_macos_bundle(
+                    &self.staging_dir,
+                    &self.payload_path,
+                    &self.payload_sha256,
+                    signing_req,
+                );
             }
             if self.kind == TargetAssetKind::WindowsDirDelta {
                 verify_delta_delete_list_file(&self.staging_dir, &self.deleted_rel_paths)?;
@@ -1400,6 +1642,7 @@ fn load_valid_ready_marker(
     expected_sha: &str,
     expected_kind: TargetAssetKind,
     require_delta: bool,
+    macos_signing_requirement: Option<&str>,
 ) -> Option<(PathBuf, ReadyMarker)> {
     const MAX_MARKER_BYTES: usize = 64 * 1024;
     let marker_path = stage_dir.join("ready.json");
@@ -1423,8 +1666,19 @@ fn load_valid_ready_marker(
     let existing_payload = stage_dir.join(&rel);
     match expected_kind {
         TargetAssetKind::MacAppZip => {
-            // The marker records the original download. Recheck the files we would actually install.
-            verify_cached_macos_bundle(stage_dir, &existing_payload).ok()?;
+            if require_delta && marker.payload_sha256 != expected_sha {
+                return None;
+            }
+            let signing_req =
+                macos_signing_requirement.unwrap_or(MACOS_DEFAULT_SIGNING_REQUIREMENT);
+            // Recheck signature identity and canonical tree digest on the exact files we would install.
+            verify_cached_macos_bundle(
+                stage_dir,
+                &existing_payload,
+                &marker.payload_sha256,
+                signing_req,
+            )
+            .ok()?;
         }
         TargetAssetKind::WindowsSetupExe
         | TargetAssetKind::WindowsDirDelta
@@ -1457,12 +1711,21 @@ pub fn spawn_in_place_relaunch(
             if staged.kind != TargetAssetKind::MacAppZip || !staged.payload_path.exists() {
                 return Err(RelaunchError::MissingOrMismatchedMacPayload.into());
             }
+            let payload_sha256 = normalize_sha256_hex(&staged.payload_sha256)
+                .ok_or(RelaunchError::MissingOrMismatchedMacPayload)?;
+            let signing_req = resolve_macos_signing_requirement_for_handoff(
+                app_bundle,
+                staged.macos_signing_requirement.as_deref(),
+            )
+            .map_err(|_| RelaunchError::MissingOrMismatchedMacPayload)?;
             spawn_macos_swap_helper(
                 std::process::id(),
                 app_bundle,
                 &staged.payload_path,
                 &staged.staging_dir,
                 true,
+                &payload_sha256,
+                &signing_req,
             )
         }
         InstallTargetKind::WindowsInnoInstaller { app_dir, exe_path } => match staged.kind {
@@ -1495,6 +1758,8 @@ pub(super) fn spawn_macos_swap_helper(
     staged_app: &Path,
     stage_dir: &Path,
     relaunch_open: bool,
+    payload_sha256: &str,
+    signing_requirement: &str,
 ) -> Result<()> {
     let mut cmd = macos_swap_command(
         wait_pid,
@@ -1503,6 +1768,8 @@ pub(super) fn spawn_macos_swap_helper(
         stage_dir,
         relaunch_open,
         MACOS_WAIT_TICKS,
+        payload_sha256,
+        signing_requirement,
     );
     let log_path = set_swap_stdio(&mut cmd, stage_dir);
     #[cfg(unix)]
@@ -1516,6 +1783,7 @@ pub(super) fn spawn_macos_swap_helper(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn macos_swap_command(
     wait_pid: u32,
     target_app: &Path,
@@ -1523,6 +1791,8 @@ pub(super) fn macos_swap_command(
     stage_dir: &Path,
     relaunch_open: bool,
     wait_ticks: u32,
+    payload_sha256: &str,
+    signing_requirement: &str,
 ) -> Command {
     let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
@@ -1533,7 +1803,9 @@ pub(super) fn macos_swap_command(
         .arg(staged_app)
         .arg(stage_dir)
         .arg(if relaunch_open { "open" } else { "none" })
-        .arg(wait_ticks.to_string());
+        .arg(wait_ticks.to_string())
+        .arg(payload_sha256)
+        .arg(signing_requirement);
     cmd
 }
 
@@ -1732,6 +2004,59 @@ mod tests {
         assert!(super::MACOS_SWAP_SCRIPT.contains("/usr/bin/xattr -crs "));
         assert!(!super::MACOS_SWAP_SCRIPT.contains("/usr/bin/xattr -cr "));
         assert!(super::MACOS_SWAP_SCRIPT.contains("clear_update_cache"));
+        assert!(
+            super::MACOS_SWAP_SCRIPT
+                .contains("/usr/bin/codesign --verify --deep --strict -R \"=$SIGNING_REQ\"")
+        );
+        assert!(
+            super::MACOS_SWAP_SCRIPT
+                .contains("verify_payload_tree_sha256 \"$STAGE_LOCAL\" \"$PAYLOAD_SHA256\"")
+        );
+    }
+
+    #[test]
+    fn macos_designated_requirement_parser_enforces_certificate_backed_identities() {
+        let continuity = "designated => identifier \"io.github.alpenl.iris\" and certificate leaf = H\"8c4a1cce839624724e778fbfd83b3cd77879bf2a\"\n";
+        assert_eq!(
+            super::parse_macos_designated_requirement(continuity).as_deref(),
+            Some(
+                "identifier \"io.github.alpenl.iris\" and certificate leaf = H\"8c4a1cce839624724e778fbfd83b3cd77879bf2a\""
+            )
+        );
+        let dev_id = "designated => anchor apple generic and identifier \"io.github.alpenl.iris\" and certificate leaf[subject.OU] = \"ABCDE12345\"\n";
+        assert!(super::parse_macos_designated_requirement(dev_id).is_some());
+
+        // Ad-hoc output is commented `# designated => cdhash ...`, never parsed as cert-backed.
+        let adhoc = "# designated => cdhash H\"175cc72b725f848237404e1a67d4eed9a7b5f599\"\n";
+        assert!(super::parse_macos_designated_requirement(adhoc).is_none());
+        assert!(super::is_adhoc_designated_output(adhoc));
+
+        // Unconstrained or cdhash-only designated requirements are rejected.
+        for bad in [
+            "designated => always\n",
+            "designated => cdhash H\"1234\"\n",
+            "designated => identifier \"io.github.alpenl.iris\"\n",
+        ] {
+            assert!(
+                super::parse_macos_designated_requirement(bad).is_none(),
+                "{bad}"
+            );
+        }
+
+        assert!(super::is_valid_macos_signing_requirement(
+            super::MACOS_DEFAULT_SIGNING_REQUIREMENT
+        ));
+        for bad_req in [
+            "",
+            "always",
+            "cdhash H\"1234\"",
+            "identifier \"io.github.alpenl.iris\"\nmalicious",
+        ] {
+            assert!(
+                !super::is_valid_macos_signing_requirement(bad_req),
+                "{bad_req:?}"
+            );
+        }
     }
 
     #[test]
@@ -1799,6 +2124,7 @@ mod tests {
                 staged_kind: super::TargetAssetKind::WindowsSetupExe,
                 used_delta: false,
                 allow_loopback_http: true,
+                macos_signing_requirement: None,
             },
             &cancel,
             &mut |_, _| {},
@@ -2013,6 +2339,7 @@ mod tests {
             payload_sha256: payload_sha256.into(),
             used_delta: false,
             deleted_rel_paths: Vec::new(),
+            macos_signing_requirement: None,
         }
     }
 
@@ -2028,7 +2355,9 @@ mod tests {
 
         let mac_kind = super::TargetAssetKind::MacAppZip;
         make_marker(&sha, &sha, mac_kind, "../iris-outside-probe", false, &[]);
-        assert!(super::load_valid_ready_marker(&dir, "1.0.0", &sha, mac_kind, false).is_none());
+        assert!(
+            super::load_valid_ready_marker(&dir, "1.0.0", &sha, mac_kind, false, None).is_none()
+        );
 
         let payload_dir = dir.join("extracted/Iris");
         std::fs::create_dir_all(&payload_dir).unwrap();
@@ -2036,7 +2365,8 @@ mod tests {
         let tree_sha = super::compute_dir_canonical_tree_sha256(&payload_dir).unwrap();
 
         let kind = super::TargetAssetKind::WindowsDirDelta;
-        let check_delta = || super::load_valid_ready_marker(&dir, "1.0.0", &tree_sha, kind, true);
+        let check_delta =
+            || super::load_valid_ready_marker(&dir, "1.0.0", &tree_sha, kind, true, None);
         make_marker(
             &tree_sha,
             &tree_sha,
@@ -2085,14 +2415,16 @@ mod tests {
         let setup_kind = super::TargetAssetKind::WindowsSetupExe;
         set_marker(&setup_sha, &setup_sha, setup_kind, setup_name);
         assert!(
-            super::load_valid_ready_marker(dir, "1.0.0", &setup_sha, setup_kind, false).is_some()
+            super::load_valid_ready_marker(dir, "1.0.0", &setup_sha, setup_kind, false, None)
+                .is_some()
         );
         let staged_setup = staged_update(setup_kind, dir, &setup_path, &setup_sha);
         assert!(staged_setup.verify_for_handoff().is_ok());
 
         std::fs::write(&setup_path, b"MZ-tampered-payload!").unwrap();
         assert!(
-            super::load_valid_ready_marker(dir, "1.0.0", &setup_sha, setup_kind, false).is_none()
+            super::load_valid_ready_marker(dir, "1.0.0", &setup_sha, setup_kind, false, None)
+                .is_none()
         );
         assert_eq!(
             staged_setup.verify_for_handoff().unwrap_err().0,
@@ -2109,12 +2441,16 @@ mod tests {
         );
         let pkind = super::TargetAssetKind::WindowsPortableZip;
         set_marker(&zip_sha, &tree_sha, pkind, "extracted/Iris");
-        assert!(super::load_valid_ready_marker(dir, "1.0.0", &zip_sha, pkind, false).is_some());
+        assert!(
+            super::load_valid_ready_marker(dir, "1.0.0", &zip_sha, pkind, false, None).is_some()
+        );
         let staged_portable = staged_update(pkind, dir, &portable_dir, &tree_sha);
         assert!(staged_portable.verify_for_handoff().is_ok());
 
         std::fs::write(portable_dir.join("mpv-2.dll"), b"evil-dll!").unwrap();
-        assert!(super::load_valid_ready_marker(dir, "1.0.0", &zip_sha, pkind, false).is_none());
+        assert!(
+            super::load_valid_ready_marker(dir, "1.0.0", &zip_sha, pkind, false, None).is_none()
+        );
         assert_eq!(
             staged_portable.verify_for_handoff().unwrap_err().0,
             super::UpdaterErrorKind::Sha256Mismatch
