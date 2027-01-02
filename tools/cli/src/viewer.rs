@@ -1,6 +1,6 @@
 //! Explicit author samples are immutable for one dev/test session. The bridge
 //! exposes only an independent, bounded UTF-8 cursor during each open(view).
-use crate::{Diagnostic, input};
+use crate::{Diagnostic, input, screen};
 use iris_api::v2::{
     CHUNK_LIMIT, HostCommand, Id, MESSAGE_LIMIT, Reply, VIEWER_MAX_BYTES, VIEWER_MAX_READS,
     ViewerResult, ViewerSpec,
@@ -108,8 +108,8 @@ impl Cursor {
             ));
         }
         if self.offset == 0 && len < self.prefix_len {
-            return Err(HostError::InvalidArgument(
-                "first read must include magic_hex".into(),
+            return Err(HostError::PermissionDenied(
+                "selected resource header does not match viewer declaration".into(),
             ));
         }
         self.charged += len;
@@ -153,11 +153,7 @@ pub(crate) fn validate_page(
     };
     let mut text = String::new();
     for (index, block) in output.blocks.iter().enumerate() {
-        if block.kind.trim().is_empty()
-            || block.kind.trim() != block.kind
-            || block.kind.chars().count() > 80
-            || iris_api::validate_single_line(&block.kind, usize::MAX).is_err()
-        {
+        if !screen::is_valid_token_str(&block.kind) {
             return Err(invalid());
         }
         if index != 0 {
@@ -176,10 +172,10 @@ pub(crate) fn validate_page(
         next: None,
     };
     if !output.controls.is_empty()
-        || output
+        || !output
             .title
-            .as_ref()
-            .is_some_and(|t| t.chars().count() > 120)
+            .as_deref()
+            .is_none_or(|t| screen::is_valid_single_line(t, 120))
         || result.validate().is_err()
     {
         return Err(invalid());
@@ -194,4 +190,68 @@ pub(crate) fn validate_page(
         return Err(invalid());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_script::ViewerBlock;
+    use serde_json::json;
+
+    #[test]
+    fn validate_page_rejects_line_separators_and_blank_titles_and_short_magic_denies() {
+        let ok = ViewerOutput {
+            title: Some("Captions".into()),
+            blocks: vec![ViewerBlock {
+                kind: "text".into(),
+                text: "line 1\nline 2".into(),
+            }],
+            controls: Vec::new(),
+        };
+        assert!(validate_page("plugin.js", "Fallback", &ok).is_ok());
+
+        for bad in [
+            ViewerOutput {
+                title: Some("   ".into()),
+                ..ok.clone()
+            },
+            ViewerOutput {
+                title: Some("Title\u{2028}Break".into()),
+                ..ok.clone()
+            },
+            ViewerOutput {
+                title: Some("Title\u{2029}Para".into()),
+                ..ok.clone()
+            },
+            ViewerOutput {
+                blocks: vec![ViewerBlock {
+                    kind: "text\u{2028}".into(),
+                    text: "ok".into(),
+                }],
+                ..ok.clone()
+            },
+            ViewerOutput {
+                blocks: vec![ViewerBlock {
+                    kind: " text ".into(),
+                    text: "ok".into(),
+                }],
+                ..ok
+            },
+        ] {
+            assert!(
+                validate_page("plugin.js", "Fallback", &bad).is_err(),
+                "expected validate_page rejection for {bad:?}"
+            );
+        }
+
+        let manifest = json!({
+            "viewer": { "experiment": 1, "extensions": ["srt"], "magic_hex": "310a3030" }
+        });
+        let mut cursor = Cursor::select(&manifest, None).unwrap();
+        assert!(matches!(
+            cursor.read_text(3),
+            Err(HostError::PermissionDenied(_))
+        ));
+        assert!(cursor.read_text(4).is_ok());
+    }
 }

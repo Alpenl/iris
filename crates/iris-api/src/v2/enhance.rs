@@ -245,7 +245,7 @@ fn is_public_ip(address: std::net::IpAddr) -> bool {
     }
 }
 
-fn is_public_domain(domain_lower: &str) -> bool {
+pub(crate) fn is_public_domain(domain_lower: &str) -> bool {
     !domain_lower.is_empty()
         && domain_lower.contains('.')
         && domain_lower != "localhost"

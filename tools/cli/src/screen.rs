@@ -7,7 +7,7 @@ use crate::{
     reference::Landing,
     samples,
 };
-use iris_api::{v2::Capability, validate_single_line};
+use iris_api::v2::Capability;
 use iris_script::{ControlAction, ControlDescriptor, PanelOutput, ViewerOutput};
 use serde::Serialize;
 use serde_json::Value;
@@ -140,60 +140,85 @@ fn ensure_ui(
     }
 }
 
-fn valid_non_empty_line(s: &str, limit: usize) -> bool {
-    !s.trim().is_empty() && validate_single_line(s, limit).is_ok()
+const MAX_CONTROL_ID_CHARS: usize = 80;
+const MAX_CONTROL_LABEL_CHARS: usize = 120;
+const MAX_CONTROL_TEXT_CHARS: usize = 256;
+
+pub(crate) fn has_unsafe_line_char(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control() || iris_api::is_bidi_control(c) || matches!(c, '\u{2028}' | '\u{2029}')
+    })
 }
 
-/// Unified semantic control gate enforcing non-empty accessible names and valid ARIA roles.
+pub(crate) fn is_valid_single_line(s: &str, max_chars: usize) -> bool {
+    !s.trim().is_empty() && s.chars().count() <= max_chars && !has_unsafe_line_char(s)
+}
+
+pub(crate) fn is_valid_token_str(s: &str) -> bool {
+    s.trim().len() == s.len() && is_valid_single_line(s, MAX_CONTROL_ID_CHARS)
+}
+
+fn is_valid_optional_text(s: &str) -> bool {
+    s.chars().count() <= MAX_CONTROL_TEXT_CHARS && !has_unsafe_line_char(s)
+}
+
+/// Unified semantic control gate matching `iris-plugin-host` and desktop `SemanticControlSet`.
 pub(crate) fn validate_control_descriptor(
     file: &str,
     c: &ControlDescriptor,
 ) -> Result<(), Diagnostic> {
     ensure_ui(
-        valid_non_empty_line(&c.id, 128),
+        is_valid_token_str(&c.id),
         file,
         "controls.id",
         "IRIS-UI-003",
         "control missing valid identifier",
-        "Provide a distinct, single-line control ID within 128 bytes.",
+        "Provide a distinct, trimmed single-line control ID within 80 characters.",
     )?;
     ensure_ui(
-        matches!(
-            c.role.as_str(),
-            "button" | "text" | "toggle" | "range" | "command" | "viewer" | "preset"
-        ),
+        matches!(c.role.as_str(), "button" | "text" | "toggle"),
         file,
         "controls.role",
         "IRIS-UI-003",
         "invalid semantic control role",
-        "Use a supported semantic role such as button, text, toggle or range.",
+        "Use a supported script panel role: button, text or toggle.",
     )?;
     ensure_ui(
-        valid_non_empty_line(&c.label, 256),
+        is_valid_single_line(&c.label, MAX_CONTROL_LABEL_CHARS),
         file,
         "button.label",
         "IRIS-UI-002",
         "missing or invalid accessible name",
-        "Give every emitted control a non-empty single-line accessible label.",
+        "Give every emitted control a non-empty single-line accessible label within 120 characters.",
     )?;
     if let Some(desc) = &c.description {
         ensure_ui(
-            validate_single_line(desc, 512).is_ok(),
+            is_valid_optional_text(desc),
             file,
             "controls.description",
             "IRIS-UI-002",
             "invalid control description",
-            "Keep control descriptions single-line and free of control/bidi characters.",
+            "Keep control descriptions single-line within 256 characters and free of control/bidi characters.",
+        )?;
+    }
+    if let Some(val) = &c.value {
+        ensure_ui(
+            is_valid_optional_text(val),
+            file,
+            "controls.value",
+            "IRIS-UI-002",
+            "invalid control value",
+            "Keep control values single-line within 256 characters and free of control/bidi characters.",
         )?;
     }
     if let ControlAction::Command(cmd) = &c.action {
         ensure_ui(
-            valid_non_empty_line(cmd, 128),
+            is_valid_token_str(cmd) && samples::ALLOWED_HOST_COMMANDS.contains(&cmd.as_str()),
             file,
             "button.command",
             "IRIS-UI-003",
             "invalid control command target",
-            "Specify a valid command identifier.",
+            "Specify a supported host command identifier.",
         )?;
     }
     Ok(())
@@ -220,12 +245,12 @@ pub(crate) fn validate_control_set(
 
 fn validate_optional_title(file: &str, field: &str, title: Option<&str>) -> Result<(), Diagnostic> {
     ensure_ui(
-        title.is_none_or(|t| validate_single_line(t, 256).is_ok()),
+        title.is_none_or(|t| is_valid_single_line(t, MAX_CONTROL_LABEL_CHARS)),
         file,
         field,
         "IRIS-UI-002",
         "invalid output title",
-        "Use a single-line title within 256 bytes free of control or bidi characters.",
+        "Use a non-empty single-line title within 120 characters free of control or bidi characters.",
     )
 }
 
@@ -234,12 +259,12 @@ pub(crate) fn validate_panel_output(file: &str, panel: &PanelOutput) -> Result<(
     let mut slots = BTreeSet::new();
     for slot in &panel.layout {
         ensure_ui(
-            valid_non_empty_line(slot, 128) && slots.insert(slot.as_str()),
+            is_valid_token_str(slot) && slots.insert(slot.as_str()),
             file,
             "controls.layout",
             "IRIS-UI-003",
             "invalid or duplicate panel layout slot",
-            "Use unique single-line slot identifiers within 128 bytes.",
+            "Use unique trimmed single-line slot identifiers within 80 characters.",
         )?;
     }
     validate_control_set(file, &panel.controls)
@@ -248,7 +273,11 @@ pub(crate) fn validate_panel_output(file: &str, panel: &PanelOutput) -> Result<(
 pub(crate) fn sanitize_text(value: &str) -> String {
     value
         .chars()
-        .filter(|&c| !c.is_control() && !iris_api::is_bidi_control(c))
+        .filter(|&c| {
+            !c.is_control()
+                && !iris_api::is_bidi_control(c)
+                && !matches!(c, '\u{2028}' | '\u{2029}')
+        })
         .collect()
 }
 

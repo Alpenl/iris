@@ -242,14 +242,14 @@ impl Manifest {
             return Err("viewer and read_selected_resource must be declared together");
         }
         if let Some(spec) = &self.viewer {
-            if self.entry.as_deref() != Some("plugin.wasm")
+            if !matches!(self.entry.as_deref(), Some("plugin.wasm" | "plugin.js"))
                 || !self
                     .api_version
                     .as_deref()
                     .and_then(crate::ApiVersion::parse)
                     .is_some_and(|v| v.supports(crate::VIEWER_API))
             {
-                return Err("viewer requires API 0.0.10 and Wasm");
+                return Err("viewer requires API 0.0.10 and plugin.wasm or plugin.js");
             }
             spec.validate()?;
         }
@@ -294,12 +294,29 @@ impl Manifest {
             &self.delivery_contracts,
             self.api_version.as_deref(),
         )?;
-        if self
-            .entry
-            .as_deref()
-            .is_some_and(|entry| entry != "plugin.wasm")
-        {
-            return Err("entry must be plugin.wasm");
+        match self.entry.as_deref() {
+            None | Some("plugin.wasm") => {}
+            Some("plugin.js") => {
+                if !self
+                    .api_version
+                    .as_deref()
+                    .and_then(crate::ApiVersion::parse)
+                    .is_some_and(|v| v.supports(crate::VIEWER_API))
+                {
+                    return Err("script entry plugin.js requires API 0.0.10");
+                }
+                if !matches!(
+                    crate::ApiVersion::parse(&self.version),
+                    Some(crate::ApiVersion {
+                        major: 0,
+                        minor: 0,
+                        ..
+                    })
+                ) {
+                    return Err("script plugin version must use 0.0.x");
+                }
+            }
+            Some(_) => return Err("entry must be plugin.wasm or plugin.js"),
         }
         if self.entry.is_none()
             && self.theme.is_none()
@@ -626,7 +643,7 @@ fn is_whatwg_numeric_label(label: &str) -> bool {
     false
 }
 
-pub(super) fn is_valid_dns_domain(domain: &str) -> bool {
+pub(crate) fn is_valid_dns_domain(domain: &str) -> bool {
     if domain.is_empty() || domain.len() > 253 {
         return false;
     }
@@ -762,11 +779,19 @@ pub fn validate_url_pattern(pattern: &str) -> Result<(), &'static str> {
     if (suffix && wildcard) || raw_path.contains(['?', '#']) {
         return Err("invalid url_pattern wildcard or query/fragment");
     }
+    let has_unsafe_url_char = |s: &str| {
+        s.chars().any(|c| {
+            c.is_control()
+                || crate::manifest::is_bidi_control(c)
+                || matches!(c, '\u{2028}' | '\u{2029}')
+                || c.is_whitespace()
+        })
+    };
     let bare_path = raw_path.strip_suffix('*').unwrap_or(raw_path);
     if bare_path.contains('*')
-        || raw_path.chars().any(char::is_control)
+        || has_unsafe_url_char(raw_path)
         || authority.contains(['@', '\\', '?', '#'])
-        || authority.chars().any(char::is_control)
+        || has_unsafe_url_char(authority)
     {
         return Err("invalid url_pattern authority or path wildcard");
     }
@@ -1429,5 +1454,85 @@ mod tests {
         ] {
             assert!(validate_url_pattern(bad).is_err(), "expected err: {bad}");
         }
+    }
+
+    #[test]
+    fn validate_url_pattern_rejects_bidi_controls_line_separators_and_whitespace() {
+        use super::validate_url_pattern;
+
+        // Normal controls: ASCII and non-ASCII Unicode path segments remain valid.
+        for ok in [
+            "https://example.com/视频/*",
+            "https://*.example.com/watch*",
+            "https://*/media/*",
+            "http://127.0.0.1:8080/stream",
+        ] {
+            assert!(validate_url_pattern(ok).is_ok(), "expected ok: {ok}");
+        }
+
+        // All 13 Bidi control codepoints + U+2028/U+2029 + spaces/NBSP must be rejected
+        // in both path and authority (including wildcard authority).
+        let unsafe_chars = [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{FEFF}', '\u{2028}',
+            '\u{2029}', ' ', '\u{00A0}',
+        ];
+        for ch in unsafe_chars {
+            for pattern in [
+                format!("https://evil.example/{ch}safe"),
+                format!("https://*/{ch}safe"),
+                format!("https://evil{ch}.example/*"),
+            ] {
+                assert!(
+                    validate_url_pattern(&pattern).is_err(),
+                    "expected url_pattern rejection for U+{:04X} in {pattern:?}",
+                    ch as u32
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn script_entry_contract_requires_api_0_0_10_and_0_0_x_version() {
+        let mut script = sample_manifest();
+        script.entry = Some("plugin.js".into());
+        script.api_version = Some("0.0.10".into());
+        script.version = "0.0.1".into();
+        assert!(script.validate().is_ok());
+        assert!(script.validate_extended().is_ok());
+
+        // Script viewer with read_selected_resource + API 0.0.10 + 0.0.x is valid.
+        let mut viewer = script.clone();
+        viewer.permissions = vec![crate::v2::Capability::ReadSelectedResource];
+        viewer.viewer = Some(crate::v2::ViewerSpec {
+            experiment: 1,
+            extensions: vec!["srt".into()],
+            magic_hex: None,
+        });
+        assert!(viewer.validate().is_ok());
+        assert!(viewer.supports_viewer());
+
+        // Older API versions and non-0.0.x script versions must be rejected.
+        for bad_api in [None, Some("0.0.9"), Some("0.1.8")] {
+            let mut bad = script.clone();
+            bad.api_version = bad_api.map(str::to_owned);
+            assert!(
+                bad.validate().is_err(),
+                "expected script API rejection for {bad_api:?}"
+            );
+        }
+        for bad_ver in ["0.1.0", "1.0.0", "00.0.1", "0.0.1-alpha"] {
+            let mut bad = script.clone();
+            bad.version = bad_ver.into();
+            assert!(
+                bad.validate().is_err(),
+                "expected script version rejection for {bad_ver:?}"
+            );
+        }
+
+        // Unknown entry names remain rejected.
+        let mut unknown = script;
+        unknown.entry = Some("plugin.py".into());
+        assert!(unknown.validate().is_err());
     }
 }

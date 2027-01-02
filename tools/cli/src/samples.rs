@@ -125,7 +125,8 @@ impl Viewer {
     }
 }
 
-/// Capabilities permitted in single-file script headers and offline sandboxed sessions.
+/// Capabilities permitted in single-file script headers and offline sandboxed sessions,
+/// matching the exact offline capability surface supported by `iris-plugin-host`.
 pub(crate) fn is_allowed_script_capability(cap: Capability) -> bool {
     matches!(
         cap,
@@ -138,9 +139,6 @@ pub(crate) fn is_allowed_script_capability(cap: Capability) -> bool {
             | Capability::UiDockPanel
             | Capability::UiToolbar
             | Capability::UiModal
-            | Capability::UiOverlay
-            | Capability::UiStatus
-            | Capability::UiTheme
     )
 }
 
@@ -454,13 +452,7 @@ pub(crate) fn infer_permissions(
 }
 
 pub(crate) fn validate_extended_script(manifest: &Manifest) -> Result<(), &'static str> {
-    if manifest.entry.as_deref() == Some("plugin.js") {
-        let mut check_manifest = manifest.clone();
-        check_manifest.entry = Some("plugin.wasm".to_owned());
-        check_manifest.validate_extended()
-    } else {
-        manifest.validate_extended()
-    }
+    manifest.validate_extended()
 }
 
 pub(crate) fn validate_script_entries(
@@ -498,6 +490,23 @@ pub(crate) fn validate_script_entries(
             "IRIS-PLUGIN-001",
             "source provider requires media_source and net_http",
             "Declare both capabilities. Test access in the host after explicit authorization.",
+        ));
+    }
+    let allowed_perm = |cap| {
+        is_allowed_script_capability(cap)
+            || (manifest.source_provider.is_some()
+                && matches!(
+                    cap,
+                    Capability::MediaSource | Capability::NetHttp | Capability::Secrets
+                ))
+    };
+    if manifest.permissions.iter().any(|&cap| !allowed_perm(cap)) {
+        return Err(Diagnostic::new(
+            file,
+            "permissions",
+            "IRIS-PLUGIN-001",
+            "unsupported capability for script plugin",
+            "Declare only host-supported script capabilities.",
         ));
     }
     Ok(())
