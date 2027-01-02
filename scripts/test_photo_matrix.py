@@ -127,6 +127,38 @@ class RenderMatrix(unittest.TestCase):
         self.rows["valid/channels/cmyk.jpg"]["reference"] = None
         self.ui["verify_observations"](self.data, "windows")
 
+    def test_windows_rejects_mpv_fallback_for_supported_jpeg_png_and_webp(self):
+        for name, size, output in [("tall", [400, 40000], [10, 1024]), ("wide", [40000, 400], [1024, 10])]:
+            self.rows[f"valid/large/{name}.png"].update(native=True, source=size, output=output)
+        self.rows["valid/channels/cmyk.jpg"]["reference"] = None
+        # Allowed Windows fallbacks (AVIF, HEIC, CMYK, damaged-metadata recovery) still pass.
+        for allowed in ("valid/exif/o1.avif", "valid/heic/o1.heic", "valid/channels/cmyk.jpg",
+                        "negative/damaged-exif.jpg", "negative/damaged-icc.png"):
+            with self.subTest(allowed=allowed), patch.dict(
+                self.rows[allowed], native=False, source=None, output=None
+            ):
+                summary = self.ui["verify_observations"](self.data, "windows")
+                self.assertEqual(summary["fallback"], 1)
+        # Supported JPEG, PNG, and non-ICC static WebP <= 16384 MUST stay native on Windows.
+        for supported in (
+            "valid/exif/o1.jpg",
+            "valid/exif/o7.jpg",
+            "valid/exif/o1.png",
+            "valid/exif/o1.webp",
+            "valid/large/48mp.jpg",
+            "valid/alpha/transparency.png",
+            "valid/alpha/transparency.webp",
+            "valid/channels/gray.jpg",
+            "valid/channels/gray.png",
+            "valid/icc/p3.png",
+            "valid/paths/UPPER.JPG",
+            "valid/paths/相册 2026/猫 🐈 #01.JpEg",
+        ):
+            with self.subTest(supported=supported), patch.dict(
+                self.rows[supported], native=False, source=None, output=None
+            ), self.assertRaisesRegex(ValueError, "Windows mpv fallback"):
+                self.ui["verify_observations"](self.data, "windows")
+
     def test_incomplete_evidence_and_substituted_frames_fail(self):
         for row, changes in [
             (self.data, dict(rejected=[])),

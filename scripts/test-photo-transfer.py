@@ -218,6 +218,10 @@ def main():
     parser.add_argument("--release", action="store_true", help="Require a release devtools executable")
     parser.add_argument("--standalone", action="store_true", help="Validate locally without publishing a receipt")
     args = parser.parse_args()
+    try:
+        UI["require_frozen_checkout"]("test-photo-transfer.py")
+    except ValueError as error:
+        parser.error(str(error))
     if not authorized_desktop(args.allow_desktop, sys.platform, os.environ):
         parser.error("Requires --allow-desktop on macOS or a dedicated GitHub-hosted Windows runner.")
     binary = args.bin.resolve(strict=True)
@@ -247,6 +251,7 @@ def main():
         with (receiver(root, nonce, oriented, args.allow_desktop) as board,
               UI["IrisHarnessSession"](binary, timeout=20, profile=profile) as session):
             data = exercise(session, board, root, inputs, args.release)
+            UI["close_last_window"](session, "photo-transfer")
         data["originals_unchanged"] = (set(album.iterdir()) == {p for p in inputs.values() if p.parent == album}
                                        and all(file_sha256(p) == fixtures[k] for k, p in inputs.items() if p.parent == album))
         data["existing_preserved"] = file_sha256(inputs["existing.png"]) == fixtures["existing.png"]

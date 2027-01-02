@@ -208,9 +208,54 @@ def repair_helper():
     Test-IrisStatus 'launch-mode' '安全模式（播放与修复）'
     $pause = Get-IrisFocus 'transport' '播放' $true
 """
-    script = profile.helper().replace(profile.PROFILE, action)
-    return script.replace("if (!$script:foreground -and $id -ne 'transport')",
-                          "if (!$script:foreground -and $id -cnotin 'transport','startup-safe')")
+    base = profile.helper()
+    first = "if (!$script:foreground -and $id -ne 'transport')"
+    if base.count(profile.PROFILE) != 1 or base.count(first) != 1:
+        raise RuntimeError("unrecognized Windows UIA helper")
+    script = base.replace(profile.PROFILE, action)
+    return script.replace(first, "if (!$script:foreground -and $id -cnotin 'transport','startup-safe')")
+
+
+REPAIR_TARGETS = {
+    "suspend": ("repair-1", "停用 demo.viewer 0.0.1"),
+    "settings": ("repair-0", "隔离损坏的 settings.toml"),
+    "layout": ("repair-0", "隔离损坏的 window-layout.json"),
+}
+
+
+def validate_repair(pid, goal, output):
+    if goal not in REPAIR_TARGETS:
+        raise RuntimeError("invalid repair goal")
+    row_id, label = REPAIR_TARGETS[goal]
+    rows = [
+        "dialog ControlType.Window 连续两次未能启动 background=hidden",
+        "startup-safe ControlType.Button 进入安全模式 focus=True",
+        "startup-retry ControlType.Button 重试普通启动 focus=False",
+        "startup-cancel ControlType.Button 退出 focus=False",
+        "invoked startup-safe",
+        "retired prompt rejected",
+        "launch-mode ControlType.StatusBar 安全模式（播放与修复） observed",
+        "transport ControlType.Button 暂停 focus=True",
+        "transport ControlType.Button 播放 focus=True",
+        "position ControlType.Slider 播放进度 0/1.5/10",
+        "open-palette ControlType.Button 命令面板 focus=True",
+        "dialog ControlType.Window 命令面板 background=hidden",
+        "palette-search ControlType.Edit 搜索命令和设置 focus=True",
+        "text 修复启动",
+        "palette-repairs ControlType.Button 检查并修复启动问题 focus=True",
+        "dialog ControlType.Window 检查并修复启动问题 background=hidden",
+        "palette-search ControlType.Edit 搜索命令和设置 focus=True",
+        f"text {label}",
+        f"{row_id} ControlType.Button {label} focus=True",
+        "dialog ControlType.Window 核对修复 background=hidden",
+        "palette-cancel ControlType.Button 取消 focus=True",
+        "palette-apply ControlType.Button 确认修复 focus=True",
+        "media-status ControlType.StatusBar 已修复。请退出后正常启动。 observed",
+        "launch-mode ControlType.StatusBar 安全模式（播放与修复） observed",
+        "transport ControlType.Button 播放 focus=True",
+        "nodes removed",
+    ]
+    profile.base._compare(pid, output, rows)
 
 
 def validate(pid, stage, output):
@@ -397,16 +442,19 @@ class Recovery(restart.Player):
                 env = dict(self.env, IRIS_UIA_PID=str(player.pid), IRIS_UIA_REPAIR=goal, IRIS_UIA_M2="1")
                 shell = Path(env["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
                 command = [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command", repair_helper()]
-                try:
-                    report = profile._command(command, self.root, env, 45)
-                except RuntimeError as error:
-                    raise RuntimeError(f"repair {goal} failed ({error})") from None
-                restart.require(player.wait(timeout=3) == 0 and report.splitlines()[-1] == f"{player.pid} nodes removed",
-                                "repair window failed to close")
+                report = profile._command(command, self.root, env, 45)
+                restart.require(player.wait(timeout=3) == 0, "repair window failed to close")
+                validate_repair(player.pid, goal, report)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f"repair {goal} player timed out") from None
+            except RuntimeError as error:
+                raise RuntimeError(f"repair {goal} failed ({error})") from None
             finally:
                 if player.poll() is None:
                     player.kill()
                     player.wait(timeout=5)
+            if any(self.root.glob("iris-next-dev-*")):
+                raise RuntimeError("unreleased temporary profile")
             self.record(2)
             restart.require(json.loads(selection.read_bytes())["suspended"] is True, "missing suspension")
             restart.require(work.read_bytes() == b"keep", "work changed")

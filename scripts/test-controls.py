@@ -359,6 +359,7 @@ def run(binary):
             fresh.point("close")
             wait(fresh.state, lambda s: not s["open"], "close button")
             check(settings.read_bytes() == before, "preview changed the saved profile")
+            UI["close_last_window"](session, "controls")
             return report
 
 
@@ -367,6 +368,10 @@ def main():
     parser.add_argument("--bin", type=Path, required=True)
     parser.add_argument("--output-report", type=Path)
     args = parser.parse_args()
+    try:
+        UI["require_frozen_checkout"]("test-controls.py")
+    except ValueError as error:
+        parser.error(str(error))
     report = run(args.bin.resolve(strict=True))
     if args.output_report:
         args.output_report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

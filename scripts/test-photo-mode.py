@@ -129,6 +129,7 @@ def private_marks(binary, photo):
             key(s, "5")
             wait(s.query_ui_line, lambda t: "Annotations are unavailable for this photo" in t,
                  "reject private photo rating")
+            UI["close_last_window"](s, "photo-mode/private")
         check(db.read_bytes() == seed, "private photo annotations were rewritten")
         return size
 
@@ -418,6 +419,10 @@ def main():
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--allow-desktop-capture", action="store_true", help="Required on an isolated Windows desktop")
     args = parser.parse_args()
+    try:
+        UI["require_frozen_checkout"]("test-photo-mode.py")
+    except ValueError as error:
+        parser.error(str(error))
     if os.name == "nt" and not args.allow_desktop_capture:
         parser.error("Windows captures a desktop rectangle. Use --allow-desktop-capture on an isolated desktop.")
     for name in list(os.environ):
@@ -452,6 +457,7 @@ def main():
             db.write_text(json.dumps(initial), encoding="utf-8")
             with UI["IrisHarnessSession"](binary, timeout=15, profile=profile) as session:
                 observed = exercise(session, album, panorama)
+                UI["close_last_window"](session, "photo-mode")
             check(json.loads(db.read_text(encoding="utf-8")) == initial, "unexpected annotations after exit")
         observed["private_info_size"] = private_marks(binary, album / "01.png")
         check(set(album.iterdir()) | set(panorama.parent.iterdir()) == set(paths), "media directory changed")

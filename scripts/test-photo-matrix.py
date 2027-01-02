@@ -187,12 +187,24 @@ def verify_observations(data, platform):
             ensure(w <= sw and h <= sh and abs(w * sh - h * sw) <= max(sw, sh), "wrong decoded aspect")
             results["native"] += 1
         else:
+            suffix = Path(path).suffix.lower()
             # A cold mpv handoff for an ordinary single-page TIFF used to
             # consume most of the first second on Windows.
-            ensure(not path.endswith(".tiff"), f"unexpected TIFF fallback for {path}")
+            ensure(suffix != ".tiff", f"unexpected TIFF fallback for {path}")
             # ImageIO keeps the 16K limit. WIC checks expanded byte cost
             # and can show both 40K strips without starting mpv.
             ensure(platform != "windows" or max(item["size"]) <= 16384, f"unexpected panorama fallback for {path}")
+            if platform == "windows":
+                # Windows native WIC + static libwebp must cover valid non-CMYK JPEG,
+                # PNG, TIFF and non-ICC static WebP. Only formats outside that
+                # native contract (AVIF, HEIC, CMYK, ICC WebP, damaged metadata) may fall back.
+                windows_fallback_allowed = (
+                    suffix in {".avif", ".heic"}
+                    or item["mode"] == "CMYK"
+                    or (suffix == ".webp" and "profile" in item)
+                    or path in matrix.NEGATIVE
+                )
+                ensure(windows_fallback_allowed, f"unexpected Windows mpv fallback for {path}")
             ensure(platform != "macos" or max(item["size"]) > 16384, "unexpected mpv fallback")
             ensure(row["source"] is None and row["output"] is None, "fallback retained stale dimensions")
             results["fallback"] += 1
@@ -256,6 +268,10 @@ def main():
     parser.add_argument("--allow-desktop-capture", action="store_true", help="Required on an isolated Windows desktop")
     parser.add_argument("--display-profile", type=Path, help="For untagged screenshots only")
     args = parser.parse_args()
+    try:
+        UI["require_frozen_checkout"]("test-photo-matrix.py")
+    except ValueError as error:
+        parser.error(str(error))
     if os.name == "nt" and not args.allow_desktop_capture:
         parser.error("Windows captures the desktop rectangle. Supply --allow-desktop-capture on an isolated desktop.")
     if args.screenshots:
@@ -277,6 +293,7 @@ def main():
                 ensure(fixtures[f"image-{i}"] == item["sha256"], "matrix changed before display")
         with UI["IrisHarnessSession"](binary, timeout=30) as session:
             data = exercise(session, root, source, display, args.screenshots)
+            UI["close_last_window"](session, "photo-matrix")
         summary = verify_observations(data, "macos" if sys.platform == "darwin" else "windows")
         matrix.inventory(root, list(matrix.cases(data["portable"], data["case_pair"])))
         run.passed("photo-matrix", dict(executable_sha256=exe, fixtures=fixtures, observations=data), exe, fixtures)

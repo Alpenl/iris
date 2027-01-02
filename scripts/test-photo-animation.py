@@ -338,8 +338,10 @@ def exercise(binary, album):
         samples = {name: observe(s, album / name, foreground) for name in (*MOTION, *STILLS)}
         handoffs = [{name: observe(s, album / name, foreground) for name in HANDOFF}
                     for _ in range(REPEATS)]
-        return {"samples": samples, "handoffs": handoffs,
-                "loop_file": [before, s.get_prop("loop-file")], "foreground": foreground}
+        result = {"samples": samples, "handoffs": handoffs,
+                  "loop_file": [before, s.get_prop("loop-file")], "foreground": foreground}
+        UI["close_last_window"](s, "photo-animation")
+        return result
 
 
 def main():
@@ -348,6 +350,10 @@ def main():
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--allow-desktop-capture", action="store_true")
     args = parser.parse_args()
+    try:
+        UI["require_frozen_checkout"]("test-photo-animation.py")
+    except ValueError as error:
+        parser.error(str(error))
     if os.name == "nt" and not args.allow_desktop_capture:
         parser.error("Windows requires --allow-desktop-capture on a dedicated unobstructed desktop.")
     binary = args.bin.resolve()

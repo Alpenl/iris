@@ -269,7 +269,9 @@ def reopen(binary, profile, photos):
         key(s, "right")
         after = at(s, b)
         key(s, "left")
-        return {"matches": ui["matches"], "next": after, "previous": at(s, d)}
+        result = {"matches": ui["matches"], "next": after, "previous": at(s, d)}
+        UI["close_last_window"](s, "photo-culling/reopen")
+        return result
 
 
 def private_controls(binary, photo, seed):
@@ -290,6 +292,7 @@ def private_controls(binary, photo, seed):
                 key(s, stroke)
             wait(s.query_ui_line, lambda text: "Annotations are unavailable" in text, "private write denial")
             hidden = interaction(s)["photo_culling"]
+            UI["close_last_window"](s, "photo-culling/private")
         check(db.read_bytes() == original, "private profile was changed")
         return hidden
 
@@ -299,6 +302,10 @@ def main():
     parser.add_argument("--bin", type=Path, required=True)
     parser.add_argument("--release", action="store_true", help="record a release devtools build")
     args = parser.parse_args()
+    try:
+        UI["require_frozen_checkout"]("test-photo-culling.py")
+    except ValueError as error:
+        parser.error(str(error))
     binary = args.bin.resolve()
     result = ROOT / "target/v2-contracts/photo-culling.json"
     with (tempfile.TemporaryDirectory(prefix="iris-photo-cull-") as tmp,
@@ -317,6 +324,7 @@ def main():
             db.write_text(json.dumps(seed), encoding="utf-8")
             with UI["IrisHarnessSession"](binary, timeout=15, profile=profile) as session:
                 observed = exercise(session, photos, db, seed)
+                UI["close_all_windows"](session, "photo-culling")
             expected = {**seed, photos[0].as_uri(): marks(2, "green", rejected=True)}
             check(json.loads(db.read_text(encoding="utf-8")) == expected, "marks changed at shutdown")
             observed["reopened"] = reopen(binary, profile, photos)

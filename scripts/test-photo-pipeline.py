@@ -270,6 +270,7 @@ def exercise(binary, album, replacement, output):
             check(not interaction(s)["photo_comparing"], "private frame was pinned")
             public = opened(s, a)
             observed["private_reuse"] = public["photo_cache_hits"] != private["photo_cache_hits"]
+            UI["close_all_windows"](s, "photo-pipeline")
         lines = (Path(directory) / "recent.tsv").read_text(encoding="utf-8").splitlines()
         history = [bytes.fromhex(line.split("\t", 1)[0]).decode("utf-8") for line in lines]
         check(any(uri.endswith("/a.png") for uri in history), "could not verify public recent history")
@@ -284,6 +285,10 @@ def main():
     parser.add_argument("--screenshots", type=Path, help="Create a new directory for local fixture screenshots")
     parser.add_argument("--allow-desktop-capture", action="store_true", help="Required on an isolated Windows desktop")
     args = parser.parse_args()
+    try:
+        UI["require_frozen_checkout"]("test-photo-pipeline.py")
+    except ValueError as error:
+        parser.error(str(error))
     if os.name == "nt" and not args.allow_desktop_capture:
         parser.error("Windows captures the desktop rectangle. Supply --allow-desktop-capture on an isolated desktop.")
     if args.screenshots:
