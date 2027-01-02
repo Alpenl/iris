@@ -1310,6 +1310,9 @@ mod tests {
             }
             .authorized(&BTreeSet::new())
         );
+        let image_copy = HostCommand::CopyImageToClipboard { image: Id(77) };
+        assert!(image_copy.authorized(&BTreeSet::new()));
+        assert_eq!(image_copy.blobs(), vec![Id(77)]);
 
         // Inline subtitle Blob must be detached by HostCommand::blobs().
         let inline_sub = HostCommand::AttachSubtitle {
