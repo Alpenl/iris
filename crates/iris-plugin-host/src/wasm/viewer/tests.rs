@@ -125,3 +125,138 @@ fn only_the_current_request_and_exact_locator_can_complete() {
         assert_eq!(continuation(&bytes, &input), expected);
     }
 }
+
+#[test]
+fn wasm_viewer_gate_rejects_script_viewer_before_reading_bytes() {
+    use crate::{
+        ProfileMode,
+        catalog::{LocalApproval, viewers::Directory},
+        grants::{Requester, Scope},
+        manifest::ManifestIndex,
+        session::Session,
+    };
+    use iris_base::text::hex_encode;
+    use iris_core::resource::ResourceId;
+    use ring::{
+        digest::{SHA256, digest},
+        signature::{Ed25519KeyPair, KeyPair},
+    };
+    use std::{
+        fs,
+        io::{Cursor, Write},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::SystemTime,
+    };
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    let root = std::env::temp_dir().join(format!("iris-wasm-viewer-gate-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("store")).unwrap();
+    let root = root.canonicalize().unwrap();
+    let store = InstallStore::open(&root.join("store"), ProfileMode::Normal).unwrap();
+    let trust = LocalTrust::default();
+
+    let manifest = br#"{
+        "id":"demo.script-viewer","name":"Script Viewer","version":"0.0.1","api_version":"0.0.10",
+        "protocol":2,"abi":2,"entry":"plugin.js","permissions":["read_selected_resource"],
+        "viewer":{"experiment":1,"extensions":["srt"]}
+    }"#;
+    let script = b"export function open(view) { return view.resource.readText(); }";
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, data) in [("plugin.json", manifest.as_slice()), ("plugin.js", script)] {
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(data).unwrap();
+    }
+    let archive = zip.finish().unwrap().into_inner();
+    let sha = digest(&SHA256, &archive);
+    let archive_name = "demo.script-viewer-v0.0.1.irisplugin";
+    let archive_path = root.join(archive_name);
+    fs::write(&archive_path, archive).unwrap();
+    let sums = format!("{}  {archive_name}\n", hex_encode(sha.as_ref())).into_bytes();
+    let key = Ed25519KeyPair::from_seed_unchecked(&[77; 32]).unwrap();
+    let now = SystemTime::now();
+    trust
+        .approve(
+            LocalApproval {
+                public_key: key.public_key().as_ref().try_into().unwrap(),
+                repository: "demo/script-viewer".into(),
+                plugin_id: "demo.script-viewer".into(),
+                version: "0.0.1".into(),
+                sha256: sha.as_ref().try_into().unwrap(),
+                host_version: env!("CARGO_PKG_VERSION").into(),
+                approved_at: now - Duration::from_secs(60),
+                valid_until: now + Duration::from_secs(3600),
+                allow_rollback: false,
+            },
+            &sums,
+            key.sign(&sums).as_ref(),
+        )
+        .unwrap();
+    let package = store
+        .install(store.review(&archive_path, &trust).unwrap(), &trust)
+        .unwrap();
+    let selected = store.selected("demo.script-viewer").unwrap().unwrap();
+    let mut index = ManifestIndex::default();
+    let owner = index.register_installed(&package).unwrap();
+
+    let scope = Scope::normal(1, 2, 3, 4);
+    let item = ResourceId {
+        profile: 1,
+        account: 0,
+        source: 3,
+        object: 4,
+        revision: 5,
+        representation: 0,
+    };
+    let directory = Directory::new(scope, [item]).unwrap();
+    let input = directory
+        .open(item, 16, Instant::now() + Duration::from_secs(30))
+        .unwrap();
+    let offer = input.offers(&index).pop().unwrap();
+    let mut session = Session::enabled(owner.clone(), scope);
+    let access = offer.access();
+    session
+        .grant(&index, Requester::User, access, input.expires())
+        .unwrap();
+    let binding = session.bind(&index, access).unwrap();
+    let invocation = Invocation::begin_viewer(
+        &mut session,
+        &index,
+        &owner,
+        &binding,
+        scope,
+        access,
+        input.expires(),
+    )
+    .unwrap();
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let reads_clone = Arc::clone(&reads);
+    let viewer_work = ViewerWork::new(
+        16,
+        input.expires(),
+        Some("srt".into()),
+        None,
+        Box::new(move |_, len| {
+            reads_clone.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![b'a'; len])
+        }),
+    )
+    .unwrap();
+
+    let mut executor = Executor::new().unwrap();
+    let completion =
+        executor.view_resource(&package, &trust, invocation, viewer_work, &store, &selected);
+    let _ = fs::remove_dir_all(&root);
+
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        0,
+        "Wasm viewer entry gate must reject plugin.js BEFORE reading selected resource bytes"
+    );
+    let finished = completion.finish(&index, &mut session, scope, access, |cmds| cmds.len());
+    assert_eq!(finished, Err(ErrorCode::Denied));
+}

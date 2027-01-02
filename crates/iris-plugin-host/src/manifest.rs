@@ -7,7 +7,6 @@ use iris_api::{
 use iris_base::{
     bounded_json::{self, BoundedJsonError},
     fs_util::FileStamp,
-    semver::parse_semver,
 };
 use ring::digest::{SHA256, digest};
 use std::{
@@ -60,24 +59,7 @@ impl PackageEntry {
 }
 
 pub fn supports_viewer(manifest: &Manifest) -> bool {
-    match PackageEntry::from_manifest(manifest) {
-        Ok(PackageEntry::Wasm) => manifest.supports_viewer(),
-        Ok(PackageEntry::Script) => {
-            manifest
-                .viewer
-                .as_ref()
-                .is_some_and(|spec| spec.validate().is_ok())
-                && manifest
-                    .permissions
-                    .contains(&Capability::ReadSelectedResource)
-                && manifest
-                    .api_version
-                    .as_deref()
-                    .and_then(ApiVersion::parse)
-                    .is_some_and(|v| v.supports(VIEWER_API))
-        }
-        _ => false,
-    }
+    manifest.supports_viewer()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,11 +94,7 @@ pub(crate) fn manifest_fingerprint(manifest: &Manifest) -> Result<[u8; 32], Erro
         .expect("SHA-256"))
 }
 
-fn validate_script_manifest(manifest: &mut Manifest) -> Result<(), ManifestError> {
-    let prev = manifest.entry.replace(WASM_ENTRY.to_owned());
-    let valid = manifest.validate_extended();
-    manifest.entry = prev;
-    valid.map_err(ManifestError::Invalid)?;
+fn validate_script_manifest(manifest: &Manifest) -> Result<(), ManifestError> {
     if !manifest
         .api_version
         .as_deref()
@@ -125,24 +103,17 @@ fn validate_script_manifest(manifest: &mut Manifest) -> Result<(), ManifestError
     {
         return Err(ManifestError::IncompatibleApi);
     }
-    if parse_semver(&manifest.version)
-        .is_none_or(|v| v.to_string() != manifest.version || v.major != 0 || v.minor != 0)
-    {
-        return Err(ManifestError::Invalid(
-            "script plugin version must use 0.0.x",
-        ));
-    }
-    Ok(())
+    manifest.validate_extended().map_err(ManifestError::Invalid)
 }
 
 pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, ManifestError> {
-    let mut manifest: Manifest =
+    let manifest: Manifest =
         bounded_json::decode_exact(bytes, MESSAGE_LIMIT).map_err(ManifestError::Json)?;
     match PackageEntry::from_manifest(&manifest)? {
         PackageEntry::Declarative | PackageEntry::Wasm => manifest
             .validate_extended()
             .map_err(ManifestError::Invalid)?,
-        PackageEntry::Script => validate_script_manifest(&mut manifest)?,
+        PackageEntry::Script => validate_script_manifest(&manifest)?,
     }
     manifest
         .check_api_compatibility(PLUGIN_API_VERSION)
