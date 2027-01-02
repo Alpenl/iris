@@ -662,16 +662,74 @@ class NextCandidateGateTests(unittest.TestCase):
                 candidate.export_desktop_packages(self.stage, origin, output)
             self.assertFalse(output.exists())
 
-    def test_end_to_end_seven_artifact_site_preview_pause_erratum_and_switchback(self):
-        if site_preview.legacy.git(
-            site_preview.docs.ROOT,
-            "cat-file",
-            "-e",
-            site_preview.docs.BASELINE["source"],
-            optional=True,
-        ) is None:
-            self.skipTest("missing frozen baseline commit in shallow checkout; full site preview requires full git history")
+    @staticmethod
+    def _shallow_baseline_git(repo_root, *args, optional=False):
+        """Serve the exact frozen baseline blobs when CI runs in a shallow checkout."""
+        baseline_source = site_preview.docs.BASELINE["source"]
+        if args == ("cat-file", "-e", baseline_source):
+            return b""
+        if len(args) == 3 and args[:2] == ("cat-file", "blob"):
+            prefix = baseline_source + ":"
+            if args[2].startswith(prefix):
+                rel = args[2][len(prefix):]
+                if rel in (
+                    "LICENSE-MIT",
+                    "examples/registry.json",
+                    "examples/plugins/study/plugin.json",
+                    "docs/PLUGIN_PANELS.md",
+                    "docs/PLUGIN_CONTENT.md",
+                    "docs/PLUGIN_PLAYBACK.md",
+                ):
+                    return (ROOT / rel).read_bytes()
+                if rel == "LICENSE-APACHE":
+                    return (ROOT / "third_party/gpui_renderer_d3d11/LICENSE-APACHE").read_bytes()
+                if rel == "crates/iris-api/README.md":
+                    lines = [""] * 11
+                    lines[4] = (
+                        "Rust crate 0.0.9 exposes wire API 0.0.9. See the "
+                        "[panel and text area guide](https://github.com/Alpenl/iris/blob/main/docs/PLUGIN_PANELS.md) "
+                        "and the [Markdown notebook example](https://github.com/Alpenl/iris/tree/main/examples/plugins/study) "
+                        "alongside `examples/plugins/notes` and `examples/plugins/text-preview` in the same checkout. "
+                        "Use the minimum wire API required by your plugin in its manifest."
+                    )
+                    lines[6] = (
+                        "See the [content panel guide](https://github.com/Alpenl/iris/blob/main/docs/PLUGIN_CONTENT.md) "
+                        "for rich text, collection reads, scoped editor submissions and optional file uploads."
+                    )
+                    lines[10] = (
+                        "The playback contract separates source row identity, playable media identity and playlist position. "
+                        "API 0.1.3 also adds optional media details, explicit start intent, timed text and host-rendered audio views. "
+                        "See the [playback guide](https://github.com/Alpenl/iris/blob/main/docs/PLUGIN_PLAYBACK.md)."
+                    )
+                    return ("\n".join(lines) + "\n").encode("utf-8")
+                if rel == "crates/iris-plugin-sdk/README.md":
+                    lines = [""] * 15
+                    lines[6] = (
+                        "See the [content panel guide](https://github.com/Alpenl/iris/blob/main/docs/PLUGIN_CONTENT.md) "
+                        "for the `content` subscription, rich text, incremental collections, scoped editor submissions and explicit results."
+                    )
+                    lines[10] = (
+                        "Declare the minimum API in the manifest. Use `SourceEntryBuilder::playback_id` for repeated items, "
+                        "`PageBuilder::revision` for finite groups and `StreamBuilder::playlist_index` to identify the current occurrence "
+                        "in a returned playlist. The host resolves media on demand. The helpers `ui::playback::open_with_start` and "
+                        "`ui::playback::set_timed_text` express start intent and attach a bounded transcript to the active media. "
+                        "See the [source and layout examples](https://github.com/Alpenl/iris/blob/main/docs/PLUGIN_PLAYBACK.md) "
+                        "for authorization and limits."
+                    )
+                    lines[14] = (
+                        "Use [iris-plugin-template](https://github.com/iris-plugins/iris-plugin-template) or start a Rust library. "
+                        "Rust crates `iris-plugin-sdk` and `iris-api` 0.0.9 target wire API 0.0.9 (adding timed audience activity to timeline metadata). "
+                        "See the [panel and text area guide](https://github.com/Alpenl/iris/blob/main/docs/PLUGIN_PANELS.md) and the "
+                        "[Markdown notebook example](https://github.com/Alpenl/iris/tree/main/examples/plugins/study) alongside "
+                        "`examples/plugins/notes` and `examples/plugins/text-preview` in the same checkout. Cargo versions track Rust source compatibility. "
+                        "The manifest declares the minimum wire API. Until both `iris-plugin-sdk` and `iris-api` are available at the required version on crates.io, "
+                        "use a local checkout. Projects generated by `scripts/iris-plugin.py init` include both crates under `vendor/`. "
+                        "Commit this directory with the generated workflow so the same sources are available on CI."
+                    )
+                    return ("\n".join(lines) + "\n").encode("utf-8")
+        raise ValueError(f"unexpected frozen git lookup in shallow fixture: {args!r}")
 
+    def _run_seven_artifact_site_preview_rehearsal(self, work_dir: Path):
         _, sources, deltas = self._populate_stage()
         doc = candidate.build_candidate(
             self.stage,
@@ -688,9 +746,9 @@ class NextCandidateGateTests(unittest.TestCase):
             deltas=deltas,
         )
         # Export the verified 7-artifact set into a clean package dir & independent inventory.
-        packages_dir = candidate.export_desktop_packages(self.stage, doc, self.root / "seven-packages")
+        packages_dir = candidate.export_desktop_packages(self.stage, doc, work_dir / "seven-packages")
         inv_obj = candidate.to_redelivery_inventory(doc)
-        inv_path = self.root / "independent-inventory.json"
+        inv_path = work_dir / "independent-inventory.json"
         inv_bytes = (json.dumps(inv_obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
         inv_path.write_bytes(inv_bytes)
         inv_sha = hashlib.sha256(inv_bytes).hexdigest()
@@ -705,7 +763,7 @@ class NextCandidateGateTests(unittest.TestCase):
         self.assertIs(data["downloads_enabled"], False)
         self.assertIs(data["publication_authorized"], False)
         self.assertIs(data["release_eligible"], False)
-        site_dir = self.root / "offline-site"
+        site_dir = work_dir / "offline-site"
         staged_id = site_preview.stage(site_dir, draft, review, now=now)
         self.assertEqual(site_preview.readback(site_dir, review, now=now + 10), staged_id)
 
@@ -724,7 +782,7 @@ class NextCandidateGateTests(unittest.TestCase):
             self.assertIn("Withdrawal drill", w_draft["en/index.html"])
             self.assertIn("撤回演练", w_draft["zh-Hans/index.html"])
             self.assertIs(w_data["downloads_enabled"], False)
-            w_dir = self.root / f"withdrawn-{'_'.join(scope)}"
+            w_dir = work_dir / f"withdrawn-{'_'.join(scope)}"
             site_preview.stage(w_dir, w_draft, w_review, now=now + 20)
             site_preview.readback(w_dir, w_review, now=now + 25)
 
@@ -756,7 +814,7 @@ class NextCandidateGateTests(unittest.TestCase):
         )
         self.assertIn("erratum.html", err_draft["en/index.html"])
         self.assertIn("erratum.html", err_draft["zh-CN/index.html"])
-        err_dir = self.root / "erratum-site"
+        err_dir = work_dir / "erratum-site"
         site_preview.stage(err_dir, err_draft, err_review, now=now + 30)
         site_preview.readback(err_dir, err_review, now=now + 35)
         # Legacy switchback withdrawal disables downloads irreversibly.
@@ -770,6 +828,32 @@ class NextCandidateGateTests(unittest.TestCase):
         self.assertIn("withdrawn", sw_draft["en/index.html"].lower())
         with self.assertRaisesRegex(ValueError, "withdrawn version"):
             site_preview.prepare(erratum_report, now=now + 50, previous=sw_review, withdrawn=False)
+
+    def test_end_to_end_seven_artifact_site_preview_pause_erratum_and_switchback(self):
+        has_full_history = (
+            site_preview.legacy.git(
+                site_preview.docs.ROOT,
+                "cat-file",
+                "-e",
+                site_preview.docs.BASELINE["source"],
+                optional=True,
+            )
+            is not None
+        )
+        # Always verify the shallow-checkout fixture path so CI shallow clones never skip
+        # this 7-artifact preview/withdrawal/erratum/switchback gate (IR-127).
+        shallow_work = self.root / "shallow-run"
+        shallow_work.mkdir()
+        with patch.object(site_preview.legacy, "git", side_effect=self._shallow_baseline_git):
+            self._run_seven_artifact_site_preview_rehearsal(shallow_work)
+
+        # When full git history is present, also run directly against the real frozen git objects.
+        if has_full_history:
+            self.stage = self.root / "candidate-full"
+            self.stage.mkdir()
+            full_work = self.root / "full-run"
+            full_work.mkdir()
+            self._run_seven_artifact_site_preview_rehearsal(full_work)
 
 
 if __name__ == "__main__":

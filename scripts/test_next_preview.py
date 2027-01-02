@@ -339,5 +339,291 @@ class NextPreviewTests(fixtures._Fixture):
                     media_mock.assert_not_called()
 
 
+class NextPreviewBuildCliAndTamperTests(fixtures._Fixture):
+    """Coverage for next_preview.build(), source_digest(), main(), container & binary tamper checks (IR-132)."""
+
+    commit = "2" * 40
+    version = "0.0.67"
+
+    def _stage_bundle(self, target, *, tamper_rel=None):
+        install = preview.install
+        root = self.root / f"{target}-{tamper_rel or 'clean'}".replace("/", "_")
+        files = root / "artifacts"
+        files.mkdir(parents=True)
+        platform = target.split("-")[0]
+        form = {"macos": "macos-app", "windows": "windows-zip", "linux": "linux-extracted"}[platform]
+        self.payload = root / "inputs"
+        self.payload.mkdir()
+        build = self.source(target, form)
+        build.update(version=self.version, commit=self.commit, build=18)
+        programs = [build["identity"]["executable"], install.pdf_paths(build["identity"])[0]]
+        unsigned = {Path(key).name: build["files"][key]["sha256"] for key in programs}
+
+        if tamper_rel is not None:
+            # Mutate the selected executable bytes while keeping valid native header magic
+            # and updating next-build.json + assemblies + artifacts so _stream and
+            # inspect_program succeed and verify() reaches the unsigned binary check.
+            rel_path = self.payload / tamper_rel
+            rel_path.write_bytes(rel_path.read_bytes() + b"\x90tampered")
+            new_bytes = rel_path.read_bytes()
+            build["files"][tamper_rel] = install.record(new_bytes, True)
+            pdf_rel, pdf_sha_rel = install.pdf_paths(build["identity"])
+            if tamper_rel == pdf_rel:
+                sha_bytes = (hashlib.sha256(new_bytes).hexdigest() + "\n").encode("ascii")
+                (self.payload / pdf_sha_rel).write_bytes(sha_bytes)
+                build["files"][pdf_sha_rel] = install.record(sha_bytes, False)
+
+        self.build.write_bytes(install.encode(build))
+        digest = hashlib.sha256(self.build.read_bytes()).hexdigest()
+        assembly = install.stage(self.payload, self.build, digest, root / "staged")
+
+        artifacts = {}
+        for suffix in preview.SUFFIXES[platform]:
+            name = f"Iris-Next-dev-{self.version}-b18-{target}{suffix}"
+            if suffix in (".zip", ".AppDir.tar.gz"):
+                data = (root / "staged" / name).read_bytes()
+            else:
+                role = {
+                    ".dmg": "macos-dmg",
+                    "-setup.exe": "windows-x64-installer",
+                    ".AppImage": "linux-x64-appimage",
+                }[suffix]
+                data = fixtures.native_container(role)
+            (files / name).write_bytes(data)
+            artifacts[name] = install.record(data, suffix == ".AppImage")
+
+        toolchain = tomllib.loads((preview.ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+        doc = {
+            "schema": 1,
+            "channel": "dev",
+            "stage": "offline-unsigned",
+            "release_eligible": False,
+            "target": target,
+            "build": 18,
+            "version": self.version,
+            "commit": self.commit,
+            "artifacts": artifacts,
+            "unsigned": unsigned,
+            "toolchain": toolchain,
+            "rust_host": preview.HOSTS[target][1],
+            "source_tree_sha256": "6" * 64,
+            "assemblies": {
+                f: {"startup_checked": True, "build_sha256": "3" * 64, "program_tree_sha256": "4" * 64}
+                for f in install.FORMS[target]
+            },
+            "sdk_manifest_sha256": None if target == "linux-x86_64" else "5" * 64,
+            "appimage_runtime_sha256": preview.RUNTIME_SHA256 if target == "linux-x86_64" else None,
+        }
+        doc["assemblies"][form].update(
+            build_sha256=digest,
+            program_tree_sha256=assembly["program_tree_sha256"],
+        )
+        receipt = root / "dev-build.json"
+        receipt.write_text(json.dumps(doc), encoding="utf-8")
+        pin = hashlib.sha256(receipt.read_bytes()).hexdigest()
+        return root, doc, receipt, pin
+
+    def test_build_enforces_guards_and_assembles_platform_package_commands(self):
+        # 1. Commit mismatch, existing output dir, symlink output, and wrong rustc host all fail closed.
+        existing = self.root / "already-exists"
+        existing.mkdir()
+        out_link = self.root / "link-output"
+        if os.name != "nt":
+            out_link.symlink_to(existing)
+
+        def fake_check_output(host, head=self.commit):
+            def _read(cmd, **_kwargs):
+                if cmd == ("git", "rev-parse", "HEAD"):
+                    return head + "\n"
+                if cmd == ("rustc", "-vV"):
+                    return f"rustc 1.100.0\nhost: {host}\n"
+                raise AssertionError(f"unexpected check_output: {cmd}")
+            return _read
+
+        with patch.object(preview.subprocess, "check_output", side_effect=fake_check_output("aarch64-apple-darwin", "a" * 40)):
+            with self.assertRaisesRegex(ValueError, "selected commit"):
+                preview.build(self.root / "fresh-1", "macos-arm64", self.commit, 18, self.version)
+
+        with patch.object(preview.subprocess, "check_output", side_effect=fake_check_output("aarch64-apple-darwin")):
+            with self.assertRaisesRegex(ValueError, "fresh preview directory"):
+                preview.build(existing, "macos-arm64", self.commit, 18, self.version)
+            if os.name != "nt":
+                with self.assertRaisesRegex(ValueError, "fresh preview directory"):
+                    preview.build(out_link, "macos-arm64", self.commit, 18, self.version)
+
+        with patch.object(preview.subprocess, "check_output", side_effect=fake_check_output("x86_64-unknown-linux-gnu")):
+            with self.assertRaisesRegex(ValueError, "native Rust host"):
+                preview.build(self.root / "fresh-2", "macos-arm64", self.commit, 18, self.version)
+
+        # 2. Platform command assembly for Linux, macOS, and Windows (plus missing media SDK fail-closed).
+        for target, host in (
+            ("linux-x86_64", "x86_64-unknown-linux-gnu"),
+            ("macos-arm64", "aarch64-apple-darwin"),
+            ("windows-x86_64", "x86_64-pc-windows-msvc"),
+        ):
+            with self.subTest(target=target):
+                calls = []
+                media_mod = {
+                    "_download_verified": lambda url, sha, dest: calls.append(("download", url, sha, dest.name)),
+                    "fetch_prebuilt": lambda tgt, arch: calls.append(("fetch", tgt, arch.name)) or True,
+                    "consume_pinned": lambda arch, tgt, sdk: calls.append(("consume", tgt, sdk.name)),
+                    "file_sha256": lambda path: "c" * 64,
+                }
+                output = self.root / f"out-{target}"
+                with patch.object(preview.subprocess, "check_output", side_effect=fake_check_output(host)), \
+                     patch.object(preview.runpy, "run_path", return_value=media_mod), \
+                     patch.object(preview, "prepare_cargo", return_value={"CARGO_HOME": "isolated"}) as prep, \
+                     patch.object(preview.subprocess, "run") as run_mock:
+                    preview.build(output, target, self.commit, 18, self.version)
+
+                prep.assert_called_once()
+                run_mock.assert_called_once()
+                argv = [str(a) for a in run_mock.call_args.args[0]]
+                self.assertIn("--next-dev", argv)
+                self.assertIn(target, argv)
+                self.assertEqual(run_mock.call_args.kwargs["env"], {"CARGO_HOME": "isolated"})
+                if target == "linux-x86_64":
+                    self.assertEqual(calls, [("download", preview.RUNTIME_URL, preview.RUNTIME_SHA256, "runtime-x86_64")])
+                    self.assertIn("--appimage-runtime", argv)
+                    self.assertIn("--appimage-runtime-sha256", argv)
+                    self.assertIn(preview.RUNTIME_SHA256, argv)
+                    self.assertNotIn("--sdk", argv)
+                    self.assertNotIn("--windows-setup", argv)
+                else:
+                    self.assertEqual(calls, [("fetch", target, "media-sdk.tar.gz"), ("consume", target, "media-sdk")])
+                    self.assertIn("--sdk", argv)
+                    self.assertIn("--sdk-manifest-sha256", argv)
+                    self.assertIn("c" * 64, argv)
+                    self.assertEqual("--windows-setup" in argv, target == "windows-x86_64")
+
+        # Missing prebuilt media SDK pin fails closed before running package.py.
+        with patch.object(preview.subprocess, "check_output", side_effect=fake_check_output("aarch64-apple-darwin")), \
+             patch.object(preview.runpy, "run_path", return_value={"fetch_prebuilt": lambda *_: False}), \
+             patch.object(preview.subprocess, "run") as run_mock:
+            with self.assertRaisesRegex(ValueError, "media SDK pin"):
+                preview.build(self.root / "out-missing-sdk", "macos-arm64", self.commit, 18, self.version)
+            run_mock.assert_not_called()
+
+    def test_source_digest_is_deterministic_and_sensitive_to_inventory_changes(self):
+        real_digest = preview.source_digest()
+        self.assertRegex(real_digest, r"^[0-9a-f]{64}$")
+
+        inv_a = {"b.rs": "2" * 64, "a.rs": "1" * 64}
+        inv_b = {"a.rs": "1" * 64, "b.rs": "2" * 64}
+        inv_changed = {"a.rs": "1" * 64, "b.rs": "3" * 64}
+        with patch.object(preview.runpy, "run_path", return_value={"source_manifest": lambda _root: inv_a}):
+            d_a = preview.source_digest()
+        with patch.object(preview.runpy, "run_path", return_value={"source_manifest": lambda _root: inv_b}):
+            d_b = preview.source_digest()
+        with patch.object(preview.runpy, "run_path", return_value={"source_manifest": lambda _root: inv_changed}):
+            d_changed = preview.source_digest()
+        self.assertEqual(d_a, d_b)
+        self.assertNotEqual(d_a, d_changed)
+
+    def test_main_dispatches_matrix_build_verify_and_rejects_invalid_commit_or_build(self):
+        import contextlib
+        import io
+        import sys
+
+        out = io.StringIO()
+        with patch.object(sys, "argv", ["next_preview.py", "matrix"]), contextlib.redirect_stdout(out):
+            preview.main()
+        self.assertEqual(json.loads(out.getvalue()), preview.matrix())
+
+        # Reject all-zero SHA, non-hex/short SHA, uppercase SHA, and out-of-range 16-bit build numbers.
+        for bad_commit, bad_build in (
+            ("0" * 40, "18"),
+            ("A" * 40, "18"),
+            ("1" * 39, "18"),
+            ("1" * 40, "0"),
+            ("1" * 40, "-1"),
+            ("1" * 40, "65536"),
+        ):
+            err = io.StringIO()
+            argv = [
+                "next_preview.py", "build", "--target", "macos-arm64",
+                "--commit", bad_commit, "--build", bad_build, "--output", str(self.root / "bad"),
+            ]
+            with self.subTest(commit=bad_commit, build=bad_build), \
+                 patch.object(sys, "argv", argv), \
+                 patch.object(preview, "build") as build_mock, \
+                 contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as exit_ctx:
+                    preview.main()
+                self.assertEqual(exit_ctx.exception.code, 2)
+                build_mock.assert_not_called()
+
+        workspace_version = tomllib.loads((preview.ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+        out_dir = self.root / "cli-out"
+        with patch.object(
+            sys, "argv",
+            ["next_preview.py", "build", "--target", "windows-x86_64", "--commit", self.commit, "--build", "7", "--output", str(out_dir)],
+        ), patch.object(preview, "build") as build_mock:
+            preview.main()
+        build_mock.assert_called_once_with(out_dir.absolute(), "windows-x86_64", self.commit, 7, workspace_version)
+
+        verify_out = io.StringIO()
+        returned_artifacts = {
+            "b.zip": {"sha256": "b" * 64, "size": 10, "executable": False},
+            "a.dmg": {"sha256": "a" * 64, "size": 20, "executable": False},
+        }
+        with patch.object(
+            sys, "argv",
+            [
+                "next_preview.py", "verify", "--target", "macos-arm64", "--commit", self.commit,
+                "--build", "7", "--output", str(out_dir), "--dev-build-sha256", "d" * 64,
+            ],
+        ), patch.object(preview, "source_digest", return_value="e" * 64), \
+           patch.object(preview, "verify", return_value=returned_artifacts) as verify_mock, \
+           contextlib.redirect_stdout(verify_out):
+            preview.main()
+        verify_mock.assert_called_once_with(
+            out_dir.absolute(), "macos-arm64", self.commit, 7, workspace_version, "e" * 64, "d" * 64
+        )
+        self.assertEqual(
+            verify_out.getvalue().splitlines(),
+            [f"{'a' * 64}  a.dmg", f"{'b' * 64}  b.zip"],
+        )
+
+    def test_verify_rejects_corrupted_containers_even_with_updated_receipt_digests(self):
+        # Reaching next_preview.py:150-151 (install.inspect_container) requires updating
+        # the artifact digest AND receipt pin so _stream() passes first.
+        for target, container_suffix in (
+            ("windows-x86_64", "-setup.exe"),
+            ("macos-arm64", ".dmg"),
+            ("linux-x86_64", ".AppImage"),
+        ):
+            with self.subTest(target=target):
+                root, doc, receipt, _pin = self._stage_bundle(target)
+                container_name, = [n for n in doc["artifacts"] if n.endswith(container_suffix)]
+                bad_bytes = b"corrupted-container-magic-bytes"
+                (root / "artifacts" / container_name).write_bytes(bad_bytes)
+                doc["artifacts"][container_name] = preview.install.record(
+                    bad_bytes, container_suffix == ".AppImage"
+                )
+                receipt.write_text(json.dumps(doc), encoding="utf-8")
+                pin = hashlib.sha256(receipt.read_bytes()).hexdigest()
+                with self.assertRaises(ValueError):
+                    preview.verify(root, target, self.commit, 18, self.version, "6" * 64, pin)
+
+    def test_verify_enforces_non_macos_program_bytes_against_unsigned_digests(self):
+        # Non-macOS targets must verify raw compiled player and PDF worker bytes inside the
+        # archive against doc["unsigned"], even if next-build.json and assemblies were re-staged.
+        for target, rels in (
+            ("windows-x86_64", ("iris.exe", "iris-pdf-worker.exe")),
+            ("linux-x86_64", ("usr/bin/iris", "usr/bin/iris-pdf-worker")),
+        ):
+            for rel in rels:
+                with self.subTest(target=target, rel=rel):
+                    root, _doc, _receipt, pin = self._stage_bundle(target, tamper_rel=rel)
+                    with self.assertRaisesRegex(ValueError, "unexpected program bytes"):
+                        preview.verify(root, target, self.commit, 18, self.version, "6" * 64, pin)
+
+        # Control: macOS relocates and ad-hoc signs after compilation, so modified Mach-O bytes
+        # that match the checked assembly and receipt are permitted.
+        mac_root, _mac_doc, _mac_receipt, mac_pin = self._stage_bundle("macos-arm64", tamper_rel="Contents/MacOS/iris")
+        preview.verify(mac_root, "macos-arm64", self.commit, 18, self.version, "6" * 64, mac_pin)
+
+
 if __name__ == "__main__":
     unittest.main()

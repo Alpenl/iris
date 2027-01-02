@@ -296,13 +296,30 @@ dependencies = ["dep 2.0.0 (registry+https://github.com/rust-lang/crates.io-inde
             # shell sets CARGO_TARGET_DIR to an unrelated empty directory (#79).
             empty_target = self.root / "external-empty-target"
             empty_target.mkdir()
-            for env_override in ({}, {"CARGO_TARGET_DIR": str(empty_target)}):
-                with patch.dict(os.environ, env_override, clear=False):
-                    os.environ.pop("CARGO_TARGET_DIR", None)
-                    with patch.object(sys, "argv", ["build-official-plugins.py", "--no-build", "--output", str(self.embedded)]), \
-                         contextlib.redirect_stdout(io.StringIO()):
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("CARGO_TARGET_DIR", None)
+                with patch.object(sys, "argv", ["build-official-plugins.py", "--no-build", "--output", str(self.embedded)]), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    official_plugins.main()
+                official_plugins.check(self.embedded)
+                with patch.object(sys, "argv", ["build-official-plugins.py", "--check", "--output", str(self.embedded)]), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    official_plugins.main()
+
+            with patch.dict(os.environ, {"CARGO_TARGET_DIR": str(empty_target)}, clear=False):
+                self.assertEqual(os.environ.get("CARGO_TARGET_DIR"), str(empty_target))
+                self.assertEqual(official_plugins.source_hash(), baseline_hash)
+                official_plugins.check(self.embedded)
+                with patch.object(sys, "argv", ["build-official-plugins.py", "--check", "--output", str(self.embedded)]), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    official_plugins.main()
+                # Confirm CARGO_TARGET_DIR is genuinely active (not stripped) by proving
+                # --no-build fails to locate prebuilt .wasm files in the empty target dir.
+                with patch.object(sys, "argv", ["build-official-plugins.py", "--no-build", "--output", str(self.embedded)]), \
+                     contextlib.redirect_stdout(io.StringIO()), \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises((AssertionError, FileNotFoundError, SystemExit)):
                         official_plugins.main()
-                    official_plugins.check(self.embedded)
 
             # 1. Host-only changes in root Cargo.toml (including host version bumps) must NOT invalidate source_hash or --check.
             write_root_cargo(
@@ -2512,15 +2529,24 @@ class CheckProjectHelperTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, r"U\+061C.*U\+FEFF"):
             check_project.check_bidi_parity_sources(canonical_base, drifted_api)
 
+        # Live repository Bidi parity and single-source ownership must pass.
+        check_project.check_bidi_parity(check_project.ROOT)
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            # Before `crates/iris-base/src/text.rs` exists, check_bidi_parity skips cleanly.
-            check_project.check_bidi_parity(root)
+            # Missing `crates/iris-base/src/text.rs` baseline must fail closed (never skip silently).
+            with self.assertRaisesRegex(AssertionError, r"text\.rs missing"):
+                check_project.check_bidi_parity(root)
 
             (root / "crates/iris-base/src").mkdir(parents=True)
+            (root / "crates/iris-base/src/text.rs").write_text(canonical_base, encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, r"manifest\.rs missing"):
+                check_project.check_bidi_parity(root)
+
             (root / "crates/iris-api/src").mkdir(parents=True)
             (root / "crates/iris-core/src").mkdir(parents=True)
-            (root / "crates/iris-base/src/text.rs").write_text(canonical_base, encoding="utf-8")
+            (root / "apps/desktop/src").mkdir(parents=True)
+            (root / "tools/cli/src").mkdir(parents=True)
             (root / "crates/iris-api/src/manifest.rs").write_text(canonical_api, encoding="utf-8")
             # Test-only definitions and inline ranges under #[cfg(test)] are allowed; production duplicates are rejected.
             (root / "crates/iris-core/src/clean.rs").write_text(
@@ -2531,20 +2557,33 @@ class CheckProjectHelperTests(unittest.TestCase):
             )
             check_project.check_bidi_parity(root)
 
-            (root / "crates/iris-core/src/inline_dup.rs").write_text(
-                "pub fn bad(c: char) -> bool { matches!(c, '\\u{202A}'..='\\u{202E}' | '\\u{2066}'..='\\u{2069}') }\n",
-                encoding="utf-8",
-            )
-            with self.assertRaisesRegex(AssertionError, "inline Bidi range literal"):
-                check_project.check_bidi_parity(root)
-            (root / "crates/iris-core/src/inline_dup.rs").unlink()
+            for dup_rel in (
+                "crates/iris-core/src/inline_dup.rs",
+                "apps/desktop/src/inline_dup.rs",
+                "tools/cli/src/inline_dup.rs",
+            ):
+                dup_path = root / dup_rel
+                dup_path.write_text(
+                    "pub fn bad(c: char) -> bool { matches!(c, '\\u{202A}'..='\\u{202E}' | '\\u{2066}'..='\\u{2069}') }\n",
+                    encoding="utf-8",
+                )
+                with self.subTest(inline_dup=dup_rel), self.assertRaisesRegex(AssertionError, "inline Bidi range literal"):
+                    check_project.check_bidi_parity(root)
+                dup_path.unlink()
 
-            (root / "crates/iris-core/src/dup.rs").write_text(
-                "fn is_bidi_control(c: char) -> bool { matches!(c, '\\u{202A}'..='\\u{202E}') }\n",
-                encoding="utf-8",
-            )
-            with self.assertRaisesRegex(AssertionError, "Duplicate Bidi filter"):
-                check_project.check_bidi_parity(root)
+            for dup_rel in (
+                "crates/iris-core/src/dup.rs",
+                "apps/desktop/src/dup.rs",
+                "tools/cli/src/dup.rs",
+            ):
+                dup_path = root / dup_rel
+                dup_path.write_text(
+                    "fn is_bidi_control(c: char) -> bool { matches!(c, '\\u{202A}'..='\\u{202E}') }\n",
+                    encoding="utf-8",
+                )
+                with self.subTest(fn_dup=dup_rel), self.assertRaisesRegex(AssertionError, "Duplicate Bidi filter"):
+                    check_project.check_bidi_parity(root)
+                dup_path.unlink()
 
     def test_vendored_d3d11_patch_guard_tracks_pinned_gpui_version(self):
         # Live workspace must pass.
@@ -2685,6 +2724,18 @@ class CheckProjectHelperTests(unittest.TestCase):
                 "apps/desktop": ("std::thread::sleep", "std::sync::mpsc::Receiver::recv", "std::env::set_var"),
                 "crates/iris-app": ("std::net::TcpStream", "std::fs::read", "std::process::Command"),
                 "crates/iris-core": ("std::fs::File", "std::process::exit"),
+                "crates/iris-script": (
+                    "std::fs::File",
+                    "std::net::TcpStream",
+                    "std::net::UdpSocket",
+                    "std::process::Command",
+                    "std::fs::read",
+                    "std::thread::sleep",
+                    "std::process::exit",
+                    "std::env::var",
+                    "std::env::var_os",
+                    "std::env::vars",
+                ),
             }
             for rel in cases:
                 (root / rel).mkdir(parents=True)
@@ -3127,8 +3178,11 @@ class GuestPolicyDriftTests(unittest.TestCase):
             self.assertEqual(utis, ["public.movie", "public.audio", "public.image"])
             self.assertEqual(exts, list(package.MEDIA_EXTENSIONS))
             self.assertIn("mkv", exts)
-            for entry in plist["UTImportedTypeDeclarations"]:
-                self.assertIn(entry["UTTypeIdentifier"], package.thumbnails.CONTENT_TYPES)
+            imported_utis = [entry["UTTypeIdentifier"] for entry in plist["UTImportedTypeDeclarations"]]
+            self.assertTrue(imported_utis, "macOS Info.plist must declare UTImportedTypeDeclarations")
+            self.assertEqual(set(imported_utis), set(package.thumbnails.IMPORTED_TYPES.values()))
+            for uti in imported_utis:
+                self.assertIn(uti, package.thumbnails.CONTENT_TYPES)
             self.assertIn("heic", exts)
             self.assertIn("flac", exts)
 
@@ -5939,27 +5993,68 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                 if prior_upload:
                     upload_indices.append((prior_upload[-1], idx))
             self.assertTrue(upload_indices, f"{wf_name} is missing artifact upload {artifact_name!r}")
-            upload_start, name_idx = upload_indices[-1]
-            block = "\n".join(lines[upload_start:name_idx + 12])
-            self.assertRegex(
-                block,
-                r"(?m)^\s+overwrite: true\s*$",
-                msg=f"{wf_name} artifact {artifact_name!r} must overwrite on rerun",
-            )
+            for upload_start, _name_idx in upload_indices:
+                step_start = upload_start
+                while step_start > 0 and not lines[step_start].lstrip(" ").startswith("- "):
+                    step_start -= 1
+                step_indent = len(lines[step_start]) - len(lines[step_start].lstrip(" "))
+                step_end = upload_start + 1
+                while step_end < len(lines):
+                    cur = lines[step_end]
+                    stripped = cur.strip()
+                    if stripped and not stripped.startswith("#"):
+                        cur_indent = len(cur) - len(cur.lstrip(" "))
+                        if cur_indent <= step_indent:
+                            break
+                    step_end += 1
+                block = "\n".join(lines[upload_start:step_end])
+                self.assertRegex(
+                    block,
+                    r"(?m)^\s+overwrite:\s*true\s*$",
+                    msg=f"{wf_name} artifact {artifact_name!r} (line {upload_start + 1}) must overwrite on rerun",
+                )
 
+        media_sdk_wf = (root / ".github/workflows/media-sdk.yml").read_text(encoding="utf-8")
         for wf_name, wf_text, artifact_name in (
             ("release-build.yml", workflow, "verified-official-plugins"),
             ("release-build.yml", workflow, "verified-rust-source"),
             ("release-compile.yml", compile_wf, "iris-unsigned-${{ inputs.target }}"),
             ("release-package.yml", package_wf, "Iris-${{ inputs.version }}-${{ inputs.target }}-${{ inputs.mode }}"),
             ("release-package.yml", package_wf, "notary-diagnostics-${{ inputs.target }}"),
-            ("media-sdk.yml", (root / ".github/workflows/media-sdk.yml").read_text(encoding="utf-8"), "media-sdk-${{ inputs.target }}${{ inputs.force_source_build && format('-attempt-{0}', github.run_attempt) || '' }}"),
-            ("media-sdk.yml", (root / ".github/workflows/media-sdk.yml").read_text(encoding="utf-8"), "media-failure-${{ inputs.target }}"),
+            ("media-sdk.yml", media_sdk_wf, "media-sdk-${{ inputs.target }}${{ inputs.force_source_build && format('-attempt-{0}', github.run_attempt) || '' }}"),
+            ("media-sdk.yml", media_sdk_wf, "media-failure-${{ inputs.target }}"),
             ("official-plugins-build.yml", (root / ".github/workflows/official-plugins-build.yml").read_text(encoding="utf-8"), "official-plugins-linux-amd64"),
             ("check.yml", check_wf, "verified-official-plugins"),
             ("check.yml", check_wf, "v2-wasm-fixtures"),
         ):
             assert_upload_overwrite(wf_name, wf_text, artifact_name)
+
+        # Negative controls for assert_upload_overwrite (IR-123):
+        # deleting overwrite: true from media-sdk-* must not match media-failure-*'s overwrite: true,
+        # and an earlier duplicate upload missing overwrite: true must not be masked by a later one.
+        media_sdk_missing_first_overwrite = media_sdk_wf.replace("overwrite: true", "# removed", 1)
+        with self.assertRaises(AssertionError):
+            assert_upload_overwrite(
+                "media-sdk.yml",
+                media_sdk_missing_first_overwrite,
+                "media-sdk-${{ inputs.target }}${{ inputs.force_source_build && format('-attempt-{0}', github.run_attempt) || '' }}",
+            )
+        duplicate_upload_wf = (
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - uses: actions/upload-artifact@0000000000000000000000000000000000000000\n"
+            "        with:\n"
+            "          name: sample-artifact\n"
+            "          path: out-a\n"
+            "      - uses: actions/upload-artifact@0000000000000000000000000000000000000000\n"
+            "        with:\n"
+            "          name: sample-artifact\n"
+            "          path: out-b\n"
+            "          overwrite: true\n"
+        )
+        with self.assertRaises(AssertionError):
+            assert_upload_overwrite("dup.yml", duplicate_upload_wf, "sample-artifact")
 
         candidate_wf = (root / ".github/workflows/media-sdk-release.yml").read_text(encoding="utf-8")
         self.assertIn("force_source_build: true", job_block(candidate_wf, "media"))
@@ -6154,20 +6249,22 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
         warm_wf = (root / ".github/workflows/release-cache-warm.yml").read_text(encoding="utf-8")
         cleanup_wf = (root / ".github/workflows/cleanup-pr-caches.yml").read_text(encoding="utf-8")
 
+        block_scalar_re = re.compile(r"^[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$")
+
         def assert_no_run_expr_injection(wf_name: str, text: str):
             lines = text.splitlines()
             idx = 0
             while idx < len(lines):
                 line = lines[idx]
-                single = re.match(r"^(\s*(?:-\s*)?)run:\s*(.*)$", line)
+                single = re.match(r"^(\s*)(?:-\s*)?run:\s*(.*)$", line)
                 if single:
-                    indent = len(single.group(1))
+                    key_indent = len(single.group(1))
                     rhs = single.group(2).strip()
-                    if rhs in ("|", ">", "|-", ">-"):
+                    if block_scalar_re.fullmatch(rhs):
                         idx += 1
                         while idx < len(lines):
                             body_line = lines[idx]
-                            if body_line.strip() and (len(body_line) - len(body_line.lstrip(" "))) <= indent:
+                            if body_line.strip() and (len(body_line) - len(body_line.lstrip(" "))) <= key_indent:
                                 break
                             self.assertNotIn("${{", body_line, msg=f"{wf_name} line {idx + 1} interpolates GitHub expression inside run:")
                             idx += 1
@@ -6175,11 +6272,24 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                     self.assertNotIn("${{", rhs, msg=f"{wf_name} line {idx + 1} interpolates GitHub expression inside run:")
                 idx += 1
 
+        def collect_workflow_and_action_files(repo_root: Path):
+            composites = {}
+            actions_dir = repo_root / ".github/actions"
+            for pattern in ("*/action.yml", "*/action.yaml"):
+                for path in sorted(actions_dir.glob(pattern)):
+                    composites[f"./{path.parent.relative_to(repo_root).as_posix()}"] = path
+            workflows_dir = repo_root / ".github/workflows"
+            workflow_files = [
+                *workflows_dir.glob("*.yml"),
+                *workflows_dir.glob("*.yaml"),
+            ]
+            return composites, sorted({*workflow_files, *composites.values()})
+
         # A local composite comes from this checkout. Its run blocks and
         # external action references carry the same requirements as the caller.
-        composites = {f"./{path.parent.relative_to(root).as_posix()}": path
-                      for path in (root / ".github/actions").glob("*/action.yml")}
-        for wf_path in sorted([*(root / ".github/workflows").glob("*.yml"), *composites.values()]):
+        composites, security_targets = collect_workflow_and_action_files(root)
+        self.assertTrue(security_targets, "expected workflow/action files under .github/")
+        for wf_path in security_targets:
             wf_name = wf_path.relative_to(root).as_posix()
             wf_text = wf_path.read_text(encoding="utf-8")
             assert_no_run_expr_injection(wf_name, wf_text)
@@ -6191,6 +6301,26 @@ class ReleasePipelineSpeedupTests(unittest.TestCase):
                     r"^[^@]+@[0-9a-f]{40}$",
                     msg=f"{wf_name} must pin action by full 40-char commit SHA: {uses_match}",
                 )
+
+        # Negative controls for YAML block scalar headers and *.yaml / action.yaml discovery (IR-123).
+        for header in ("|+", ">+", "|2", "|2-", "|-2", "| # note", ">- # folded"):
+            bad_block = f"      - name: test\n        run: {header}\n          echo \"${{{{ github.event.issue.title }}}}\"\n"
+            with self.subTest(header=header), self.assertRaises(AssertionError):
+                assert_no_run_expr_injection("synthetic.yaml", bad_block)
+        bad_list_run = "      - run: |\n        echo \"${{ github.event.issue.title }}\"\n"
+        with self.assertRaises(AssertionError):
+            assert_no_run_expr_injection("synthetic.yaml", bad_list_run)
+        with tempfile.TemporaryDirectory() as tmp_gh:
+            gh_root = Path(tmp_gh)
+            (gh_root / ".github/workflows").mkdir(parents=True)
+            (gh_root / ".github/actions/sample").mkdir(parents=True)
+            yaml_wf = gh_root / ".github/workflows/extra.yaml"
+            yaml_action = gh_root / ".github/actions/sample/action.yaml"
+            yaml_wf.write_text("name: extra\n", encoding="utf-8")
+            yaml_action.write_text("name: sample\n", encoding="utf-8")
+            found_composites, found_files = collect_workflow_and_action_files(gh_root)
+            self.assertIn("./.github/actions/sample", found_composites)
+            self.assertEqual(found_files, [yaml_action, yaml_wf])
 
         self.assertIn("branches: [main]", warm_wf)
         self.assertIn("workflow_dispatch:", warm_wf)
