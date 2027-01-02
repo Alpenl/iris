@@ -149,6 +149,7 @@ impl NotesView {
             (e.revision(), e.committed_text().into_owned())
         };
         let (edited, has_frame) = if let Some(tab) = self.tab_mut(id) {
+            tab.reverting = None;
             let edited = tab.progress.edited(rev);
             tab.reading = Reading::of(&committed);
             let has_frame = if let Piece::Frame { jpeg, sha, .. } = piece {

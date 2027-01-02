@@ -199,23 +199,25 @@ impl Default for QuitProgress {
 fn complete_shutdown(
     outcome: &Cell<Result<(), &'static str>>,
     progress: &Cell<QuitProgress>,
+    finish_prompt: impl FnOnce() -> Result<(), &'static str>,
     finish_plugin: impl FnOnce() -> Result<(), &'static str>,
     finish_session: impl FnOnce() -> Result<(), &'static str>,
     #[cfg(feature = "devtools")] announce: impl FnOnce(),
 ) -> Result<(), &'static str> {
-    // Always drain plugin and session resources, even when on_app_quit never
-    // ran, failed in an earlier phase, or hit GPUI's native quit deadline.
+    // Always drain prompt, plugin and session resources, even when on_app_quit
+    // never ran, failed in an earlier phase, or hit GPUI's native quit deadline.
+    let prompt = finish_prompt();
     let plugin = finish_plugin();
     let session = finish_session();
     let mut state = progress.get();
     match state.phase {
         QuitPhase::NotStarted | QuitPhase::Windows | QuitPhase::Finished => {
-            outcome.get().and(plugin).and(session)
+            outcome.get().and(prompt).and(plugin).and(session)
         }
         QuitPhase::Background => {
             // Foreground window teardown already completed; GPUI's quit
             // timeout only interrupted waiting for background cleanup.
-            let closed = state.windows.and(plugin).and(session);
+            let closed = state.windows.and(prompt).and(plugin).and(session);
             let final_result = closed.and(state.prior);
             outcome.set(final_result);
             #[cfg(feature = "devtools")]
@@ -251,6 +253,7 @@ pub fn launch(
             return Err(error);
         }
     };
+    let (launch, prompt_shutdown) = launch.split_shutdown();
     // Native shutdown can drop its quit future at GPUI's quit deadline.
     // Share one serialized slot per background resource so post-loop cleanup
     // can finish or observe the exact in-flight result without double-running.
@@ -556,6 +559,7 @@ pub fn launch(
     complete_shutdown(
         &outcome,
         &progress,
+        || prompt_shutdown.finish(),
         post_plugin,
         post_session,
         #[cfg(feature = "devtools")]
@@ -1172,6 +1176,7 @@ impl Windows {
 
 impl Desktop {
     fn shutdown(&mut self, cx: &mut Context<Self>) -> Option<super::Shutdown> {
+        self.cancel_enrolling();
         self.stop(cx);
         self.history = None;
         self.profile = None;
@@ -1708,6 +1713,7 @@ mod tests {
         let result = complete_shutdown(
             outcome,
             progress,
+            || Ok(()),
             plugin,
             session,
             #[cfg(feature = "devtools")]

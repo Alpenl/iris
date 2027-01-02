@@ -142,11 +142,52 @@ impl Desktop {
                         return;
                     }
                     let guard = token.clone();
-                    match client.submit(move |db| {
-                        inspect::read(db, owner, &paths[0], topic, &guard, english)
-                    }) {
-                        Ok(reply) => reply.recv().await.unwrap_or(Err(Issue::Busy)),
-                        Err(_) => Err(Issue::Busy),
+                    if topic == Topic::Archive {
+                        let chosen = paths[0].clone();
+                        let snap_path = chosen.clone();
+                        let snap_guard = guard.clone();
+                        let snapshot = match client.submit(move |db| {
+                            inspect::snapshot_archive(db, owner, &snap_path, &snap_guard)
+                        }) {
+                            Ok(reply) => reply.recv().await.unwrap_or(Err(Issue::Busy)),
+                            Err(_) => Err(Issue::Busy),
+                        };
+                        match snapshot {
+                            Ok((snapshot, folder)) => {
+                                let prep_guard = guard.clone();
+                                let prepared = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        snapshot.prepare(&prep_guard).map_err(|err| {
+                                            if prep_guard.is_cancelled() {
+                                                Issue::Cancelled
+                                            } else {
+                                                inspect::archive_issue(err)
+                                            }
+                                        })
+                                    })
+                                    .await;
+                                match prepared {
+                                    Ok(plan) => match client.submit(move |db| {
+                                        inspect::finish_archive_review(
+                                            db, owner, &chosen, &folder, plan, &guard, english,
+                                        )
+                                    }) {
+                                        Ok(reply) => reply.recv().await.unwrap_or(Err(Issue::Busy)),
+                                        Err(_) => Err(Issue::Busy),
+                                    },
+                                    Err(issue) => Err(issue),
+                                }
+                            }
+                            Err(issue) => Err(issue),
+                        }
+                    } else {
+                        match client.submit(move |db| {
+                            inspect::read(db, owner, &paths[0], topic, &guard, english)
+                        }) {
+                            Ok(reply) => reply.recv().await.unwrap_or(Err(Issue::Busy)),
+                            Err(_) => Err(Issue::Busy),
+                        }
                     }
                 }
                 Ok(Ok(None)) => Err(Issue::Cancelled),

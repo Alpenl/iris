@@ -150,6 +150,7 @@ impl Desktop {
             return;
         };
         let ticket = std::rc::Rc::new(());
+        let cancel = matches!(operation, Operation::Archive(_)).then(CancelToken::new);
         self.present_prompt(
             topic.title(self.appearance.english()),
             self.appearance
@@ -158,7 +159,10 @@ impl Desktop {
                     "Verifying and saving. This step cannot be cancelled.",
                 )
                 .into(),
-            Intent::ApplyingMaintenance(ticket.clone()),
+            Intent::ApplyingMaintenance {
+                ticket: ticket.clone(),
+                _cancel: cancel.clone().map(Transfer),
+            },
             window,
             cx,
         );
@@ -167,6 +171,41 @@ impl Desktop {
                 let request = self.import_preferences(*plan, cx);
                 cx.spawn(async move |_, _| {
                     request.map_err(|_| Issue::Busy)?.await.map_err(Issue::from)
+                })
+            }
+            Operation::Archive(mut plan) => {
+                let stage_cancel = cancel.unwrap_or_else(CancelToken::new);
+                cx.spawn(async move |_, cx| {
+                    let checked = {
+                        let plan_ref = plan;
+                        let pending = client.submit(move |db| {
+                            let res = super::inspect::verify_archive_live(db, owner, &plan_ref);
+                            (res, plan_ref)
+                        });
+                        let (res, returned) = pending
+                            .map_err(|_| Issue::Busy)?
+                            .recv()
+                            .await
+                            .map_err(|_| Issue::Busy)?;
+                        plan = returned;
+                        res
+                    };
+                    checked?;
+                    let staged = cx
+                        .background_executor()
+                        .spawn(async move {
+                            plan.stage_files(&stage_cancel)
+                                .map_err(super::inspect::archive_issue)?;
+                            Ok::<_, Issue>(plan)
+                        })
+                        .await?;
+                    let pending = client
+                        .submit(move |db| super::inspect::publish_archive(db, owner, *staged));
+                    pending
+                        .map_err(|_| Issue::Busy)?
+                        .recv()
+                        .await
+                        .map_err(|_| Issue::Busy)?
                 })
             }
             operation => {
@@ -185,7 +224,7 @@ impl Desktop {
             let _ = view.update_in(cx, |view, window, cx| {
                 if !matches!(
                     view.palette.as_ref().and_then(|p| p.prompt.as_ref()).map(|p| &p.intent),
-                    Some(Intent::ApplyingMaintenance(current)) if std::rc::Rc::ptr_eq(current, &ticket)
+                    Some(Intent::ApplyingMaintenance { ticket: current, .. }) if std::rc::Rc::ptr_eq(current, &ticket)
                 ) {
                     return;
                 }

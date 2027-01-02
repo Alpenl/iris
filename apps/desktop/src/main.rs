@@ -49,6 +49,7 @@ fn run() -> Result<(), &'static str> {
     #[cfg(feature = "devtools")]
     let probe: Option<ui::Probe> = if mode == startup::Mode::Probe {
         if batch.items().len() != 1 || batch.playback().is_none() {
+            let _ = scope.finish();
             return Err("the video probe requires its synthetic clip");
         }
         Some(probe::start)

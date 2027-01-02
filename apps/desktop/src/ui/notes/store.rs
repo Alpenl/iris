@@ -168,6 +168,15 @@ impl Opened {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SaveError {
+    pub error: DbError,
+    /// When `Draft::save` persisted an open draft checkpoint before failing
+    /// (for example `DbError::Corrupt` on the original `.md`), carry that exact
+    /// key so the tab tracks the same checkpoint listed in the sidebar.
+    pub kept: Option<Key>,
+}
+
 pub(super) struct Saved {
     pub id: NoteId,
     pub copied: bool,
@@ -250,18 +259,60 @@ pub(super) fn checkpoint(db: &mut Database<'_>, work: &Work, text: String) -> Re
     draft.checkpoint(db)?;
     Ok(Key::draft(&draft).latest())
 }
-pub(super) fn save(db: &mut Database<'_>, work: &Work, text: String) -> Result<Saved> {
-    let mut d = work.with_text(text)?;
+fn save_with(
+    db: &mut Database<'_>,
+    work: &Work,
+    text: String,
+    copy: bool,
+) -> std::result::Result<Saved, SaveError> {
+    let mut d = work
+        .with_text(text)
+        .map_err(|error| SaveError { error, kept: None })?;
     let before = d.id();
-    let id = d.save(db)?.id();
-    Ok(Saved {
-        id,
-        copied: id != before,
-    })
+    let before_cp = (d.checkpoint_id(), d.revision());
+    let outcome = if copy { d.save_as_copy(db) } else { d.save(db) };
+    match outcome {
+        Ok(note) => {
+            let id = note.id();
+            Ok(Saved {
+                id,
+                copied: copy || id != before,
+            })
+        }
+        Err(error) => {
+            let after_cp = (d.checkpoint_id(), d.revision());
+            let kept =
+                (after_cp.1.is_some() && after_cp != before_cp).then(|| Key::draft(&d).latest());
+            Err(SaveError { error, kept })
+        }
+    }
 }
-pub(super) fn save_copy(db: &mut Database<'_>, work: &Work, text: String) -> Result<Saved> {
-    let id = work.with_text(text)?.save_as_copy(db)?.id();
-    Ok(Saved { id, copied: true })
+
+pub(super) fn save(
+    db: &mut Database<'_>,
+    work: &Work,
+    text: String,
+) -> std::result::Result<Saved, SaveError> {
+    save_with(db, work, text, false)
+}
+
+pub(super) fn save_copy(
+    db: &mut Database<'_>,
+    work: &Work,
+    text: String,
+) -> std::result::Result<Saved, SaveError> {
+    save_with(db, work, text, true)
+}
+
+/// Reload the latest saved original read-only without dispatching `Job::Save`.
+/// Reading `db.note(id)` first ensures a damaged original fails closed before
+/// discarding any draft checkpoint.
+pub(super) fn revert(db: &mut Database<'_>, work: &Work) -> Result<Opened> {
+    let id = work.lock()?.id();
+    let note = db.note(id)?;
+    // Post-merge wiring with `fix-c` #116 adds:
+    // if !db.is_read_only() { work.lock()?.discard_checkpoint(db)?; }
+    Ok(Opened::new(note.edit()?, true))
 }
 pub(super) fn attach(db: &mut Database<'_>, work: &Work, text: String, jpeg: &[u8]) -> Result<Key> {
     let mut d = work.with_text(text)?;

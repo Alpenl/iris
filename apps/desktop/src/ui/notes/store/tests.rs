@@ -505,7 +505,10 @@ fn a_poisoned_draft_reports_stale_instead_of_panicking() {
     assert_eq!(checkpoint(db, &note.work, "x".into()), Err(DbError::Stale));
     assert!(matches!(
         save(db, &note.work, "x".into()),
-        Err(DbError::Stale)
+        Err(SaveError {
+            error: DbError::Stale,
+            kept: None
+        })
     ));
 }
 
@@ -522,7 +525,10 @@ fn text_and_pictures_survive_a_note_whose_file_was_ruined_outside() {
     let more = format!("{text}新的一行");
     assert!(matches!(
         save(db, &note.work, more.clone()),
-        Err(DbError::Corrupt)
+        Err(SaveError {
+            error: DbError::Corrupt,
+            kept: Some(_)
+        })
     ));
     let copy = save_copy(db, &note.work, more.clone()).unwrap();
     assert!(copy.copied && copy.id != id);

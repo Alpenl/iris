@@ -419,6 +419,161 @@ fn linked_or_replaced_work_directories_never_supply_an_original() {
 }
 
 #[test]
+fn retired_damaged_note_unblocks_full_backup_and_restore_with_or_without_corrupt_file_on_disk() {
+    use iris_data::db::Collection;
+
+    let (tmp, archive, profile) = setup();
+    let mut db = Database::open(&profile).unwrap();
+    let n1 = save(&mut db, "first note body");
+    let n2 = save(&mut db, "second healthy note");
+    let mut edit = n1.edit().unwrap();
+    edit.markdown = "recovered text".into();
+
+    // Corrupt N1's original .md file on disk.
+    let works = profile.works_dir().unwrap();
+    let n1_file = works
+        .read_dir()
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| fs::read_to_string(p).is_ok_and(|s| s == "first note body"))
+        .unwrap();
+    let n1_key = n1_file
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split_once('-')
+        .unwrap()
+        .0
+        .to_owned();
+    fs::write(&n1_file, "tampered bytes").unwrap();
+    let n3 = edit.save_as_copy(&mut db).unwrap();
+
+    // 1. Before retiring Collection::Notes[N1], backup fails closed with DbError::Corrupt.
+    assert_eq!(preview_create(&db, &archive).err(), Some(DbError::Corrupt));
+
+    // 2. Retire the damaged index row (leaving the tampered disk file untouched).
+    assert_eq!(
+        db.delete_prefix(db.session_id(), Collection::Notes, &n1_key)
+            .unwrap(),
+        1
+    );
+
+    // 3. Keeping the tampered file on disk: backup succeeds, pins tampered file without copying it,
+    //    reports damaged_originals == 1, and produces a 100% restorable backup!
+    let plan = preview_create(&db, &archive).unwrap();
+    assert_eq!(plan.report().notes, 2);
+    assert_eq!(plan.report().damaged_originals, 1);
+    assert_eq!(plan.report().to_copy, 2);
+
+    // Modifying the pinned tampered file mid-backup invalidates the review (fail-closed Stale).
+    fs::write(&n1_file, "tampered again!!").unwrap();
+    assert_eq!(plan.create(&db), Err(DbError::Stale));
+    assert!(documents(&archive).is_empty());
+
+    // Re-preview and complete backup with tampered file still untouched on disk.
+    let report = create(&db, &archive).unwrap();
+    assert_eq!(
+        (report.notes, report.damaged_originals, report.to_copy),
+        (2, 1, 2)
+    );
+    assert_eq!(fs::read_to_string(&n1_file).unwrap(), "tampered again!!");
+    assert!(
+        !archive
+            .join("works")
+            .join(n1_file.file_name().unwrap())
+            .exists()
+    );
+
+    // Restore from the backup succeeds cleanly with both healthy notes N2 and N3.
+    drop(db);
+    displace(&profile, tmp.path());
+    let restored = preview_restore(&profile, &archive)
+        .unwrap()
+        .restore(&profile)
+        .unwrap();
+    assert_eq!(
+        restored.note(n2.id()).unwrap().markdown(),
+        "second healthy note"
+    );
+    assert_eq!(restored.note(n3.id()).unwrap().markdown(), "recovered text");
+    drop(restored);
+
+    // 4. Also succeeds cleanly when the tampered file is removed from disk.
+    let archive2 = folder(tmp.path(), "snapshot2");
+    let db2 = Database::open_current(&profile).unwrap();
+    let report2 = create(&db2, &archive2).unwrap();
+    assert_eq!(
+        (report2.notes, report2.damaged_originals, report2.to_copy),
+        (2, 0, 2)
+    );
+
+    // 5. Restore/repair MUST stay strict: any corrupted detached original inside
+    //    a backup archive fails closed with DbError::Corrupt.
+    let bogus = format!("{}-{}.md", "de".repeat(16), "ad".repeat(32));
+    fs::write(archive2.join("works").join(&bogus), "corrupted detached").unwrap();
+    assert_eq!(
+        preview_repair(&db2, &archive2).err(),
+        Some(DbError::Corrupt)
+    );
+    drop(db2);
+    displace(&profile, &folder(tmp.path(), "displaced2"));
+    assert_eq!(
+        preview_restore(&profile, &archive2).err(),
+        Some(DbError::Corrupt)
+    );
+}
+
+#[test]
+fn two_stage_backup_runs_off_writer_and_honors_cancel_token() {
+    use iris_base::rt::CancelToken;
+    use iris_data::backup::snapshot_create;
+
+    let (tmp, archive, profile) = setup();
+    let mut db = Database::open(&profile).unwrap();
+    let n1 = save(&mut db, "first body");
+    let n2 = save(&mut db, "second body");
+
+    // Cancelled during off-writer prepare returns Stale without creating destination files.
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    let snap = snapshot_create(&db, &archive).unwrap();
+    assert_eq!(snap.prepare(&cancelled).err(), Some(DbError::Stale));
+    assert!(documents(&archive).is_empty());
+
+    // Cancelled during off-writer stage_files returns Stale without publishing DB.
+    let live = CancelToken::new();
+    let mut plan = snapshot_create(&db, &archive)
+        .unwrap()
+        .prepare(&live)
+        .unwrap();
+    plan.verify_live(&db).unwrap();
+    live.cancel();
+    assert_eq!(plan.stage_files(&live), Err(DbError::Stale));
+    assert!(!archive.join("library.sqlite3").exists());
+
+    // Normal control: off-writer prepare + stage_files + brief publish_database succeeds.
+    let archive2 = folder(tmp.path(), "snapshot-ok");
+    let live = CancelToken::new();
+    let mut plan = snapshot_create(&db, &archive2)
+        .unwrap()
+        .prepare(&live)
+        .unwrap();
+    plan.verify_live(&db).unwrap();
+    plan.stage_files(&live).unwrap();
+    let report = plan.publish_database(&db).unwrap();
+    assert_eq!((report.notes, report.to_copy), (2, 2));
+    drop(db);
+    displace(&profile, tmp.path());
+    let restored = preview_restore(&profile, &archive2)
+        .unwrap()
+        .restore(&profile)
+        .unwrap();
+    assert_eq!(restored.note(n1.id()).unwrap().markdown(), "first body");
+    assert_eq!(restored.note(n2.id()).unwrap().markdown(), "second body");
+}
+
+#[test]
 fn replacing_an_empty_repair_directory_invalidates_the_review() {
     let (tmp, archive, profile) = setup();
     let mut db = Database::open(&profile).unwrap();

@@ -28,7 +28,10 @@ pub(super) enum Intent {
     FolderSkip(crate::ui::skip::Review),
     Resume(crate::progress::Resolution),
     Transfer(Transfer),
-    ApplyingMaintenance(std::rc::Rc<()>),
+    ApplyingMaintenance {
+        ticket: std::rc::Rc<()>,
+        _cancel: Option<Transfer>,
+    },
     Maintenance,
     MaintenanceAction(Option<Box<super::maintenance::Choice>>),
 }
@@ -192,7 +195,7 @@ impl Desktop {
         else {
             return;
         };
-        if matches!(prompt.intent, Intent::ApplyingMaintenance(_)) {
+        if matches!(prompt.intent, Intent::ApplyingMaintenance { .. }) {
             return;
         }
         let commit = prompt.apply.as_ref() == Some(origin);
@@ -298,7 +301,7 @@ impl Desktop {
         else {
             return;
         };
-        if matches!(prompt.intent, Intent::ApplyingMaintenance(_)) {
+        if matches!(prompt.intent, Intent::ApplyingMaintenance { .. }) {
             cx.stop_propagation();
             return;
         }
@@ -416,7 +419,7 @@ impl Desktop {
             Intent::Record { .. } => text().px(px(40.)).py(px(28.)).text_center(),
             _ => text(),
         };
-        let applying = matches!(prompt.intent, Intent::ApplyingMaintenance(_));
+        let applying = matches!(prompt.intent, Intent::ApplyingMaintenance { .. });
         // Reading text needs a frame only under keyboard focus. It sits outside
         // the text, which stays aligned with the title. Recording keeps focus
         // all the time, so there the frame itself lines up.

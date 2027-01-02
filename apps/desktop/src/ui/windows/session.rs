@@ -65,12 +65,14 @@ fn prepare<'p, const NORMAL_WINDOW: bool>(
 }
 
 pub(super) struct Session {
-    worker: Option<ProfileWorker>,
-    pub(super) startup: Option<Attempt>,
+    // Drop order mirrors `finish`: stop IPC forwarding before joining the
+    // profile worker, and clean up the temporary session scope last.
     forwarding: Option<forward::Service>,
     pub(super) forwarded: Option<async_channel::Receiver<forward::Open>>,
-    scope: Scope,
+    worker: Option<ProfileWorker>,
+    pub(super) startup: Option<Attempt>,
     settings: Settings,
+    scope: Scope,
 }
 
 impl Session {
@@ -92,12 +94,12 @@ impl Session {
         #[cfg(not(feature = "devtools"))]
         let explicit = persistent;
         let mut session = Self {
-            worker: None,
-            startup,
             forwarding: None,
             forwarded: None,
-            scope,
+            worker: None,
+            startup,
             settings: Settings::default(),
+            scope,
         };
         let Some(parent) = session.scope.profile_parent() else {
             if explicit || session.scope.mode == Mode::Normal {

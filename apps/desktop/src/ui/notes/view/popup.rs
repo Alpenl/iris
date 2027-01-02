@@ -53,7 +53,7 @@ impl NotesView {
                     "恢复到上次保存的内容",
                     "Go back to the saved text",
                 )
-                .enabled(changed),
+                .enabled(changed && tab.progress.idle() && tab.reverting.is_none() && !tab.damaged),
                 item("note-export", "导出 ZIP", "Export ZIP")
                     .enabled(!tab.reading.title.is_empty()),
                 item("note-close", "关闭", "Close").shortcut(keys::main_hint("W")),

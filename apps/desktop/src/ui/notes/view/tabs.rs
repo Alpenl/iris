@@ -67,14 +67,27 @@ pub(super) struct Tab {
     pub damaged: bool,
     copy: bool,
     listed: Option<(Key, String, bool)>,
-    pause: Option<Task<()>>,
+    pub pause: Option<Task<()>>,
+    pub reverting: Option<Task<()>>,
     _events: Subscription,
+}
+
+pub(super) fn revert_may_apply(
+    idle: bool,
+    closing: bool,
+    damaged: bool,
+    current_rev: u64,
+    expected_rev: u64,
+) -> bool {
+    idle && !closing && !damaged && current_rev == expected_rev
 }
 
 enum SavedDone {
     Kept(Key),
     Saved(store::Saved, Arc<str>, bool),
 }
+
+type JobOutcome = std::result::Result<SavedDone, store::SaveError>;
 
 /// Pops the attached frame only when that job actually carried it.
 pub(super) fn finish_frame(
@@ -277,6 +290,7 @@ impl NotesView {
                 copy: false,
                 listed: None,
                 pause: None,
+                reverting: None,
                 _events: events,
             },
         );
@@ -288,6 +302,7 @@ impl NotesView {
     fn changed(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(tab) = self.tab_mut(id) else { return };
         tab.exporting = None;
+        tab.reverting = None;
         tab.closing = false;
         let editor = tab.editor.read(cx);
         let edited = tab.progress.edited(editor.revision());
@@ -350,6 +365,7 @@ impl NotesView {
     pub(super) fn close_tab(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(tab) = self.tab_mut(id) {
             tab.exporting = None;
+            tab.reverting = None;
             tab.closing = true;
             tab.progress.clear_failure();
             self.drive(id, cx);
@@ -384,6 +400,9 @@ impl NotesView {
 
     pub(super) fn want(&mut self, id: u64, job: Job, cx: &mut Context<Self>) {
         if let Some(tab) = self.tab_mut(id) {
+            if job == Job::Save {
+                tab.reverting = None;
+            }
             tab.progress.want(job);
             self.drive(id, cx);
         }
@@ -391,7 +410,7 @@ impl NotesView {
 
     pub(super) fn drive(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(tab) = self.tab_mut(id) else { return };
-        if !tab.progress.idle() {
+        if !tab.progress.idle() || tab.reverting.is_some() {
             return;
         }
         let committed = tab.editor.read(cx).committed_text();
@@ -412,20 +431,35 @@ impl NotesView {
         let work = tab.work.clone();
         self.run_db(
             cx,
-            move |db| match (&frame, job) {
-                (Some(f), _) => {
-                    store::attach(db, &work, text.to_string(), &f.jpeg).map(SavedDone::Kept)
-                }
-                (None, Job::Keep) => {
-                    store::checkpoint(db, &work, text.to_string()).map(SavedDone::Kept)
-                }
-                (None, Job::Save) => {
-                    let save = if copy { store::save_copy } else { store::save };
-                    save(db, &work, text.to_string())
-                        .map(|n| SavedDone::Saved(n, text.clone(), copy))
+            move |db| -> store::Result<JobOutcome> {
+                let outcome = match (&frame, job) {
+                    (Some(f), _) => store::attach(db, &work, text.to_string(), &f.jpeg)
+                        .map(SavedDone::Kept)
+                        .map_err(|error| store::SaveError { error, kept: None }),
+                    (None, Job::Keep) => store::checkpoint(db, &work, text.to_string())
+                        .map(SavedDone::Kept)
+                        .map_err(|error| store::SaveError { error, kept: None }),
+                    (None, Job::Save) => {
+                        let save = if copy { store::save_copy } else { store::save };
+                        save(db, &work, text.to_string())
+                            .map(|n| SavedDone::Saved(n, text.clone(), copy))
+                    }
+                };
+                match outcome {
+                    Err(store::SaveError {
+                        error: DbError::Busy,
+                        kept: None,
+                    }) => Err(DbError::Busy),
+                    other => Ok(other),
                 }
             },
-            move |v, done, cx| v.finished(id, job, attaching, done, cx),
+            move |v, done, cx| {
+                let outcome = match done {
+                    Ok(outcome) => outcome,
+                    Err(error) => Err(store::SaveError { error, kept: None }),
+                };
+                v.finished(id, job, attaching, outcome, cx);
+            },
         )
         .detach();
         cx.notify();
@@ -436,11 +470,15 @@ impl NotesView {
         id: u64,
         job: Job,
         attaching: Option<String>,
-        done: store::Result<SavedDone>,
+        done: JobOutcome,
         cx: &mut Context<Self>,
     ) {
         let Some(tab) = self.tab_mut(id) else { return };
-        tab.progress.done(done.is_ok());
+        match &done {
+            Ok(_) => tab.progress.done(true),
+            Err(store::SaveError { kept: Some(_), .. }) => tab.progress.done_with_checkpoint(),
+            Err(_) => tab.progress.done(false),
+        }
         match done {
             Ok(SavedDone::Kept(key)) => {
                 tab.key = key;
@@ -463,7 +501,10 @@ impl NotesView {
                     );
                 }
             }
-            Err(error) => {
+            Err(store::SaveError { error, kept }) => {
+                if let Some(kept_key) = kept {
+                    tab.key = kept_key;
+                }
                 if let Some(sha) = finish_frame(&mut tab.frames, attaching.as_deref(), false) {
                     tab.closing = false;
                     self.retract(id, sha, cx);
@@ -514,6 +555,9 @@ impl NotesView {
                 let edited = if let Some(tab) = self.tab_mut(id) {
                     let edited = tab.progress.edited(rev);
                     tab.reading = Reading::of(&committed);
+                    // Immediately queue a checkpoint for the retracted text so
+                    // `drive()` scrubs any previously stored broken link now.
+                    tab.progress.want(Job::Keep);
                     edited
                 } else {
                     false
@@ -559,7 +603,7 @@ impl NotesView {
             tabs_settled: self
                 .tabs
                 .iter()
-                .all(|t| t.progress.settled() && t.frames.is_empty()),
+                .all(|t| t.progress.settled() && t.frames.is_empty() && t.reverting.is_none()),
             any_exposed: self.tabs.iter().any(|t| t.progress.exposed()),
             waiting: self.waiting.verdict(),
         }

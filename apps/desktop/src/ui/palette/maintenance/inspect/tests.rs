@@ -382,3 +382,70 @@ fn note_selection_never_exposes_text_and_requires_confirmation_for_each_separate
     assert_eq!(db.revision(), Ok(2));
     assert_eq!(fs::read_to_string(path).unwrap(), "final source");
 }
+
+#[test]
+fn archive_review_and_commit_run_off_writer_and_report_damaged_unindexed_originals() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let profile = setup(&parent);
+    let mut db = Database::open_current(&profile).unwrap();
+    let owner = (db.profile_id(), db.session_id());
+    let mut draft =
+        iris_data::annotations::Draft::new(&db, iris_plugin_host::highlights::NoteTarget::General)
+            .unwrap();
+    draft.markdown = "healthy body".into();
+    draft.save(&mut db).unwrap();
+    // Place an unindexed damaged work file in works/ (simulating retired damaged note).
+    let damaged_name = format!("{}-{}.md", "ab".repeat(16), "cd".repeat(32));
+    fs::write(profile.works_dir().unwrap().join(&damaged_name), "tampered").unwrap();
+
+    let archive = parent.join("archive-out");
+    fs::create_dir(&archive).unwrap();
+
+    // Cancelled token aborts snapshot_archive immediately.
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        snapshot_archive(&db, owner, &archive, &cancelled).err(),
+        Some(Issue::Cancelled)
+    );
+
+    // Off-writer two-stage review + commit succeeds and surfaces damaged_originals.
+    let token = CancelToken::new();
+    let (snap, folder) = snapshot_archive(&db, owner, &archive, &token).unwrap();
+    let plan = snap.prepare(&token).unwrap();
+    let (summary, op) =
+        finish_archive_review(&db, owner, &archive, &folder, plan, &token, true).unwrap();
+    assert!(
+        summary.contains("Excluded 1 damaged unindexed original(s)"),
+        "{summary}"
+    );
+    let Operation::Archive(mut plan) = op.unwrap() else {
+        panic!("expected Archive operation");
+    };
+    verify_archive_live(&db, owner, &plan).unwrap();
+    plan.stage_files(&token).unwrap();
+    publish_archive(&db, owner, *plan).unwrap();
+    assert!(archive.join("library.sqlite3").exists());
+    assert!(!archive.join("works").join(&damaged_name).exists());
+
+    // Dropping Intent::ApplyingMaintenance (window teardown -> `self.palette = None`)
+    // cancels the off-writer staging token immediately so `stage_files` aborts.
+    let archive2 = parent.join("archive-cancel");
+    fs::create_dir(&archive2).unwrap();
+    let cancel = CancelToken::new();
+    let (snap2, _) = snapshot_archive(&db, owner, &archive2, &cancel).unwrap();
+    let mut plan2 = snap2.prepare(&cancel).unwrap();
+    let intent = super::super::Intent::ApplyingMaintenance {
+        ticket: std::rc::Rc::new(()),
+        _cancel: Some(super::super::Transfer(cancel.clone())),
+    };
+    assert!(!cancel.is_cancelled());
+    drop(intent);
+    assert!(cancel.is_cancelled());
+    assert_eq!(
+        plan2.stage_files(&cancel),
+        Err(iris_data::db::DbError::Stale)
+    );
+    assert!(!archive2.join("library.sqlite3").exists());
+}

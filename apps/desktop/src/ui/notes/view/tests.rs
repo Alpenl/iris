@@ -491,10 +491,14 @@ fn a_corrupt_original_save_failure_during_flush_still_checkpoints_newer_text() {
     progress.clear_failure();
     assert!(!progress.settled());
 
-    // 3. In-flight Job::Save fails with DbError::Corrupt on the real Database.
-    let err = store::save(&mut db, &opened.work, "原稿+A".into()).err();
-    assert_eq!(err, Some(DbError::Corrupt));
-    progress.done(false);
+    // 3. In-flight Job::Save fails with DbError::Corrupt on the real Database
+    //    after committing a draft checkpoint for rev=2.
+    let err = store::save(&mut db, &opened.work, "原稿+A".into())
+        .err()
+        .unwrap();
+    assert_eq!(err.error, DbError::Corrupt);
+    assert!(err.kept.is_some());
+    progress.done_with_checkpoint();
     assert!(progress.failed());
     assert_eq!(leave(&progress, false), Leave::Stay);
 
@@ -589,4 +593,165 @@ fn flush_waits_for_pending_insertions_creations_tabs_and_reports_failures() {
         Some(false)
     );
     assert_eq!(settled_clean.verdict(true), Some(false));
+}
+
+#[test]
+fn attach_failure_retracts_broken_frame_reference_before_drive_or_flush() {
+    use super::text;
+    use iris_data::{Profile, db::Database};
+    use iris_plugin_host::highlights::NoteTarget;
+    use std::collections::VecDeque;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
+    let mut db = Database::open(&profile).unwrap();
+    let created = store::create(&db, NoteTarget::General).unwrap();
+
+    // Oversized JPEG exceeds IMAGE_LIMIT (4 MiB) and triggers DbError::Limit in store::attach.
+    let oversized = vec![0xFFu8; 4 * 1024 * 1024 + 16];
+    let sha =
+        iris_base::text::hex_encode(&iris_base::fs_util::new_file::content_sha256(&oversized));
+    let mut doc = format!("[00:10](#t=10000)\n![视频帧](attachment:{sha})\n");
+    let mut frames = VecDeque::from([Frame {
+        jpeg: Arc::new(oversized.clone()),
+        sha: sha.clone(),
+    }]);
+    let mut progress = Progress::opened(1, false, false);
+    progress.edited(2);
+    progress.start(Job::Keep);
+    // User presses Cmd+S while attach is in flight.
+    progress.want(Job::Save);
+
+    // 1. store::attach fails with Limit; synchronous retract removes attachment:<sha>
+    //    and advances Progress BEFORE drive() dispatches the queued Job::Save.
+    assert_eq!(
+        store::attach(&mut db, &created.work, doc.clone(), &oversized),
+        Err(DbError::Limit)
+    );
+    progress.done(false);
+    let failed_sha = finish_frame(&mut frames, Some(&sha), false).unwrap();
+    let range = text::reference(&doc, &failed_sha).expect("broken attachment reference present");
+    doc.replace_range(range, "");
+    assert!(!doc.contains(&format!("attachment:{sha}")));
+    assert!(doc.contains("[00:10](#t=10000)"));
+    assert!(progress.edited(3));
+    progress.want(Job::Keep); // Save still outranks Keep.
+
+    // 2. Subsequent drive() dispatches Job::Save with clean retracted text (rev 3).
+    assert_eq!(progress.next(), Some(Job::Save));
+    let saved = store::save(&mut db, &created.work, doc.clone()).unwrap();
+    progress.done(true);
+    assert!(!progress.dirty() && !progress.exposed() && frames.is_empty());
+    let persisted = db.note(saved.id).unwrap();
+    assert!(!persisted.markdown().contains("attachment:"));
+    assert!(persisted.markdown().contains("[00:10](#t=10000)"));
+}
+
+#[test]
+fn revert_reloads_latest_saved_text_without_conflict_copies_and_fails_closed_on_corrupt_original() {
+    use iris_data::{Profile, db::Database};
+    use iris_plugin_host::highlights::NoteTarget;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
+    let mut db = Database::open(&profile).unwrap();
+
+    let created = store::create(&db, NoteTarget::General).unwrap();
+    let saved = store::save(&mut db, &created.work, "v1".into()).unwrap();
+    let tab_a = store::open(&db, store::Key::Saved(saved.id)).unwrap();
+    let tab_b = store::open(&db, store::Key::Saved(saved.id)).unwrap();
+
+    // Another session advances the saved note to v2 while tab_a has local unsaved edits.
+    store::save(&mut db, &tab_b.work, "v2 from other session".into()).unwrap();
+    let reverted = store::revert(&mut db, &tab_a.work).unwrap();
+    assert_eq!(reverted.key, store::Key::Saved(saved.id));
+    assert_eq!(reverted.text, "v2 from other session");
+    // No conflict copy was created!
+    assert_eq!(db.search_notes("").unwrap().matches, [saved.id]);
+
+    // Read-only profile still reverts cleanly without trying to write.
+    drop((tab_a, tab_b, reverted, db));
+    let mut ro = Database::open_read_only(&profile).unwrap();
+    let ro_tab = store::open(&ro, store::Key::Saved(saved.id)).unwrap();
+    let ro_reverted = store::revert(&mut ro, &ro_tab.work).unwrap();
+    assert_eq!(ro_reverted.text, "v2 from other session");
+    drop((ro_tab, ro_reverted, ro));
+
+    // S3 corrupt original: revert fails closed with DbError::Corrupt without writing a draft or conflict copy.
+    let mut db = Database::open_current(&profile).unwrap();
+    let tab_c = store::open(&db, store::Key::Saved(saved.id)).unwrap();
+    let works = profile.works_dir().unwrap();
+    let md = works
+        .read_dir()
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| std::fs::read_to_string(p).is_ok_and(|s| s == "v2 from other session"))
+        .unwrap();
+    std::fs::write(&md, "tampered").unwrap();
+    assert_eq!(
+        store::revert(&mut db, &tab_c.work).err(),
+        Some(DbError::Corrupt)
+    );
+    assert!(db.drafts().unwrap().open.is_empty());
+
+    // Guard check: revert only applies when tab is idle, not closing/damaged, and revision matches.
+    use super::tabs::revert_may_apply;
+    assert!(revert_may_apply(true, false, false, 7, 7));
+    assert!(!revert_may_apply(false, false, false, 7, 7));
+    assert!(!revert_may_apply(true, true, false, 7, 7));
+    assert!(!revert_may_apply(true, false, true, 7, 7));
+    assert!(!revert_may_apply(true, false, false, 8, 7));
+}
+
+#[test]
+fn failed_save_on_corrupt_original_returns_committed_draft_key_and_updates_progress() {
+    use iris_data::{Profile, db::Database};
+    use iris_plugin_host::highlights::NoteTarget;
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
+    let mut db = Database::open(&profile).unwrap();
+
+    let created = store::create(&db, NoteTarget::General).unwrap();
+    let saved = store::save(&mut db, &created.work, "原稿".into()).unwrap();
+    let mut tab_key = store::open(&db, store::Key::Saved(saved.id)).unwrap().key;
+    let opened = store::open(&db, store::Key::Saved(saved.id)).unwrap();
+    assert_eq!(tab_key, store::Key::Saved(saved.id));
+
+    // Externally corrupt the saved .md original before 800ms debounce, then press Cmd+S.
+    let works = profile.works_dir().unwrap();
+    let md = works
+        .read_dir()
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| std::fs::read_to_string(p).is_ok_and(|s| s == "原稿"))
+        .unwrap();
+    std::fs::write(&md, "corrupted").unwrap();
+
+    let mut progress = Progress::opened(1, true, true);
+    progress.edited(2);
+    progress.want(Job::Save);
+    assert_eq!(progress.next(), Some(Job::Save));
+
+    let err = store::save(&mut db, &opened.work, "修改后的正文".into())
+        .err()
+        .unwrap();
+    assert_eq!(err.error, DbError::Corrupt);
+    let kept_key = err
+        .kept
+        .expect("committed NoteDrafts(Open) key must be returned on corrupt-original failure");
+    tab_key = kept_key;
+    progress.done_with_checkpoint();
+
+    // Sidebar draft row matches `tab_key` so clicking it reuses the existing damaged tab.
+    let rows = store::list(&db, "").unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].key.latest(), tab_key);
+    assert!(progress.failed() && progress.dirty() && !progress.exposed());
+
+    // Normal control: a later edit marks the tab exposed again so flush checkpoints it.
+    assert!(progress.edited(3));
+    assert!(progress.exposed() && progress.needs_keep());
 }

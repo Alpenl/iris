@@ -230,8 +230,8 @@ impl NewFile {
         // A replacement at the scratch path must never become our cleanup target.
         file.disable_cleanup(true);
         let pending = PendingFile {
-            destination: self,
             file: Some(file),
+            destination: self,
             size,
             confirmed: 0,
             digest: Context::new(&SHA256),
@@ -243,8 +243,10 @@ impl NewFile {
 }
 
 pub struct PendingFile {
-    destination: NewFile,
+    // Drop `file` before `destination` so Windows keeps `destination`'s
+    // `hold_directory` handle alive while `NamedTempFile` cleans up the path.
     file: Option<NamedTempFile>,
+    destination: NewFile,
     size: u64,
     confirmed: u64,
     digest: Context,
@@ -427,11 +429,13 @@ impl Drop for PendingFile {
             }
         }
         #[cfg(windows)]
-        if let Some(file) = &mut self.file
+        if let Some(mut file) = self.file.take()
             && self.destination.check_directory().is_ok()
-            && verify_file(file).is_ok()
+            && verify_file(&file).is_ok()
         {
             file.disable_cleanup(false);
+            // Delete the staging file while `self.destination` still holds the directory.
+            drop(file);
         }
     }
 }
