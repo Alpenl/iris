@@ -188,6 +188,37 @@ class MatrixPlan(unittest.TestCase):
             self.assertEqual([c.args[0] for c in probe.call_args_list],
                              [["/usr/bin/sw_vers", "-productVersion"], ["/usr/sbin/sysctl", "-n", "hw.model"]])
 
+    def test_macos_virtual_model_is_accepted_and_missing_model_family_is_incomplete(self):
+        def probe_for(model):
+            def _probe(args):
+                if args[-1] == "hw.model":
+                    return model
+                return "ok", "15.4"
+            return _probe
+
+        # VirtualMac2,1 (Apple Virtualization / macos-15 CI runner) must be accepted and complete.
+        with (patch.object(run.dev, "host", return_value=("macos", "arm64")),
+              patch.object(run.dev, "_mpv", return_value="found (link/load untested)"),
+              patch.object(run.dev, "_probe", side_effect=probe_for(("ok", "VirtualMac2,1")))):
+            row = self.invoke(0, "--target", "macos-arm64")
+            self.assertEqual(row["observed"]["model_family"], "VirtualMac2,1")
+            self.assertTrue(run.complete(row))
+
+        # Missing or unrecognized hw.model with otherwise valid macOS metadata must fail completeness.
+        for bad_model in (("error", ""), ("ok", "Unknown9,9")):
+            with (self.subTest(bad_model=bad_model),
+                  patch.object(run.dev, "host", return_value=("macos", "arm64")),
+                  patch.object(run.dev, "_mpv", return_value="found (link/load untested)"),
+                  patch.object(run.dev, "_probe", side_effect=probe_for(bad_model))):
+                row = self.invoke(1, "--target", "macos-arm64")
+                self.assertEqual(row["observed"]["os_version"], "15.4")
+                self.assertEqual(row["observed"]["mpv_files"], "found-load-untested")
+                self.assertIsNone(row["observed"]["model_family"])
+                self.assertFalse(run.complete(row))
+                files = [self.store(row if key == "macos-arm64" else self.sample(key)) for key in run.TARGETS]
+                result = self.invoke(1, "--matrix", *files)
+                self.assertFalse(result["inventory_complete"])
+
     def test_stale_sdk_never_uses_installed_mpv_as_proof(self):
         previous = self.store(self.sample("macos-arm64"))
         self.lock["build_media_sha256"] = "0" * 64

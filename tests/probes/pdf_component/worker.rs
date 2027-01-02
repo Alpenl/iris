@@ -1,21 +1,23 @@
-//! M3-2c macOS laboratory worker. Compile separately from the desktop.
-//! No renderer selection, paths or credentials. Only the test harness may
-//! select one of the fixed fault cases.
-#![cfg(target_os = "macos")]
+//! Isolated PDF probe worker. Compile separately from the desktop.
+//! On macOS, renders pages via PDFKit and exercises fixed fault modes.
+//! On Linux/Windows, exercises the fixed fault modes while normal rendering
+//! uses the production `iris-pdf-worker` executable.
+#[cfg(target_os = "macos")]
 mod native;
 #[path = "../../../apps/desktop/src/platform/pdf/record.rs"]
 mod record;
 
 use record::{MAX_CHUNK, MAX_INPUT_BYTES, MAX_PAGES, PAGE_NUMBER, READY, SIZE};
 use std::{
-    fs::File,
     io::{self, Read, Write},
     process::ExitCode,
 };
 
 const FAILED: u8 = 1;
 
+#[cfg(target_os = "macos")]
 fn restricted() -> Result<(), u8> {
+    use std::fs::File;
     #[repr(C)]
     struct Limits {
         soft: u64,
@@ -54,6 +56,11 @@ fn restricted() -> Result<(), u8> {
     if !denied(std::net::TcpListener::bind(("127.0.0.1", 0))) {
         return Err(12);
     }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn restricted() -> Result<(), u8> {
     Ok(())
 }
 
@@ -109,23 +116,31 @@ fn run() -> Result<(), u8> {
         }
         _ => return Err(7),
     }
-    let frame = native::render(&pdf, page)?;
-    let header = record::encode([
-        page,
-        frame.count,
-        frame.width,
-        frame.height,
-        frame.text.len() as u32,
-    ]);
-    output
-        .write_all(header.as_flattened())
-        .map_err(|_| FAILED)?;
-    for bytes in [&frame.bgra, &frame.text] {
-        for block in bytes.chunks(MAX_CHUNK) {
-            output.write_all(block).map_err(|_| FAILED)?;
+    #[cfg(target_os = "macos")]
+    {
+        let frame = native::render(&pdf, page)?;
+        let header = record::encode([
+            page,
+            frame.count,
+            frame.width,
+            frame.height,
+            frame.text.len() as u32,
+        ]);
+        output
+            .write_all(header.as_flattened())
+            .map_err(|_| FAILED)?;
+        for bytes in [&frame.bgra, &frame.text] {
+            for block in bytes.chunks(MAX_CHUNK) {
+                output.write_all(block).map_err(|_| FAILED)?;
+            }
         }
+        output.flush().map_err(|_| FAILED)
     }
-    output.flush().map_err(|_| FAILED)
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (&pdf, page);
+        Err(7)
+    }
 }
 
 fn main() -> ExitCode {

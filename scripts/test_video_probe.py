@@ -82,7 +82,7 @@ class VideoProbeTests(unittest.TestCase):
                 "ended progress 100", "AX replayed once", "reopened 253 46 0", marker,
                 "output iosurface", "delayed release", "shutdown finished"]
         good = sample(*rows)
-        probe_video.validate(0, good, "", root)
+        self.assertEqual(probe_video.validate(0, good, "", root), "iosurface")
         software = good.replace("output iosurface", "output software")
         split = rows.index("reopened 253 46 0")
         loss = sample(
@@ -96,16 +96,25 @@ class VideoProbeTests(unittest.TestCase):
             "output software",
             *rows[split + 3:],
         )
-        probe_video.validate(0, good, "", root, "iosurface")
-        probe_video.validate(0, software, "", root, "software")
-        probe_video.validate(0, loss, "", root, "loss")
+        self.assertEqual(probe_video.validate(0, good, "", root, "iosurface"), "iosurface")
+        self.assertEqual(probe_video.validate(0, software, "", root, "software"), "software")
+        self.assertEqual(probe_video.validate(0, loss, "", root, "loss"), "iosurface -> software")
         # Loss mode must reject logs that skip the in-place software recovery offer/frame.
         shallow_loss = sample(*rows[:split], "injected surface loss", rows[split], marker, "output software", *rows[split + 3:])
         with self.assertRaises(RuntimeError):
             probe_video.validate(0, shallow_loss, "", root, "loss")
         release = sample(*rows[:split], "injected release failure", *rows[split:-2],
                          "AX release pending", *rows[-2:])
-        probe_video.validate(0, release, "", root, "release")
+        self.assertEqual(probe_video.validate(0, release, "", root, "release"), "iosurface")
+        # Default and release modes must reject silent full-software fallback (IR-155).
+        release_software = release.replace("output iosurface", "output software")
+        for bad_log, mode in [(software, None), (release_software, "release")]:
+            with self.subTest(ir155_mode=mode), self.assertRaisesRegex(RuntimeError, "software fallback"):
+                probe_video.validate(0, bad_log, "", root, mode)
+        # Failure markers on stdout must be intercepted symmetrically with stderr (IR-155).
+        for stdout_err in ("iris-probe failed: late error\n", "iris-next-dev: profile leak\n"):
+            with self.subTest(stdout_err=stdout_err), self.assertRaises(RuntimeError):
+                probe_video.validate(0, good + stdout_err, "", root)
         for end in [rows[-2:], [rows[-2], "AX release pending", rows[-1]],
                     ["AX release pending", "AX release pending", *rows[-2:]]]:
             incomplete = sample(*rows[:split], "injected release failure", *rows[split:-2], *end)
@@ -149,6 +158,31 @@ class VideoProbeTests(unittest.TestCase):
     def test_no_cross_platform_credit(self):
         with patch.object(probe_video.sys, "platform", "linux"), self.assertRaisesRegex(RuntimeError, "macOS"):
             probe_video.run(Path("missing"))
+
+    def test_run_summary_reports_observed_backend_explicitly(self):
+        import io
+        from contextlib import redirect_stdout
+        marker = "orientation 2 253 0 253 244 0"
+        good = sample(
+            "created", "red 253 46 0", marker, "output iosurface", "AXButton pressed", "paused once",
+            "AX volume 37", "slider drag isolated", "AX position 3 to 1.5",
+            "default speed 120 reset 100", "audio 2/2 speed 120 volume 37 seek +5", "AX modal",
+            "overlay 16 17 19", "native composition committed and AX text verified", "blue 2 0 255",
+            marker, "speed reset", "keyboard resumed once", "hold right 300 restored 100",
+            "retired AX cancel rejected", "cancel restored focus", "ended progress 100",
+            "AX replayed once", "reopened 253 46 0", marker, "output iosurface",
+            "delayed release", "shutdown finished",
+        )
+        completed = probe_video.subprocess.CompletedProcess(["iris"], 0, stdout=good, stderr="")
+        out = io.StringIO()
+        with (
+            patch.object(probe_video.sys, "platform", "darwin"),
+            patch.object(probe_video, "make_clip"),
+            patch.object(probe_video.subprocess, "run", return_value=completed),
+            redirect_stdout(out),
+        ):
+            probe_video.run(Path(__file__), None)
+        self.assertIn("Verified macOS synthetic H.264 window (iosurface) and cleanup", out.getvalue())
 
 
 class NativeWindowTests(unittest.TestCase):

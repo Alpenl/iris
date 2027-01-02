@@ -1,25 +1,27 @@
 //! Cross-platform integration probe for the isolated PDF component adapter
 //! (`macos`, `linux`, `windows`). Uses a compiled worker executable supplied via
-//! `OUT_DIR/worker` (macOS/Linux probe harness) or `IRIS_PDF_WORKER_BIN` (general
-//! cross-platform runner), never searching PATH or next to a document.
+//! `IRIS_PDF_WORKER_BIN` (or `OUT_DIR/worker` when built with a build script),
+//! and uses the fault-injecting `worker.rs` binary (`IRIS_PDF_FAULT_WORKER_BIN`
+//! or compiled on demand) for protocol fault injection, never searching PATH or
+//! next to a document.
 mod fixture;
-#[path = "../../../apps/desktop/src/platform/pdf.rs"]
-mod pdf;
+#[path = "."]
+mod platform {
+    #[path = "../../../apps/desktop/src/platform/pdf.rs"]
+    pub(crate) mod pdf;
+}
 
 use iris_app::{
     document::{DocumentError, DocumentView, PageTarget, PageText},
     resources::{ReadError, ReadPurpose, ReadSource, ResourceId},
 };
 use iris_base::rt::{CancelToken, Deadline};
-use pdf::{
-    ApprovedPdfHost, PdfEngine,
-    channel::WorkerEndpoint,
-    process::WorkerProcess,
-};
+#[cfg(target_os = "windows")]
+use platform::pdf;
+use platform::pdf::{ApprovedPdfHost, PdfEngine, channel::WorkerEndpoint, process::WorkerProcess};
 use std::{
-    fs,
-    io,
-    path::PathBuf,
+    fs, io,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
@@ -28,14 +30,17 @@ use std::{
 };
 use tempfile::{TempDir, tempdir};
 
+// Match production `BUNDLE_POLICY` in `apps/desktop/src/platform/pdf/host.rs`:
+// stat-only metadata on the bundle ancestor chain and read-only access ONLY to
+// the literal `Contents/Info.plist` file — never `(subpath (param "BUNDLE"))`.
 #[cfg(target_os = "macos")]
 const POLICY: &str = r#"(version 1)
 (deny default)
 (import "dyld-support.sb")
 (allow sysctl-read)
 (allow process-exec file-read* file-map-executable (literal (param "WORKER")))
-(allow file-read-metadata (literal (param "DIR")))
-(allow file-read* (subpath (param "BUNDLE")))"#;
+(allow file-read-metadata (literal (param "DIR")) (literal (param "CONTENTS")) (literal (param "BUNDLE")))
+(allow file-read-data file-read-metadata (literal (param "INFO_PLIST")))"#;
 
 struct Sandbox {
     root: TempDir,
@@ -45,32 +50,73 @@ struct Sandbox {
     child: AtomicU32,
 }
 
+fn compile_probe_worker(dest: &Path) {
+    let source = Path::new(file!()).with_file_name("worker.rs");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let status = std::process::Command::new(rustc)
+        .arg("--edition=2024")
+        .arg(&source)
+        .arg("-o")
+        .arg(dest)
+        .status()
+        .expect("failed to invoke rustc to compile pdf_component/worker.rs");
+    assert!(
+        status.success(),
+        "rustc failed compiling {} (status={status})",
+        source.display()
+    );
+}
+
 impl Sandbox {
     fn fixture(fault: &'static str) -> (Arc<Self>, PdfEngine) {
         let root = tempdir().unwrap();
         let canonical = root.path().canonicalize().unwrap();
-        let worker_src = PathBuf::from(
-            std::env::var("IRIS_PDF_WORKER_BIN")
-                .unwrap_or_else(|_| concat!(env!("OUT_DIR"), "/worker").into()),
-        );
         #[cfg(target_os = "macos")]
         let worker = {
             let contents = canonical.join("Worker.app/Contents");
             fs::create_dir_all(contents.join("MacOS")).unwrap();
             fs::write(contents.join("Info.plist"), include_bytes!("Info.plist")).unwrap();
             let dst = contents.join("MacOS/Worker");
-            fs::copy(&worker_src, &dst).unwrap();
+            if let Some(src) = std::env::var_os("IRIS_PDF_WORKER_BIN")
+                .map(PathBuf::from)
+                .or_else(|| option_env!("OUT_DIR").map(|d| PathBuf::from(d).join("worker")))
+            {
+                fs::copy(&src, &dst).unwrap();
+            } else {
+                compile_probe_worker(&dst);
+            }
             dst
         };
         #[cfg(not(target_os = "macos"))]
         let worker = {
-            let name = if cfg!(windows) {
+            let name = if !fault.is_empty() {
+                if cfg!(windows) {
+                    "iris-pdf-fault-worker.exe"
+                } else {
+                    "iris-pdf-fault-worker"
+                }
+            } else if cfg!(windows) {
                 "iris-pdf-worker.exe"
             } else {
                 "iris-pdf-worker"
             };
             let dst = canonical.join(name);
-            fs::copy(&worker_src, &dst).unwrap();
+            if !fault.is_empty() {
+                if let Some(src) = std::env::var_os("IRIS_PDF_FAULT_WORKER_BIN").map(PathBuf::from)
+                {
+                    fs::copy(&src, &dst).unwrap();
+                } else {
+                    compile_probe_worker(&dst);
+                }
+            } else {
+                let src = std::env::var_os("IRIS_PDF_WORKER_BIN")
+                    .map(PathBuf::from)
+                    .or_else(|| option_env!("OUT_DIR").map(|d| PathBuf::from(d).join("worker")))
+                    .expect(
+                        "set IRIS_PDF_WORKER_BIN to the compiled iris-pdf-worker executable",
+                    );
+                fs::copy(&src, &dst).unwrap();
+            }
             dst
         };
         fs::write(canonical.join("neighbor"), b"test marker").unwrap();
@@ -97,7 +143,33 @@ impl Sandbox {
             let result = unsafe { waitpid(child as i32, &mut status, 1) };
             assert_eq!(result, -1);
         }
-        #[cfg(not(unix))]
+        #[cfg(target_os = "windows")]
+        if child != 0 {
+            use windows_sys::Win32::{
+                Foundation::{CloseHandle, WAIT_OBJECT_0},
+                System::Threading::{
+                    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                    WaitForSingleObject,
+                },
+            };
+            // SAFETY: query-only handle open on this test's child PID.
+            let handle = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                    0,
+                    child,
+                )
+            };
+            if !handle.is_null() {
+                // SAFETY: non-blocking wait followed immediately by handle close.
+                let state = unsafe { WaitForSingleObject(handle, 0) };
+                unsafe {
+                    CloseHandle(handle);
+                }
+                assert_eq!(state, WAIT_OBJECT_0, "Windows child PID {child} still alive");
+            }
+        }
+        #[cfg(not(any(unix, target_os = "windows")))]
         let _ = child;
         assert_eq!(
             fs::read(self.root.path().join("neighbor")).unwrap(),
@@ -121,20 +193,24 @@ impl ApprovedPdfHost for Sandbox {
             use std::process::{Command, Stdio};
             let root = self.root.path().canonicalize()?;
             let bundle = root.join("Worker.app");
+            let contents = bundle.join("Contents");
+            let info = contents.join("Info.plist");
             let dir = self.worker.parent().ok_or(io::ErrorKind::PermissionDenied)?;
             let (stdin, stdout) = channel.into_stdio()?;
             let mut launch = Command::new("/usr/bin/sandbox-exec");
             launch
                 .env_clear()
-                .env("HOME", &root)
-                .env("TMPDIR", &root)
                 .current_dir(&root)
                 .arg("-D")
                 .arg(format!("WORKER={}", self.worker.display()))
                 .arg("-D")
                 .arg(format!("DIR={}", dir.display()))
                 .arg("-D")
+                .arg(format!("CONTENTS={}", contents.display()))
+                .arg("-D")
                 .arg(format!("BUNDLE={}", bundle.display()))
+                .arg("-D")
+                .arg(format!("INFO_PLIST={}", info.display()))
                 .arg("-p")
                 .arg(POLICY)
                 .arg(&self.worker);
@@ -155,9 +231,11 @@ impl ApprovedPdfHost for Sandbox {
             let root = self.root.path().canonicalize()?;
             let (stdin, stdout) = channel.into_stdio()?;
             let mut launch = Command::new(&self.worker);
-            launch.env_clear().current_dir(&root);
+            launch.env_clear();
             if !self.fault.is_empty() {
-                launch.arg(self.fault);
+                launch.current_dir(&root).arg(self.fault);
+            } else {
+                launch.current_dir("/");
             }
             let child = launch
                 .stdin(stdin)
@@ -169,7 +247,60 @@ impl ApprovedPdfHost for Sandbox {
         }
         #[cfg(target_os = "windows")]
         {
-            // On Windows, delegate through the production verified sibling AppContainer launcher.
+            if !self.fault.is_empty() {
+                use std::{
+                    mem::ManuallyDrop,
+                    os::windows::io::{FromRawHandle, IntoRawHandle},
+                    process::{Command, Stdio},
+                };
+                use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+                let root = self.root.path().canonicalize()?;
+                let stdin_owned = ManuallyDrop::new(channel.stdin_read);
+                let stdout_owned = ManuallyDrop::new(channel.stdout_write);
+                // SAFETY: marks owned pipe endpoints inheritable before transferring
+                // ownership into `Stdio::from_raw_handle`.
+                let (stdin, stdout) = unsafe {
+                    if SetHandleInformation(
+                        stdin_owned.raw(),
+                        HANDLE_FLAG_INHERIT,
+                        HANDLE_FLAG_INHERIT,
+                    ) == 0
+                        || SetHandleInformation(
+                            stdout_owned.raw(),
+                            HANDLE_FLAG_INHERIT,
+                            HANDLE_FLAG_INHERIT,
+                        ) == 0
+                    {
+                        let err = io::Error::last_os_error();
+                        ManuallyDrop::into_inner(stdin_owned);
+                        ManuallyDrop::into_inner(stdout_owned);
+                        return Err(err);
+                    }
+                    (
+                        Stdio::from_raw_handle(stdin_owned.raw()),
+                        Stdio::from_raw_handle(stdout_owned.raw()),
+                    )
+                };
+                let child = Command::new(&self.worker)
+                    .env_clear()
+                    .current_dir(&root)
+                    .arg(self.fault)
+                    .stdin(stdin)
+                    .stdout(stdout)
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                let pid = child.id();
+                self.child.store(pid, Ordering::Release);
+                return Ok(WorkerProcess::from_handles(
+                    pdf::channel::OwnedHandle(child.into_raw_handle()),
+                    None,
+                    None,
+                    pid,
+                ));
+            }
+            // Normal Windows rendering delegates through the production verified
+            // sibling AppContainer launcher (`iris-pdf-worker.exe`).
             let fake_exe = self.root.path().canonicalize()?.join("iris.exe");
             let _ = fs::write(&fake_exe, b"probe");
             let digest = iris_base::text::hex_encode(

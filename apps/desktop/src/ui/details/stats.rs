@@ -255,6 +255,7 @@ impl Desktop {
                 .accessibility_id("media-statistics")
                 .role(Role::Group)
                 .aria_label(self.appearance.label("播放统计", "Playback statistics"))
+                .aria_description(text.clone())
                 .aria_value(text)
                 .absolute()
                 .top(t.sp_3)

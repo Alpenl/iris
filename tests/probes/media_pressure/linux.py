@@ -44,7 +44,10 @@ _STAT_RECEIVED = re.compile(r"^(?:窗口接收 ([0-9]+) 帧|Window received ([0-
 _STAT_DROPPED = re.compile(
     r"^(?:丢帧 VO ([0-9]+|-) / 解码 ([0-9]+|-)|Dropped VO ([0-9]+|-) / decoder ([0-9]+|-))$"
 )
-_STAT_AUDIO = re.compile(r"^(?:音频输出 (活跃|未激活|无音轨)|Audio output (active|inactive|none))$")
+_STAT_AUDIO = re.compile(
+    r"^(?:音频输出 (活跃|未激活|无音轨)(?: · 音画差 (?:[+-][0-9]+ ms|-))?|"
+    r"Audio output (active|inactive|none)(?: · A/V (?:[+-][0-9]+ ms|-))?)$"
+)
 _STAT_QUEUE = re.compile(
     r"^(?:预览队列 活跃 ([0-9]+) / 待处理 ([0-9]+)|Preview queue active ([0-9]+) / pending ([0-9]+))$"
 )
@@ -106,18 +109,17 @@ def parse_stats_text(text):
             require(total == stage + tiles, "inconsistent texture counts")
             textures = {"total": total, "stage": stage, "tiles": tiles}
     require(
-        received is not None and queue is not None and textures is not None,
+        received is not None and audio is not None and queue is not None and textures is not None,
         "incomplete media statistics",
     )
     result = {
         "received_frames": received,
+        "audio_output": audio,
         "worker_backlog": queue,
         "textures": textures,
     }
     if dropped is not None:
         result["dropped_frames"] = dropped
-    if audio is not None:
-        result["audio_output"] = audio
     return result
 
 
@@ -176,7 +178,7 @@ def _check_resources(item):
 
 def _check_telemetry(item):
     require(isinstance(item, dict), "missing telemetry")
-    require(type(item.get("received_frames")) is int and item["received_frames"] >= 0,
+    require(type(item.get("received_frames")) is int and item["received_frames"] > 0,
             "invalid received_frames")
     dropped = item.get("dropped_frames")
     require(isinstance(dropped, dict) and set(dropped) == {"vo", "decoder"},
@@ -200,6 +202,7 @@ def _check_telemetry(item):
 def record(inventory, binary_sha256, input_sha256, baseline, rounds, final_telemetry,
            final_resources, profile_released, created_at=None):
     inventory = platform["verify"](inventory)
+    require(platform["complete"](inventory), "incomplete Linux platform inventory")
     session = inventory["target"]
     require(session in SESSIONS, "invalid Linux session")
     require(DIGEST.fullmatch(binary_sha256), "invalid binary digest")
@@ -225,6 +228,10 @@ def record(inventory, binary_sha256, input_sha256, baseline, rounds, final_telem
                 "invalid recovery clock")
         _check_resources(item["resources"])
     _check_telemetry(final_telemetry)
+    require(
+        final_telemetry["received_frames"] > baseline["telemetry"]["received_frames"],
+        "received_frames did not advance across pressure rounds",
+    )
     _check_resources(final_resources)
     unmeasured = ["scheduler_priority"]
     if final_telemetry["audio_output"] == "none":
@@ -269,7 +276,44 @@ def verify(data):
     return expected
 
 
+def _primary_color(pixel):
+    r, g, b = (pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255
+    if r >= 175 and max(g, b) <= 80:
+        return "R"
+    if g >= 175 and max(r, b) <= 80:
+        return "G"
+    if b >= 175 and max(r, g) <= 80:
+        return "B"
+    return None
+
+
+def _photo_visible(display, pair):
+    if not display.active():
+        return False
+    image = display.image(display.display, display.root, 0, 0, 1366, 900, -1, 2)
+    if not image:
+        raise RuntimeError("private framebuffer unavailable")
+    try:
+        counts = {"R": 0, "G": 0, "B": 0}
+        for y in range(48, 860, 16):
+            for x in range(48, 1320, 16):
+                color = _primary_color(display.pixel(image, x, y))
+                if color is not None:
+                    counts[color] += 1
+        outer, inner = pair[0], pair[1]
+        absent = next(k for k in ("R", "G", "B") if k not in pair)
+        return counts[outer] >= 120 and counts[inner] >= 12 and counts[absent] < 12
+    finally:
+        display.destroy(image)
+
+
 class PressureProbe(gallery["Gallery"]):
+    def _toggle(self, node):
+        self.guard(node)
+        if not self.call(node, "Action", "DoAction", "b", "(0,)"):
+            raise RuntimeError("AT-SPI toggle action rejected")
+        self.focus = None
+
     def toggle_stats(self, expect_visible):
         palette_btn = self.control("open-palette", "命令面板")
         self.click(palette_btn)
@@ -280,15 +324,15 @@ class PressureProbe(gallery["Gallery"]):
         self.click(toggle_row)
         if expect_visible:
             node = self.wait("media-statistics", lambda: self._find_by_id("media-statistics"))
-            text = self.property(node, "Accessible", "Description")
-            if not text:
-                text = self.property(node, "Value", "Text") or self.property(node, "Accessible", "Name")
+            text = node.description or self.property(node, "Accessible", "Description")
             return parse_stats_text(text)
         self.wait("media-statistics hidden", lambda: self._find_by_id("media-statistics") is None)
         return None
 
     def _find_by_id(self, automation_id):
-        tree = self.tree()
+        tree = self.snapshot()
+        if tree is None:
+            return None
         for node in tree.nodes.values():
             try:
                 if self.property(node, "Accessible", "AccessibleId") == automation_id:
@@ -303,8 +347,10 @@ class PressureProbe(gallery["Gallery"]):
         return stats
 
     def exercise(self, rounds):
+        self.pause()
         self.slider("position", 1.5, write=True)
         slider = self.slider("position", 1.5)
+        self.wait("baseline red plate", lambda: self.display.visible("red"))
         baseline_clock = float(self.property(slider, "Value", "CurrentValue"))
         baseline_telemetry = self.read_stats()
         baseline_resources = sample_process(self.player.pid)
@@ -313,31 +359,50 @@ class PressureProbe(gallery["Gallery"]):
             "telemetry": baseline_telemetry,
             "resources": baseline_resources,
         }
+        photos = ("RG", "GB", "BR")
         results = []
         for idx in range(1, rounds + 1):
             t0 = time.monotonic_ns()
-            target = 1.5 if idx % 2 else 7.5
+            target = 7.5 if idx % 2 else 1.5
+            color = "blue" if target > 5.0 else "red"
             self.slider("position", target, write=True)
             self.slider("position", target)
+            self.wait(f"round {idx} {color} plate", lambda c=color: self.display.visible(c))
             seek_ms = (time.monotonic_ns() - t0) // 1_000_000
 
+            step = 1 + ((idx - 1) % len(photos))
+            pair = photos[step - 1]
             t1 = time.monotonic_ns()
-            self.key("Page_Down")
+            for _ in range(step):
+                self.key("Page_Down")
             image = self.special("photo-image", "图片，2048 × 768 像素", gallery["IMAGE"])
+            self.wait(f"photo {pair} pixels", lambda p=pair: _photo_visible(self.display, p))
             photo_switch_ms = (time.monotonic_ns() - t1) // 1_000_000
 
             t2 = time.monotonic_ns()
             actual = self.special(*gallery["ACTUAL"], gallery["TOGGLE"], pressed=False)
-            self.click(actual)
+            self._toggle(actual)
             self.control("photo-scale", "缩放比例 100%", ax.STATUS)
             zoom_in = self.control(*gallery["ZOOM"])
             self.click(zoom_in)
             self.control("photo-scale", "缩放比例 119%", ax.STATUS)
             zoom_ack_ms = (time.monotonic_ns() - t2) // 1_000_000
 
-            self.key("Page_Up")
+            for _ in range(step):
+                self.key("Page_Up")
             self.retired(image)
             back = self.slider("position", target)
+            self.wait(f"recovered {color} plate", lambda c=color: self.display.visible(c))
+            # Resume briefly and re-pause so video frame delivery and clock
+            # advancement are verified after switching back from photos.
+            self.click(self.control("transport", "播放"))
+            self.control("transport", "暂停")
+            clock_node = self.control("position", "播放进度", ax.SLIDER)
+            self.wait(
+                "advancing video clock after photo return",
+                lambda n=clock_node, t=target: t + 0.15 < float(self.property(n, "Value", "CurrentValue")) < 10.0,
+            )
+            self.pause()
             recovery_clock = float(self.property(back, "Value", "CurrentValue"))
             results.append({
                 "round": idx,
@@ -358,10 +423,21 @@ def inventory_at(root, session, env):
         [sys.executable, "-B", PROBES / "platform/run.py", "--target", session],
         cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
     )
-    require(result.returncode in (0, 1), "inventory unavailable")
+    require(result.returncode == 0, "incomplete or unavailable platform inventory")
     data = platform["verify"](json.loads(result.stdout, object_pairs_hook=platform["unique"]))
     require(data["target"] == session, "unrelated platform inventory")
+    require(platform["complete"](data), "incomplete Linux platform inventory")
     return data
+
+
+def _require_ordinary_binary(binary, root, env):
+    check = subprocess.run(
+        [binary, "--probe-video"], cwd=root, env=env,
+        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=20,
+    )
+    require(check.returncode != 0 and "usage: iris " in check.stderr,
+            "expected an ordinary non-devtools Iris executable")
 
 
 def capture(binary, session, rounds=3):
@@ -380,6 +456,7 @@ def capture(binary, session, rounds=3):
         with linux.desktop(root, session) as (display, env):
             override = os.environ.get("MPV_LIB_DIR")
             env = native.linux_player_environment(binary, env, override)
+            _require_ordinary_binary(binary, root, env)
             inventory = inventory_at(root, session, dict(env, MPV_LIB_DIR=override) if override else env)
             init = subprocess.run(
                 [binary, *selector, "--init-profile"], cwd=root, env=env,
@@ -440,7 +517,7 @@ def main(argv=None):
     except InvalidMeasurement as error:
         print(f"Linux media pressure rejected ({error}).", file=sys.stderr)
         return 1
-    except (OSError, RuntimeError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+    except (OSError, RuntimeError, KeyError, TypeError, ValueError, AttributeError, subprocess.SubprocessError):
         print("Linux media pressure unavailable or invalid.", file=sys.stderr)
         return 1
 

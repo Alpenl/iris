@@ -56,11 +56,15 @@ fn main() {
     println!("{:?}", run(action));
 }
 ''')
+    (work / "pdf_worker.rs").write_text("fn main() {}\n", encoding="utf-8")
     run("rustc", "--edition=2024", work / "main.rs", "-o", prepared / "iris",
         "-C", "link-arg=-Wl,-headerpad_max_install_names", "-C", f"link-arg={prefix}/lib/libmpv.dylib")
+    run("rustc", "--edition=2024", work / "pdf_worker.rs", "-o", prepared / "iris-pdf-worker")
     run("swiftc", HERE / "check.swift", "-o", work / "check")
     thumbnails.macos(prefix, prepared, arch, version, os.environ, identifier=identifier, types=[uti])
-    exe, frameworks = package.stage_payload(app, prepared / "iris", False, version)
+    exe, frameworks = package.stage_payload(
+        app, prepared / "iris", False, version, pdf_worker=prepared / "iris-pdf-worker"
+    )
     thumbnails.stage(prepared, app, False)
     info_path = app / "Contents/Info.plist"
     info = plistlib.loads(info_path.read_bytes())
@@ -150,11 +154,25 @@ fn main() {
             time.sleep(0.25)
         print("PASS Quick Look opt-in, thumbnail, bundle swap, opt-out, external disable and removal")
     finally:
-        run("pluginkit", "-e", "default", "-i", identifier)
+        for command in (["pluginkit", "-e", "default", "-i", identifier],):
+            try:
+                subprocess.run(command, check=False)
+            except OSError:
+                pass
         if app.exists():
-            if identifier in listing():
-                subprocess.run(["pluginkit", "-r", app / "Contents/Helpers" / thumbnails.EXTENSION])
-            run(LSREGISTER, "-u", app)
+            try:
+                registered = identifier in listing()
+            except (OSError, subprocess.SubprocessError):
+                registered = True
+            if registered:
+                try:
+                    subprocess.run(["pluginkit", "-r", app / "Contents/Helpers" / thumbnails.EXTENSION], check=False)
+                except OSError:
+                    pass
+            try:
+                subprocess.run([LSREGISTER, "-u", app], check=False)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":
