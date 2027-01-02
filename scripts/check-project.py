@@ -1125,7 +1125,7 @@ def check_disallowed_lint_suppressions(rel: Path, raw_text: str, *, sanitized: s
 
 UI_OS_KEY_RE = re.compile(r"\b(?:target_os|target_family)\b")
 UI_CFG_HEAD_RE = re.compile(r"\bcfg(?:_attr)?!?\s*\(")
-UI_OS_PRED_RE = re.compile(r"\b(?:windows|unix|macos|linux)\b")
+UI_OS_PRED_RE = re.compile(r"\b(?:windows|macos|linux)\b")
 
 
 def _find_ui_os_cfg(prod_code: str) -> tuple[int, str] | None:

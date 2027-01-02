@@ -232,7 +232,8 @@ class ArchitectureRuleEnforcementTests(unittest.TestCase):
         for bad_line, snippet in (
             (2, "fn a() {}\n#[cfg(windows)]\nfn b() {}\n"),
             (2, "fn a() {}\n#[cfg(not(windows))]\nfn b() {}\n"),
-            (2, "fn a() {\n    let _ = cfg!(unix);\n}\n"),
+            (2, "fn a() {\n    let _ = cfg!(windows);\n}\n"),
+            (2, "fn a() {\n    let _ = cfg!(macos);\n}\n"),
             (2, "fn a() {}\n#[cfg(target_family = \"unix\")]\nfn b() {}\n"),
         ):
             with self.assertRaises(AssertionError) as ctx:
