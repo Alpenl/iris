@@ -479,7 +479,7 @@ impl Render for Tip {
                 // Wrapped labels need a width-constrained surface; otherwise
                 // the flex row can shrink-wrap the first line while text wraps
                 // beyond the painted background.
-                .w_full()
+                .when(wrap_label, |d| d.w_full())
                 .min_h(t.control_h_sm)
                 .max_w(px(420.))
                 .px(px(SPACE_SM))
