@@ -207,17 +207,36 @@ mod tests {
     #[test]
     fn dropping_scope_verifies_ownership_and_preserves_replaced_directory() {
         // Counterexample path: replaced directory is kept untouched on Drop without finish().
-        let scope = Scope::acquire(Mode::Normal).unwrap();
+        let mut scope = Scope::acquire(Mode::Normal).unwrap();
         let path = scope.directory.path().to_path_buf();
         let displaced = tempfile::tempdir().unwrap();
         let moved = displaced.path().join("original");
+        // Windows denies a parent directory rename while session.lock is open.
+        // Release it only for fixture setup and lock the same file again before Drop.
+        if cfg!(windows) {
+            drop(scope.directory.owner.take().unwrap());
+        }
         std::fs::rename(&path, &moved).unwrap();
+        if cfg!(windows) {
+            let owner = File::options()
+                .write(true)
+                .open(moved.join("session.lock"))
+                .unwrap();
+            owner.try_lock().unwrap();
+            scope.directory.owner = Some(owner);
+        }
         std::fs::create_dir(&path).unwrap();
         let bystander = path.join("bystander.txt");
         std::fs::write(&bystander, b"keep-me").unwrap();
+        std::fs::write(path.join("session.lock"), b"new owner").unwrap();
+        assert!(scope.owns_directory().is_err());
         drop(scope);
         assert_eq!(std::fs::read(&bystander).unwrap(), b"keep-me");
-        let _ = std::fs::remove_dir_all(&path);
+        assert_eq!(
+            std::fs::read(path.join("session.lock")).unwrap(),
+            b"new owner"
+        );
+        std::fs::remove_dir_all(&path).unwrap();
 
         // Normal control: dropping an owned Scope without finish() cleans up its temp directory.
         let owned = Scope::acquire(Mode::Normal).unwrap();
