@@ -214,8 +214,9 @@ class VideoBenchmark(unittest.TestCase):
     def test_capture_rejects_iris_next_head_checkout_without_frozen_crate(self):
         out = Path(self.enterContext(tempfile.TemporaryDirectory()))
         with (
-            patch.object(b.sys, "platform", "darwin"),
-            patch.object(b.os, "name", "posix"),
+            # Keep pathlib on the real host when simulating the capture platform.
+            patch.object(b, "sys", SimpleNamespace(platform="darwin")),
+            patch.object(b, "os", SimpleNamespace(name="posix")),
             redirect_stderr(io.StringIO()) as log,
             self.assertRaises(SystemExit),
         ):

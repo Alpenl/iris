@@ -55,6 +55,9 @@ fn sender(root: &Path, case: &str) -> Child {
         ))
         .env(CASE, case)
         .current_dir(root)
+        // Only the parent owns the libtest report. Keep child panics on stderr.
+        .arg("--nocapture")
+        .stdout(Stdio::null())
         .stdin(Stdio::piped())
         .spawn()
         .unwrap()

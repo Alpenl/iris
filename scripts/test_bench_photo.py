@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch, Mock
 
@@ -81,8 +82,9 @@ class Workload(unittest.TestCase):
     def test_bench_rejects_iris_next_head_checkout_without_frozen_crate(self):
         out = Path(self.enterContext(tempfile.TemporaryDirectory()))
         with (
-            patch.object(bench.sys, "platform", "darwin"),
-            patch.object(bench.os, "name", "posix"),
+            # Keep pathlib on the real host when simulating the capture platform.
+            patch.object(bench, "sys", SimpleNamespace(platform="darwin")),
+            patch.object(bench, "os", SimpleNamespace(name="posix")),
             redirect_stderr(io.StringIO()) as err,
             self.assertRaises(SystemExit),
         ):

@@ -66,8 +66,13 @@ def probe(mode):
     if mode == "missing":
         return {**record, "state": "disabled", "reason": "simulated_missing_backend"}
     if mode == "offline":
-        result = subprocess.run(["node", str(HERE / "check_model.js")], input=glb(),
-                                capture_output=True, check=True, timeout=10)
+        # Give Node's synchronous fd 0 reader a finite file. In parallel Windows
+        # probes an inherited pipe writer can postpone EOF past the deadline.
+        with tempfile.TemporaryFile() as sample:
+            sample.write(glb())
+            sample.seek(0)
+            result = subprocess.run(["node", str(HERE / "check_model.js")], stdin=sample,
+                                    capture_output=True, check=True, timeout=10)
         return {**record, "state": "decoder_only", **json.loads(result.stdout)}
     if sys.platform != "darwin" or not Path("/usr/bin/swiftc").is_file():
         return {**record, "state": "disabled", "reason": "no_supported_native_probe"}

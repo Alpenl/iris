@@ -237,7 +237,7 @@ class LegacyTests(unittest.TestCase):
             if isinstance(data, bytes):
                 target.write_bytes(data)
             else:
-                target.write_text(data, encoding="utf-8")
+                target.write_text(data, encoding="utf-8", newline="\n")
 
         git("init", "-q", "-b", "main")
         write("Cargo.toml", f'[workspace.package]\nversion = "{baseline["guide"]["player"]}"\n')
