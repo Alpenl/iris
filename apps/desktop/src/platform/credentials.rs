@@ -23,6 +23,151 @@ use windows as backend;
 
 use iris_app::account::{Authority, External, Id, Slot, VaultError};
 use iris_base::rt::CancelToken;
+use std::{
+    collections::HashMap,
+    ops::{Deref, DerefMut},
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
+
+/// Heap byte buffer that wipes its contents via `iris_base::text::zeroize_bytes`
+/// on drop, including on early error returns or unwind.
+pub(super) struct ZeroizingBytes(Vec<u8>);
+
+impl ZeroizingBytes {
+    pub(super) fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn into_inner(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Deref for ZeroizingBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ZeroizingBytes {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        iris_base::text::zeroize_bytes(&mut self.0);
+    }
+}
+
+/// Process-wide per-`(namespace, key)` lock table serializing concurrent
+/// `store`, `load`, and `remove_if_matches` operations on the same vault slot
+/// so a delayed revocation cannot delete a newer credential written concurrently.
+#[derive(Default)]
+pub(super) struct SlotLocks {
+    entries: Mutex<HashMap<(String, String), Weak<Mutex<()>>>>,
+}
+
+impl SlotLocks {
+    pub(super) fn with_lock<T>(&self, namespace: &str, key: &str, f: impl FnOnce() -> T) -> T {
+        struct Release<'a> {
+            table: &'a SlotLocks,
+            key: (String, String),
+            slot: Option<Arc<Mutex<()>>>,
+        }
+
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.slot.take();
+                let mut map = self.table.entries.lock().unwrap_or_else(|e| e.into_inner());
+                if map.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+                    map.remove(&self.key);
+                }
+            }
+        }
+
+        let k = (namespace.to_owned(), key.to_owned());
+        let slot = {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&k).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(Mutex::new(()));
+                map.insert(k.clone(), Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        let release = Release {
+            table: self,
+            key: k,
+            slot: Some(slot),
+        };
+        let _guard = release
+            .slot
+            .as_ref()
+            .expect("slot owned until Release drops")
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        f()
+    }
+}
+
+fn system_slot_locks() -> &'static SlotLocks {
+    static LOCKS: OnceLock<SlotLocks> = OnceLock::new();
+    LOCKS.get_or_init(SlotLocks::default)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum LinuxRemovePlan<P> {
+    Absent,
+    Delete(Vec<P>),
+    Mismatch,
+}
+
+/// Fail-closed selection for Linux Secret Service `read_raw`: require a single
+/// unambiguous matching item so `read_raw` never reads an arbitrary first item
+/// when duplicate `(application, slot)` items exist.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn select_unique_linux_item<P>(mut items: Vec<P>) -> Result<Option<P>, VaultError> {
+    match items.len() {
+        0 => Ok(None),
+        1 => Ok(items.pop()),
+        _ => Err(VaultError::ChangedOrUnreadable),
+    }
+}
+
+/// Exact-handle deletion planner for Linux Secret Service `remove_if_matches`:
+/// deletes ONLY verified `Item` paths whose envelope header matches `expected`,
+/// leaving items with other credentials or corrupt envelopes untouched.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn plan_linux_remove<P>(
+    items: impl IntoIterator<Item = (P, Result<Id, VaultError>)>,
+    expected: Id,
+) -> Result<LinuxRemovePlan<P>, VaultError> {
+    let mut matching = Vec::new();
+    let mut saw_other = false;
+    for (path, outcome) in items {
+        match outcome {
+            Ok(id) if id == expected => matching.push(path),
+            Ok(_) | Err(VaultError::ChangedOrUnreadable | VaultError::SecretTooLong) => {
+                saw_other = true;
+            }
+            Err(VaultError::Unavailable) => return Err(VaultError::Unavailable),
+        }
+    }
+    if !matching.is_empty() {
+        Ok(LinuxRemovePlan::Delete(matching))
+    } else if saw_other {
+        Ok(LinuxRemovePlan::Mismatch)
+    } else {
+        Ok(LinuxRemovePlan::Absent)
+    }
+}
 
 pub(crate) const DEFAULT_NAMESPACE: &str = "org.iris.next.credentials";
 pub(crate) const MAX_SECRET_BYTES: usize = 4 * 1024;
@@ -170,13 +315,12 @@ pub(super) fn compare_and_delete_raw(
     read_raw: ReadRawFn,
     delete_raw: DeleteRawFn,
 ) -> Result<bool, VaultError> {
-    let Some(mut raw) = read_raw(namespace, key)? else {
+    let Some(raw) = read_raw(namespace, key)? else {
         return Ok(false);
     };
-    let decoded = decode_envelope(&raw);
-    iris_base::text::zeroize_bytes(&mut raw);
-    let (stored_credential, mut secret) = decoded?;
-    iris_base::text::zeroize_bytes(&mut secret);
+    let raw = ZeroizingBytes::new(raw);
+    let stored_credential = decode_envelope_credential(&raw)?;
+    drop(raw);
     if stored_credential != expected {
         return Err(VaultError::ChangedOrUnreadable);
     }
@@ -245,20 +389,24 @@ impl SystemVault {
             return Err(VaultError::Unavailable);
         }
         let key = slot_key(slot);
-        let mut payload = encode_envelope(slot.credential, secret)?;
-        let result = backend::write_raw_cancellable(&self.namespace, &key, &payload, cancel);
-        iris_base::text::zeroize_bytes(&mut payload);
-        result
+        let payload = ZeroizingBytes::new(encode_envelope(slot.credential, secret)?);
+        system_slot_locks().with_lock(&self.namespace, &key, || {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(VaultError::Unavailable);
+            }
+            backend::write_raw_cancellable(&self.namespace, &key, &payload, cancel)
+        })
     }
 
     pub(crate) fn load(&self, slot: Slot) -> Result<Option<(Id, Vec<u8>)>, VaultError> {
         let key = slot_key(slot);
-        let Some(mut raw) = backend::read_raw(&self.namespace, &key)? else {
-            return Ok(None);
-        };
-        let decoded = decode_envelope(&raw);
-        iris_base::text::zeroize_bytes(&mut raw);
-        decoded.map(Some)
+        system_slot_locks().with_lock(&self.namespace, &key, || {
+            let Some(raw) = backend::read_raw(&self.namespace, &key)? else {
+                return Ok(None);
+            };
+            let raw = ZeroizingBytes::new(raw);
+            decode_envelope(&raw).map(Some)
+        })
     }
 
     /// Compare the persisted credential revision against `slot.credential`
@@ -266,7 +414,9 @@ impl SystemVault {
     /// login stored in the same slot.
     pub(crate) fn remove_if_matches(&self, slot: Slot) -> Result<bool, VaultError> {
         let key = slot_key(slot);
-        backend::remove_if_matches(&self.namespace, &key, slot.credential)
+        system_slot_locks().with_lock(&self.namespace, &key, || {
+            backend::remove_if_matches(&self.namespace, &key, slot.credential)
+        })
     }
 }
 
@@ -344,7 +494,9 @@ pub(crate) fn encode_envelope(credential: Id, secret: &[u8]) -> Result<Vec<u8>, 
     Ok(out)
 }
 
-pub(crate) fn decode_envelope(bytes: &[u8]) -> Result<(Id, Vec<u8>), VaultError> {
+/// Validates the full envelope header and payload length without allocating or
+/// copying plaintext secret bytes (used by `remove_if_matches`).
+pub(crate) fn decode_envelope_credential(bytes: &[u8]) -> Result<Id, VaultError> {
     if !(ENVELOPE_HEADER_BYTES + 1..=MAX_ENVELOPE_BYTES).contains(&bytes.len())
         || &bytes[..4] != ENVELOPE_MAGIC
     {
@@ -358,5 +510,10 @@ pub(crate) fn decode_envelope(bytes: &[u8]) -> Result<(Id, Vec<u8>), VaultError>
     {
         return Err(VaultError::ChangedOrUnreadable);
     }
+    Ok(credential)
+}
+
+pub(crate) fn decode_envelope(bytes: &[u8]) -> Result<(Id, Vec<u8>), VaultError> {
+    let credential = decode_envelope_credential(bytes)?;
     Ok((credential, bytes[ENVELOPE_HEADER_BYTES..].to_vec()))
 }

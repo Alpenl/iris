@@ -177,7 +177,13 @@ impl Preview {
                 .iter()
                 .zip(&rows)
                 .filter_map(|(row, next)| {
-                    (row.local?.change != next.local.change).then_some(next.local)
+                    let changed = row.local.map(|l| l.change) != Some(next.local.change);
+                    let converged = matches!(
+                        row.decision,
+                        Decision::TakeRemote | Decision::Equivalent | Decision::Conflict
+                    ) && next.local.change.is_none()
+                        && next.alternate.is_none();
+                    (changed || converged).then_some(next.local)
                 }),
         );
         account.accepted_sync(remote);

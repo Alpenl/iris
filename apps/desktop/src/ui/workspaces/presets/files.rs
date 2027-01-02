@@ -151,6 +151,13 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_open()
+            || self.choosing
+            || self.preset_profile().is_none()
+            || self.workspace.window != cx.entity_id()
+        {
+            return;
+        }
         let Some(Active {
             origin: Origin::Host(host),
             ..
@@ -173,6 +180,7 @@ impl Desktop {
         } else {
             Notice::Picking
         });
+        self.choosing = true;
         self.rebind_preset(Action::CancelTransfer, window, cx);
         let prompt = if export {
             self.appearance
@@ -187,14 +195,15 @@ impl Desktop {
             prompt: Some(prompt.into()),
         });
         cx.spawn_in(window, async move |view, cx| {
-            let result = match picked.await {
+            let outcome = picked.await;
+            let current = view
+                .update_in(cx, |view, _, cx| {
+                    view.choosing = false;
+                    view.transfer_target(owner, cx) && view.preset_transfer(&token).is_some()
+                })
+                .unwrap_or(false);
+            let result = match outcome {
                 Ok(Ok(Some(paths))) if paths.len() == 1 => {
-                    let current = view
-                        .update_in(cx, |view, _, cx| {
-                            view.transfer_target(owner, cx)
-                                && view.preset_transfer(&token).is_some()
-                        })
-                        .unwrap_or(false);
                     if current {
                         let guard = token.clone();
                         cx.background_executor()

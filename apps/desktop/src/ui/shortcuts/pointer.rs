@@ -182,6 +182,31 @@ impl Pointer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StagePointerMode {
+    /// Configurable mouse gestures are all unbound, yet the stage still keeps
+    /// its standard right-click context menu.
+    ContextMenuOnly,
+    /// Both configurable mouse gestures and the stage right-click context menu
+    /// are active.
+    GesturesAndContextMenu,
+}
+
+fn stage_pointer_mode(map: &Keymap, content: Content) -> StagePointerMode {
+    if Gesture::ALL
+        .iter()
+        .any(|&slot| map.gesture(content, slot).is_some())
+    {
+        StagePointerMode::GesturesAndContextMenu
+    } else {
+        StagePointerMode::ContextMenuOnly
+    }
+}
+
+fn opens_stage_menu(event: &MouseUpEvent) -> bool {
+    event.button == MouseButton::Right && !event.modifiers.modified()
+}
+
 impl Desktop {
     fn stage_active(&self, target: Target, window: &Window) -> bool {
         window.is_window_active()
@@ -215,64 +240,67 @@ impl Desktop {
         };
         let content = self.shortcut_content();
         let target = Target { owner, content };
-        if !Gesture::ALL
-            .iter()
-            .any(|&slot| self.keymap.gesture(content, slot).is_some())
-        {
-            return stage;
-        }
+        let mode = stage_pointer_mode(&self.keymap, content);
         // The macOS native video plane has an occluding GPUI sibling. Put
         // the listener above it, without covering photo drags or lyric rows.
         if content == Content::Image || self.show_lyrics() {
-            Self::listen_for_gestures(stage, target, cx)
+            Self::listen_for_gestures(stage, target, mode, cx)
         } else {
             stage.child(Self::listen_for_gestures(
                 gpui::div().absolute().inset_0(),
                 target,
+                mode,
                 cx,
             ))
         }
     }
 
-    fn listen_for_gestures(mut stage: Div, target: Target, cx: &Context<Self>) -> Div {
-        stage = stage
-            .on_any_mouse_down(cx.listener(move |view, event: &MouseDownEvent, window, _| {
-                if view.stage_active(target, window)
-                    && !(view.show_lyrics() && event.button == MouseButton::Left)
-                {
-                    view.shortcut_keys.pointer.down(target, &view.keymap, event);
-                } else {
-                    view.shortcut_keys.pointer = Pointer::default();
-                }
-            }))
-            .on_mouse_down_out(
-                cx.listener(|view, _, _, _| view.shortcut_keys.pointer = Pointer::default()),
-            )
-            .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, _| {
-                view.shortcut_keys.pointer.moved(event);
-            }));
-        for button in [
-            MouseButton::Left,
-            MouseButton::Middle,
-            MouseButton::Navigate(NavigationDirection::Back),
-            MouseButton::Navigate(NavigationDirection::Forward),
-        ] {
-            stage = stage.on_mouse_up_out(
-                button,
-                cx.listener(|view, _, _, _| view.shortcut_keys.pointer = Pointer::default()),
-            );
+    fn listen_for_gestures(
+        mut stage: Div,
+        target: Target,
+        mode: StagePointerMode,
+        cx: &Context<Self>,
+    ) -> Div {
+        let has_gestures = mode == StagePointerMode::GesturesAndContextMenu;
+        if has_gestures {
+            stage = stage
+                .on_any_mouse_down(cx.listener(move |view, event: &MouseDownEvent, window, _| {
+                    if view.stage_active(target, window)
+                        && !(view.show_lyrics() && event.button == MouseButton::Left)
+                    {
+                        view.shortcut_keys.pointer.down(target, &view.keymap, event);
+                    } else {
+                        view.shortcut_keys.pointer = Pointer::default();
+                    }
+                }))
+                .on_mouse_down_out(
+                    cx.listener(|view, _, _, _| view.shortcut_keys.pointer = Pointer::default()),
+                )
+                .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, _| {
+                    view.shortcut_keys.pointer.moved(event);
+                }));
+            for button in [
+                MouseButton::Left,
+                MouseButton::Middle,
+                MouseButton::Navigate(NavigationDirection::Back),
+                MouseButton::Navigate(NavigationDirection::Forward),
+            ] {
+                stage = stage.on_mouse_up_out(
+                    button,
+                    cx.listener(|view, _, _, _| view.shortcut_keys.pointer = Pointer::default()),
+                );
+            }
         }
         stage.interactivity().on_any_mouse_up(cx.listener(
             move |view, event: &MouseUpEvent, window, cx| {
-                if event.button == MouseButton::Right
-                    && !event.modifiers.modified()
-                    && view.stage_active(target, window)
-                    && !(view.show_lyrics() && event.button == MouseButton::Left)
-                {
+                if opens_stage_menu(event) && view.stage_active(target, window) {
                     view.shortcut_keys.pointer = Pointer::default();
                     view.open_stage_menu(event.position, window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
+                    return;
+                }
+                if !has_gestures {
                     return;
                 }
                 if view.stage_active(target, window)
@@ -314,7 +342,7 @@ impl Desktop {
                 }
             },
         ));
-        if matches!(target.content, Content::Video | Content::Audio) {
+        if has_gestures && matches!(target.content, Content::Video | Content::Audio) {
             stage = stage.on_scroll(cx.listener(move |view, event: &ScrollEvent, window, cx| {
                 if view.stage_active(target, window) && !view.show_lyrics() {
                     let command = view

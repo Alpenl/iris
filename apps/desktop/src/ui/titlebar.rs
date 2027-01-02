@@ -10,9 +10,9 @@ use crate::platform::{
 };
 use crate::startup;
 use gpui::{
-    AccessibleAction, AnyElement, App, Context, Div, Entity, FocusHandle, FontWeight, MouseButton,
-    MouseMoveEvent, Rgba, Role, SharedString, Stateful, Window, WindowControlArea, div,
-    linear_color_stop, linear_gradient, prelude::*, px, rgb,
+    AccessibleAction, AnyElement, App, Context, Div, FocusHandle, FontWeight, KeyDownEvent,
+    MouseButton, MouseMoveEvent, Rgba, Role, SharedString, Stateful, Window, WindowControlArea,
+    div, linear_color_stop, linear_gradient, prelude::*, px, rgb,
 };
 use iris_app::shortcuts::Command as ShortcutCommand;
 use kit::{Glyph, ThemeTokens, icons};
@@ -198,6 +198,43 @@ impl Desktop {
         ))
     }
 
+    fn open_preset_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() || self.choosing || self.player.phase() == iris_app::Phase::Closed {
+            return;
+        }
+        self.preset_menu_open = true;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(in crate::ui) fn dismiss_preset_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.preset_menu_open {
+            self.preset_menu_open = false;
+            window.focus(&self.focus, cx);
+            cx.notify();
+        }
+    }
+
+    pub(in crate::ui) fn preset_menu_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.preset_menu_open {
+            return;
+        }
+        if event.keystroke.key == "escape" {
+            self.dismiss_preset_menu(window, cx);
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
     fn preset_pill(
         &self,
         a: kit::Appearance,
@@ -207,13 +244,12 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let (label, non_default) = self.active_preset_label(a);
-        let menu_open = window.use_keyed_state::<bool>("titlebar-preset-menu", cx, |_, _| false);
-        let open = *menu_open.read(cx);
+        let open = self.preset_menu_open;
         let focus = window
             .use_keyed_state::<FocusHandle>("preset-pill-focus", cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
-        let disabled = self.modal_open();
+        let disabled = self.modal_open() || self.choosing;
         let icon_color = if open || non_default {
             t.accent
         } else {
@@ -246,30 +282,16 @@ impl Desktop {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .tooltip(kit::tooltip_view(t, tip_label, None))
             .when(!disabled, |el| {
-                let toggle_click = menu_open.clone();
-                let toggle_ax = menu_open.clone();
                 let weak = cx.weak_entity();
                 el.cursor_pointer()
                     .hover(move |s| s.bg(t.hover))
                     .active(move |s| s.bg(t.selected))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if !view.modal_open() {
-                            toggle_click.update(cx, |state, cx| {
-                                *state = !*state;
-                                cx.notify();
-                            });
-                            cx.notify();
-                        }
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.open_preset_menu(window, cx);
                     }))
-                    .on_a11y_action(AccessibleAction::Click, move |_, _, cx| {
+                    .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
                         let _ = weak.update(cx, |view, cx| {
-                            if !view.modal_open() {
-                                toggle_ax.update(cx, |state, cx| {
-                                    *state = !*state;
-                                    cx.notify();
-                                });
-                                cx.notify();
-                            }
+                            view.open_preset_menu(window, cx);
                         });
                     })
             })
@@ -297,14 +319,11 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        let menu_open: Entity<bool> =
-            window.use_keyed_state("titlebar-preset-menu", cx, |_, _| false);
-        if !*menu_open.read(cx) {
+        if !self.preset_menu_open || self.player.phase() == iris_app::Phase::Closed {
             return None;
         }
         let a = self.workspace_appearance(cx);
         let snapshot = self.presets_snapshot(a);
-        let close_bg = menu_open.clone();
         let mut right = if platform::DRAWS_CAPTION { 172. } else { 88. };
         if self.chrome_over_picture(window) {
             right += self.tools.beside(window);
@@ -312,12 +331,10 @@ impl Desktop {
         let weak = cx.weak_entity();
         let weak_dismiss = weak.clone();
         Some(
-            kit::menu_backdrop("titlebar-preset-backdrop", move |_, cx| {
-                close_bg.update(cx, |open, cx| {
-                    *open = false;
-                    cx.notify();
+            kit::menu_backdrop("titlebar-preset-backdrop", move |window, cx| {
+                let _ = weak_dismiss.update(cx, |view, cx| {
+                    view.dismiss_preset_menu(window, cx);
                 });
-                let _ = weak_dismiss.update(cx, |_, cx| cx.notify());
             })
             .child(
                 div()
@@ -341,15 +358,17 @@ impl Desktop {
                     .gap(px(2.))
                     .children(snapshot.items.into_iter().map(|item| {
                         let id = item.id.clone();
-                        let close = menu_open.clone();
                         let weak = weak.clone();
                         let pick = move |window: &mut Window, cx: &mut App| {
                             let _ = weak.update(cx, |view, cx| {
+                                if !view.preset_menu_open {
+                                    return;
+                                }
+                                // Clear the preset menu flag before delegating so
+                                // `select_preset_id` still blocks if another modal
+                                // is open or an editor draft is active.
+                                view.dismiss_preset_menu(window, cx);
                                 view.select_preset_id(&id, window, cx);
-                                close.update(cx, |open, cx| {
-                                    *open = false;
-                                    cx.notify();
-                                });
                                 cx.notify();
                             });
                         };

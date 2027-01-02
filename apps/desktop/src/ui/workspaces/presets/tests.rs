@@ -255,3 +255,90 @@ fn preset_slot_label_matches_zh_and_en_for_all_slots() {
         assert_eq!(preset_slot_label(slot, en), (en_label, active));
     }
 }
+
+#[test]
+fn preset_mutation_and_transfer_gates_enforce_modal_choosing_editing_and_installed_workbench() {
+    let scope = Some((45, 7));
+    let idle_browse = ActiveKind::Host {
+        slot: Slot::Browse,
+        editing: false,
+        transferring: false,
+    };
+    let editing_browse = ActiveKind::Host {
+        slot: Slot::Browse,
+        editing: true,
+        transferring: false,
+    };
+    let transferring_browse = ActiveKind::Host {
+        slot: Slot::Browse,
+        editing: true,
+        transferring: true,
+    };
+
+    // IR-092: select_preset_id / save / delete refuse modal_open, choosing, closed scope, and editing.
+    assert_eq!(
+        preset_mutation_gate(scope, false, false, idle_browse),
+        PresetGate::Allow
+    );
+    assert_eq!(
+        preset_mutation_gate(scope, true, false, idle_browse),
+        PresetGate::BlockedUnavailable
+    );
+    assert_eq!(
+        preset_mutation_gate(scope, false, true, idle_browse),
+        PresetGate::BlockedUnavailable
+    );
+    assert_eq!(
+        preset_mutation_gate(None, false, false, idle_browse),
+        PresetGate::BlockedUnavailable
+    );
+    assert_eq!(
+        preset_mutation_gate(scope, false, false, editing_browse),
+        PresetGate::BlockedEditing
+    );
+
+    // IR-094: transfer gate blocks modal/choosing/in-flight transfer and distinguishes Installed workbench.
+    assert_eq!(
+        preset_transfer_gate(scope, false, false, ActiveKind::None),
+        TransferGate::Allow
+    );
+    assert_eq!(
+        preset_transfer_gate(scope, false, false, editing_browse),
+        TransferGate::Allow
+    );
+    assert_eq!(
+        preset_transfer_gate(scope, true, false, ActiveKind::None),
+        TransferGate::BlockedUnavailable
+    );
+    assert_eq!(
+        preset_transfer_gate(scope, false, true, ActiveKind::None),
+        TransferGate::BlockedUnavailable
+    );
+    assert_eq!(
+        preset_transfer_gate(scope, false, false, transferring_browse),
+        TransferGate::BlockedUnavailable
+    );
+    assert_eq!(
+        preset_transfer_gate(scope, false, false, ActiveKind::Installed),
+        TransferGate::BlockedInstalledWorkbench
+    );
+
+    // IR-094: deleting the personal preset resets the workspace ONLY when Slot::Personal is active.
+    assert!(should_restore_on_personal_delete(ActiveKind::Host {
+        slot: Slot::Personal,
+        editing: false,
+        transferring: false,
+    }));
+    for keep in [
+        ActiveKind::None,
+        ActiveKind::Installed,
+        idle_browse,
+        ActiveKind::Host {
+            slot: Slot::Compare,
+            editing: false,
+            transferring: false,
+        },
+    ] {
+        assert!(!should_restore_on_personal_delete(keep));
+    }
+}

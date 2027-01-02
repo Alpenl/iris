@@ -614,3 +614,37 @@ fn asynchronous_exchange_cannot_be_started_twice_or_completed_without_its_origin
     );
     assert!(!current.live(now) && a.identity(now).is_none() && a.pending_count(now).is_none());
 }
+
+#[test]
+fn expired_session_requires_sign_out_before_logging_in_new_account() {
+    let now = Instant::now();
+    let mut account = profile();
+    let lease_a = login(&mut account, 10, now);
+    assert!(account.current(&lease_a, now));
+
+    // Advance past account A's expiry: identity(now) is None, yet signed_in still
+    // owns account A's vault slot so direct Login must fail with SignOutRequired.
+    let expired = later(now) + Duration::from_secs(1);
+    assert!(account.identity(expired).is_none());
+    assert!(!account.current(&lease_a, expired));
+    assert_eq!(
+        begin(&mut account, Action::Login(GITHUB), expired).err(),
+        Some(Error::SignOutRequired)
+    );
+
+    // Explicit logout returns account A's expired slot so the adapter can delete it
+    // from the OS vault / session fallback before account B signs in.
+    let slot_a = account
+        .logout()
+        .expect("expired session must yield its slot on logout");
+    assert!(slot_a.authority == Authority::Iris(space(10)));
+    assert!(account.logout().is_none());
+
+    let req_b = begin(&mut account, Action::Login(GITHUB), expired).unwrap();
+    let mut server = Service::default();
+    assert_eq!(
+        server.answer(&mut account, &req_b, GITHUB, 11, expired),
+        Ok(Retention::System)
+    );
+    assert!(account.identity(expired).map(|i| i.space) == Some(space(11)));
+}

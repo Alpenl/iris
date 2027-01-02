@@ -3,8 +3,8 @@
 //! Uses `CRED_TYPE_GENERIC` + `CRED_PERSIST_LOCAL_MACHINE` (per-user DPAPI, non-roaming).
 
 use super::{
-    WINDOWS_ERROR_INVALID_PARAMETER, WINDOWS_MAX_ENVELOPE_BYTES, compare_and_delete_raw,
-    map_windows_write_error, validate_windows_blob_len,
+    WINDOWS_ERROR_INVALID_PARAMETER, WINDOWS_MAX_ENVELOPE_BYTES, ZeroizingBytes,
+    compare_and_delete_raw, map_windows_write_error, validate_windows_blob_len,
 };
 use iris_app::account::{Id, VaultError};
 use iris_base::rt::CancelToken;
@@ -130,8 +130,18 @@ struct CredGuard<'a> {
 impl Drop for CredGuard<'_> {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            // SAFETY: `self.ptr` was allocated by `CredReadW` and must be freed via `CredFree`.
+            // SAFETY: `self.ptr` was allocated by `CredReadW` and belongs solely
+            // to this guard until `CredFree`. Wipe the plaintext blob in place
+            // before releasing the Win32 allocation.
             unsafe {
+                let cred = &*self.ptr;
+                let len = cred.credential_blob_size as usize;
+                if !cred.credential_blob.is_null() && len > 0 {
+                    iris_base::text::zeroize_bytes(slice::from_raw_parts_mut(
+                        cred.credential_blob,
+                        len,
+                    ));
+                }
                 (self.api.cred_free)(self.ptr.cast());
             }
         }
@@ -158,7 +168,7 @@ pub(super) fn write_raw_cancellable(
     validate_windows_blob_len(payload.len())?;
     let api = Advapi::load()?;
     let mut target = target_name(namespace, key);
-    let mut blob = payload.to_vec();
+    let mut blob = ZeroizingBytes::new(payload.to_vec());
     let blob_len = blob.len();
     let blob_size = u32::try_from(blob_len).map_err(|_| VaultError::SecretTooLong)?;
     // SAFETY: `CredentialW` is a plain `#[repr(C)]` FFI struct; unused pointer/integer fields zero.
@@ -176,7 +186,7 @@ pub(super) fn write_raw_cancellable(
         // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
         unsafe { GetLastError() }
     };
-    iris_base::text::zeroize_bytes(&mut blob);
+    drop(blob);
     if ok != 0 {
         Ok(())
     } else {

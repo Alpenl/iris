@@ -448,3 +448,72 @@ fn resolving_a_parked_edit_clears_only_the_committed_change() {
     );
     assert_eq!(a.pending_count(now), Some(1));
 }
+
+#[test]
+fn merge_clears_stale_outbox_pending_when_row_local_missing_or_unchanged_on_convergence() {
+    let now = Instant::now();
+    let mut a = profile();
+    let _active = login(&mut a, 10, now);
+
+    // 1. Park two pending edits in account.outbox.pending via confirm_pending (OverQuota).
+    let fav_edit = local_row(favorite(true), None, Some(3));
+    let prog_edit = local_row(progress(1, 60_000), None, Some(4));
+    let costs = [cost(3, 0, 20), cost(4, 0, 20)];
+    assert_eq!(
+        compare(&a, &[fav_edit, prog_edit], &[], now)
+            .unwrap()
+            .confirm_pending(&mut a, at(4), at(8), now, quota(0, 10), &costs)
+            .err(),
+        Some(PreviewError::OverQuota)
+    );
+    assert_eq!(a.pending_count(now), Some(2));
+
+    // 2. Local favorite was cleared (row.local == None) while remote has favorite -> TakeRemote;
+    //    local progress was rolled back to change == None matching remote -> Equivalent.
+    let local_after_rollback = [local_row(progress(1, 60_000), Some(6), None)];
+    let remote = [
+        remote_row(favorite(true), 5),
+        remote_row(progress(1, 60_000), 6),
+    ];
+    let plan = compare(&a, &local_after_rollback, &remote, now).unwrap();
+    let review = plan.review(&a, now).unwrap();
+    assert_eq!(review.rows[0].decision, Decision::TakeRemote);
+    assert!(review.rows[0].local.is_none());
+    assert_eq!(review.rows[1].decision, Decision::Equivalent);
+    assert_eq!(review.rows[1].local.and_then(|l| l.change), None);
+    plan.merge(&mut a, at(4), at(8), now, &[], |_| Some(id(5)))
+        .unwrap();
+    assert_eq!(a.pending_count(now), Some(0));
+
+    // 3. Also cover TakeRemote when row.local is Some(change: None) with older base,
+    //    while preserving an unrelated OfferLocal pending item.
+    let fav_edit2 = local_row(favorite(true), None, Some(10));
+    let prog_edit2 = local_row(progress(2, 120_000), None, Some(11));
+    assert_eq!(
+        compare_at(&a, &[fav_edit2, prog_edit2], snap(at(9), &[]), now)
+            .unwrap()
+            .confirm_pending(
+                &mut a,
+                at(4),
+                at(9),
+                now,
+                quota(0, 10),
+                &[cost(10, 0, 20), cost(11, 0, 20)],
+            )
+            .err(),
+        Some(PreviewError::OverQuota)
+    );
+    assert_eq!(a.pending_count(now), Some(2));
+    // Favorite rolled back locally to base=5, change=None while remote is rev=9 (TakeRemote);
+    // Progress remains OfferLocal with pending change 11.
+    let local_mixed = [local_row(favorite(true), Some(5), None), prog_edit2];
+    let remote_newer = [remote_row(favorite(false), 9)];
+    let plan2 = compare_at(&a, &local_mixed, snap(at(9), &remote_newer), now).unwrap();
+    let review2 = plan2.review(&a, now).unwrap();
+    assert_eq!(review2.rows[0].decision, Decision::TakeRemote);
+    assert_eq!(review2.rows[1].decision, Decision::OfferLocal);
+    plan2
+        .merge(&mut a, at(4), at(9), now, &[], |_| Some(id(6)))
+        .unwrap();
+    assert_eq!(a.pending_count(now), Some(1));
+}

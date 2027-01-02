@@ -561,3 +561,193 @@ fn block_on_bounded_enforces_deadline_and_immediate_cancel() {
         Err(VaultError::Unavailable)
     );
 }
+
+#[test]
+fn header_only_decode_and_slot_locks_prevent_concurrent_read_delete_toctou() {
+    use std::sync::{Arc, Barrier};
+
+    // 1. Header-only credential validation enforces identical bounds without
+    //    allocating a plaintext secret copy, and ZeroizingBytes transfers cleanly.
+    let env = encode_envelope(id(77), b"top-secret-token").unwrap();
+    let wrapped = ZeroizingBytes::new(env.clone());
+    assert_eq!(decode_envelope_credential(&wrapped), Ok(id(77)));
+    assert_eq!(wrapped.into_inner(), env);
+    assert_eq!(
+        decode_envelope_credential(&env[..ENVELOPE_HEADER_BYTES]),
+        Err(VaultError::ChangedOrUnreadable)
+    );
+    let mut bad = env.clone();
+    bad[0] = b'Z';
+    assert_eq!(
+        decode_envelope_credential(&bad),
+        Err(VaultError::ChangedOrUnreadable)
+    );
+
+    // 2. Concurrent store(rev=2) + stale remove_if_matches(rev=1) on the same
+    //    (namespace, key) serialized via SlotLocks never lets rev=1 delete rev=2.
+    let locks = Arc::new(SlotLocks::default());
+    let backing = Arc::new(Mutex::new(BTreeMap::<String, Vec<u8>>::new()));
+    let ns = "org.iris.next.toctou";
+    let key = slot_key(iris_slot(1, 3, 10, 1));
+
+    for round in 0..40u64 {
+        let rev1 = id(round * 2 + 1);
+        let rev2 = id(round * 2 + 2);
+        backing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone(), encode_envelope(rev1, b"secret-old").unwrap());
+
+        let barrier = Arc::new(Barrier::new(2));
+        let l_remove = Arc::clone(&locks);
+        let b_remove = Arc::clone(&backing);
+        let bar_remove = Arc::clone(&barrier);
+        let k_remove = key.clone();
+        let remover = std::thread::spawn(move || {
+            bar_remove.wait();
+            l_remove.with_lock(ns, &k_remove, || {
+                let raw = b_remove
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&k_remove)
+                    .cloned();
+                let Some(raw) = raw else {
+                    return Ok(false);
+                };
+                let raw = ZeroizingBytes::new(raw);
+                let stored = decode_envelope_credential(&raw)?;
+                drop(raw);
+                // Yield inside the slot lock to widen any race window if locking failed.
+                std::thread::yield_now();
+                if stored != rev1 {
+                    return Err(VaultError::ChangedOrUnreadable);
+                }
+                Ok(b_remove
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&k_remove)
+                    .is_some())
+            })
+        });
+
+        let l_store = Arc::clone(&locks);
+        let b_store = Arc::clone(&backing);
+        let bar_store = Arc::clone(&barrier);
+        let k_store = key.clone();
+        let storer = std::thread::spawn(move || {
+            bar_store.wait();
+            l_store.with_lock(ns, &k_store, || {
+                let payload = ZeroizingBytes::new(encode_envelope(rev2, b"secret-new").unwrap());
+                b_store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(k_store.clone(), payload.to_vec());
+            });
+        });
+
+        let remove_res = remover.join().unwrap();
+        storer.join().unwrap();
+
+        // Regardless of which thread won the lock first, rev2 MUST survive intact!
+        let final_raw = backing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+            .expect("rev2 must never be erased by a racing rev1 remove_if_matches");
+        assert_eq!(
+            decode_envelope(&final_raw),
+            Ok((rev2, b"secret-new".to_vec()))
+        );
+        assert!(matches!(
+            remove_res,
+            Ok(true) | Err(VaultError::ChangedOrUnreadable)
+        ));
+    }
+    // Map prunes dead entries automatically after lock release and after panics.
+    assert!(
+        locks
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    );
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        locks.with_lock(ns, &key, || panic!("simulated vault panic"));
+    }));
+    assert!(panicked.is_err());
+    assert!(
+        locks
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    );
+    // Subsequent lock acquisition on the same slot recovers cleanly (poison-safe).
+    assert_eq!(locks.with_lock(ns, &key, || 42u8), 42);
+    assert!(
+        locks
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    );
+}
+
+#[test]
+fn linux_multi_item_planner_deletes_only_verified_handles_and_read_rejects_duplicates() {
+    assert_eq!(select_unique_linux_item::<&str>(vec![]), Ok(None));
+    assert_eq!(
+        select_unique_linux_item(vec!["/item/1"]),
+        Ok(Some("/item/1"))
+    );
+    assert_eq!(
+        select_unique_linux_item(vec!["/item/1", "/item/2"]),
+        Err(VaultError::ChangedOrUnreadable)
+    );
+
+    // Two items sharing {"application", "slot"} with different credentials:
+    // remove_if_matches(Id(1)) MUST delete ONLY "/item/1", leaving "/item/2" intact.
+    assert_eq!(
+        plan_linux_remove(vec![("/item/1", Ok(id(1))), ("/item/2", Ok(id(2)))], id(1)),
+        Ok(LinuxRemovePlan::Delete(vec!["/item/1"]))
+    );
+    // Corrupt sibling does not prevent deleting a verified match and is never deleted itself.
+    assert_eq!(
+        plan_linux_remove(
+            vec![
+                ("/item/corrupt", Err(VaultError::ChangedOrUnreadable)),
+                ("/item/1", Ok(id(1))),
+            ],
+            id(1)
+        ),
+        Ok(LinuxRemovePlan::Delete(vec!["/item/1"]))
+    );
+    // Only mismatched/corrupt entries -> Mismatch (delete nothing).
+    assert_eq!(
+        plan_linux_remove(
+            vec![
+                ("/item/2", Ok(id(2))),
+                ("/item/corrupt", Err(VaultError::ChangedOrUnreadable)),
+            ],
+            id(1)
+        ),
+        Ok(LinuxRemovePlan::Mismatch)
+    );
+    // Empty search -> Absent.
+    assert_eq!(
+        plan_linux_remove(Vec::<(&str, Result<Id, VaultError>)>::new(), id(1)),
+        Ok(LinuxRemovePlan::Absent)
+    );
+    // Locked/unavailable item aborts fail-closed.
+    assert_eq!(
+        plan_linux_remove(
+            vec![
+                ("/item/1", Ok(id(1))),
+                ("/item/locked", Err(VaultError::Unavailable))
+            ],
+            id(1)
+        ),
+        Err(VaultError::Unavailable)
+    );
+}
