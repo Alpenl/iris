@@ -236,8 +236,9 @@ impl PlaybackBridge {
     }
 
     pub(super) fn stop_owner(&mut self, owner: &Registration) {
-        if let Some(mut active) = self.runtimes.remove(&owner.id().to_ascii_lowercase())
-            && active.owner == *owner
+        let key = owner.id().to_ascii_lowercase();
+        if self.runtimes.get(&key).is_some_and(|a| a.owner == *owner)
+            && let Some(mut active) = self.runtimes.remove(&key)
         {
             active.stop();
         }
@@ -865,5 +866,48 @@ mod unit_tests {
             bridge.next_event(&index, healthy, sub_healthy).unwrap(),
             Some(HostEvent::StateChanged { .. })
         ));
+    }
+
+    #[test]
+    fn stop_owner_ignores_stale_registration_and_preserves_newer_runtime_for_same_id() {
+        let mut index_v1 = ManifestIndex::default();
+        let owner_v1 = index_v1
+            .register(&manifest_bytes("sample.reloaded"))
+            .unwrap();
+        let mut index_v2 = ManifestIndex::default();
+        let owner_v2 = index_v2
+            .register(&manifest_bytes("sample.reloaded"))
+            .unwrap();
+        assert_ne!(owner_v1, owner_v2);
+
+        let (mut player, load) = open_player();
+        let scope = Scope::normal(7, 1, 1, 1);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut bridge = PlaybackBridge::default();
+        let sub_v2 = bridge
+            .start_subscription(&index_v2, &owner_v2, scope, load, deadline)
+            .unwrap();
+
+        // Retiring the superseded registration with the same plugin_id must NOT drop owner_v2.
+        bridge.stop_owner(&owner_v1);
+        assert!(
+            !bridge.is_empty(),
+            "stop_owner(&owner_v1) must not remove owner_v2"
+        );
+        assert!(
+            sub_v2.check().is_ok(),
+            "stop_owner(&owner_v1) must not cancel owner_v2's live subscription"
+        );
+        observe_pos(&mut player, load, 10, false);
+        bridge.observe_player(&index_v2, &player, load, false, None);
+        assert!(matches!(
+            bridge.next_event(&index_v2, &owner_v2, &sub_v2).unwrap(),
+            Some(HostEvent::StateChanged { .. })
+        ));
+
+        // Control: stopping the matching owner_v2 does retire and cancel it cleanly.
+        bridge.stop_owner(&owner_v2);
+        assert!(bridge.is_empty());
+        assert_eq!(sub_v2.check(), Err(ErrorCode::Cancelled));
     }
 }

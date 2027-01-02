@@ -1521,3 +1521,117 @@ fn script_phase_and_load_retirement_reclaim_failed_and_stopped_media() {
 
     env.center.take_runner().shutdown().unwrap();
 }
+
+#[test]
+fn script_panel_trap_expiry_and_timeout_or_internal_fault_reclaim_panel_lease_and_media_state() {
+    use super::{PanelErrorAction, classify_script_panel_error};
+    use iris_plugin_host::{
+        runner::ErrorCode,
+        script::{MediaStateKey, ScriptError, ScriptRuntimeError},
+    };
+
+    // IR-078: Host(Timeout | Internal) and non-live token errors MUST close panel & release lease.
+    for (err, live) in [
+        (ScriptRuntimeError::Host(ErrorCode::Timeout), false),
+        (ScriptRuntimeError::Host(ErrorCode::Timeout), true),
+        (ScriptRuntimeError::Host(ErrorCode::Internal), false),
+        (ScriptRuntimeError::Host(ErrorCode::Internal), true),
+        (
+            ScriptRuntimeError::Script(ScriptError::Runtime {
+                message: "boom".into(),
+                span: None,
+            }),
+            false,
+        ),
+        (
+            ScriptRuntimeError::Script(ScriptError::StepLimitExceeded { limit: 100 }),
+            false,
+        ),
+    ] {
+        assert!(
+            matches!(
+                classify_script_panel_error(&err, live),
+                PanelErrorAction::CloseWithNotice(_)
+            ),
+            "fatal/non-live panel error must close panel & reclaim lease: err={err:?} live={live}"
+        );
+    }
+    assert_eq!(
+        classify_script_panel_error(&ScriptRuntimeError::Host(ErrorCode::StaleHandle), false),
+        PanelErrorAction::CloseQuietly
+    );
+    // Normal control: PermissionDenied / recoverable error on live panel keeps panel with toast.
+    assert!(matches!(
+        classify_script_panel_error(&ScriptRuntimeError::Host(ErrorCode::Denied), true),
+        PanelErrorAction::KeepWithToast(_)
+    ));
+
+    // IR-069: Retiring a script panel via close_script_session + release_activation (as triggered
+    // by sandbox trap, lease expiry, manual close, or Host(Timeout | Internal) fault) clears
+    // MediaStateStore for (plugin_id, window_id, load_gen) without disturbing sibling windows,
+    // so re-enabling on the SAME media starts cleanly at Count: 0.
+    let mut env = SignedScriptEnv::new();
+    let owner = env.install_vector(
+        "demo.counter",
+        "0.0.1",
+        COUNTER_PKG,
+        COUNTER_SHA,
+        &COUNTER_SIG,
+    );
+    let (win_a, win_b) = (
+        env.center.allocate_window_id(),
+        env.center.allocate_window_id(),
+    );
+    let caps = [
+        Capability::UiSidebar,
+        Capability::ReadState,
+        Capability::Notifications,
+    ];
+    let lease_a = issue_panel_lease(&mut env.center, &owner, win_a, 30, 1, &caps);
+    let lease_b = issue_panel_lease(&mut env.center, &owner, win_b, 31, 1, &caps);
+    let (render_a, cb_a) = step_counter(&mut env.center, win_a, 1, &lease_a, "demo.counter", 0);
+    let _ = step_counter(&mut env.center, win_b, 1, &lease_b, "demo.counter", 0);
+
+    let key_a = MediaStateKey::new(win_a, 1);
+    let key_b = MediaStateKey::new(win_b, 1);
+    assert_eq!(
+        env.center
+            .media_state()
+            .get("demo.counter", key_a, "clicks"),
+        Some(serde_json::json!(1))
+    );
+    assert_eq!(
+        env.center
+            .media_state()
+            .get("demo.counter", key_b, "clicks"),
+        Some(serde_json::json!(1))
+    );
+
+    // Simulate panel retirement on trap / lease expiry / Host(Timeout | Internal):
+    // Desktop::close_panel -> release_panel -> reject_script_mount.
+    env.center.close_script_session(&render_a.session_token);
+    assert!(env.center.release_activation(&lease_a.id));
+    assert!(!render_a.session_token.is_live());
+    assert!(!env.center.lease_active(KEY, &lease_a));
+    assert_cb_rejected(&mut env.center, &lease_a, &render_a.session_token, cb_a);
+    assert_eq!(
+        env.center
+            .media_state()
+            .get("demo.counter", key_a, "clicks"),
+        None,
+        "retired panel must clear its (plugin, window, load_gen) MediaStateStore"
+    );
+    assert_eq!(
+        env.center
+            .media_state()
+            .get("demo.counter", key_b, "clicks"),
+        Some(serde_json::json!(1)),
+        "sibling window MediaStateStore must remain isolated"
+    );
+
+    // Re-enabling demo.counter on the SAME (win_a, load_gen = 1) media must start fresh at Count: 0.
+    let lease_a_re = issue_panel_lease(&mut env.center, &owner, win_a, 32, 1, &caps);
+    let _ = step_counter(&mut env.center, win_a, 1, &lease_a_re, "demo.counter", 0);
+
+    env.center.take_runner().shutdown().unwrap();
+}

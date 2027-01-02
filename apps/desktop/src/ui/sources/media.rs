@@ -289,7 +289,7 @@ impl Desktop {
     fn disconnect_changed_source_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let a = self.appearance;
         if let Some(panel) = &mut self.sources {
-            panel.disconnect();
+            panel.disconnect_with_ui(cx);
             panel.notice = Some(a.label(
                 "当前窗口或所选内容已更改，点播已取消。",
                 "Window or selection changed; playback cancelled.",
@@ -821,7 +821,7 @@ impl Desktop {
         };
         let identity = source.identity();
         if identity.profile != profile.0 || identity.source != session.id() {
-            panel.disconnect();
+            panel.disconnect_with_ui(cx);
             panel.notice = Some(a.label(
                 "原点播会话已结束，请重新选择。",
                 "Original playback session ended. Select again.",

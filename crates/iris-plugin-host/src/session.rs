@@ -406,6 +406,22 @@ impl Session {
         self.take(call).is_some_and(|c| c.cancel.cancel())
     }
 
+    /// Roll back a `Call` that failed before being assigned to any worker/lane.
+    /// If this call transitioned the session from `Dormant` to `Running` and no
+    /// other calls remain pending on that worker, cancel the unstarted worker
+    /// token and restore `State::Dormant` without faulting the session.
+    pub(crate) fn abort_unassigned(&mut self, call: &Call) {
+        let taken = self.take(call);
+        call.cancel.cancel();
+        if taken.as_ref().is_some_and(|c| c.starts_worker)
+            && self.pending.is_empty()
+            && matches!(&self.state, State::Running(worker) if worker.same_token(&call.worker))
+        {
+            call.worker.cancel();
+            self.state = State::Dormant;
+        }
+    }
+
     pub fn revoke(&mut self, capability: Capability) {
         self.grants.retain(|(cap, _), _| *cap != capability);
         self.retire();

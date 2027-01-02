@@ -899,6 +899,52 @@ fn an_explicit_pause_survives_restart_and_stale_controls_cannot_cancel_its_succe
 }
 
 #[test]
+fn pause_local_revalidation_failure_removes_invalid_work_and_releases_budget() {
+    let mut fx = Fixture::new();
+    let owner = fx.register("sample.pause_revoke");
+    let model = Sample::new(LOUD);
+    let audio = Sample::audio(-200, 3);
+    let mut journal = Records::default();
+    let mut queue = jobs();
+    model.install(&fx, &mut queue, &owner);
+    let mut active = fx.authorize(&audio.request(&owner, 42));
+    queue
+        .start(
+            &fx.host(),
+            &mut active,
+            audio.request(&owner, 42),
+            Persistence::Create {
+                journal: &mut journal,
+                recipient: None,
+            },
+        )
+        .unwrap();
+    let saved = queue.local_checkpoint(&journal, 42).unwrap();
+    let control = queue.control(42).unwrap();
+    assert_eq!(queue.bytes_in_use(), LOUD.len() + 12 + audio.data.len());
+
+    // Revoke the release in LocalTrust while session remains live, then call pause_local.
+    fx.trust.revoke_version(owner.id(), "0.0.1");
+    assert_eq!(
+        queue.pause_local(&fx.host(), &control, &mut journal),
+        Err(Error::Denied)
+    );
+    assert!(
+        control.is_cancelled(),
+        "invalid work control must be cancelled when pause_local revalidation fails"
+    );
+    assert_eq!(
+        queue.bytes_in_use(),
+        LOUD.len() + 12,
+        "PCM budget must be released immediately on pause_local revalidation failure"
+    );
+    assert_eq!(queue.advance(&fx.host(), Pressure::Idle), Ok(None));
+    queue
+        .cancel_local(&mut journal, saved)
+        .expect("discarding local checkpoint must not be blocked by zombie paused work");
+}
+
+#[test]
 fn local_pause_and_discard_never_capture_private_or_outbound_work() {
     let mut fx = Fixture::new();
     let owner = fx.register("sample.explicit");

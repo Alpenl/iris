@@ -60,10 +60,15 @@ impl Jobs {
             .iter()
             .position(|w| control.same_invocation(&w.control))
             .ok_or(Error::Changed)?;
-        let work = &mut self.work[i];
-        work.record.local_checkpoint()?;
+        self.work[i].record.local_checkpoint()?;
+        if let Err(error) = self.work[i].revalidate(host) {
+            if let Some(dead) = self.work.remove(i) {
+                dead.control.cancel();
+            }
+            return Err(error);
+        }
         control.set_paused(true);
-        work.revalidate(host)?;
+        let work = &mut self.work[i];
         work.record.status = Status::Paused;
         if let Err(error) = work.record.save(journal) {
             work.record.status = Status::Running;

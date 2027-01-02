@@ -140,6 +140,21 @@ impl Lane {
         self.clock.close();
     }
 
+    #[cfg(test)]
+    pub(super) fn keep_alive(&self) -> bool {
+        self.clock.lock().keep_alive
+    }
+
+    #[cfg(test)]
+    pub(super) fn expire_idle_for_test(&self) {
+        let mut state = self.clock.lock();
+        state.last = Instant::now()
+            .checked_sub(IDLE + Duration::from_secs(1))
+            .unwrap_or(state.last);
+        drop(state);
+        self.clock.wake.notify_all();
+    }
+
     pub(super) fn join(self) -> Result<(), ErrorCode> {
         let worker = self.control.join();
         let timer = self.timer.join();
@@ -298,12 +313,12 @@ impl Clock {
         }
     }
 
-    fn finish_active(&self, keep_alive: bool) {
+    fn finish_active(&self, keep_alive: Option<bool>) {
         let mut state = self.lock();
         state.active = None;
         state.last = Instant::now();
-        if keep_alive {
-            state.keep_alive = true;
+        if let Some(keep) = keep_alive {
+            state.keep_alive = keep;
         }
     }
 
@@ -315,17 +330,23 @@ impl Clock {
             let ticket = job.ticket().clone();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
                 Job::Wasm(wasm_job) => {
+                    let is_overlay =
+                        matches!(wasm_job.action, Action::Command(Mode::Overlay { .. }));
                     let reply = self.invoke_wasm(
                         *wasm_job,
                         &mut executor,
                         &mut script,
                         &mut cached_package,
                     );
-                    self.finish_active(
-                        reply
-                            .as_ref()
-                            .is_ok_and(|ready| ready.completion.has_visible_overlay()),
-                    );
+                    let keep_alive = is_overlay
+                        .then(|| {
+                            reply
+                                .as_ref()
+                                .ok()
+                                .map(|ready| ready.completion.has_visible_overlay())
+                        })
+                        .flatten();
+                    self.finish_active(keep_alive);
                     ticket.returned.store(true, Ordering::Release);
                     ticket.send_with(|slot| {
                         if let ReplySlot::Wasm(send) = slot {
@@ -338,7 +359,7 @@ impl Clock {
                     self.invoke_script(*script_job, &mut script, &mut cached_package)
                 }
             }));
-            self.finish_active(false);
+            self.finish_active(None);
             ticket.returned.store(true, Ordering::Release);
             let faulted = match outcome {
                 Ok(faulted) => faulted,
@@ -459,7 +480,7 @@ impl Clock {
     }
 
     fn finish_script_err(&self, ticket: &Ticket, err: ScriptRuntimeError, fault: bool) -> bool {
-        self.finish_active(false);
+        self.finish_active(None);
         ticket.returned.store(true, Ordering::Release);
         ticket.fail(err, fault);
         fault
@@ -471,7 +492,7 @@ impl Clock {
         package: &InstalledPackage,
         tokens: (Option<ScriptSessionToken>, Option<CancelToken>),
         res: Result<ScriptExecution<T>, ScriptRuntimeError>,
-        keep_alive_on_ok: bool,
+        keep_alive_on_ok: Option<bool>,
         respond: impl FnOnce(ReplySlot, Result<ScriptReady<T>, ScriptRuntimeError>),
     ) -> bool {
         let execution = match res {
@@ -552,7 +573,7 @@ impl Clock {
                 package,
                 (None, None),
                 script.browse(package, store, trust, &ctx, input),
-                false,
+                None,
                 |s, r| {
                     if let ReplySlot::ScriptSource(tx) = s {
                         let _ = tx.try_send(r);
@@ -564,7 +585,7 @@ impl Clock {
                 package,
                 (None, None),
                 script.run_command(package, store, trust, &ctx, entry),
-                false,
+                None,
                 |s, r| {
                     if let ReplySlot::ScriptCommand(tx) = s {
                         let _ = tx.try_send(r);
@@ -576,7 +597,7 @@ impl Clock {
                 package,
                 (None, None),
                 script.render_panel(package, store, trust, &ctx),
-                true,
+                Some(true),
                 |s, r| {
                     if let ReplySlot::ScriptPanel(tx) = s {
                         let _ = tx.try_send(r);
@@ -585,7 +606,7 @@ impl Clock {
             ),
             ScriptAction::InvokeCallback { token, callback_id } => {
                 let res = script.invoke_callback(package, store, trust, &ctx, &token, callback_id);
-                self.finish_script(&job, package, (Some(token), None), res, false, |s, r| {
+                self.finish_script(&job, package, (Some(token), None), res, None, |s, r| {
                     if let ReplySlot::ScriptCommand(tx) = s {
                         let _ = tx.try_send(r);
                     }
@@ -599,7 +620,7 @@ impl Clock {
                 package,
                 (None, Some(input_token)),
                 script.open_viewer(package, store, trust, &ctx, reader),
-                false,
+                None,
                 |s, r| {
                     if let ReplySlot::ScriptViewer(tx) = s {
                         let _ = tx.try_send(r);

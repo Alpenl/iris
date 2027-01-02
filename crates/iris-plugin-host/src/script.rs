@@ -150,17 +150,6 @@ impl MediaStateStore {
         self.write().remove(lower_id(plugin_id).as_ref());
     }
 
-    pub fn clear_plugin_window(&self, plugin_id: &str, window_id: u64) {
-        let id = lower_id(plugin_id);
-        let mut map = self.write();
-        if let Some(scopes) = map.get_mut(id.as_ref()) {
-            scopes.retain(|k, _| k.window_id != window_id);
-            if scopes.is_empty() {
-                map.remove(id.as_ref());
-            }
-        }
-    }
-
     pub fn clear_plugin_load(&self, plugin_id: &str, key: MediaStateKey) {
         let id = lower_id(plugin_id);
         let mut map = self.write();
@@ -409,7 +398,7 @@ impl ScriptRuntimeError {
     /// worker session. Local single-call cancellation is intentionally excluded
     /// so dropping one `ScriptPending` or cancelling one `Call` never faults
     /// sibling work or session grants.
-    pub(crate) fn should_fault_lane(&self) -> bool {
+    pub fn should_fault_lane(&self) -> bool {
         matches!(
             self,
             Self::Host(ErrorCode::Timeout | ErrorCode::Internal)
@@ -646,15 +635,7 @@ impl ScriptViewerReader {
                 "readText maxBytes must be positive".into(),
             ));
         }
-        let budget_left = VIEWER_MAX_BYTES.saturating_sub(self.bytes);
-        if budget_left == 0 {
-            return Err(HostError::LimitExceeded(
-                "viewer byte budget exhausted".into(),
-            ));
-        }
-        let want =
-            (max_bytes.min(budget_left) as u64).min(self.size.saturating_sub(self.offset)) as usize;
-        if want == 0 {
+        if self.offset >= self.size {
             if !self.matched_prefix && !self.spec.matches(self.extension.as_deref(), &[]) {
                 return Err(HostError::PermissionDenied(
                     "selected resource does not match viewer declaration".into(),
@@ -663,6 +644,14 @@ impl ScriptViewerReader {
             self.matched_prefix = true;
             return Ok(String::new());
         }
+        let budget_left = VIEWER_MAX_BYTES.saturating_sub(self.bytes);
+        if budget_left == 0 {
+            return Err(HostError::LimitExceeded(
+                "viewer byte budget exhausted".into(),
+            ));
+        }
+        let want =
+            (max_bytes.min(budget_left) as u64).min(self.size.saturating_sub(self.offset)) as usize;
         let mut collected = Vec::with_capacity(want.min(CHUNK_LIMIT));
         while collected.len() < want {
             check_live()?;

@@ -8,9 +8,23 @@ use crate::{
     catalog::viewers::{Input, Offer},
     manifest::{Manifest, PackageEntry},
     script::ScriptViewerReader,
+    session::Call,
     wasm::ViewerWork,
 };
+use iris_base::rt::CancelToken;
 use iris_core::resource::ReadError;
+
+pub(super) fn link_viewer_input(
+    session: &mut Session,
+    input: &CancelToken,
+    call: &Call,
+) -> Result<(), ErrorCode> {
+    if input.link(call.cancel_token()).is_err() {
+        session.abort_unassigned(call);
+        return Err(ErrorCode::Cancelled);
+    }
+    Ok(())
+}
 
 pub(super) fn validate_viewer_request<'a>(
     index: &'a ManifestIndex,
@@ -105,6 +119,9 @@ impl Runner {
             }
             PackageEntry::Declarative => return Err(ErrorCode::Unsupported),
         };
+        if input.token().is_cancelled() {
+            return Err(ErrorCode::Cancelled);
+        }
         let invocation = Invocation::begin_viewer(
             session,
             index,
@@ -114,10 +131,7 @@ impl Runner {
             offer.access(),
             deadline,
         )?;
-        input
-            .token()
-            .link(invocation.call().cancel_token())
-            .map_err(|_| ErrorCode::Cancelled)?;
+        link_viewer_input(session, input.token(), invocation.call())?;
         self.enqueue(session, installation, existing, invocation, action)
     }
 }

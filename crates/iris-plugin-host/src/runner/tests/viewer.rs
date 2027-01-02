@@ -445,3 +445,180 @@ fn mismatched_prefix_stops_before_guest_start_even_without_a_suffix() {
     );
     runner.shutdown().unwrap();
 }
+
+#[test]
+fn cancelled_viewer_input_during_link_restores_dormant_session_without_faulting() {
+    let mut view = View::new(test_module(TOAST));
+    assert!(!view.session.is_active());
+
+    // Simulate the race where Input is cancelled after Session::begin starts a worker
+    // from State::Dormant, causing link_viewer_input to fail before any Lane is assigned.
+    let call = view
+        .session
+        .begin(
+            &view.f.index,
+            &view.binding,
+            WINDOW,
+            view.offer.access(),
+            view.input.expires(),
+        )
+        .unwrap();
+    assert!(view.session.is_active());
+    view.directory.revoke();
+    assert_eq!(
+        crate::runner::viewer::link_viewer_input(&mut view.session, view.input.token(), &call),
+        Err(ErrorCode::Cancelled)
+    );
+    assert!(
+        !view.session.is_active(),
+        "failed unassigned viewer link must roll session back to State::Dormant"
+    );
+
+    // Calling expire() afterwards must NOT transition the session to State::Faulted:
+    // a subsequent grant & begin on the same session must still succeed cleanly.
+    view.session.expire();
+    let fresh_dir = Directory::new(WINDOW, [ITEM]).unwrap();
+    let fresh_input = fresh_dir
+        .open(ITEM, BYTES.len() as u64, Instant::now() + MAX_TIME)
+        .unwrap();
+    let fresh_offer = fresh_input.offers(&view.f.index).remove(0);
+    view.session
+        .grant(
+            &view.f.index,
+            Requester::User,
+            fresh_offer.access(),
+            fresh_input.expires(),
+        )
+        .unwrap();
+    let fresh_binding = view
+        .session
+        .bind(&view.f.index, fresh_offer.access())
+        .unwrap();
+    let live_call = view
+        .session
+        .begin(
+            &view.f.index,
+            &fresh_binding,
+            WINDOW,
+            fresh_offer.access(),
+            fresh_input.expires(),
+        )
+        .unwrap();
+    assert!(view.session.is_active());
+
+    // Control A: after live_call completes (pending empty, worker still Running),
+    // a subsequent viewer call has starts_worker == false; failing link_viewer_input
+    // must cancel only that call and must NOT roll the running worker back to Dormant.
+    view.session
+        .execute(
+            &view.f.index,
+            &live_call,
+            WINDOW,
+            fresh_offer.access(),
+            || (),
+        )
+        .unwrap();
+    let second_dir = Directory::new(WINDOW, [ITEM]).unwrap();
+    let second_input = second_dir
+        .open(ITEM, BYTES.len() as u64, Instant::now() + MAX_TIME)
+        .unwrap();
+    let second_offer = second_input.offers(&view.f.index).remove(0);
+    view.session
+        .grant(
+            &view.f.index,
+            Requester::User,
+            second_offer.access(),
+            second_input.expires(),
+        )
+        .unwrap();
+    let second_binding = view
+        .session
+        .bind(&view.f.index, second_offer.access())
+        .unwrap();
+    let second_call = view
+        .session
+        .begin(
+            &view.f.index,
+            &second_binding,
+            WINDOW,
+            second_offer.access(),
+            second_input.expires(),
+        )
+        .unwrap();
+    second_dir.revoke();
+    assert_eq!(
+        crate::runner::viewer::link_viewer_input(
+            &mut view.session,
+            second_input.token(),
+            &second_call,
+        ),
+        Err(ErrorCode::Cancelled)
+    );
+    assert!(second_call.cancel_token().is_cancelled());
+    assert!(view.session.is_active());
+    assert!(!live_call.worker().is_cancelled());
+
+    // Control B: when another call on a distinct capability is actively in-flight
+    // (starts_worker == false, pending non-empty), failing link_viewer_input cancels
+    // only the viewer call and preserves both the sibling in-flight call and worker.
+    let multi_decl = br#"{
+        "id":"demo.notifications","name":"Local reader","version":"0.0.1","api_version":"0.0.10",
+        "protocol":2,"abi":2,"entry":"plugin.wasm","permissions":["read_selected_resource","notifications"],
+        "viewer":{"experiment":1,"extensions":[],"magic_hex":"66697273740a"}
+    }"#;
+    let multi_f = Fixture::with_manifest(test_module(TOAST), multi_decl);
+    let mut multi_session = Session::enabled(multi_f.owner.clone(), WINDOW);
+    let notify_access = access();
+    let deadline = Instant::now() + MAX_TIME;
+    multi_session
+        .grant(&multi_f.index, Requester::User, notify_access, deadline)
+        .unwrap();
+    let notify_binding = multi_session.bind(&multi_f.index, notify_access).unwrap();
+    let live_notify = multi_session
+        .begin(
+            &multi_f.index,
+            &notify_binding,
+            WINDOW,
+            notify_access,
+            deadline,
+        )
+        .unwrap();
+    let third_dir = Directory::new(WINDOW, [ITEM]).unwrap();
+    let third_input = third_dir
+        .open(ITEM, BYTES.len() as u64, Instant::now() + MAX_TIME)
+        .unwrap();
+    let third_offer = third_input.offers(&multi_f.index).remove(0);
+    multi_session
+        .grant(
+            &multi_f.index,
+            Requester::User,
+            third_offer.access(),
+            third_input.expires(),
+        )
+        .unwrap();
+    let third_binding = multi_session
+        .bind(&multi_f.index, third_offer.access())
+        .unwrap();
+    let third_call = multi_session
+        .begin(
+            &multi_f.index,
+            &third_binding,
+            WINDOW,
+            third_offer.access(),
+            third_input.expires(),
+        )
+        .unwrap();
+    third_dir.revoke();
+    assert_eq!(
+        crate::runner::viewer::link_viewer_input(
+            &mut multi_session,
+            third_input.token(),
+            &third_call,
+        ),
+        Err(ErrorCode::Cancelled)
+    );
+    assert!(third_call.cancel_token().is_cancelled());
+    assert!(multi_session.is_active());
+    assert!(!live_notify.cancel_token().is_cancelled());
+    assert!(!live_notify.worker().is_cancelled());
+}

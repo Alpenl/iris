@@ -2139,3 +2139,86 @@ fn ui_and_viewer_extraction_enforce_cumulative_byte_budget() {
     let viewer_out = ok_viewer_inst.open_viewer(&mut host).unwrap();
     assert_eq!(viewer_out.blocks.len(), 2);
 }
+
+#[test]
+fn array_sort_charges_auxiliary_buffers_and_writeback_delta_preventing_heap_arbitrage() {
+    // 1. Comparator shrink arbitrage: shrinking `a.length = 0` inside sort comparator
+    //    must not refund slots that `Array.prototype.sort` then writes back uncharged.
+    let shrink_limits = Limits {
+        max_heap_bytes: 32 * 1024,
+        max_steps: 200_000,
+        ..Limits::default()
+    };
+    let shrink_src = r#"export function run() {
+        const a = Array(64);
+        for (let i = 0; i < 64; i++) a[i] = 64 - i;
+        const bag = [];
+        for (let r = 0; r < 60; r++) {
+            a.sort(() => { a.length = 0; return 0; });
+            bag.push({ x: r, y: r + 1, z: r + 2, w: r + 3 });
+        }
+        return bag.length;
+    }"#;
+    let m = CompiledModule::compile(shrink_src, &shrink_limits).unwrap();
+    let mut host = TestHost::new();
+    let mut inst = ScriptInstance::new(&m, shrink_limits, &mut host).unwrap();
+    assert_eq!(
+        inst.run(&mut host),
+        Err(ScriptError::HeapLimitExceeded {
+            limit: shrink_limits.max_heap_bytes
+        }),
+        "Array.prototype.sort comparator shrink must not allow heap budget arbitrage"
+    );
+
+    // 2. Recursive sort uncharged auxiliary buffer amplification must hit max_heap_bytes.
+    let rec_limits = Limits {
+        max_heap_bytes: 256 * 1024,
+        max_collection_len: 4096,
+        ..Limits::default()
+    };
+    let rec_src = r#"export function run() {
+        const a = Array(1024);
+        for (let i = 0; i < 1024; i++) a[i] = 1024 - i;
+        let depth = 0;
+        function cmp() {
+            if (depth < 16) {
+                depth++;
+                a.sort(cmp);
+            }
+            return 0;
+        }
+        a.sort(cmp);
+    }"#;
+    let m2 = CompiledModule::compile(rec_src, &rec_limits).unwrap();
+    let mut inst2 = ScriptInstance::new(&m2, rec_limits, &mut host).unwrap();
+    assert_eq!(
+        inst2.run(&mut host),
+        Err(ScriptError::HeapLimitExceeded {
+            limit: rec_limits.max_heap_bytes
+        }),
+        "nested Array.prototype.sort auxiliary buffers must be charged against max_heap_bytes"
+    );
+
+    // 3. Normal controls: sorting works and unwinding from a thrown comparator refunds aux buffers.
+    let ctrl_limits = Limits {
+        max_heap_bytes: 48 * 1024,
+        ..Limits::default()
+    };
+    let ctrl_src = r#"export function run(iris) {
+        const a = [3, 1, 4, 1, 5, 9, 2];
+        for (let i = 0; i < 40; i++) {
+            try {
+                a.sort(() => { throw new Error("abort"); });
+            } catch (_) {}
+        }
+        a.sort((x, y) => x - y);
+        iris.ui.toast(a.join(","));
+    }"#;
+    let m3 = CompiledModule::compile(ctrl_src, &ctrl_limits).unwrap();
+    let mut inst3 = ScriptInstance::new(&m3, ctrl_limits, &mut host).unwrap();
+    inst3.run(&mut host).unwrap();
+    assert_eq!(
+        host.toasts.last().map(String::as_str),
+        Some("1,1,2,3,4,5,9")
+    );
+}

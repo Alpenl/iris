@@ -242,7 +242,7 @@ impl Runner {
 
     fn enqueue(
         &mut self,
-        session: &Session,
+        session: &mut Session,
         installation: Installation,
         existing: Option<lane::Reservation>,
         mut invocation: Invocation,
@@ -253,13 +253,19 @@ impl Runner {
             invocation.call().worker().clone(),
             invocation.call().cancel_token().clone(),
         );
-        let slot = self.acquire_slot(
+        let slot = match self.acquire_slot(
             session,
             &installation.1,
             invocation.scope(),
             &worker,
             existing,
-        )?;
+        ) {
+            Ok(slot) => slot,
+            Err(err) => {
+                session.abort_unassigned(invocation.call());
+                return Err(err);
+            }
+        };
         invocation.assigned();
         let (send, recv) = async_channel::bounded(1);
         let ticket = Ticket::new(
