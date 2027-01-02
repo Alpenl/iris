@@ -117,6 +117,9 @@ pub enum PluginSideEffect {
     CopyToClipboard {
         text: String,
     },
+    CopyImageToClipboard {
+        bytes: Vec<u8>,
+    },
     PluginUninstalled(String),
     ActivatePluginPreset {
         plugin_id: String,
