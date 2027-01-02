@@ -2969,3 +2969,151 @@ export function panel(ui, iris) {
 
     runner.shutdown().unwrap();
 }
+
+#[test]
+fn script_viewer_eof_at_exact_4_mib_and_cancelled_input_leave_clean_state() {
+    let manifest = json!({
+        "id": "demo.big.viewer",
+        "name": "Big Viewer",
+        "version": "0.0.1",
+        "protocol": 2,
+        "abi": 2,
+        "api_version": "0.0.10",
+        "entry": "plugin.js",
+        "permissions": ["read_selected_resource"],
+        "viewer": { "experiment": 1, "extensions": ["srt"] }
+    });
+    let js = r#"export function open(view) {
+        let total = 0;
+        while (true) {
+            const chunk = view.resource.readText();
+            if (!chunk) break;
+            total += chunk.length;
+        }
+        return { title: "Big", blocks: [{ kind: "text", text: "bytes=" + total }] };
+    }"#;
+    let fx = SignedScriptFixture::install("demo.big.viewer", "0.0.1", manifest, js);
+    let scope = Scope::normal(1, 70, 1, 1);
+    let item = ResourceId {
+        profile: 1,
+        account: 0,
+        source: 3,
+        object: 4,
+        revision: 5,
+        representation: 0,
+    };
+
+    // 1. IR-068: Exact VIEWER_MAX_BYTES (4 MiB) read loop with default Limits terminates at EOF cleanly.
+    let dir = Directory::new(scope, [item]).unwrap();
+    let exact_len = iris_plugin_host::runner::VIEWER_MAX_BYTES;
+    let input = dir.open(item, exact_len as u64, later()).unwrap();
+    let offer = input.offers(&fx.index).remove(0);
+    let mut session = Session::enabled(fx.owner.clone(), scope);
+    session
+        .grant(&fx.index, Requester::User, offer.access(), input.expires())
+        .unwrap();
+    let binding = session.bind(&fx.index, offer.access()).unwrap();
+    let mut runner = Runner::default();
+    let pending = runner
+        .submit_script_viewer(
+            &fx.index,
+            &mut session,
+            fx.installation(),
+            ViewerRequest {
+                offer: &offer,
+                input: &input,
+                binding: &binding,
+                extension: Some("srt".into()),
+                locator: Some("page-1".into()),
+                read: move |_, len| Ok(vec![b'x'; len]),
+            },
+            Limits::default(),
+        )
+        .unwrap();
+    let ready = pending
+        .recv_blocking()
+        .expect("exact 4 MiB viewer read must succeed");
+    let result = ready
+        .finish_viewer(&fx.index, &mut session, &fx.selected, &offer, &input)
+        .unwrap();
+    assert_eq!(result.output.blocks[0].text, format!("bytes={exact_len}"));
+
+    // 2. Control: resource larger than VIEWER_MAX_BYTES still hits LimitExceeded / QuotaExceeded.
+    let dir2 = Directory::new(scope, [item]).unwrap();
+    let over_len = iris_plugin_host::runner::VIEWER_MAX_BYTES + 1024;
+    let input2 = dir2.open(item, over_len as u64, later()).unwrap();
+    let offer2 = input2.offers(&fx.index).remove(0);
+    let mut session2 = Session::enabled(fx.owner.clone(), scope);
+    session2
+        .grant(
+            &fx.index,
+            Requester::User,
+            offer2.access(),
+            input2.expires(),
+        )
+        .unwrap();
+    let binding2 = session2.bind(&fx.index, offer2.access()).unwrap();
+    let pending2 = runner
+        .submit_script_viewer(
+            &fx.index,
+            &mut session2,
+            fx.installation(),
+            ViewerRequest {
+                offer: &offer2,
+                input: &input2,
+                binding: &binding2,
+                extension: Some("srt".into()),
+                locator: Some("page-1".into()),
+                read: move |_, len| Ok(vec![b'x'; len]),
+            },
+            Limits::default(),
+        )
+        .unwrap();
+    let err2 = pending2
+        .recv_blocking()
+        .err()
+        .expect("reading past VIEWER_MAX_BYTES must fail");
+    assert_eq!(err2.error_code(), ErrorCode::QuotaExceeded);
+
+    // 3. IR-064: Submitting with a revoked/cancelled Input leaves session dormant & unfaulted.
+    let dir3 = Directory::new(scope, [item]).unwrap();
+    let input3 = dir3.open(item, 32, later()).unwrap();
+    let offer3 = input3.offers(&fx.index).remove(0);
+    let mut session3 = Session::enabled(fx.owner.clone(), scope);
+    session3
+        .grant(
+            &fx.index,
+            Requester::User,
+            offer3.access(),
+            input3.expires(),
+        )
+        .unwrap();
+    let binding3 = session3.bind(&fx.index, offer3.access()).unwrap();
+    dir3.revoke();
+    let err3 = runner
+        .submit_script_viewer(
+            &fx.index,
+            &mut session3,
+            fx.installation(),
+            ViewerRequest {
+                offer: &offer3,
+                input: &input3,
+                binding: &binding3,
+                extension: Some("srt".into()),
+                locator: Some("page-1".into()),
+                read: move |_, len| Ok(vec![b'x'; len]),
+            },
+            Limits::default(),
+        )
+        .err()
+        .expect("revoked input must fail");
+    assert!(matches!(
+        err3.error_code(),
+        ErrorCode::Denied | ErrorCode::Cancelled
+    ));
+    assert!(!session3.is_active());
+    session3.expire();
+    assert!(!session3.is_active());
+
+    runner.shutdown().unwrap();
+}

@@ -114,10 +114,27 @@ impl Heap {
     }
 
     #[inline]
+    pub(crate) fn charge_slots(&mut self, slots: usize) -> Result<(), ScriptError> {
+        self.charge_bytes(slots.saturating_mul(VALUE_SLOT_BYTES))
+    }
+
+    #[inline]
     pub(crate) fn refund_slots(&mut self, slots: usize) {
         self.heap_bytes = self
             .heap_bytes
             .saturating_sub(slots.saturating_mul(VALUE_SLOT_BYTES));
+    }
+
+    pub(crate) fn arr_replace(&mut self, id: ArrId, items: Vec<Value>) -> Result<(), ScriptError> {
+        let cur_len = self.arr(id).len();
+        let new_len = items.len();
+        if new_len > cur_len {
+            self.charge_slots(new_len - cur_len)?;
+        } else if cur_len > new_len {
+            self.refund_slots(cur_len - new_len);
+        }
+        *self.arr_mut(id) = items;
+        Ok(())
     }
 
     #[inline]

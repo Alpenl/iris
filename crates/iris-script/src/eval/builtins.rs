@@ -1264,10 +1264,20 @@ impl Vm {
                         ));
                     }
                 };
+                let orig_len = self.heap.arr(aid).len();
+                if orig_len <= 1 {
+                    return Ok(Value::Array(aid));
+                }
+                let aux_slots = orig_len.saturating_mul(2);
+                self.heap.charge_slots(aux_slots)?;
                 let mut items = self.heap.arr(aid).to_vec();
-                let mut scratch = vec![Value::Undefined; items.len()];
-                self.merge_sort_in_place(&mut items, &mut scratch, cmp.as_ref(), span, host)?;
-                *self.heap.arr_mut(aid) = items;
+                let mut scratch = vec![Value::Undefined; orig_len];
+                let res =
+                    self.merge_sort_in_place(&mut items, &mut scratch, cmp.as_ref(), span, host);
+                drop(scratch);
+                self.heap.refund_slots(aux_slots);
+                res?;
+                self.heap.arr_replace(aid, items)?;
                 Ok(Value::Array(aid))
             }
             ArrayOp::Fill => {

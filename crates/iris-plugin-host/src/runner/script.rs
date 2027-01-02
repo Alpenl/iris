@@ -94,13 +94,6 @@ pub(super) enum ScriptAction {
     },
 }
 
-fn cancel_unassigned_call(call: &Call, assigned: bool) {
-    call.cancel_token().cancel();
-    if call.starts_worker() && !assigned {
-        call.worker().cancel();
-    }
-}
-
 pub(super) struct ScriptJob {
     pub(super) identity: SessionId,
     pub(super) owner: Registration,
@@ -129,7 +122,7 @@ impl ScriptJob {
 impl Drop for ScriptJob {
     fn drop(&mut self) {
         if !self.dispatched {
-            cancel_unassigned_call(&self.call, true);
+            self.call.cancel_token().cancel();
         }
     }
 }
@@ -625,11 +618,11 @@ impl Runner {
             spec.clone(),
             Box::new(read),
         )?;
-        let call = session.begin(index, binding, input.scope(), offer.access(), deadline)?;
-        if input.token().link(call.cancel_token()).is_err() {
-            session.cancel(&call);
+        if input.token().is_cancelled() {
             return Err(ErrorCode::Cancelled.into());
         }
+        let call = session.begin(index, binding, input.scope(), offer.access(), deadline)?;
+        super::viewer::link_viewer_input(session, input.token(), &call)?;
         let args = ScriptCallArgs {
             owner: offer.owner(),
             scope: input.scope(),
@@ -696,7 +689,7 @@ impl Runner {
     fn enqueue_script<T>(
         &mut self,
         (session, installation, existing, call): (
-            &Session,
+            &mut Session,
             Installation,
             Option<lane::Reservation>,
             Call,
@@ -714,7 +707,7 @@ impl Runner {
         {
             Ok(slot) => slot,
             Err(err) => {
-                cancel_unassigned_call(&call, false);
+                session.abort_unassigned(&call);
                 return Err(err.into());
             }
         };

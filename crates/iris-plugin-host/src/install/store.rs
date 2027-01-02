@@ -568,11 +568,20 @@ impl InstallStore {
             Err(error) => return Err(error.into()),
         }
         check_directory(directory)?;
-        if fs::read_dir(directory)?.next().is_none() {
-            fs_util::atomic_write_private_checked(object, bytes, || {
+        let missing = match fs::symlink_metadata(object) {
+            Ok(_) => false,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(error) => return Err(error.into()),
+        };
+        if missing {
+            match fs_util::atomic_write_private_checked(object, bytes, || {
                 check_directory(directory).map_err(io::Error::other)?;
                 FileStamp::verify(object, None)
-            })?;
+            }) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         check_directory(directory)?;
         let (file, stamp) = fs_util::open_stamped_file(object)?.ok_or(InstallError::Conflict)?;

@@ -99,10 +99,18 @@ impl Cursor {
                 "maxBytes must be positive".into(),
             ));
         }
+        if self.offset >= self.bytes.len() {
+            return Ok(String::new());
+        }
         let budget = VIEWER_MAX_BYTES - self.charged;
+        if budget == 0 {
+            return Err(HostError::LimitExceeded(
+                "viewer read budget exhausted".into(),
+            ));
+        }
         let len = max_bytes.min(budget).min(self.bytes.len() - self.offset);
         self.reads += len.div_ceil(CHUNK_LIMIT);
-        if budget == 0 || self.reads > VIEWER_MAX_READS {
+        if self.reads > VIEWER_MAX_READS {
             return Err(HostError::LimitExceeded(
                 "viewer read budget exhausted".into(),
             ));
@@ -253,5 +261,80 @@ mod tests {
             Err(HostError::PermissionDenied(_))
         ));
         assert!(cursor.read_text(4).is_ok());
+    }
+
+    #[test]
+    fn cursor_eof_at_exact_4_mib_and_default_read_loop_over_2_5_mib_succeed() {
+        let mut cursor = Cursor {
+            bytes: Rc::from(vec![b'a'; VIEWER_MAX_BYTES]),
+            prefix_len: 0,
+            offset: 0,
+            reads: 0,
+            charged: 0,
+        };
+        for _ in 0..4 {
+            assert_eq!(cursor.read_text(CHUNK_LIMIT).unwrap().len(), CHUNK_LIMIT);
+        }
+        assert_eq!(
+            cursor.read_text(16_384),
+            Ok(String::new()),
+            "EOF probe at exact VIEWER_MAX_BYTES must return empty string, not LimitExceeded"
+        );
+
+        // Control: reading past VIEWER_MAX_BYTES when bytes remain still hits LimitExceeded.
+        let mut larger = Cursor {
+            bytes: Rc::from(vec![b'a'; VIEWER_MAX_BYTES + 16]),
+            prefix_len: 0,
+            offset: 0,
+            reads: 0,
+            charged: 0,
+        };
+        for _ in 0..4 {
+            assert_eq!(larger.read_text(CHUNK_LIMIT).unwrap().len(), CHUNK_LIMIT);
+        }
+        assert!(matches!(
+            larger.read_text(16),
+            Err(HostError::LimitExceeded(_))
+        ));
+
+        // End-to-end default-Limits script loop over 2.5 MiB and exact 4.0 MiB samples.
+        let dir = std::env::temp_dir().join(format!("iris-cli-viewer-eof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        let dir = dir.canonicalize().unwrap();
+        let manifest = json!({
+            "id": "demo.bigviewer", "name": "BigViewer", "version": "0.0.1",
+            "protocol": 2, "abi": 2, "api_version": "0.0.10", "entry": "plugin.js",
+            "permissions": ["read_selected_resource"],
+            "viewer": { "experiment": 1, "extensions": ["srt"] }
+        });
+        let loop_js = r#"export function open(view) {
+            let total = 0;
+            while (true) {
+                const chunk = view.resource.readText();
+                if (!chunk) break;
+                total += chunk.length;
+            }
+            return { title: "Read", blocks: [{ kind: "text", text: "bytes=" + total }], controls: [] };
+        }"#;
+        for size in [2_621_440usize, VIEWER_MAX_BYTES] {
+            let path = dir.join(format!("sample-{size}.srt"));
+            std::fs::write(&path, vec![b'x'; size]).unwrap();
+            let sample = SampleFile::new(path);
+            let report = crate::sandbox::run_script_tests(
+                "plugin.js",
+                &manifest,
+                loop_js,
+                None,
+                Some(&sample),
+            )
+            .unwrap_or_else(|e| panic!("loop read over {size} bytes must succeed: {e:?}"));
+            assert_eq!(
+                report["checks"]["semantic_controls_and_execution"]["viewer_blocks"][0]["text"],
+                format!("bytes={size}")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

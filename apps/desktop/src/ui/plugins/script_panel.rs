@@ -23,6 +23,7 @@ use iris_app::{Action as PlaybackAction, Phase};
 use iris_base::rt::CancelToken;
 use iris_plugin_host::{
     Capability,
+    runner::ErrorCode,
     script::{
         ControlAction, ControlDescriptor as RawScriptControl, Limits, PanelOutput, ScriptEffects,
         ScriptPanelRender, ScriptRuntimeError, ScriptSessionToken, required_command_capability,
@@ -853,22 +854,20 @@ impl Desktop {
         err: ScriptRuntimeError,
         cx: &mut Context<Self>,
     ) {
-        if err.is_sandbox_trap() {
-            self.close_panel(at, cx);
-            self.message = Some("脚本插件触发沙箱限制，已安全停止。");
-        } else if err.is_rejected_late() {
-            self.close_panel(at, cx);
-        } else {
-            let panel = &mut self.script_panels[at];
-            panel.busy = false;
-            panel.last_toast = Some(
-                if err.is_permission_denied() {
-                    "权限不足，已拒绝执行该操作。"
-                } else {
-                    "脚本执行未完成，已保留原状态。"
-                }
-                .to_owned(),
-            );
+        let token_live = self.script_panels[at].token.is_live();
+        match classify_script_panel_error(&err, token_live) {
+            PanelErrorAction::CloseWithNotice(notice) => {
+                self.close_panel(at, cx);
+                self.message = Some(notice);
+            }
+            PanelErrorAction::CloseQuietly => {
+                self.close_panel(at, cx);
+            }
+            PanelErrorAction::KeepWithToast(toast) => {
+                let panel = &mut self.script_panels[at];
+                panel.busy = false;
+                panel.last_toast = Some(toast.to_owned());
+            }
         }
         cx.notify();
     }
@@ -997,6 +996,36 @@ impl Desktop {
                 .child(content.child(body.child(controls_col)))
                 .into_any_element(),
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelErrorAction {
+    CloseWithNotice(&'static str),
+    CloseQuietly,
+    KeepWithToast(&'static str),
+}
+
+fn classify_script_panel_error(err: &ScriptRuntimeError, token_live: bool) -> PanelErrorAction {
+    if err.is_sandbox_trap() {
+        PanelErrorAction::CloseWithNotice("脚本插件触发沙箱限制，已安全停止。")
+    } else if err.is_rejected_late() {
+        PanelErrorAction::CloseQuietly
+    } else if !token_live
+        || err.should_fault_lane()
+        || matches!(
+            err,
+            ScriptRuntimeError::Host(ErrorCode::Timeout | ErrorCode::Internal)
+        )
+    {
+        PanelErrorAction::CloseWithNotice(match err {
+            ScriptRuntimeError::Host(ErrorCode::Timeout) => "脚本插件执行超时，已安全停止。",
+            _ => "脚本插件运行异常，已安全停止。",
+        })
+    } else if err.is_permission_denied() {
+        PanelErrorAction::KeepWithToast("权限不足，已拒绝执行该操作。")
+    } else {
+        PanelErrorAction::KeepWithToast("脚本执行未完成，已保留原状态。")
     }
 }
 

@@ -596,3 +596,37 @@ fn forged_zip_uncompressed_size_header_is_rejected_without_large_allocation() {
     assert_eq!(patched, 2, "expected to patch local and central headers");
     assert_eq!(inspect_archive(&forged).err(), Some(InstallError::Archive));
 }
+
+#[test]
+fn install_recovers_from_leftover_crash_temp_file_in_object_directory() {
+    let temp = Temp::new();
+    let store = temp.store();
+    let archive = plugin(ID, "0.0.1", &[]);
+    let trust = Fixture::new(&[&archive]);
+    let sha_hex = hex_encode(digest(&SHA256, &archive).as_ref());
+    let obj_dir = temp.0.join("store").join(&sha_hex);
+    fs::create_dir_all(&obj_dir).unwrap();
+    fs::write(obj_dir.join(".iris.99999.0.tmp"), b"interrupted write").unwrap();
+    fs::write(obj_dir.join(".DS_Store"), b"finder").unwrap();
+
+    let path = temp.input(&archive);
+    let review = store.review(&path, &trust).unwrap();
+    let installed = store
+        .install(review, &trust)
+        .expect("leftover temp file must not block installing exact SHA-256 package");
+    assert_eq!(installed.archive_bytes(), archive);
+
+    // Control: a tampered existing `package.irisplugin` must still fail closed with Conflict.
+    let other_temp = Temp::new();
+    let other_store = other_temp.store();
+    let other_dir = other_temp.0.join("store").join(&sha_hex);
+    fs::create_dir_all(&other_dir).unwrap();
+    fs::write(other_dir.join("package.irisplugin"), b"tampered bytes").unwrap();
+    let other_review = other_store
+        .review(&other_temp.input(&archive), &trust)
+        .unwrap();
+    assert!(matches!(
+        other_store.install(other_review, &trust),
+        Err(InstallError::Conflict)
+    ));
+}
