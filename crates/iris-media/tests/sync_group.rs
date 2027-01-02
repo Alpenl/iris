@@ -265,6 +265,9 @@ struct Samples {
     frames: Vec<[i64; 3]>,
     drift: Vec<i64>,
     pose: Vec<i64>,
+    // B and skeleton actually eligible for display with each master picture.
+    // Keep a missing sample as None, including in the drift control.
+    presentation: Vec<[Option<i64>; 2]>,
     back_updates: Vec<i64>,
     // Master session position, master frame position, B deliveries so far.
     timing: Vec<[i64; 3]>,
@@ -272,7 +275,10 @@ struct Samples {
 
 impl Group<'_> {
     fn readings(&self) -> (Sample, Sample) {
-        let now = self.master.clock();
+        self.readings_at(self.master.clock())
+    }
+
+    fn readings_at(&self, now: i64) -> (Sample, Sample) {
         // Discontinuous ranges are measured from the source PTS, not
         // inferred from the last picture returned by the renderer.
         let back = match now {
@@ -400,6 +406,20 @@ impl Group<'_> {
                 back.time_ms,
             ]);
             samples.drift.push(back.time_ms - front.time_ms);
+            // A new session notification can be a frame ahead of the image.
+            // Visibility and the pose must use the same time as frame selection.
+            let (video, skeleton) = self.readings_at(self.master.stamp.as_millis() as i64);
+            let visible = video.picture();
+            let pose = skeleton.picture();
+            if let Some(pose) = pose {
+                assert_eq!(pose.joints, front.joints);
+            }
+            samples.presentation.push([
+                visible.map(|picture| picture.time_ms - front.time_ms),
+                pose.map(|picture| picture.time_ms - front.time_ms),
+            ]);
+
+            // Retain the independent session-clock observations for diagnosis.
             let (b, arm) = self.readings();
             if let Some(visible) = b.picture() {
                 assert!((visible.time_ms - self.master.clock()).abs() <= VIDEO_TOLERANCE);
@@ -462,6 +482,7 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
             frames,
             drift: stable,
             pose,
+            presentation,
             back_updates,
             timing,
         } = group.play_until(1200);
@@ -474,18 +495,26 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
         assert!(!group.master.session.state().paused);
         assert!(!group.back.session.state().paused);
         assert_eq!(stable.len(), pose.len());
+        assert_eq!(stable.len(), presentation.len());
         assert!(
             stable.len() >= 2
                 && back_updates.iter().any(|&ms| ms > 800)
                 && frames.iter().any(|&[_, _, ms]| ms > 800)
-                && stable.iter().all(|ms| ms.abs() <= VIDEO_TOLERANCE),
-            "stable_drift_ms={stable:?} frames={frames:?} timing={timing:?} back_stamps_ms={back_stamps:?} preroll_ms={preroll:?} back_updates_ms={back_updates:?} master_counters={master_counters} back_counters={back_counters}"
+                && stable.iter().all(|ms| ms.abs() <= VIDEO_TOLERANCE)
+                && presentation
+                    .iter()
+                    .zip(&stable)
+                    .all(|([video, arm], drift)| {
+                        *video == Some(*drift) && arm.is_some_and(|ms| ms.abs() <= 5)
+                    }),
+            "stable_drift_ms={stable:?} presentation={presentation:?} frames={frames:?} timing={timing:?} back_stamps_ms={back_stamps:?} preroll_ms={preroll:?} back_updates_ms={back_updates:?} master_counters={master_counters} back_counters={back_counters}"
         );
         group.back.speed(200);
         let speed_start = group.back.frame.unwrap().time_ms;
         let Samples {
             frames: fast_frames,
             drift: fast,
+            presentation: fast_presentation,
             back_updates: fast_updates,
             ..
         } = group.play_until(1600);
@@ -498,6 +527,9 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
         // compare their actual markers as well as the reported position.
         assert!(
             fast.last().is_some_and(|&ms| ms > VIDEO_TOLERANCE)
+                && fast_presentation
+                    .last()
+                    .is_some_and(|[video, _]| video.is_none())
                 && fast_frames
                     .last()
                     .is_some_and(|&[_, _, ms]| ms > speed_start)
@@ -523,6 +555,8 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
                 "preroll_ms":preroll,
                 "back_updates_ms":back_updates,
                 "c3d_vs_picture_ms":pose,
+                "presentation_drift_ms":presentation,
+                "double_speed_presentation_drift_ms":fast_presentation,
                 "double_speed_drift_ms":fast, "double_speed_start_ms":speed_start,
                 "seek_and_realign_us":elapsed.as_micros(),
                 "double_speed_back_updates_ms":fast_updates,
