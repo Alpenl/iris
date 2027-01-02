@@ -1079,6 +1079,31 @@ impl Draft {
         Ok(())
     }
 
+    /// Remove this editor's own open checkpoint if it is still at the exact
+    /// revision and card/base held by this draft, leaving `Saved` receipts and
+    /// other editors' checkpoints untouched.
+    pub fn discard_checkpoint(&mut self, db: &mut Database<'_>) -> Result<()> {
+        check_session(db, self.session)?;
+        if db.is_read_only() {
+            return Err(DbError::ReadOnly);
+        }
+        if let Some(expected) = self.checkpoint_revision {
+            let key = self.checkpoint.key();
+            if let Some(row) = db.get(Collection::NoteDrafts, &key)?
+                && row.revision == expected
+                && matches!(
+                    Checkpoint::checked_bytes(db.profile_id(), &key, &row.value),
+                    Ok(Checkpoint::Open { card, base, .. })
+                        if card == self.card && base == self.base
+                )
+            {
+                db.delete_keys(self.session, &[(Collection::NoteDrafts, key)])?;
+            }
+            self.checkpoint_revision = None;
+        }
+        Ok(())
+    }
+
     /// Explicit recovery even if the original has disappeared, changed
     /// outside the app, or uses a newer index format. No old row is replaced.
     pub fn save_as_copy(&mut self, db: &mut Database<'_>) -> Result<Note> {
@@ -1266,6 +1291,62 @@ impl Database<'_> {
             doc,
             markdown,
         })
+    }
+
+    /// Retire one damaged `Collection::Notes` index entry whose original work
+    /// file or index record fails verification with `DbError::Corrupt`, leaving
+    /// all disk files intact. Healthy notes fail with `DbError::Invalid`.
+    pub fn retire_damaged_note(&mut self, id: NoteId) -> Result<bool> {
+        if self.is_read_only() {
+            return Err(DbError::ReadOnly);
+        }
+        let key = id.key();
+        if self.get(Collection::Notes, &key)?.is_none() {
+            return Ok(false);
+        }
+        match self.note(id) {
+            Ok(_) => Err(DbError::Invalid),
+            Err(DbError::Corrupt) => {
+                Ok(self.delete_keys(self.session_id(), &[(Collection::Notes, key)])? > 0)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Atomically retire every damaged `Collection::Notes` index entry (corrupt
+    /// index rows or missing/corrupt `.md` originals), preserving healthy notes
+    /// and leaving all disk files intact.
+    pub fn retire_all_damaged_notes(&mut self) -> Result<usize> {
+        if self.is_read_only() {
+            return Err(DbError::ReadOnly);
+        }
+        let profile = self.profile_id();
+        let mut damaged = Vec::new();
+        let mut works_root: Option<Result<PathBuf>> = None;
+        self.for_each_prefix(Collection::Notes, "", |key, _, bytes| {
+            let Ok(doc) = Document::checked_bytes(profile, key, bytes) else {
+                damaged.push((Collection::Notes, key.to_owned()));
+                return Ok(());
+            };
+            let text = works_root
+                .get_or_insert_with(|| existing_works_for_read(self))
+                .as_ref()
+                .map_err(|e| *e)
+                .and_then(|dir| doc.contents_in(dir));
+            match text {
+                Ok(_) => {}
+                Err(DbError::Corrupt) => damaged.push((Collection::Notes, key.to_owned())),
+                Err(err) => return Err(err),
+            }
+            Ok(())
+        })?;
+        if matches!(works_root, Some(Ok(_))) {
+            self.profile().root()?;
+        }
+        if damaged.is_empty() {
+            return Ok(0);
+        }
+        self.delete_keys(self.session_id(), &damaged)
     }
 
     /// Return identities only. A reader must obtain the current revision

@@ -506,6 +506,28 @@ impl<'p> Database<'p> {
         })
     }
 
+    /// Delete exact `(collection, key)` entries in one transaction, advancing
+    /// `state.revision` monotonically when at least one row is removed.
+    pub(crate) fn delete_keys(
+        &mut self,
+        session: u64,
+        targets: &[(Collection, String)],
+    ) -> Result<usize, DbError> {
+        self.check_writable(session)?;
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let mut raw = Vec::with_capacity(targets.len());
+        for (collection, key) in targets {
+            check_key(key)?;
+            raw.push((*collection as i64, key.clone()));
+        }
+        self.mutate_tx(session, |conn, profile, check_identity| {
+            let deleted = schema::delete_keys(conn, profile, &raw, check_identity)?;
+            Ok((deleted, deleted > 0))
+        })
+    }
+
     /// Recent local files, newest first, each with its raw progress record.
     pub fn recent(&self) -> Result<Vec<Recent>, DbError> {
         self.check()?;
