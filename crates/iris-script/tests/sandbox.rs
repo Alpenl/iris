@@ -2027,3 +2027,115 @@ fn browse_receives_only_data_and_honors_cancellation_and_close() {
     ));
     assert!(host.toasts.is_empty() && host.commands.is_empty() && host.media_state.is_empty());
 }
+
+#[test]
+fn ui_and_viewer_extraction_enforce_cumulative_byte_budget() {
+    let limits = Limits {
+        max_heap_bytes: 64 * 1024,
+        max_string_bytes: 16 * 1024,
+        max_collection_len: 512,
+        ..Limits::default()
+    };
+    let mut host = TestHost::new();
+
+    // Counterexamples: single shared JsStr amplified across controls/layout/blocks/JSX text
+    // stays well under 64 KiB VM heap, but would materialize 8-16 MiB without a byte budget.
+    for (name, src) in [
+        (
+            "panel_controls",
+            r#"export function panel() {
+                const s = "a".repeat(16384);
+                return Array(512).fill({ id: s, label: s });
+            }"#,
+        ),
+        (
+            "panel_layout",
+            r#"export function panel() {
+                const s = "a".repeat(16384);
+                return { layout: Array(512).fill(s), controls: [] };
+            }"#,
+        ),
+        (
+            "panel_inline_jsx",
+            r#"export function panel(ui) {
+                const s = "a".repeat(16384);
+                return Array(16).fill(createElement(ui.Text, { id: "t" }, s));
+            }"#,
+        ),
+    ] {
+        let m = CompiledModule::compile(src, &limits).unwrap();
+        let mut inst = ScriptInstance::new(&m, limits, &mut host).unwrap();
+        assert_eq!(
+            inst.render_panel_output(&mut host),
+            Err(ScriptError::HeapLimitExceeded {
+                limit: limits.max_heap_bytes
+            }),
+            "panel amplification `{name}` must hit cumulative output byte budget"
+        );
+    }
+
+    for (name, src) in [
+        (
+            "viewer_blocks",
+            r#"export function open() {
+                const s = "a".repeat(16384);
+                return { blocks: Array(512).fill({ kind: "text", text: s }) };
+            }"#,
+        ),
+        (
+            "viewer_string_array",
+            r#"export function open() {
+                const s = "a".repeat(16384);
+                return Array(512).fill(s);
+            }"#,
+        ),
+        (
+            "viewer_jsx_text",
+            r#"export function open(view) {
+                const s = "a".repeat(16384);
+                return Array(16).fill(createElement(view.ui.Text, null, s));
+            }"#,
+        ),
+    ] {
+        let m = CompiledModule::compile(src, &limits).unwrap();
+        let mut inst = ScriptInstance::new(&m, limits, &mut host).unwrap();
+        assert_eq!(
+            inst.open_viewer(&mut host),
+            Err(ScriptError::HeapLimitExceeded {
+                limit: limits.max_heap_bytes
+            }),
+            "viewer amplification `{name}` must hit cumulative output byte budget"
+        );
+    }
+
+    // Normal control: modest panel & viewer outputs succeed under the same tight 64 KiB budget.
+    let ok_panel_src = r#"export function panel(ui) {
+        return {
+            title: "Normal Panel",
+            layout: ["status", "act"],
+            controls: [
+                createElement(ui.Text, { id: "status" }, "Ready"),
+                createElement(ui.Button, { id: "act", label: "Mark", command: "bookmark.add" }),
+            ],
+        };
+    }"#;
+    let ok_panel_mod = CompiledModule::compile(ok_panel_src, &limits).unwrap();
+    let mut ok_panel_inst = ScriptInstance::new(&ok_panel_mod, limits, &mut host).unwrap();
+    let panel_out = ok_panel_inst.render_panel_output(&mut host).unwrap();
+    assert_eq!(panel_out.title.as_deref(), Some("Normal Panel"));
+    assert_eq!(panel_out.controls.len(), 2);
+
+    let ok_viewer_src = r#"export function open() {
+        return {
+            title: "Notes",
+            blocks: [
+                { kind: "text", text: "Line one" },
+                { kind: "text", text: "Line two" },
+            ],
+        };
+    }"#;
+    let ok_viewer_mod = CompiledModule::compile(ok_viewer_src, &limits).unwrap();
+    let mut ok_viewer_inst = ScriptInstance::new(&ok_viewer_mod, limits, &mut host).unwrap();
+    let viewer_out = ok_viewer_inst.open_viewer(&mut host).unwrap();
+    assert_eq!(viewer_out.blocks.len(), 2);
+}

@@ -2388,3 +2388,584 @@ fn signed_source_provider_proposes_queries_and_cannot_replay_revoked_entries() {
         assert!(inspect_archive(&zip).is_err());
     }
 }
+
+#[test]
+fn script_viewer_enforces_cumulative_output_budget_and_blocks_byte_cap() {
+    let scope = Scope::normal(1, 31, 1, 0);
+    let mut runner = Runner::default();
+
+    // Counterexample A: viewer returns 512 KiB of valid blocks (fits in default 4 MiB VM heap,
+    // but exceeds host validate_viewer_output cumulative blocks cap of 256 KiB).
+    let oversized_viewer = SignedScriptFixture::install(
+        "demo.oversized.viewer",
+        "0.0.1",
+        viewer_script_manifest("demo.oversized.viewer", "Oversized Viewer", "txt"),
+        r#"export async function open(v) {
+            await v.resource.readText();
+            const chunk = "a".repeat(64 * 1024);
+            return { title: "Big", blocks: Array(8).fill({ kind: "text", text: chunk }) };
+        }"#,
+    );
+    let err = oversized_viewer
+        .exec_viewer(
+            &mut runner,
+            scope,
+            (1001, 4),
+            "txt",
+            Some("big.txt"),
+            |_, _| Ok(b"abcd".to_vec()),
+        )
+        .expect_err("oversized viewer blocks must be rejected");
+    assert_eq!(err.error_code(), ErrorCode::QuotaExceeded, "got {err:?}");
+
+    // Counterexample B: shared JsStr amplification bomb in submit_script_panel under default Limits.
+    let panel_bomb = SignedScriptFixture::install(
+        "demo.panel.bomb",
+        "0.0.1",
+        cmd_script_manifest(
+            "demo.panel.bomb",
+            "Panel Bomb",
+            &["ui_sidebar"],
+            &[("demo.run", "Run")],
+        ),
+        r#"export function panel() {
+            const s = "a".repeat(200 * 1024);
+            return Array(64).fill({ id: "b", label: s, value: s, description: s });
+        }"#,
+    );
+    let panel_scope = Scope::normal(1, 31, 2, 1);
+    let (mut sess, grants) = panel_bomb.grant_caps(panel_scope, &[Capability::UiSidebar]);
+    let bomb_err = panel_bomb
+        .submit_panel(
+            &mut runner,
+            &mut sess,
+            "main",
+            panel_scope,
+            (grants[0].0, &grants[0].1),
+            &[],
+        )
+        .unwrap()
+        .recv_blocking()
+        .err()
+        .expect("panel amplification bomb must trap");
+    assert!(
+        matches!(
+            bomb_err,
+            ScriptRuntimeError::Script(ScriptError::HeapLimitExceeded { .. })
+        ),
+        "got {bomb_err:?}"
+    );
+
+    // Normal control: modest 64 KiB viewer output succeeds cleanly.
+    let ok_viewer = SignedScriptFixture::install(
+        "demo.ok.viewer",
+        "0.0.1",
+        viewer_script_manifest("demo.ok.viewer", "OK Viewer", "txt"),
+        r#"export async function open(v) {
+            const t = await v.resource.readText();
+            const chunk = "x".repeat(16 * 1024);
+            return { title: "Ok", blocks: [{ kind: "text", text: t }, { kind: "text", text: chunk }] };
+        }"#,
+    );
+    let ok_res = ok_viewer
+        .exec_viewer(
+            &mut runner,
+            scope,
+            (1002, 4),
+            "txt",
+            Some("ok.txt"),
+            |_, _| Ok(b"abcd".to_vec()),
+        )
+        .unwrap();
+    assert_eq!(ok_res.output.blocks.len(), 2);
+    assert_eq!(ok_res.output.blocks[0].text, "abcd");
+
+    runner.shutdown().unwrap();
+}
+
+#[test]
+fn single_script_call_local_cancel_or_queued_timeout_does_not_fault_lane_or_session() {
+    let scope = Scope::normal(1, 41, 1, 1);
+    let fx = SignedScriptFixture::install(
+        "demo.local.cancel",
+        "0.0.1",
+        cmd_script_manifest(
+            "demo.local.cancel",
+            "Local Cancel",
+            &["notifications", "read_state"],
+            &[("demo.work", "Work")],
+        ),
+        r#"
+export function run(iris) {
+  let n = 0;
+  for (let i = 0; i < 4000; i++) { n += (i & 1); }
+  const count = iris.state.media.update("runs", 0, (v) => v + 1);
+  iris.ui.toast(`ok:${count}:${n}`);
+}
+"#,
+    );
+
+    let mut runner = Runner::default();
+    let (mut session, grants) =
+        fx.grant_caps(scope, &[Capability::Notifications, Capability::ReadState]);
+    let primary = (grants[0].0, &grants[0].1);
+    let extra = &grants[1..];
+    let fast_limits = Limits {
+        max_steps: 200_000,
+        ..Limits::default()
+    };
+
+    // Path A: Queued job J2 locally cancelled while J1 runs must NOT fault lane or session.
+    let j1 = fx
+        .submit_cmd(
+            &mut runner,
+            &mut session,
+            "demo.work",
+            Some(EntryExport::Run),
+            scope,
+            primary,
+            extra,
+            fast_limits,
+        )
+        .unwrap();
+    let j2 = fx
+        .submit_cmd(
+            &mut runner,
+            &mut session,
+            "demo.work",
+            Some(EntryExport::Run),
+            scope,
+            primary,
+            extra,
+            fast_limits,
+        )
+        .unwrap();
+    let j3 = fx
+        .submit_cmd(
+            &mut runner,
+            &mut session,
+            "demo.work",
+            Some(EntryExport::Run),
+            scope,
+            primary,
+            extra,
+            fast_limits,
+        )
+        .unwrap();
+    drop(j2);
+
+    let r1 = j1
+        .recv_blocking()
+        .unwrap()
+        .finish(&fx.index, &mut session, &fx.selected, scope)
+        .unwrap();
+    assert_eq!(r1.toasts, vec!["ok:1:2000"]);
+    let r3 = j3
+        .recv_blocking()
+        .expect("sibling J3 must succeed after J2 local cancel")
+        .finish(&fx.index, &mut session, &fx.selected, scope)
+        .unwrap();
+    assert!(
+        r3.toasts.len() == 1 && r3.toasts[0].starts_with("ok:"),
+        "unexpected J3 toasts: {:?}",
+        r3.toasts
+    );
+    session.expire();
+    assert!(
+        session.is_enabled(&fx.owner) && session.is_active(),
+        "session must stay healthy after queued local cancel"
+    );
+    let r_after = fx
+        .exec_cmd(
+            &mut runner,
+            &mut session,
+            "demo.work",
+            Some(EntryExport::Run),
+            scope,
+            primary,
+            extra,
+            fast_limits,
+        )
+        .expect("follow-up command after queued local cancel must succeed");
+    assert_eq!(r_after.toasts.len(), 1);
+
+    // Path B: Queued job J5 expires in queue behind slow J4 must NOT fault lane or session.
+    let slow_fx = SignedScriptFixture::install(
+        "demo.queued.timeout",
+        "0.0.1",
+        cmd_script_manifest(
+            "demo.queued.timeout",
+            "Queued Timeout",
+            &["notifications"],
+            &[("demo.slow", "Slow"), ("demo.quick", "Quick")],
+        ),
+        r#"
+export function run(iris) {
+  let acc = 0;
+  for (let i = 0; i < 200000; i++) { acc += i & 3; }
+  iris.ui.toast(`slow:${acc}`);
+}
+export function activate(iris) {
+  iris.ui.toast("quick:ok");
+}
+"#,
+    );
+    let slow_scope = Scope::normal(1, 42, 1, 1);
+    let (mut slow_sess, slow_grants) = slow_fx.grant_caps(slow_scope, &[Capability::Notifications]);
+    let slow_lim = Limits {
+        max_steps: 5_000_000,
+        timeout: Duration::from_secs(10),
+        ..Limits::default()
+    };
+    let j4 = slow_fx
+        .submit_cmd(
+            &mut runner,
+            &mut slow_sess,
+            "demo.slow",
+            Some(EntryExport::Run),
+            slow_scope,
+            (slow_grants[0].0, &slow_grants[0].1),
+            &[],
+            slow_lim,
+        )
+        .unwrap();
+    let j5 = runner
+        .submit_script_command(
+            &slow_fx.index,
+            &mut slow_sess,
+            slow_fx.installation(),
+            ScriptCommandRequest {
+                owner: &slow_fx.owner,
+                command_id: "demo.quick",
+                entry: Some(EntryExport::Activate),
+                scope: slow_scope,
+                primary: (slow_grants[0].0, &slow_grants[0].1),
+                extra_grants: &[],
+                deadline: Instant::now() + Duration::from_millis(8),
+                limits: slow_lim,
+            },
+        )
+        .unwrap();
+    let j6 = slow_fx
+        .submit_cmd(
+            &mut runner,
+            &mut slow_sess,
+            "demo.quick",
+            Some(EntryExport::Activate),
+            slow_scope,
+            (slow_grants[0].0, &slow_grants[0].1),
+            &[],
+            slow_lim,
+        )
+        .unwrap();
+    let r4 = j4
+        .recv_blocking()
+        .unwrap()
+        .finish(
+            &slow_fx.index,
+            &mut slow_sess,
+            &slow_fx.selected,
+            slow_scope,
+        )
+        .unwrap();
+    assert_eq!(r4.toasts.len(), 1);
+    let j5_err = j5.recv_blocking().err().expect("queued J5 must time out");
+    assert_eq!(j5_err.error_code(), ErrorCode::Timeout);
+    let r6 = j6
+        .recv_blocking()
+        .expect("sibling J6 must succeed after queued J5 timeout")
+        .finish(
+            &slow_fx.index,
+            &mut slow_sess,
+            &slow_fx.selected,
+            slow_scope,
+        )
+        .unwrap();
+    assert_eq!(r6.toasts, vec!["quick:ok"]);
+    slow_sess.expire();
+    assert!(
+        slow_sess.is_enabled(&slow_fx.owner) && slow_sess.is_active(),
+        "session must stay healthy after queued timeout"
+    );
+
+    // Path C: In-flight local single-call cancellation resets torn VM without faulting lane/session.
+    let inflight_fx = SignedScriptFixture::install(
+        "demo.inflight.cancel",
+        "0.0.1",
+        cmd_script_manifest(
+            "demo.inflight.cancel",
+            "Inflight Cancel",
+            &["notifications"],
+            &[("demo.spin", "Spin"), ("demo.fast", "Fast")],
+        ),
+        r#"
+let poisoned = "clean";
+export function run(iris) {
+  poisoned = "dirty";
+  let acc = 0;
+  for (let i = 0; i < 400000; i++) { acc += i & 1; }
+  poisoned = "clean";
+  iris.ui.toast(`run:${acc}`);
+}
+export function activate(iris) {
+  iris.ui.toast(`state:${poisoned}`);
+}
+"#,
+    );
+    let inflight_scope = Scope::normal(1, 43, 1, 1);
+    let (mut inf_sess, inf_grants) =
+        inflight_fx.grant_caps(inflight_scope, &[Capability::Notifications]);
+    let big_lim = Limits {
+        max_steps: 5_000_000,
+        timeout: Duration::from_secs(10),
+        ..Limits::default()
+    };
+    let running = inflight_fx
+        .submit_cmd(
+            &mut runner,
+            &mut inf_sess,
+            "demo.spin",
+            Some(EntryExport::Run),
+            inflight_scope,
+            (inf_grants[0].0, &inf_grants[0].1),
+            &[],
+            big_lim,
+        )
+        .unwrap();
+    let follow_up = inflight_fx
+        .submit_cmd(
+            &mut runner,
+            &mut inf_sess,
+            "demo.fast",
+            Some(EntryExport::Activate),
+            inflight_scope,
+            (inf_grants[0].0, &inf_grants[0].1),
+            &[],
+            big_lim,
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+    running.cancel_token().cancel();
+    let cancelled_err = running
+        .recv_blocking()
+        .err()
+        .expect("locally cancelled call must fail with Cancelled");
+    assert_eq!(cancelled_err.error_code(), ErrorCode::Cancelled);
+    let follow_eff = follow_up
+        .recv_blocking()
+        .expect("follow-up call on same session must succeed")
+        .finish(
+            &inflight_fx.index,
+            &mut inf_sess,
+            &inflight_fx.selected,
+            inflight_scope,
+        )
+        .unwrap();
+    assert_eq!(
+        follow_eff.toasts,
+        vec!["state:clean"],
+        "torn VM globals must be reset without faulting session"
+    );
+    inf_sess.expire();
+    assert!(inf_sess.is_enabled(&inflight_fx.owner) && inf_sess.is_active());
+
+    // Normal control: genuine sandbox trap (StepLimitExceeded) still faults the lane & session.
+    let trap_fx = SignedScriptFixture::install(
+        "demo.trap.fault",
+        "0.0.1",
+        cmd_script_manifest(
+            "demo.trap.fault",
+            "Trap Fault",
+            &["notifications"],
+            &[("demo.loop", "Loop")],
+        ),
+        "export function run() { while (true) {} }",
+    );
+    let trap_scope = Scope::normal(1, 44, 1, 1);
+    let (mut trap_sess, trap_grants) = trap_fx.grant_caps(trap_scope, &[Capability::Notifications]);
+    let trap_err = trap_fx
+        .submit_cmd(
+            &mut runner,
+            &mut trap_sess,
+            "demo.loop",
+            Some(EntryExport::Run),
+            trap_scope,
+            (trap_grants[0].0, &trap_grants[0].1),
+            &[],
+            Limits {
+                max_steps: 1_000,
+                ..Limits::default()
+            },
+        )
+        .unwrap()
+        .recv_blocking()
+        .err()
+        .unwrap();
+    assert!(trap_err.is_sandbox_trap());
+    trap_sess.expire();
+    assert!(!trap_sess.is_enabled(&trap_fx.owner));
+
+    runner.shutdown().unwrap();
+}
+
+#[test]
+fn revoking_extra_grant_synchronously_cancels_in_flight_script_call_and_close_clears_media_state() {
+    let script = r#"
+export function panel(ui, iris) {
+  const n = iris.state.media.get("clicks", 0);
+  return createElement(
+    ui.Section,
+    { title: "Revoke Test" },
+    createElement(ui.Text, { id: "status", label: `Clicks: ${n}` }),
+    createElement(ui.Button, {
+      id: "inc",
+      label: "Increment",
+      onClick: () => {
+        iris.state.media.update("clicks", 0, (v) => v + 1);
+      },
+    }),
+    createElement(ui.Button, {
+      id: "slow",
+      label: "Slow",
+      onClick: () => {
+        let acc = 0;
+        for (let i = 0; i < 400000; i++) { acc += i & 1; }
+        iris.state.media.set("clicks", 99 + (acc & 0));
+      },
+    }),
+  );
+}
+"#;
+    let fx = SignedScriptFixture::install(
+        "demo.extra.revoke",
+        "0.0.1",
+        base_script_manifest(
+            "demo.extra.revoke",
+            "Extra Revoke",
+            &["ui_sidebar", "read_state", "notifications"],
+        ),
+        script,
+    );
+    let scope_a = Scope::normal(1, 50, 1, 1);
+    let scope_b = Scope::normal(1, 51, 2, 1);
+    let caps = [
+        Capability::UiSidebar,
+        Capability::ReadState,
+        Capability::Notifications,
+    ];
+    let mut runner = Runner::default();
+    let (mut sess_a, ga) = fx.grant_caps(scope_a, &caps);
+    let (mut sess_b, gb) = fx.grant_caps(scope_b, &caps);
+
+    let panel_a = fx
+        .exec_panel(
+            &mut runner,
+            &mut sess_a,
+            "p",
+            scope_a,
+            (ga[0].0, &ga[0].1),
+            &ga[1..],
+        )
+        .unwrap();
+    let panel_b = fx
+        .exec_panel(
+            &mut runner,
+            &mut sess_b,
+            "p",
+            scope_b,
+            (gb[0].0, &gb[0].1),
+            &gb[1..],
+        )
+        .unwrap();
+
+    // Seed both windows' MediaStateStore with clicks=1.
+    let ControlAction::Callback(cb_inc_a) = panel_a.output.controls[1].action else {
+        panic!("expected inc callback");
+    };
+    let ControlAction::Callback(cb_slow_a) = panel_a.output.controls[2].action else {
+        panic!("expected slow callback");
+    };
+    let ControlAction::Callback(cb_inc_b) = panel_b.output.controls[1].action else {
+        panic!("expected inc callback b");
+    };
+    fx.exec_cb(
+        &mut runner,
+        &mut sess_a,
+        &panel_a.session_token,
+        cb_inc_a,
+        scope_a,
+        (ga[0].0, &ga[0].1),
+        &ga[1..],
+    )
+    .unwrap();
+    fx.exec_cb(
+        &mut runner,
+        &mut sess_b,
+        &panel_b.session_token,
+        cb_inc_b,
+        scope_b,
+        (gb[0].0, &gb[0].1),
+        &gb[1..],
+    )
+    .unwrap();
+    assert_eq!(
+        runner
+            .media_state()
+            .get("demo.extra.revoke", MediaStateKey::new(50, 1), "clicks"),
+        Some(json!(1))
+    );
+
+    // Submit slow callback using extra grant ReadState, then revoke ReadState while in-flight.
+    let pending = runner
+        .submit_script_callback(
+            &fx.index,
+            &mut sess_a,
+            fx.installation(),
+            ScriptCallbackRequest {
+                owner: &fx.owner,
+                token: &panel_a.session_token,
+                callback_id: cb_slow_a,
+                scope: scope_a,
+                primary: (ga[0].0, &ga[0].1),
+                extra_grants: &ga[1..],
+                deadline: later(),
+                limits: Limits {
+                    max_steps: 5_000_000,
+                    timeout: Duration::from_secs(10),
+                    ..Limits::default()
+                },
+            },
+        )
+        .unwrap();
+    let call_cancel = pending.cancel_token();
+    assert!(!call_cancel.is_cancelled());
+    sess_a.revoke(Capability::ReadState);
+    assert!(
+        call_cancel.is_cancelled(),
+        "revoking extra grant ReadState must synchronously cancel in-flight script Call"
+    );
+    let err = pending
+        .recv_blocking()
+        .err()
+        .expect("cancelled callback must abort");
+    assert_eq!(err.error_code(), ErrorCode::Cancelled);
+
+    // Closing session A clears window 50 load 1 MediaStateStore without touching sibling window 51.
+    runner.close_script_session(&panel_a.session_token);
+    assert_eq!(
+        runner
+            .media_state()
+            .get("demo.extra.revoke", MediaStateKey::new(50, 1), "clicks"),
+        None,
+        "close_script_session must clear that session's MediaStateStore"
+    );
+    assert_eq!(
+        runner
+            .media_state()
+            .get("demo.extra.revoke", MediaStateKey::new(51, 1), "clicks"),
+        Some(json!(1)),
+        "sibling window MediaStateStore must remain intact"
+    );
+
+    runner.shutdown().unwrap();
+}

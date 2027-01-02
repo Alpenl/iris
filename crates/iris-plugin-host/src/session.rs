@@ -20,6 +20,7 @@ enum State {
 #[derive(Clone)]
 pub struct Call {
     binding: Binding,
+    extra_bindings: Arc<[Binding]>,
     deadline: Deadline,
     cancel: CancelToken,
     worker: CancelToken,
@@ -296,9 +297,26 @@ impl Session {
         actual: Access,
         deadline: Instant,
     ) -> Result<Call, ErrorCode> {
+        self.begin_with_grants(index, binding, &[], scope, actual, deadline)
+    }
+
+    pub(crate) fn begin_with_grants(
+        &mut self,
+        index: &ManifestIndex,
+        binding: &Binding,
+        extra_grants: &[(Access, Binding)],
+        scope: Scope,
+        actual: Access,
+        deadline: Instant,
+    ) -> Result<Call, ErrorCode> {
         self.expire();
         self.validate(index, binding, scope, actual)?;
-        let deadline = Deadline::at(deadline.min(binding.expires().instant()));
+        let mut end = deadline.min(binding.expires().instant());
+        for (extra_access, extra_binding) in extra_grants {
+            self.validate(index, extra_binding, scope, *extra_access)?;
+            end = end.min(extra_binding.expires().instant());
+        }
+        let deadline = Deadline::at(end);
         if deadline.is_expired() {
             return Err(ErrorCode::Timeout);
         }
@@ -317,8 +335,10 @@ impl Session {
         let State::Running(worker) = &self.state else {
             return Err(ErrorCode::BadState);
         };
+        let extra_bindings: Arc<[Binding]> = extra_grants.iter().map(|(_, b)| b.clone()).collect();
         let call = Call {
             binding: binding.clone(),
+            extra_bindings,
             deadline,
             // A background shutdown cannot wait for the owning UI to poll
             // the session. Interrupt blocked readers as well as the guest.
@@ -328,6 +348,20 @@ impl Session {
         };
         self.pending.push(call.clone());
         Ok(call)
+    }
+
+    fn validate_call(
+        &self,
+        index: &ManifestIndex,
+        call: &Call,
+        scope: Scope,
+        actual: Access,
+    ) -> Result<(), ErrorCode> {
+        self.validate(index, &call.binding, scope, actual)?;
+        for extra in call.extra_bindings.iter() {
+            self.validate(index, extra, scope, extra.access())?;
+        }
+        Ok(())
     }
 
     /// Consume the reply once, including rejected attempts. Never carry the
@@ -341,7 +375,7 @@ impl Session {
         effect: impl FnOnce() -> T,
     ) -> Result<T, ErrorCode> {
         let pending = self.take(call);
-        if let Err(error) = self.validate(index, &call.binding, scope, actual) {
+        if let Err(error) = self.validate_call(index, call, scope, actual) {
             if let Some(rejected) = pending {
                 rejected.cancel.cancel();
             }
@@ -389,13 +423,16 @@ impl Session {
 
     fn retire(&mut self) {
         self.pending.retain(|call| {
-            let access = call.binding.access();
+            let holds = |binding: &Binding| {
+                let access = binding.access();
+                self.grants
+                    .get(&(access.capability, access.requester))
+                    .is_some_and(|g| g.same_grant(binding))
+            };
             let keep = !call.deadline.is_expired()
                 && !call.cancel.is_cancelled()
-                && self
-                    .grants
-                    .get(&(access.capability, access.requester))
-                    .is_some_and(|g| g.same_grant(&call.binding));
+                && holds(&call.binding)
+                && call.extra_bindings.iter().all(holds);
             if !keep {
                 call.cancel.cancel();
             }

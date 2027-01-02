@@ -1344,3 +1344,180 @@ fn bench_hotspot_script_panel() {
         "[BENCH AFTER] script_panel_200_frames_1500_ctrls = {frame_ms:?}, script_panel_50_rerenders_1500_ctrls = {reconcile_ms:?}"
     );
 }
+
+#[test]
+fn per_item_permission_revoke_clears_media_state_and_prevents_regrant_leak() {
+    let mut env = SignedScriptEnv::new();
+    let owner = env.install_vector(
+        "demo.counter",
+        "0.0.1",
+        COUNTER_PKG,
+        COUNTER_SHA,
+        &COUNTER_SIG,
+    );
+    let (win_a, win_b) = (
+        env.center.allocate_window_id(),
+        env.center.allocate_window_id(),
+    );
+    let panel_caps = [
+        Capability::UiSidebar,
+        Capability::ReadState,
+        Capability::Notifications,
+    ];
+    let key_a = iris_plugin_host::script::MediaStateKey::new(win_a, 1);
+    let key_b = iris_plugin_host::script::MediaStateKey::new(win_b, 1);
+
+    // 1. Change::Revoke(Capability::ReadState) must clear MediaStateStore so re-grant starts clean.
+    let lease_a = issue_panel_lease(&mut env.center, &owner, win_a, 10, 1, &panel_caps);
+    let _ = step_counter(&mut env.center, win_a, 1, &lease_a, "demo.counter", 0);
+    assert_eq!(
+        env.center
+            .media_state()
+            .get("demo.counter", key_a, "clicks"),
+        Some(serde_json::json!(1))
+    );
+
+    let snap = env
+        .center
+        .snapshot(ProfileMode::Normal, Filters::default(), Some(&owner));
+    assert!(env.center.apply(
+        ProfileMode::Normal,
+        &snap,
+        Change::Revoke(Capability::ReadState)
+    ));
+    assert_eq!(
+        env.center
+            .media_state()
+            .get("demo.counter", key_a, "clicks"),
+        None,
+        "Change::Revoke(ReadState) must clear MediaStateStore"
+    );
+    assert!(!env.center.lease_active(KEY, &lease_a));
+
+    let regranted = issue_panel_lease(&mut env.center, &owner, win_a, 11, 1, &panel_caps);
+    let (re_render, _) = step_counter(&mut env.center, win_a, 2, &regranted, "demo.counter", 0);
+    assert_eq!(
+        env.center
+            .media_state()
+            .get("demo.counter", key_a, "clicks"),
+        Some(serde_json::json!(1))
+    );
+
+    // 2. revoke_plugin_permission(UiSidebar) also clears MediaStateStore and invalidates the lease.
+    assert!(env.center.revoke_plugin_permission(
+        ProfileMode::Normal,
+        "demo.counter",
+        Capability::UiSidebar
+    ));
+    assert_eq!(
+        env.center
+            .media_state()
+            .get("demo.counter", key_a, "clicks"),
+        None,
+        "revoke_plugin_permission(UiSidebar) must clear MediaStateStore"
+    );
+    env.center.close_script_session(&re_render.session_token);
+    env.center.release_activation(&regranted.id);
+
+    // 3. Normal control & close_script_session isolation across sibling windows.
+    let lease_a2 = issue_panel_lease(&mut env.center, &owner, win_a, 12, 1, &panel_caps);
+    let lease_b = issue_panel_lease(&mut env.center, &owner, win_b, 13, 1, &panel_caps);
+    let (render_a2, _) = step_counter(&mut env.center, win_a, 3, &lease_a2, "demo.counter", 0);
+    let _ = step_counter(&mut env.center, win_b, 1, &lease_b, "demo.counter", 0);
+
+    env.center.close_script_session(&render_a2.session_token);
+    assert_eq!(
+        env.center
+            .media_state()
+            .get("demo.counter", key_a, "clicks"),
+        None,
+        "closing window A session must clear window A media state"
+    );
+    assert_eq!(
+        env.center
+            .media_state()
+            .get("demo.counter", key_b, "clicks"),
+        Some(serde_json::json!(1)),
+        "sibling window B media state must remain intact"
+    );
+
+    env.center.take_runner().shutdown().unwrap();
+}
+
+#[test]
+fn script_phase_and_load_retirement_reclaim_failed_and_stopped_media() {
+    // Counterexample: Phase::Failed (playback failure or WebDAV stop/revocation) and
+    // Phase::Closed must disallow script panel mounting/activation.
+    assert!(!script_phase_allowed(Phase::Failed));
+    assert!(!script_phase_allowed(Phase::Closed));
+    // Normal controls: active/empty/ended phases remain eligible.
+    for allowed in [
+        Phase::Empty,
+        Phase::Opening,
+        Phase::Playing,
+        Phase::Paused,
+        Phase::Ended,
+    ] {
+        assert!(script_phase_allowed(allowed), "{allowed:?} must be allowed");
+    }
+
+    // Load-generation retirement reclaims target window's MediaStateStore, token, and lease
+    // while keeping sibling window isolated.
+    let mut env = SignedScriptEnv::new();
+    let owner = env.install_vector(
+        "demo.counter",
+        "0.0.1",
+        COUNTER_PKG,
+        COUNTER_SHA,
+        &COUNTER_SIG,
+    );
+    let (win_a, win_b) = (
+        env.center.allocate_window_id(),
+        env.center.allocate_window_id(),
+    );
+    let caps = [
+        Capability::UiSidebar,
+        Capability::ReadState,
+        Capability::Notifications,
+    ];
+    let lease_a = issue_panel_lease(&mut env.center, &owner, win_a, 20, 1, &caps);
+    let lease_b = issue_panel_lease(&mut env.center, &owner, win_b, 21, 1, &caps);
+    let (render_a, cb_a) = step_counter(&mut env.center, win_a, 1, &lease_a, "demo.counter", 0);
+    let _ = step_counter(&mut env.center, win_b, 1, &lease_b, "demo.counter", 0);
+
+    let key_a1 = iris_plugin_host::script::MediaStateKey::new(win_a, 1);
+    let key_b1 = iris_plugin_host::script::MediaStateKey::new(win_b, 1);
+    assert_eq!(
+        env.center
+            .media_state()
+            .get("demo.counter", key_a1, "clicks"),
+        Some(serde_json::json!(1))
+    );
+
+    // Mirrors Desktop::advance_script_media_load -> check_script_panels -> release_panel.
+    env.center.advance_media_load(win_a, 2);
+    env.center.close_script_session(&render_a.session_token);
+    assert!(env.center.release_activation(&lease_a.id));
+
+    assert!(!render_a.session_token.is_live());
+    assert!(!env.center.lease_active(KEY, &lease_a));
+    assert_cb_rejected(&mut env.center, &lease_a, &render_a.session_token, cb_a);
+    assert_eq!(
+        env.center
+            .media_state()
+            .get("demo.counter", key_a1, "clicks"),
+        None
+    );
+    assert_eq!(
+        env.center
+            .media_state()
+            .get("demo.counter", key_b1, "clicks"),
+        Some(serde_json::json!(1))
+    );
+
+    // Reopening media (load_gen = 2) starts cleanly at Count: 0.
+    let lease_a2 = issue_panel_lease(&mut env.center, &owner, win_a, 22, 2, &caps);
+    let _ = step_counter(&mut env.center, win_a, 2, &lease_a2, "demo.counter", 0);
+
+    env.center.take_runner().shutdown().unwrap();
+}

@@ -1097,8 +1097,13 @@ impl PluginCenter {
                 }
             })
             .is_some();
-        if applied && change == Change::Disable {
-            self.retire_owner_services(owner);
+        if applied {
+            match change {
+                Change::Disable => self.retire_owner_services(owner),
+                Change::Revoke(_) => {
+                    self.runner.media_state().clear_plugin(owner.id());
+                }
+            }
         }
         applied
     }

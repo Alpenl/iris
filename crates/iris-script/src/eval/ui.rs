@@ -10,6 +10,9 @@ use crate::{
 use std::sync::{Arc, OnceLock};
 
 const MAX_UI_DEPTH: usize = 32;
+const CONTROL_ENTRY_BYTES: usize = 64;
+const VIEWER_BLOCK_ENTRY_BYTES: usize = 32;
+const LAYOUT_ENTRY_BYTES: usize = 24;
 
 struct UiKeys {
     ui_proto: JsObject,
@@ -72,10 +75,50 @@ fn ui_keys() -> &'static UiKeys {
     })
 }
 
-#[derive(Default)]
 struct UiWalk {
     text_auto_idx: usize,
     visited: usize,
+    output_bytes: usize,
+    output_limit: usize,
+}
+
+impl UiWalk {
+    fn new(output_limit: usize) -> Self {
+        Self {
+            text_auto_idx: 0,
+            visited: 0,
+            output_bytes: 0,
+            output_limit,
+        }
+    }
+
+    #[inline]
+    fn check_additional(&self, bytes: usize) -> Result<(), ScriptError> {
+        if self.output_bytes.saturating_add(bytes) > self.output_limit {
+            return Err(ScriptError::HeapLimitExceeded {
+                limit: self.output_limit,
+            });
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn charge_bytes(&mut self, bytes: usize) -> Result<(), ScriptError> {
+        let next = self.output_bytes.saturating_add(bytes);
+        if next > self.output_limit {
+            return Err(ScriptError::HeapLimitExceeded {
+                limit: self.output_limit,
+            });
+        }
+        self.output_bytes = next;
+        Ok(())
+    }
+
+    #[inline]
+    fn alloc_str(&mut self, s: &str) -> Result<String, ScriptError> {
+        self.charge_bytes(s.len())?;
+        Ok(s.to_owned())
+    }
 }
 
 fn str_prop<'a>(obj: &'a JsObject, key: &str) -> Option<&'a str> {
@@ -358,14 +401,14 @@ impl Vm {
         host: &mut dyn HostBridge,
     ) -> Result<PanelOutput, ScriptError> {
         let mut output = PanelOutput::default();
-        let mut walk = UiWalk::default();
+        let mut walk = UiWalk::new(self.limits.max_heap_bytes);
         match value {
             Value::Element(_) | Value::Array(_) => {
                 self.collect_panel_value(value, &mut output, &mut walk, 0, host)?;
             }
             Value::Object(oid) => {
                 if let Some(t) = str_prop(self.heap.obj(*oid), "title") {
-                    output.title = Some(t.to_owned());
+                    output.title = Some(walk.alloc_str(t)?);
                 }
                 if let Some(Value::Array(layout_id)) = self.heap.obj(*oid).get("layout").cloned() {
                     let len = self.heap.arr(layout_id).len();
@@ -377,7 +420,8 @@ impl Vm {
                                 "panel layout entries must be strings",
                             ));
                         };
-                        output.layout.push(slot.to_string());
+                        walk.charge_bytes(LAYOUT_ENTRY_BYTES)?;
+                        output.layout.push(walk.alloc_str(slot)?);
                     }
                 }
                 let mut found = false;
@@ -388,7 +432,7 @@ impl Vm {
                     }
                 }
                 if !found && self.heap.obj(*oid).contains_key("id") {
-                    self.push_control(&mut output.controls, *oid, None, &mut walk.text_auto_idx)?;
+                    self.push_control(&mut output.controls, *oid, None, &mut walk)?;
                 }
             }
             _ => {
@@ -405,10 +449,10 @@ impl Vm {
         controls: &mut Vec<ControlDescriptor>,
         oid: ObjId,
         hint: Option<(UiKind, String)>,
-        text_auto_idx: &mut usize,
+        walk: &mut UiWalk,
     ) -> Result<(), ScriptError> {
         self.check_collection_len(controls.len().saturating_add(1))?;
-        let desc = self.extract_descriptor_from_object(oid, hint, text_auto_idx)?;
+        let desc = self.extract_descriptor_from_object(oid, hint, walk)?;
         controls.push(desc);
         Ok(())
     }
@@ -436,9 +480,7 @@ impl Vm {
                 }
                 Ok(())
             }
-            Value::Object(oid) => {
-                self.push_control(&mut output.controls, *oid, None, &mut walk.text_auto_idx)
-            }
+            Value::Object(oid) => self.push_control(&mut output.controls, *oid, None, walk),
             Value::Element(eid) => {
                 self.charge_ui_node(&mut walk.visited, host)?;
                 let (kind, props, child_len) = {
@@ -446,19 +488,19 @@ impl Vm {
                     (e.kind, e.props, e.children.len())
                 };
                 if matches!(kind, UiKind::Button | UiKind::Toggle | UiKind::Text) {
-                    let text = self.collect_inline_text(*eid, child_len, host)?;
+                    let text = self.collect_inline_text(*eid, child_len, walk, host)?;
                     return self.push_control(
                         &mut output.controls,
                         props,
                         Some((kind, text)),
-                        &mut walk.text_auto_idx,
+                        walk,
                     );
                 }
                 if kind == UiKind::Section
                     && output.title.is_none()
                     && let Some(t) = str_prop(self.heap.obj(props), "title")
                 {
-                    output.title = Some(t.to_owned());
+                    output.title = Some(walk.alloc_str(t)?);
                 }
                 for i in 0..child_len {
                     let child = self.heap.element(*eid).children[i].clone();
@@ -476,14 +518,23 @@ impl Vm {
         &mut self,
         eid: ElemId,
         child_len: usize,
+        walk: &UiWalk,
         host: &mut dyn HostBridge,
     ) -> Result<String, ScriptError> {
         let mut buf = String::new();
         for i in 0..child_len {
             self.step(host)?;
             match &self.heap.element(eid).children[i] {
-                Value::String(s) => self.push_bounded(&mut buf, &s.clone())?,
-                Value::Number(n) => self.push_bounded(&mut buf, &format_js_number(*n))?,
+                Value::String(s) => {
+                    let s = s.clone();
+                    walk.check_additional(buf.len().saturating_add(s.len()))?;
+                    self.push_bounded(&mut buf, &s)?;
+                }
+                Value::Number(n) => {
+                    let formatted = format_js_number(*n);
+                    walk.check_additional(buf.len().saturating_add(formatted.len()))?;
+                    self.push_bounded(&mut buf, &formatted)?;
+                }
                 _ => {}
             }
         }
@@ -494,20 +545,23 @@ impl Vm {
         &mut self,
         oid: ObjId,
         hint: Option<(UiKind, String)>,
-        text_auto_idx: &mut usize,
+        walk: &mut UiWalk,
     ) -> Result<ControlDescriptor, ScriptError> {
+        walk.charge_bytes(CONTROL_ENTRY_BYTES)?;
         let obj = self.heap.obj(oid);
-        let role = str_prop(obj, "role")
-            .map(str::to_owned)
-            .or_else(|| hint.as_ref().map(|(k, _)| k.role().to_owned()))
-            .unwrap_or_else(|| "button".to_owned());
+        let role_str = str_prop(obj, "role")
+            .or_else(|| hint.as_ref().map(|(k, _)| k.role()))
+            .unwrap_or("button");
+        let role = walk.alloc_str(role_str)?;
         let is_text = role == "text";
         let id = match obj.get("id") {
-            Some(Value::String(s)) if !s.trim().is_empty() => s.to_string(),
+            Some(Value::String(s)) if !s.trim().is_empty() => walk.alloc_str(s)?,
             None if is_text => {
-                let idx = *text_auto_idx;
-                *text_auto_idx += 1;
-                format!("text-{idx}")
+                let idx = walk.text_auto_idx;
+                walk.text_auto_idx += 1;
+                let auto_id = format!("text-{idx}");
+                walk.charge_bytes(auto_id.len())?;
+                auto_id
             }
             _ => {
                 return Err(ScriptError::invalid_control(format!(
@@ -519,13 +573,13 @@ impl Vm {
         let fallback_text =
             str_prop(obj, "text").or((!child_text.is_empty()).then_some(child_text));
         let label = match obj.get("label") {
-            Some(Value::String(s)) => s.to_string(),
+            Some(Value::String(s)) => walk.alloc_str(s)?,
             Some(_) => {
                 return Err(ScriptError::invalid_control(format!(
                     "control `{id}` label must be a string"
                 )));
             }
-            None => fallback_text.unwrap_or_default().to_owned(),
+            None => walk.alloc_str(fallback_text.unwrap_or_default())?,
         };
         if !is_text && label.trim().is_empty() {
             return Err(ScriptError::invalid_control(format!(
@@ -533,13 +587,18 @@ impl Vm {
             )));
         }
         let value = match obj.get("value") {
-            Some(Value::String(s)) => Some(s.to_string()),
-            Some(Value::Number(n)) => Some(format_js_number(*n)),
-            Some(Value::Bool(b)) => Some(b.to_string()),
+            Some(Value::String(s)) => Some(walk.alloc_str(s)?),
+            Some(Value::Number(n)) => {
+                let formatted = format_js_number(*n);
+                walk.charge_bytes(formatted.len())?;
+                Some(formatted)
+            }
+            Some(Value::Bool(b)) => Some(walk.alloc_str(if *b { "true" } else { "false" })?),
             Some(Value::Undefined | Value::Null) | None => is_text
                 .then_some(fallback_text)
                 .flatten()
-                .map(str::to_owned),
+                .map(|s| walk.alloc_str(s))
+                .transpose()?,
             _ => {
                 return Err(ScriptError::invalid_control(format!(
                     "control `{id}` value must be a primitive"
@@ -547,7 +606,7 @@ impl Vm {
             }
         };
         let description = match obj.get("description") {
-            Some(Value::String(s)) => Some(s.to_string()),
+            Some(Value::String(s)) => Some(walk.alloc_str(s)?),
             Some(Value::Undefined | Value::Null) | None => None,
             _ => {
                 return Err(ScriptError::invalid_control(format!(
@@ -584,7 +643,7 @@ impl Vm {
                 )));
             }
             (None, Some(Value::String(cmd))) if !cmd.trim().is_empty() => {
-                ControlAction::Command(cmd.to_string())
+                ControlAction::Command(walk.alloc_str(cmd)?)
             }
             (None, Some(Value::String(_))) => {
                 return Err(ScriptError::invalid_control(format!(
@@ -627,7 +686,7 @@ impl Vm {
         host: &mut dyn HostBridge,
     ) -> Result<ViewerOutput, ScriptError> {
         let mut output = ViewerOutput::default();
-        let mut walk = UiWalk::default();
+        let mut walk = UiWalk::new(self.limits.max_heap_bytes);
         self.collect_viewer_value(value, &mut output, &mut walk, 0, host)?;
         Ok(output)
     }
@@ -635,10 +694,28 @@ impl Vm {
     fn push_viewer_block(
         &self,
         output: &mut ViewerOutput,
-        kind: String,
+        walk: &mut UiWalk,
+        kind: &str,
+        text: &str,
+    ) -> Result<(), ScriptError> {
+        self.check_collection_len(output.blocks.len().saturating_add(1))?;
+        walk.charge_bytes(VIEWER_BLOCK_ENTRY_BYTES)?;
+        let kind = walk.alloc_str(kind)?;
+        let text = walk.alloc_str(text)?;
+        output.blocks.push(ViewerBlock { kind, text });
+        Ok(())
+    }
+
+    fn push_viewer_block_charged(
+        &self,
+        output: &mut ViewerOutput,
+        walk: &mut UiWalk,
+        kind: &str,
         text: String,
     ) -> Result<(), ScriptError> {
         self.check_collection_len(output.blocks.len().saturating_add(1))?;
+        walk.charge_bytes(VIEWER_BLOCK_ENTRY_BYTES)?;
+        let kind = walk.alloc_str(kind)?;
         output.blocks.push(ViewerBlock { kind, text });
         Ok(())
     }
@@ -659,7 +736,7 @@ impl Vm {
         }
         match value {
             Value::Undefined | Value::Null => Ok(()),
-            Value::String(s) => self.push_viewer_block(output, "text".into(), s.to_string()),
+            Value::String(s) => self.push_viewer_block(output, walk, "text", s),
             Value::Array(aid) => {
                 for i in 0..self.heap.arr(*aid).len() {
                     let item = self.heap.arr(*aid)[i].clone();
@@ -674,30 +751,26 @@ impl Vm {
                 };
                 match kind {
                     UiKind::Text => {
-                        let text = match str_prop(self.heap.obj(props), "text")
-                            .or_else(|| str_prop(self.heap.obj(props), "label"))
-                            .map(str::to_owned)
-                        {
-                            Some(t) => t,
-                            None => self.collect_inline_text(*eid, child_len, host)?,
-                        };
-                        self.push_viewer_block(output, "text".into(), text)
+                        let prop_text = str_prop(self.heap.obj(props), "text")
+                            .or_else(|| str_prop(self.heap.obj(props), "label"));
+                        if let Some(t) = prop_text {
+                            self.push_viewer_block(output, walk, "text", t)
+                        } else {
+                            let text = self.collect_inline_text(*eid, child_len, walk, host)?;
+                            walk.charge_bytes(text.len())?;
+                            self.push_viewer_block_charged(output, walk, "text", text)
+                        }
                     }
                     UiKind::Button | UiKind::Toggle => {
-                        let text = self.collect_inline_text(*eid, child_len, host)?;
-                        self.push_control(
-                            &mut output.controls,
-                            props,
-                            Some((kind, text)),
-                            &mut walk.text_auto_idx,
-                        )
+                        let text = self.collect_inline_text(*eid, child_len, walk, host)?;
+                        self.push_control(&mut output.controls, props, Some((kind, text)), walk)
                     }
                     _ => {
                         if kind == UiKind::Section
                             && output.title.is_none()
                             && let Some(t) = str_prop(self.heap.obj(props), "title")
                         {
-                            output.title = Some(t.to_owned());
+                            output.title = Some(walk.alloc_str(t)?);
                         }
                         for i in 0..child_len {
                             let child = self.heap.element(*eid).children[i].clone();
@@ -708,20 +781,21 @@ impl Vm {
                 }
             }
             Value::Object(oid) => {
-                let (title, body, blocks, controls) = {
+                let title = str_prop(self.heap.obj(*oid), "title")
+                    .map(|t| walk.alloc_str(t))
+                    .transpose()?;
+                let body = str_prop(self.heap.obj(*oid), "body")
+                    .map(|b| walk.alloc_str(b))
+                    .transpose()?;
+                let (blocks, controls) = {
                     let obj = self.heap.obj(*oid);
-                    (
-                        str_prop(obj, "title").map(str::to_owned),
-                        str_prop(obj, "body").map(str::to_owned),
-                        obj.get("blocks").cloned(),
-                        obj.get("controls").cloned(),
-                    )
+                    (obj.get("blocks").cloned(), obj.get("controls").cloned())
                 };
                 if let Some(t) = title {
                     output.title = Some(t);
                 }
                 if let Some(b) = body {
-                    self.push_viewer_block(output, "text".into(), b)?;
+                    self.push_viewer_block_charged(output, walk, "text", b)?;
                 }
                 match blocks {
                     Some(Value::Array(aid)) => {
@@ -730,15 +804,13 @@ impl Vm {
                             let item = self.heap.arr(aid)[i].clone();
                             if let Value::Object(boid) = item {
                                 let bobj = self.heap.obj(boid);
-                                let kind = str_prop(bobj, "kind").unwrap_or("text").to_owned();
-                                let text = str_prop(bobj, "text")
-                                    .ok_or_else(|| {
-                                        ScriptError::invalid_output(
-                                            "viewer block object requires string `text`",
-                                        )
-                                    })?
-                                    .to_owned();
-                                self.push_viewer_block(output, kind, text)?;
+                                let kind = str_prop(bobj, "kind").unwrap_or("text");
+                                let text = str_prop(bobj, "text").ok_or_else(|| {
+                                    ScriptError::invalid_output(
+                                        "viewer block object requires string `text`",
+                                    )
+                                })?;
+                                self.push_viewer_block(output, walk, kind, text)?;
                             } else {
                                 self.collect_viewer_value(&item, output, walk, depth + 1, host)?;
                             }
