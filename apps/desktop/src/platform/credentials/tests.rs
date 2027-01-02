@@ -567,9 +567,11 @@ fn header_only_decode_and_slot_locks_prevent_concurrent_read_delete_toctou() {
     use std::sync::{Arc, Barrier};
 
     // 1. Header-only credential validation enforces identical bounds without
-    //    allocating a plaintext secret copy.
+    //    allocating a plaintext secret copy, and ZeroizingBytes transfers cleanly.
     let env = encode_envelope(id(77), b"top-secret-token").unwrap();
-    assert_eq!(decode_envelope_credential(&env), Ok(id(77)));
+    let wrapped = ZeroizingBytes::new(env.clone());
+    assert_eq!(decode_envelope_credential(&wrapped), Ok(id(77)));
+    assert_eq!(wrapped.into_inner(), env);
     assert_eq!(
         decode_envelope_credential(&env[..ENVELOPE_HEADER_BYTES]),
         Err(VaultError::ChangedOrUnreadable)
@@ -662,7 +664,27 @@ fn header_only_decode_and_slot_locks_prevent_concurrent_read_delete_toctou() {
             Ok(true) | Err(VaultError::ChangedOrUnreadable)
         ));
     }
-    // Map prunes dead entries automatically after lock release.
+    // Map prunes dead entries automatically after lock release and after panics.
+    assert!(
+        locks
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    );
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        locks.with_lock(ns, &key, || panic!("simulated vault panic"));
+    }));
+    assert!(panicked.is_err());
+    assert!(
+        locks
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    );
+    // Subsequent lock acquisition on the same slot recovers cleanly (poison-safe).
+    assert_eq!(locks.with_lock(ns, &key, || 42u8), 42);
     assert!(
         locks
             .entries

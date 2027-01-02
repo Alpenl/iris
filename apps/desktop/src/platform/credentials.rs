@@ -104,14 +104,15 @@ impl SlotLocks {
         let release = Release {
             table: self,
             key: k,
-            slot: Some(Arc::clone(&slot)),
+            slot: Some(slot),
         };
-        let _guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        let output = f();
-        drop(_guard);
-        drop(slot);
-        drop(release);
-        output
+        let _guard = release
+            .slot
+            .as_ref()
+            .expect("slot owned until Release drops")
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        f()
     }
 }
 
