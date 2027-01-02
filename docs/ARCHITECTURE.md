@@ -28,7 +28,7 @@ M0-3c/d 的桌面还直接装配 `iris-media`，引用 `iris-base` 的共享文�
 
 - 桌面通过[独立离线 PDF 工作进程](../crates/iris-pdf-worker/src/main.rs)（`iris-pdf-worker`）按页隔离渲染 PDF，主进程不直接解析 PDF 字节。应用启动仅初始化空的 `PdfEngine::default()`（零启动期 `discover_installed()` 或进程拉起）；本地与 WebDAV 打开均无宿主硬编码 PDF 旁路或包 ID 特判，`.pdf` 与无后缀 `%PDF-` 统一走查看器核对流程（`.pptx` 保持 `PPTX_DISABLED`）。仅当经 `InstallStore` + Ed25519 `LocalTrust` 核验、已启用且获用户授权的查看器通过能力匹配（`ViewerSpec::matches(None, b"%PDF-")`）并经 `Runner::submit_viewer` 校验后，才将 `(PluginLease, ReadSource)` 交接给 `Desktop::open_plugin_pdf(...)` 按需探测 `iris-pdf-worker`：宿主只接受位于主可执行文件同目录的常规文件（不检索 `PATH`、当前目录或符号链接），核对 `FileStamp` 与 `iris-pdf-worker.sha256`（macOS `.app` 包封存于 `Contents/Resources/iris-pdf-worker.sha256`）后按页拉起隔离进程，缺失或校验失败一律关闭为不可用；停用、卸载或撤销权限/版本信任时通过 `PluginLease` 与双向 `ReadSource` 取消立即终止在途进程、释放图像并关闭文档视图。macOS 使用 `sandbox-exec` 配合系统 PDFKit；Windows 使用零权限一次性 AppContainer 与 Job Object 配合系统 WinRT `Windows.Data.Pdf`；Linux 预加载系统 `libpoppler-glib.so.8` 与 `libcairo.so.2` 后立即启用 Landlock 空规则集、`PR_SET_NO_NEW_PRIVS`、seccomp-bpf 与 `setrlimit` 自封闭，验证读写与网络均被拒绝后才输出 `IRISPDF1` 就绪握手。
 - [沙箱脚本引擎](../crates/iris-script/src/lib.rs)（`iris-script`，`#![forbid(unsafe_code)]`，仅依赖 `serde`/`serde_json`）以纯 Rust 虚拟机执行 `PackageEntry::Script`（`"entry": "plugin.js"`，与 `"plugin.wasm"` 互斥，共用 Ed25519 `SHA256SUMS` 与 `LocalTrust` 核验；Deno 2.9.9 仅用于离线构建/转译 TS/JSX/TSX，宿主运行期零 Deno 依赖）。[插件宿主](../crates/iris-plugin-host/src/runner/script.rs)在既有 `Lane`（`ThreadRole::PluginPoolWorker` 与 `ThreadRole::WasmEpochTimer`，纯 JS 包不初始化 Wasmtime，不新增 OS 线程）上执行脚本命令、面板与查看器，并按 `(plugin_id, window_id, load_gen)` 维护有界 `MediaStateStore`（同次加载跳转保留、重开复位、多窗隔离、关窗或撤权清空）；声明式工作区预设（`workspace-*`）与已验证脚本面板（`script-panel` / `script-control-*`）共用实时 [`SemanticControlSet`](../apps/desktop/src/ui/semantic_control.rs) 执行一致的无障碍名称、ARIA 角色、焦点、键盘、权限与失效窗口守卫。
-- [受控只读认证 WebDAV 栈](../crates/iris-base/src/net/http_auth.rs)跨三层协作且不新增包依赖边或 OS 线程：`iris_base::net::http_auth`（`#[forbid(unsafe_code)]`）提供 `SecretString`（销毁清零、`Debug` 输出 `"[REDACTED]"`）、`HttpAuth::{Anonymous, Basic, Digest, Auto}`（RFC 7617 Basic 与 RFC 7616 Digest，优先 `SHA-256`/`SHA-256-sess`、回退纯 Rust `MD5`/`MD5-sess`，拒绝 `qop=auth-int` 与注入头）、`account_fingerprint` 及日志/URL 脱敏函数；公网严格限制 `https://`，仅 `HttpDestination::ConfirmedLocal` 允许明文 `http://` 认证。[`iris-plugin-host::webdav::Folder::list_authenticated`](../crates/iris-plugin-host/src/webdav.rs) 与 [`iris-app::resources::http::Remote`](../crates/iris-app/src/resources/http.rs) 均在同一 `NetworkScope` 上最多执行一次 `401` 质询重试（维护 Digest `nc` 并响应 `stale=true` 刷新 nonce，不重发被拒 Basic），严禁重定向（`3xx` 返回 `Denied`）且零后缀预筛，认证来源对 `local_vod_target()` 与 `resume_binding()` 保持 fail-closed。桌面[会话层](../apps/desktop/src/ui/sources/session.rs)将不透明凭据信封写入 `CredentialVault`/`SystemVault`（`Authority::External(External::Source { .. })`），仅在 `VaultError::Unavailable` 时退回会话内存（`ChangedOrUnreadable` 拒绝），绝不暴露明文至磁盘、URL、日志、ARIA、书签或 M3U8；断开、切换账号、关闭、30 分钟到期或 `Drop` 立即取消 `CancelToken`、清零内存凭据并按槽位比对删除凭据库记录。[`Session::open_related`](../apps/desktop/src/ui/sources/session.rs) 负责逐项显式授权同目录 SHA-256 命名关联依赖；[查看器读取器](../apps/desktop/src/ui/plugins/viewers/input.rs)通过 `iris_app::resources::related::RenewingReader` 在总有效期内有界续租（120 秒切片、15 秒余量、最多 16 次，全程守卫 `!source.is_revoked()`），插件始终隔离于地址与凭据之外。
+- [受控只读认证 WebDAV 栈](../crates/iris-base/src/net/http_auth.rs)跨三层协作且不新增包依赖边或 OS 线程：`iris_base::net::http_auth`（`#[forbid(unsafe_code)]`）提供 `SecretString`（销毁清零、`Debug` 输出 `"[REDACTED]"`）、`HttpAuth::{Anonymous, Basic, Digest, Auto}`（RFC 7617 Basic 与 RFC 7616 Digest，优先 `SHA-256`/`SHA-256-sess`、回退纯 Rust `MD5`/`MD5-sess`，拒绝 `qop=auth-int` 与注入头）、`account_fingerprint` 及日志/URL 脱敏函数；公网严格限制 `https://`，仅 `HttpDestination::ConfirmedLocal` 允许明文 `http://` 认证。[`iris-plugin-host::webdav::Folder::list_with_query`](../crates/iris-plugin-host/src/webdav.rs) 与 [`iris-app::resources::http::Remote`](../crates/iris-app/src/resources/http.rs) 均在同一 `NetworkScope` 上最多执行一次 `401` 质询重试（维护 Digest `nc` 并响应 `stale=true` 刷新 nonce，不重发被拒 Basic），严禁重定向（`3xx` 返回 `Denied`）且零后缀预筛，认证来源对 `local_vod_target()` 与 `resume_binding()` 保持 fail-closed。桌面[会话层](../apps/desktop/src/ui/sources/session.rs)将不透明凭据信封写入 `CredentialVault`/`SystemVault`（`Authority::External(External::Source { .. })`），仅在 `VaultError::Unavailable` 时退回会话内存（`ChangedOrUnreadable` 拒绝），绝不暴露明文至磁盘、URL、日志、ARIA、书签或 M3U8；断开、切换账号、关闭、30 分钟到期或 `Drop` 立即取消 `CancelToken`、清零内存凭据并按槽位比对删除凭据库记录。[`Session::open_related`](../apps/desktop/src/ui/sources/session.rs) 负责逐项显式授权同目录 SHA-256 命名关联依赖；[查看器读取器](../apps/desktop/src/ui/plugins/viewers/input.rs)通过 `iris_app::resources::related::RenewingReader` 在总有效期内有界续租（120 秒切片、15 秒余量、最多 16 次，全程守卫 `!source.is_revoked()`），插件始终隔离于地址与凭据之外。
 
 ```text
 apps/desktop/                  iris，GPUI、平台桥接、原生画面与装配
@@ -195,7 +195,7 @@ Rust 业务包名用 `iris-` 前缀和短横线，入口、维护工具按表命
 
 ### 网络、下载与虚拟文件系统
 
-- **文件与内容来源**　分开 Source 的信息流、播放列表和搜索语义，与虚拟文件系统的目录和节点语义。两者可产出受控 Resource。文件节点用来源内稳定标识和修订号，支持按能力列目录、查询元数据、打开、区间读取和关联文件解析。宿主只读 WebDAV 适配器（`Folder::list_authenticated`）不根据宿主支持的媒体后缀丢弃文件，`.pdf`、无后缀文件及 `.cards` 等未知格式均交由宿主按查看器和打开意图过滤。延续分页、目录与内存预算。原生本地访问保留直接路径，首版虚拟挂载只读，写入使用显式授权的目标操作。ZIP/CBZ 先做受限只读容器，远端具备随机读取能力时按目录与条目取数，整包暂存需考虑成本和授权。
+- **文件与内容来源**　分开 Source 的信息流、播放列表和搜索语义，与虚拟文件系统的目录和节点语义。两者可产出受控 Resource。文件节点用来源内稳定标识和修订号，支持按能力列目录、查询元数据、打开、区间读取和关联文件解析。宿主只读 WebDAV 适配器（`Folder::list_with_query`）不根据宿主支持的媒体后缀丢弃文件，`.pdf`、无后缀文件及 `.cards` 等未知格式均交由宿主按查看器和打开意图过滤。延续分页、目录与内存预算。原生本地访问保留直接路径，首版虚拟挂载只读，写入使用显式授权的目标操作。ZIP/CBZ 先做受限只读容器，远端具备随机读取能力时按目录与条目取数，整包暂存需考虑成本和授权。
 - **网络职责**　来源插件处理账号、目录、业务和续期。宿主处理代理、连接、目的地校验、凭据隔离、超时、重试、限流和流量计量。网络授权按资料、账号（认证 WebDAV 绑定 `account_fingerprint` 到 `ResourceId.account`）、安装身份、用途及目标约束：`HttpAuth::{Anonymous, Basic, Digest, Auto}` 强制公网 `https://` 或显式 `ConfirmedLocal` 本地 HTTP，同一 `NetworkScope` 最多一次 `401` 重试并严禁重定向（`3xx` 直接拒绝），认证凭据由 `CredentialVault`/`SystemVault` 保管（不可用时仅存本会话内存，零明文落盘/URL/日志/ARIA/书签/M3U8），网盘凭据绝不交给查看器。提供离线、按系统网络和受限网络策略，模型自动更新与预取默认让位。保留[不同播放器中继的独立生命周期](https://github.com/Alpenl/iris/blob/a0453e73/docs/ARCHITECTURE.md#L352-L365)。
 - **共享读取**　仅在授权域、来源实例、稳定资源、版本、字节表示、范围和响应缓存规则均匹配时合并读取。每个消费者独立持有权限、游标与取消权。播放跳转抢占预取。按资源和用途计算仍有权使用它的读者。最后一位退出或失去授权时取消该项请求，释放共用的临时缓存、续期状态与锁。其他视图仍开着也不能保留失权项。不把临时凭据、URL 或文件大小当作长期身份。尊重 Vary 与 no-store。预览缓存不能自动转为可保存副本。
 - **关联文件**　宿主以已授权根资源、修订、用途和请求方为上下文解析依赖。核实来源、账号、容器与路径边界，再对所需子资源逐项判定，可汇总展示给用户确认（如 WebDAV 会话中通过 `Session::open_related` 逐项勾选同级 SHA-256 命名依赖，未勾选条目传 `None` 保持未授权）。只返回获准对象的限时只读句柄。外部来源另验，不传递原始凭据。限制层数、文件数、累计字节与展开成本，检测循环引用。依赖同一版本的文件须由根文件绑定的修订清单或可信快照证明一致。逐个核对 ETag 无法排除枚举或最后一次核对途中的替换。只验证已获准集合，无法确认时停止组合并说明原因，可选项可标明缺失后省略。打开单个模型不授予目录浏览权。
@@ -224,7 +224,7 @@ Windows、macOS、Linux 共用业务模型、资料、播放规则、授权语�
 
 ## 基线实现
 
-以下记录 a0453e73 的运行代码与平台经验。旧模块名、线程登记、Wasm ABI、文件格式和两平台历史结论只适用于该基线。替换某项实现时，同步迁移对应检查和现行说明，历史证据沿用原提交。
+以下记录 a0453e73 的运行代码与平台经验。旧模块名、Wasm ABI、文件格式和两平台历史结论只适用于该基线；其中[第 6 节线程登记表](#6-并发模型线程清单与预算)同时作为现行 Next 分支 `IRIS-ARCH-009` 强校验的唯一真源（明确区分 9 类现行 Next 生产活跃线程与 14 类基线保留枚举）。替换某项实现时，同步迁移对应检查和现行说明，历史证据沿用原提交。
 
 **文档勘误 · 2026-12-29。** 以下两处基线概览原记接口 0.1.5、SDK 0.4.0。复核冻结源码的[接口常量](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-api/src/lib.rs#L66)及 [SDK 清单](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-plugin-sdk/Cargo.toml#L3)，该提交两者均为 0.0.9。历史发布记录与协议代次不变。
 
@@ -598,33 +598,33 @@ DirectHttp、RandomAccess、VirtualManifest 共用受控播放准入。远端及
 
 ## 6. 并发模型、线程清单与预算
 
-所有生产环境的 OS 线程均在 `crates/iris-base/src/rt/mod.rs` 中由 `ThreadRole` 集中登记，并通过 `spawn_thread` / `spawn_thread_named` 创建。`scripts/check-project.py` 在静态检查阶段禁止 `crates/iris-base/src/rt/mod.rs` 以外的生产代码直接调用 `std::thread::spawn`、`std::thread::Builder` 或 `std::thread::scope`，并通过 `IRIS-ARCH-009` 核对本表与 `crates/iris-base/src/rt/mod.rs` 的全部 `ThreadRole` 登记保持一一对应。下表按 `AGENTS.md` §2 同步记录全部 23 类受管线程的名称、预算与回收所有权：
+本节为现行 Next 分支受 `IRIS-ARCH-009` 强校验的唯一真源。所有生产环境的 OS 线程均在 `crates/iris-base/src/rt/mod.rs` 中由 `ThreadRole` 集中登记，并通过 `spawn_thread` / `spawn_thread_named` 创建。`scripts/check-project.py` 在静态检查阶段禁止 `crates/iris-base/src/rt/mod.rs` 以外的生产代码直接调用 `std::thread::spawn`、`std::thread::Builder` 或 `std::thread::scope`，并通过 `IRIS-ARCH-009` 核对本表与 `crates/iris-base/src/rt/mod.rs` 的全部 23 项 `ThreadRole` 登记保持一一对应（其中 9 类为现行 Next 生产活跃线程，14 类标注为“基线保留（Next 生产零创建）”）：
 
 | `ThreadRole` | 线程名 / 前缀 | 局部上限 | 全局上限 | 超限与背压策略 | 生命周期与回收所有权 |
 |---|---|---|---|---|---|
-| `SingleInstanceIpc` | `iris-open-files` | 1 | 1 | `WouldBlock` 拒绝重复监听 | Windows 使用本机命名管道，macOS 与 Linux 使用 Unix 域套接字。释放资料锁前结束 |
-| `ProfileWriter` | `iris-profile` | 1 / 普通资料 | 已打开普通资料数 | 通道排队上限 16，满时立即报告失败 | 同一进程窗口共享客户端；正常关闭先排空已接受工作、提交退出状态并 `join`，再释放资料锁 |
-| `PhotoRecycle` | `iris-recycle` | 1 | 1 | 并发回收请求受单槽全局上限约束，超限立即返回失败 | 仅 Windows 将用户选定照片移入回收站时按需启动，完成后退出并归还槽位 |
-| `VideoSurface` | `iris-video` | 1 / 视口 | 视口数 | 每视口单实例构造 | 视口关闭时先释放 render context 并同步 `join` |
-| `MpvEventPump` | `iris-mpv-events` | 1 / `Session` | `Session` 数 | 每会话单实例构造；严禁在泵线程执行网络 I/O 或无界等待（`on_load` HLS 探测卸载至 `HlsProbeWorker`） | 唯一调用 `mpv_hook_continue` 的线程；`EventPump::stop` 先取消 `shutdown` 令牌与在途探测、异步发送 `quit` 并 `wakeup` 泵线程排空全部待续 hook 后同步 `join` |
-| `HlsProbeWorker` | `iris-hls-probe` | 按需短生命周期 | 16 | `WouldBlock` 或起线程失败立即回退非 HLS 并由 `MpvEventPump` 续行 hook | 仅执行单次 `Service::playlist_url_cancellable` HTTP 探测，经 `mpsc` + `mpv.wakeup()` 回传结果；同时受中继 `Service` 与 `EventPump` `shutdown` 双重 `CancelToken` 约束，探测结束或取消后自动退出（不 `join`） |
-| `MediaRelayListener` | `iris-media-relay` | 8 / `Session` | 无独立全局上限（按 `Session` 的 `RelayWorkerBudget` 限流） | `WouldBlock` 快速失败 | `Service::drop` 触发 `CancelToken` + `mio::Waker`，`iris-relay-reap` 回收 |
-| `MediaRelayReaper` | `iris-relay-reap` | 8 / `Session` | 无独立全局上限（按 `Session` 的 `RelayWorkerBudget` 限流） | 超限时回退同步 `join` | 短生命周期回收线程，负责非阻塞释放监听与在途请求线程 |
-| `MediaRelayWorker` | `iris-media-request` | 8 / 中继 | 32 / `Session` | 超限或起线程失败立即回 `503 Service Unavailable` | `CancelToken` 触发 `TcpStream::shutdown(Both)`，由 `MediaRelayReaper` `join` |
-| `SystemDnsWorker` | `iris-http-dns` | 16 并发查询 | 64 | `ACTIVE_DNS_LOOKUPS` 超限拒绝新建 | 受 `Deadline` 约束，解析完成后自动退出并归还信号量 |
-| `WasmEpochTimer` | `iris-wasm-epoch` | 1 / `RuntimeEngine` | `Engine` 数 | 起线程失败回滚活跃计数并返回 `Internal` | 无活跃 Guest 调用时 `Condvar` 挂起，`Engine` 析构时唤醒退出 |
-| `ArtifactCleanup` | `iris-artifact-cleanup` | 1 / `PluginHost` | `PluginHost` 数 | 起线程失败回退调用方同步清理；删除失败保留 `Ledger` 额度 | 按需懒启动；宿主关闭时有界排空并有界等待 `join`，晚到产物原地同步清理 |
-| `PluginCoordinator` | `iris-plugin-coordinator` | 1 / `PluginHost` | `PluginHost` 数 | 起线程失败 `PluginHost::new` 返回 `Internal` | `PluginHost` 释放后置 `shutdown`，待在途作业与退役实例归零后退出 |
-| `PluginStoreActor` | `iris-plugin-` (`Control` / `Stream`) | Control 1/插件、Stream 2/插件 | Control 64、Stream 8 | `Ledger` 预留失败返回 `QuotaExceeded` | `Actor::stop` 触发 `CancelToken` 与唤醒，`is_quiescent` 确认 `done && outstanding == 0` |
-| `PluginPoolWorker` | `iris-plugin-` (`{control,stream,package,setup}-io-{id}`) | 按宿主分片公平轮转 | 4 + 8 + 2 + 2 = 16 | 队列满返回 `Backpressure`；空闲 30s 自动缩容 | 按需懒启动，`Dispatcher::drop` 唤醒全部工作线程退出 |
-| `PluginAuthCallback` | `iris-plugin-auth` | 1 / 插件 | 4 | `Ledger` `Resource::Auth` 超限拒绝 | 单次 OAuth 回调或 `Deadline` 到期/`CancelToken` 取消后退出，`Activity` 追踪归零 |
-| `PluginOriginDns` | `iris-origin-dns` | 6 / 插件 | 16 | `Ledger` `Resource::Dns` 超限拒绝 | 10s `Deadline` 与 `CancelToken` 双重约束，持槽至底层解析返回后释放 |
-| `PluginSocketPump` | `iris-plugin-socket` | 每类 4 / 插件 | 每类 16（WS + TCP 共 32） | `Ledger` 超限拒绝；读写槽单路互斥 | `Socket::close` / `NetworkGrant` 吊销触发 `CancelToken` + `mio::Waker`，`Activity` 归零 |
-| `PluginRelayListener` | `iris-plugin-relay` | 4 / 插件 | 12 | `Ledger` `Resource::Relay` 超限拒绝 | `Relay::stop` 取消会话并唤醒 `mio::Poll`，`Relay::is_quiescent` 确认强引用归零 |
-| `PluginRelayWorker` | `iris-plugin-range` | 8 / 中继 | 32 | 超限或起线程失败立即回 `503 Busy` | 子 `CancelToken` 绑定回环 `TcpStream`，Range 结束或取消后递减活跃计数退出 |
-| `AppUpdater` | `iris-updater` | 1 | 1 | `WouldBlock` 合并重复检查与下载请求 | 策略取消立即通知 `CancelToken`。旧任务收尾时，同一线程最多接续一个有效请求。应用退出时等待线程结束 |
-| `PluginUpdater` | `iris-plugin-updater` | 1 / `PluginUpdaterHandle` | `PluginUpdaterHandle` 数（生产经 `WindowManager` 单例为 1） | 按句柄经 `SharedUpdaterQueue::worker_running` 串行执行安装拉取、社区目录与更新巡检，结果路由至发起窗口/MRU 窗口 | 按需启动执行 GitHub Release 清单解析与流式 `SHA-256` 校验，应用退出触发 `CancelToken` 中断退出 |
-| `VideoPreviewWorker` | `iris-video-preview` | 1 / `VideoPreviewService` | `VideoPreviewService` 数 | 单无头 `libmpv` 工作线程；悬停请求合并为最新槽位并抢占缩略图队列，缩略图待解队列与双 LRU 缓存均有界 | `VideoPreviewService::drop` 触发 `CancelToken` 与条件变量唤醒并同步 `join` |
+| `SingleInstanceIpc` | `iris-open-files` | 1 | 1 | `WouldBlock` 拒绝重复监听 | 现行 Next（`apps/desktop/src/startup/forward.rs`）：Windows 使用本机命名管道，macOS 与 Linux 使用 Unix 域套接字。释放资料锁前结束 |
+| `ProfileWriter` | `iris-profile` | 1 / 普通资料 | 已打开普通资料数 | 通道排队上限 16，满时立即报告失败 | 现行 Next（`apps/desktop/src/profile.rs`）：同一进程窗口共享客户端；正常关闭先排空已接受工作、提交退出状态并 `join`，再释放资料锁 |
+| `PhotoRecycle` | `iris-recycle` | 1 | 1 | 并发回收请求受单槽全局上限约束，超限立即返回失败 | 现行 Next（`apps/desktop/src/platform/photo_actions/win32.rs`）：仅 Windows 将用户选定照片移入回收站时按需启动，完成后退出并归还槽位 |
+| `VideoSurface` | `iris-video` | 1 / 视口 | 视口数 | 基线保留（Next 生产零创建）；原每视口单实例构造 | 基线保留（Next 生产零创建）；基线视口关闭时先释放 render context 并同步 `join` |
+| `MpvEventPump` | `iris-mpv-events` | 1 / 已加载窗口 | 已加载窗口数 | 现行 Next（`crates/iris-media/src/lib.rs`）：单窗口单实例，严禁在泵线程执行阻塞网络 I/O；受控 HLS 直播直接经泵上的 `irislive://media` `mpv_stream_cb` 管线运行，不派生 `HlsProbeWorker` | 唯一持有客户端、渲染上下文与命令接收端的线程；关闭或重开先撤销加载代次并取消工作，排空回调、释放渲染器与客户端后同步 `join` |
+| `HlsProbeWorker` | `iris-hls-probe` | 按需短生命周期 | 16 | 基线保留（Next 生产零创建）；原超限时回退非 HLS | 基线保留（Next 生产零创建）；Next 受控 HLS 直播改为 `MpvEventPump` 上的 `irislive://media` 管线，不再派生该线程 |
+| `MediaRelayListener` | `iris-media-relay` | 8 / `Session` | 无独立全局上限 | 基线保留（Next 生产零创建）；原 `WouldBlock` 快速失败 | 基线保留（Next 生产零创建）；基线由 `Service::drop` 触发取消并由 `iris-relay-reap` 回收 |
+| `MediaRelayReaper` | `iris-relay-reap` | 8 / `Session` | 无独立全局上限 | 基线保留（Next 生产零创建）；原超限时回退同步 `join` | 基线保留（Next 生产零创建）；基线负责非阻塞回收监听与在途请求线程 |
+| `MediaRelayWorker` | `iris-media-request` | 8 / 中继 | 32 / `Session` | 基线保留（Next 生产零创建）；原超限时回 `503 Service Unavailable` | 基线保留（Next 生产零创建）；基线由 `CancelToken` 触发关闭并由 `MediaRelayReaper` `join` |
+| `SystemDnsWorker` | `iris-http-dns` | 16 并发查询 | 64 | 现行 Next（`crates/iris-base/src/net/http_client/connection/dns.rs`）：`ACTIVE_DNS_LOOKUPS` 超限拒绝新建 | 受 `Deadline` 约束，解析完成后自动退出并归还信号量 |
+| `WasmEpochTimer` | `iris-wasm-epoch` | 1 / 活跃 `Lane` | 上限 4（`LANES = 4`） | 现行 Next（`crates/iris-plugin-host/src/runner/lane.rs`）：按每个活跃授权持有者的 `Lane` 创建，起线程失败返回 `ErrorCode::Internal` | 无活跃调用时 `Condvar` 挂起，`Lane` 关闭或释放时唤醒并同步 `join` 退出 |
+| `ArtifactCleanup` | `iris-artifact-cleanup` | 1 / `PluginHost` | `PluginHost` 数 | 基线保留（Next 生产零创建）；原起线程失败回退同步清理 | 基线保留（Next 生产零创建）；基线宿主关闭时有界排空并 `join` |
+| `PluginCoordinator` | `iris-plugin-coordinator` | 1 / `PluginHost` | `PluginHost` 数 | 基线保留（Next 生产零创建）；原起线程失败返回 `Internal` | 基线保留（Next 生产零创建）；基线在 `PluginHost` 释放后退出 |
+| `PluginStoreActor` | `iris-plugin-` (`Control` / `Stream`) | Control 1/插件、Stream 2/插件 | Control 64、Stream 8 | 基线保留（Next 生产零创建）；原 `Ledger` 预留失败返回 `QuotaExceeded` | 基线保留（Next 生产零创建）；基线由 `Actor::stop` 取消并确认排空 |
+| `PluginPoolWorker` | `iris-plugin-` (`control`，线程名 `iris-plugin-control`) | 1 / 活跃 `Lane` | 上限 4（`LANES = 4`） | 现行 Next（`crates/iris-plugin-host/src/runner/lane.rs`）：每条活跃 `Lane` 单条串行工作线程，同时承载 Wasm 与 `iris-script`；通道容量有界，空闲 30s 回收非保活 `Lane` | 按活跃授权持有者懒启动，起线程失败时立即关闭配套 `WasmEpochTimer` 并 `join`；`Lane` 关闭或释放时退出 |
+| `PluginAuthCallback` | `iris-plugin-auth` | 1 / 插件 | 4 | 基线保留（Next 生产零创建）；原 `Ledger` `Resource::Auth` 超限拒绝 | 基线保留（Next 生产零创建）；基线单次 OAuth 回调或取消后退出 |
+| `PluginOriginDns` | `iris-origin-dns` | 6 / 插件 | 16 | 基线保留（Next 生产零创建）；原 `Ledger` `Resource::Dns` 超限拒绝 | 基线保留（Next 生产零创建）；基线受 10s `Deadline` 与取消约束 |
+| `PluginSocketPump` | `iris-plugin-socket` | 每类 4 / 插件 | 每类 16（WS + TCP 共 32） | 基线保留（Next 生产零创建）；原 `Ledger` 超限拒绝 | 基线保留（Next 生产零创建）；基线随 `Socket::close` / 吊销退出 |
+| `PluginRelayListener` | `iris-plugin-relay` | 4 / 插件 | 12 | 基线保留（Next 生产零创建）；原 `Ledger` `Resource::Relay` 超限拒绝 | 基线保留（Next 生产零创建）；基线由 `Relay::stop` 取消退出 |
+| `PluginRelayWorker` | `iris-plugin-range` | 8 / 中继 | 32 | 基线保留（Next 生产零创建）；原超限时回 `503 Busy` | 基线保留（Next 生产零创建）；基线随 Range 结束或取消退出 |
+| `AppUpdater` | `iris-updater` | 1 | 1 | 现行 Next（`crates/iris-updater/src/lib.rs`）：`WouldBlock` 合并重复检查与下载请求 | 策略取消立即通知 `CancelToken`。旧任务收尾时，同一线程最多接续一个有效请求。应用退出时等待线程结束 |
+| `PluginUpdater` | `iris-plugin-updater` | 1 / `PluginUpdaterHandle` | — | 基线保留（Next 生产零创建，仅 `crates/iris-updater/src/tests.rs` 单元测试引用） | 基线保留（Next 生产零创建）；基线用于社区目录与插件更新巡检 |
+| `VideoPreviewWorker` | `iris-video-preview` | 1 / 进程 | 1（跨窗共用单解码槽位） | 现行 Next（`crates/iris-media/src/preview.rs`）：单无头 `libmpv` 缩略图解码线程，槽位占用时返回 `Error::Busy`，不移动主播放器时钟 | 完成后自动退出；活动解码由 `Playback::shutdown` 及进程退出排空屏障在非 UI 线程 `join` |
 
 ### 统一取消与截止时间原语
 
