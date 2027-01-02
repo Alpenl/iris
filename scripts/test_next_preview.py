@@ -431,27 +431,33 @@ class NextPreviewBuildCliAndTamperTests(fixtures._Fixture):
         if os.name != "nt":
             out_link.symlink_to(existing)
 
-        def fake_check_output(host, head=self.commit):
+        def fake_check_output(host):
             def _read(cmd, **_kwargs):
-                if cmd == ("git", "rev-parse", "HEAD"):
-                    return head + "\n"
                 if cmd == ("rustc", "-vV"):
                     return f"rustc 1.100.0\nhost: {host}\n"
                 raise AssertionError(f"unexpected check_output: {cmd}")
             return _read
 
-        with patch.object(preview.subprocess, "check_output", side_effect=fake_check_output("aarch64-apple-darwin", "a" * 40)):
+        with patch.object(preview, "source_state", return_value=("a" * 40, False)), \
+             patch.object(preview.subprocess, "check_output", side_effect=fake_check_output("aarch64-apple-darwin")):
             with self.assertRaisesRegex(ValueError, "selected commit"):
                 preview.build(self.root / "fresh-1", "macos-arm64", self.commit, 18, self.version)
 
-        with patch.object(preview.subprocess, "check_output", side_effect=fake_check_output("aarch64-apple-darwin")):
+        with patch.object(preview, "source_state", return_value=(self.commit, True)), \
+             patch.object(preview.subprocess, "check_output", side_effect=fake_check_output("aarch64-apple-darwin")):
+            with self.assertRaisesRegex(ValueError, "clean checkout"):
+                preview.build(self.root / "fresh-dirty", "macos-arm64", self.commit, 18, self.version)
+
+        with patch.object(preview, "source_state", return_value=(self.commit, False)), \
+             patch.object(preview.subprocess, "check_output", side_effect=fake_check_output("aarch64-apple-darwin")):
             with self.assertRaisesRegex(ValueError, "fresh preview directory"):
                 preview.build(existing, "macos-arm64", self.commit, 18, self.version)
             if os.name != "nt":
                 with self.assertRaisesRegex(ValueError, "fresh preview directory"):
                     preview.build(out_link, "macos-arm64", self.commit, 18, self.version)
 
-        with patch.object(preview.subprocess, "check_output", side_effect=fake_check_output("x86_64-unknown-linux-gnu")):
+        with patch.object(preview, "source_state", return_value=(self.commit, False)), \
+             patch.object(preview.subprocess, "check_output", side_effect=fake_check_output("x86_64-unknown-linux-gnu")):
             with self.assertRaisesRegex(ValueError, "native Rust host"):
                 preview.build(self.root / "fresh-2", "macos-arm64", self.commit, 18, self.version)
 
@@ -470,7 +476,8 @@ class NextPreviewBuildCliAndTamperTests(fixtures._Fixture):
                     "file_sha256": lambda path: "c" * 64,
                 }
                 output = self.root / f"out-{target}"
-                with patch.object(preview.subprocess, "check_output", side_effect=fake_check_output(host)), \
+                with patch.object(preview, "source_state", return_value=(self.commit, False)), \
+                     patch.object(preview.subprocess, "check_output", side_effect=fake_check_output(host)), \
                      patch.object(preview.runpy, "run_path", return_value=media_mod), \
                      patch.object(preview, "prepare_cargo", return_value={"CARGO_HOME": "isolated"}) as prep, \
                      patch.object(preview.subprocess, "run") as run_mock:
@@ -497,7 +504,8 @@ class NextPreviewBuildCliAndTamperTests(fixtures._Fixture):
                     self.assertEqual("--windows-setup" in argv, target == "windows-x86_64")
 
         # Missing prebuilt media SDK pin fails closed before running package.py.
-        with patch.object(preview.subprocess, "check_output", side_effect=fake_check_output("aarch64-apple-darwin")), \
+        with patch.object(preview, "source_state", return_value=(self.commit, False)), \
+             patch.object(preview.subprocess, "check_output", side_effect=fake_check_output("aarch64-apple-darwin")), \
              patch.object(preview.runpy, "run_path", return_value={"fetch_prebuilt": lambda *_: False}), \
              patch.object(preview.subprocess, "run") as run_mock:
             with self.assertRaisesRegex(ValueError, "media SDK pin"):
@@ -505,17 +513,27 @@ class NextPreviewBuildCliAndTamperTests(fixtures._Fixture):
             run_mock.assert_not_called()
 
     def test_source_digest_is_deterministic_and_sensitive_to_inventory_changes(self):
-        real_digest = preview.source_digest()
+        # Allow live-checkout digest check before local edits are committed;
+        # clean-checkout enforcement is verified separately on isolated Git repos.
+        real_run_path = preview.runpy.run_path
+
+        def clean_verifier(path):
+            mod = real_run_path(path)
+            mod["source_manifest"].__globals__["source_state"] = lambda _root: ("0" * 40, False)
+            return mod
+
+        with patch.object(preview.runpy, "run_path", side_effect=clean_verifier):
+            real_digest = preview.source_digest()
         self.assertRegex(real_digest, r"^[0-9a-f]{64}$")
 
         inv_a = {"b.rs": "2" * 64, "a.rs": "1" * 64}
         inv_b = {"a.rs": "1" * 64, "b.rs": "2" * 64}
         inv_changed = {"a.rs": "1" * 64, "b.rs": "3" * 64}
-        with patch.object(preview.runpy, "run_path", return_value={"source_manifest": lambda _root: inv_a}):
+        with patch.object(preview.runpy, "run_path", return_value={"source_manifest": lambda _root, commit=None: inv_a}):
             d_a = preview.source_digest()
-        with patch.object(preview.runpy, "run_path", return_value={"source_manifest": lambda _root: inv_b}):
+        with patch.object(preview.runpy, "run_path", return_value={"source_manifest": lambda _root, commit=None: inv_b}):
             d_b = preview.source_digest()
-        with patch.object(preview.runpy, "run_path", return_value={"source_manifest": lambda _root: inv_changed}):
+        with patch.object(preview.runpy, "run_path", return_value={"source_manifest": lambda _root, commit=None: inv_changed}):
             d_changed = preview.source_digest()
         self.assertEqual(d_a, d_b)
         self.assertNotEqual(d_a, d_changed)
