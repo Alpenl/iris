@@ -60,6 +60,12 @@ fn open_with_sink<const TIMED_NULL: bool>(
         client.set_option("ao-null-buffer", "0.08")?;
     }
     match input {
+        crate::PlaybackInput::SilentFollower => {
+            // Read-ahead must neither play future audio nor discard frames
+            // that are late for this decoder but still ahead of the master.
+            client.set_option("audio", "no")?;
+            client.set_option("framedrop", "no")?;
+        }
         crate::PlaybackInput::Split(audio) => {
             // Autoload remains off. mpv lists explicitly added external files
             // but leaves them unselected in that mode. Admission has checked
@@ -85,7 +91,9 @@ fn open_with_sink<const TIMED_NULL: bool>(
     }
     if matches!(
         input,
-        crate::PlaybackInput::File | crate::PlaybackInput::Split(_)
+        crate::PlaybackInput::File
+            | crate::PlaybackInput::SilentFollower
+            | crate::PlaybackInput::Split(_)
     ) {
         // In mpv's demux.c an immediate seek can race a track refresh.
         // Without a fresh range the old ds->refreshing flag survives a
@@ -299,6 +307,7 @@ impl Observed {
             subtitles: self.subtitles.snapshot(self.state.position),
             stats,
             video,
+            frame_position: frame.as_ref().map(|_| self.state.position),
             frame,
             receipts: std::mem::take(finished),
         })
@@ -1164,19 +1173,20 @@ mod tests {
     }
 
     #[test]
-    fn an_undrawn_picture_keeps_its_geometry_when_clock_updates_merge() {
+    fn an_undrawn_picture_keeps_its_geometry_and_time_when_clock_updates_merge() {
         let id = iris_core::Session::default().begin().unwrap();
         let shared = Shared::new(crate::VideoOutput::Software);
         let mut transform = Transform::default();
         transform.apply(VideoAction::RotateClockwise);
         let video = transform.layout(3, 2, 0);
-        let upd = |frame, video, sec| {
+        let upd = |frame, video: Option<VideoLayout>, sec| {
             let state = State {
                 position: Duration::from_secs(sec),
                 ..State::default()
             };
             Ok(Update {
                 state,
+                frame_position: video.map(|_| state.position),
                 frame,
                 video,
                 ..Update::empty(id)
@@ -1194,6 +1204,7 @@ mod tests {
         shared.publish(upd(None, None, 2));
         let merged = shared.latest.lock().unwrap().take().unwrap().unwrap();
         assert!(merged.frame.is_some());
+        assert_eq!(merged.frame_position, Some(Duration::from_secs(1)));
         assert_eq!(
             (merged.video, merged.state.position),
             (video, Duration::from_secs(2))

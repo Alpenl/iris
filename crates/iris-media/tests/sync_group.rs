@@ -5,7 +5,10 @@
 #[path = "sync_group/capture.rs"]
 mod capture;
 use iris_core::{Action, Command, Receipt, Session};
-use iris_media::{Frame, Playback, PlaybackStats};
+use iris_media::{
+    FOLLOWER_PREROLL, FollowerFrames, Frame, Playback, PlaybackInput, PlaybackOptions,
+    PlaybackStats, VideoOutput,
+};
 use std::{
     path::Path,
     rc::Rc,
@@ -17,6 +20,7 @@ const FRONT: &[u8] = include_bytes!("../../../tests/probes/sync_group/camera-a.m
 const BACK: &[u8] = include_bytes!("../../../tests/probes/sync_group/camera-b.mkv");
 const ARM: &[u8] = include_bytes!("../../../tests/probes/sync_group/arm.c3d");
 const VIDEO_TOLERANCE: i64 = 50;
+const BACK_OFFSET: i64 = 400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Picture {
@@ -73,6 +77,8 @@ struct Video {
     frame: Option<Picture>,
     stats: PlaybackStats,
     pending: Option<Command>,
+    follower: Option<FollowerFrames>,
+    received: Vec<i64>,
 }
 
 impl Video {
@@ -81,7 +87,11 @@ impl Video {
         std::fs::write(&path, if back { BACK } else { FRONT }).unwrap();
         let mut session = Session::default();
         let id = session.begin().unwrap();
-        let player = Playback::start(id, path, 0, move || {
+        let mut options = PlaybackOptions::new(VideoOutput::Software);
+        if back {
+            options.input = PlaybackInput::SilentFollower;
+        }
+        let player = Playback::start_with_output(id, path, 0.into(), options, move || {
             let _ = notify.try_send(());
         })
         .unwrap();
@@ -93,17 +103,24 @@ impl Video {
             frame: None,
             stats: PlaybackStats::default(),
             pending: None,
+            follower: None,
+            received: Vec::new(),
         };
         video.wait(|v| v.session.state().duration.is_some() && v.frame.is_some());
         video.pause(true);
         video
     }
 
-    fn observe(&mut self, update: iris_media::Update) -> bool {
+    fn observe(&mut self, mut update: iris_media::Update) {
         assert!(self.session.observe(update.id, update.state));
         self.stats = update.stats;
-        let painted = update.frame.is_some();
-        if let Some(frame) = update.frame {
+        if let Some(follower) = &mut self.follower {
+            if let Some(frame) = &update.frame {
+                self.received.push(inspect(frame, true).unwrap().time_ms);
+            }
+            follower.observe(&mut update);
+            assert!(update.frame.is_none(), "untimed follower image");
+        } else if let Some(frame) = update.frame {
             self.frame = Some(inspect(&frame, self.back).expect("missing marker or joint"));
         }
         for receipt in update.receipts {
@@ -112,7 +129,6 @@ impl Video {
                 Receipt::Applied(self.pending.take().expect("unsolicited receipt"))
             );
         }
-        painted
     }
 
     fn wait(&mut self, until: impl FnMut(&Self) -> bool) {
@@ -160,6 +176,8 @@ impl Video {
     }
 
     fn seek(&mut self, ms: i64) {
+        self.follower = None;
+        self.received.clear();
         self.frame = None;
         self.send(Action::Seek(Duration::from_millis(ms.try_into().unwrap())));
         self.wait(|v| v.frame.is_some());
@@ -254,16 +272,39 @@ impl Group<'_> {
         (back.at(now, VIDEO_TOLERANCE), pose.at(now, 5))
     }
 
-    fn pause(&mut self, paused: bool) {
-        // Dispatch both first. Neither session depends on the other's clock.
+    fn play(&mut self) {
+        let start = self.master.session.state().position;
+        self.back.follower = Some(FollowerFrames::new(
+            self.back.player.id(),
+            start,
+            start + Duration::from_millis(BACK_OFFSET as u64),
+        ));
+        self.back.received.clear();
+        let deadline = Instant::now() + FOLLOWER_PREROLL;
+        self.back.send(Action::Toggle);
+        // The deadline is independent of B's progress, including a gap or EOF.
+        while Instant::now() < deadline {
+            if let Some(next) = self.back.player.take() {
+                self.back.observe(next.unwrap());
+            }
+            let _ = self
+                .back
+                .wake
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+        self.master.send(Action::Toggle);
+    }
+
+    fn pause(&mut self) {
         for stream in [&mut *self.master, &mut *self.back] {
-            if stream.session.state().paused != paused {
+            if !stream.session.state().paused {
                 stream.send(Action::Toggle);
             }
         }
         for stream in [&mut *self.master, &mut *self.back] {
-            stream.wait(|v| v.session.state().paused == paused);
+            stream.wait(|v| v.session.state().paused);
         }
+        self.back.follower = None;
     }
 
     fn seek(&mut self, ms: i64) {
@@ -271,7 +312,7 @@ impl Group<'_> {
         let actual = self.master.clock();
         assert_eq!(actual, ms);
         if (-400..5200).contains(&actual) {
-            self.back.seek(actual + 400);
+            self.back.seek(actual + BACK_OFFSET);
         }
     }
 
@@ -319,12 +360,20 @@ impl Group<'_> {
             // both on either wake, including while the master is between
             // frames. Only a new master image triggers a measurement.
             self.master.next(|| {
-                if let Some(next) = self.back.player.take()
-                    && self.back.observe(next.unwrap())
-                {
-                    samples.back_updates.push(self.back.frame.unwrap().time_ms);
+                if let Some(next) = self.back.player.take() {
+                    self.back.observe(next.unwrap());
                 }
             });
+            samples.back_updates.append(&mut self.back.received);
+            if let Some(buffer) = &mut self.back.follower
+                && let Some(frame) = buffer.take_due(
+                    self.master.session.state().position,
+                    self.master.session.state().speed_percent,
+                    self.back.session.state().speed_percent,
+                )
+            {
+                self.back.frame = Some(inspect(&frame, true).expect("missing marker or joint"));
+            }
             let front = self.master.frame.unwrap();
             let back = self.back.frame.unwrap();
             samples.frames.push([
@@ -389,7 +438,8 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
         group.verify_cadence();
         group.seek(800);
         group.verify_pose(800);
-        group.pause(false);
+        group.play();
+        let preroll = std::mem::take(&mut group.back.received);
         let Samples {
             frames,
             drift: stable,
@@ -400,17 +450,20 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
         // before the speed change and the subsequent realignment.
         let master_counters = group.master.counters();
         let back_counters = group.back.counters();
+        assert!(!group.master.session.state().paused);
+        assert!(!group.back.session.state().paused);
         assert_eq!(stable.len(), pose.len());
         assert!(
             stable.len() >= 2
                 && back_updates.iter().any(|&ms| ms > 800)
+                && frames.iter().any(|&[_, _, ms]| ms > 800)
                 && stable
                     .iter()
                     .filter(|ms| ms.abs() <= VIDEO_TOLERANCE)
                     .count()
                     * 2
                     >= stable.len(),
-            "stable_drift_ms={stable:?} frames={frames:?} back_updates_ms={back_updates:?} master_counters={master_counters} back_counters={back_counters}"
+            "stable_drift_ms={stable:?} frames={frames:?} preroll_ms={preroll:?} back_updates_ms={back_updates:?} master_counters={master_counters} back_counters={back_counters}"
         );
         group.back.speed(200);
         let speed_start = group.back.frame.unwrap().time_ms;
@@ -423,16 +476,23 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
         let fast_master = group.master.counters();
         let fast_back = group.back.counters();
         assert_eq!(group.master.session.state().speed_percent, 100);
+        assert_eq!(group.back.session.state().speed_percent, 200);
         // A stalled observer can reach the end of this interval before
         // the speed change. Require new pictures on both clocks and
         // compare their actual markers as well as the reported position.
         assert!(
             fast.last().is_some_and(|&ms| ms > VIDEO_TOLERANCE)
-                && fast_updates.last().is_some_and(|&ms| ms > speed_start)
+                && fast_frames
+                    .last()
+                    .is_some_and(|&[_, _, ms]| ms > speed_start)
+                && fast_updates
+                    .last()
+                    .zip(back_updates.last())
+                    .is_some_and(|(last, before)| last > before)
                 && matches!(group.readings().0, Sample::Drift(ms) if ms > VIDEO_TOLERANCE),
             "double_speed_drift_ms={fast:?} frames={fast_frames:?} speed_start_ms={speed_start} back_updates_ms={fast_updates:?} master_counters={fast_master} back_counters={fast_back}"
         );
-        group.pause(true);
+        group.pause();
         group.back.speed(100);
         let start = Instant::now();
         group.seek(1800);
@@ -443,6 +503,7 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
             serde_json::json!({
                 "initial_error_ms":wrong, "stable_drift_ms":stable,
                 "frames":frames, "double_speed_frames":fast_frames,
+                "preroll_ms":preroll,
                 "back_updates_ms":back_updates,
                 "c3d_vs_picture_ms":pose,
                 "double_speed_drift_ms":fast, "double_speed_start_ms":speed_start,
@@ -475,7 +536,7 @@ fn measured_alignment_on_two_video_clocks_and_an_external_skeleton() {
         group.seek(3600);
         group.verify_pose(3600);
         group.seek(5000);
-        group.pause(false);
+        group.play();
         group.play_until(5520);
         group.master.pause(true);
         group.back.wait(|v| v.session.state().ended);

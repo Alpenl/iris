@@ -16,6 +16,7 @@ use std::{
     thread::JoinHandle,
 };
 
+mod follower;
 mod geometry;
 mod landmarks;
 mod local;
@@ -26,6 +27,7 @@ mod timeline;
 mod track;
 mod worker;
 
+pub use follower::{FOLLOWER_PREROLL, FollowerFrames};
 pub use geometry::VideoLayout;
 pub use iris_core::VideoAspect;
 pub use landmarks::TimelineInfo;
@@ -75,6 +77,8 @@ impl AudioRoute {
 pub enum PlaybackInput {
     #[default]
     File,
+    /// A local video decoded ahead for FollowerFrames. Audio belongs to the master.
+    SilentFollower,
     /// A private, extensionless stage. Reject non-images without libmpv.
     Photo,
     Split(PathBuf),
@@ -141,6 +145,9 @@ pub struct Update {
     /// Real playback counters observed from the active media backend.
     pub stats: PlaybackStats,
     pub frame: Option<Frame>,
+    /// Session position observed with the rendered video, unaffected by
+    /// subsequent state-only updates in the single delivery slot.
+    pub frame_position: Option<std::time::Duration>,
     /// Geometry belongs to this frame. Stills and cover art have none.
     pub video: Option<VideoLayout>,
     /// Completion order is independent of the coalesced frame and clock.
@@ -249,6 +256,7 @@ impl Shared {
         if let (Ok(latest), Some(Ok(previous))) = (&mut delivery, slot.as_mut()) {
             if latest.frame.is_none() {
                 latest.frame = previous.frame.take();
+                latest.frame_position = previous.frame_position;
                 latest.video = previous.video;
                 latest.still_revision = previous
                     .still_revision
@@ -340,11 +348,18 @@ impl Playback {
         {
             return Err(Error::Open);
         }
+        // The follower retains decoded frames across ticks. A native lease
+        // would exhaust the renderer's small pool during pre-roll.
+        let output = if matches!(options.input, PlaybackInput::SilentFollower) {
+            VideoOutput::Software
+        } else {
+            options.video
+        };
         let shared = Arc::new(Shared {
             resume,
             audio: options.audio,
             input: options.input,
-            ..Shared::new(options.video)
+            ..Shared::new(output)
         });
         let inner = Arc::clone(&shared);
         let (commands, incoming) = sync_channel(COMMAND_LIMIT);
@@ -495,6 +510,7 @@ impl Update {
             subtitles: Default::default(),
             stats: PlaybackStats::default(),
             frame: None,
+            frame_position: None,
             video: None,
             receipts: Vec::new(),
         }
