@@ -2,7 +2,7 @@
 //! animation. No mpv clock, playback-mode changes, or per-frame file reads.
 use super::{Error, Frame, Purpose, Reservation, Viewer};
 use iris_base::rt::CancelToken;
-use iris_core::{Action, Command, Receipt};
+use iris_core::Command;
 use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -241,25 +241,7 @@ fn wait(
             remaining = remaining.saturating_sub(now.saturating_duration_since(since));
         }
         since = now;
-        let mut receipts = Vec::new();
-        let mut updated = false;
-        for command in commands.try_iter() {
-            if command.id() == viewer.id
-                && command.action() == Action::Toggle
-                && viewer.state.can_toggle_animation()
-            {
-                viewer.state.paused = !viewer.state.paused;
-                receipts.push(Receipt::Applied(command));
-            } else if super::apply_still_command(viewer, current, command) {
-                updated = true;
-                receipts.push(Receipt::Applied(command));
-            } else {
-                receipts.push(Receipt::Rejected(command));
-            }
-        }
-        if !receipts.is_empty() {
-            super::publish_batch(viewer, current, updated, receipts);
-        }
+        super::apply_command_batch(viewer, current, commands.try_iter(), true);
         running = !viewer.state.paused && shared.visible.load(Ordering::Relaxed);
         if !running {
             thread::park();

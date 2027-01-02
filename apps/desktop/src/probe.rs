@@ -174,7 +174,8 @@ enum Stage {
     Ended,
     ReplayButton,
     Replaying,
-    Lost,
+    Lost { at: Duration, row: usize },
+    Recovered(Duration),
     ReleaseFailed,
     Restarted,
 }
@@ -317,7 +318,9 @@ impl Probe {
                 state.volume
             );
         }
-        if phase == Phase::Failed && !matches!(self.stage, Stage::Lost | Stage::ReleaseFailed) {
+        if phase == Phase::Failed
+            && !matches!(self.stage, Stage::Lost { .. } | Stage::ReleaseFailed)
+        {
             return Err("media load failed");
         }
         match self.stage {
@@ -767,7 +770,11 @@ impl Probe {
             }
             Stage::Replaying
                 if phase == Phase::Playing
-                    && (Duration::from_millis(100)..Duration::from_secs(3))
+                    && (if simulate("loss") {
+                        Duration::from_millis(500)
+                    } else {
+                        Duration::from_millis(100)
+                    }..Duration::from_secs(3))
                         .contains(&state.position) =>
             {
                 if view.toggles != 3 {
@@ -775,11 +782,17 @@ impl Probe {
                 }
                 println!("iris-probe: AX replayed once");
                 if simulate("loss") {
+                    let at = state.position;
+                    let row = view
+                        .player
+                        .queue_row()
+                        .ok_or("missing queue row before surface loss")?;
                     // Actually detach the endpoint. The next media delivery
-                    // must fail in the same present path as a lost view.
+                    // must fail in the same present path as a lost view and
+                    // trigger the real SoftwareProbe -> recover_video path.
                     self.root
                         .update(cx, |view, _| view.video.disable_surface(window));
-                    self.stage = Stage::Lost;
+                    self.stage = Stage::Lost { at, row };
                 } else if simulate("release") {
                     // Also join the real player. The injected prior task only
                     // changes the completed result, never the cleanup itself.
@@ -796,7 +809,7 @@ impl Probe {
                     self.reopen(window, cx)?;
                 }
             }
-            Stage::Lost | Stage::ReleaseFailed if phase == Phase::Failed => {
+            Stage::Lost { at, row } if phase == Phase::Failed => {
                 if view.video.has_frame() {
                     return Err("failed playback retained a stale frame");
                 }
@@ -806,11 +819,42 @@ impl Probe {
                 if !macos_probe::inspect(window, "settings", Some("设置"))? {
                     return Ok(false);
                 }
-                if matches!(self.stage, Stage::Lost) {
-                    println!("iris-probe: injected surface loss");
-                } else {
-                    println!("iris-probe: injected release failure");
+                let Some((load, _, _)) = view.software_offer(row) else {
+                    return Ok(false);
+                };
+                println!("iris-probe: injected surface loss");
+                println!("iris-probe: software offer ready");
+                self.root
+                    .update(cx, |view, cx| view.recover_video(load, row, window, cx));
+                self.stage = Stage::Recovered(at);
+            }
+            Stage::Recovered(at) if phase == Phase::Paused && view.video.has_frame() => {
+                if view.video.image().is_none() {
+                    return Err("in-place recovery did not present a software frame");
                 }
+                if state.position.abs_diff(at) > Duration::from_millis(350) {
+                    return Err("in-place software recovery lost the interrupted position");
+                }
+                if let Some([[r, g, b], top, bottom]) = self.color(window)? {
+                    if r < 175 || g > 80 || b > 80 {
+                        return Err("in-place software recovery did not render red frame");
+                    }
+                    orientation(top, bottom);
+                    println!("iris-probe: recovered in place");
+                    self.reopen(window, cx)?;
+                }
+            }
+            Stage::ReleaseFailed if phase == Phase::Failed => {
+                if view.video.has_frame() {
+                    return Err("failed playback retained a stale frame");
+                }
+                if !view.settings_focus.is_focused(window) {
+                    return Err("failed playback did not return focus to settings");
+                }
+                if !macos_probe::inspect(window, "settings", Some("设置"))? {
+                    return Ok(false);
+                }
+                println!("iris-probe: injected release failure");
                 self.reopen(window, cx)?;
             }
             Stage::Restarted

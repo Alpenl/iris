@@ -10,7 +10,7 @@ use iris_mpv::{Event, Mpv, RenderHandle};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -57,6 +57,76 @@ impl Grant {
 static BUSY: AtomicBool = AtomicBool::new(false);
 // A list full of videos must not take the slot from the hover preview.
 static POSTER: AtomicBool = AtomicBool::new(false);
+
+struct GateState {
+    active: usize,
+    shutting_down: bool,
+}
+
+/// Process-wide barrier for standalone `libmpv` preview/poster/probe decoders
+/// so app exit never tears down C static state while a background capture is
+/// still inside `Mpv` / `SoftwareRenderer` FFI.
+struct PreviewGate {
+    shutting_down: AtomicBool,
+    state: Mutex<GateState>,
+    drained: Condvar,
+}
+
+struct ActiveGuard<'a>(&'a PreviewGate);
+
+impl PreviewGate {
+    const fn new() -> Self {
+        Self {
+            shutting_down: AtomicBool::new(false),
+            state: Mutex::new(GateState {
+                active: 0,
+                shutting_down: false,
+            }),
+            drained: Condvar::new(),
+        }
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    fn enter(&self) -> Option<ActiveGuard<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.shutting_down {
+            return None;
+        }
+        state.active += 1;
+        Some(ActiveGuard(self))
+    }
+
+    fn drain(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.shutting_down = true;
+        while state.active > 0 {
+            state = self.drained.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active -= 1;
+        if state.active == 0 {
+            self.0.drained.notify_all();
+        }
+    }
+}
+
+static GATE: PreviewGate = PreviewGate::new();
+
+/// Abort any in-flight standalone `libmpv` preview/poster/probe decoders and
+/// block until every active instance has completed `mpv_terminate_destroy`.
+pub fn drain_previews() {
+    GATE.drain();
+}
+
 struct Slot(&'static AtomicBool);
 
 impl Slot {
@@ -241,7 +311,7 @@ fn still(
     stop: &CancelToken,
 ) -> Result<thumbnail::Thumbnail, Error> {
     let _slot = loop {
-        if stop.is_cancelled() {
+        if stop.is_cancelled() || GATE.is_shutting_down() {
             return Err(Error::Closed);
         }
         match Slot::acquire(&POSTER) {
@@ -316,10 +386,13 @@ fn capture(
     live: impl Fn() -> bool,
 ) -> Option<(Duration, u32, u32, Vec<u8>)> {
     let until = Instant::now() + LIMIT;
-    let ready = || live() && Instant::now() < until;
+    let ready = || !GATE.is_shutting_down() && live() && Instant::now() < until;
     if !ready() || !source.valid() {
         return None;
     }
+    // Hold the gate guard outside `client` and `renderer` so their drops
+    // complete libmpv teardown before `drain_previews()` can return.
+    let _guard = GATE.enter()?;
     let client = open(start, exact).ok()?;
     let mut renderer =
         Renderer::new(RenderHandle::new(client.clone()), VideoOutput::Software).ok()?;

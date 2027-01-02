@@ -51,7 +51,7 @@ def validate(returncode: int, output: str, diagnostics: str, profile: Path, mode
                 "speed reset", "keyboard resumed once", "hold right 300 restored 100", "retired AX cancel rejected", "cancel restored focus",
                 "ended progress 100", "AX replayed once"]
     if mode == "loss":
-        expected.append("injected surface loss")
+        expected += ["injected surface loss", "software offer ready", "orientation", "recovered in place"]
     elif mode == "release":
         expected.append("injected release failure")
     expected += ["reopened", "orientation", outputs[1]]
@@ -92,7 +92,8 @@ def last_milestone(output: bytes | None) -> str:
         "AX modal", "native composition committed and AX text verified",
         "keyboard resumed once", "hold right 300 restored 100", "retired AX cancel rejected",
         "cancel restored focus", "ended progress 100", "AX replayed once",
-        "injected surface loss", "injected release failure", "output iosurface",
+        "injected surface loss", "software offer ready", "recovered in place",
+        "injected release failure", "output iosurface",
         "output software", "AX release pending", "delayed release", "shutdown finished",
     )
     for line in reversed((output or b"").decode("utf-8", errors="replace").splitlines()):

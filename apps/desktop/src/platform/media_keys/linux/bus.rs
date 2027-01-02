@@ -47,15 +47,40 @@ async fn drive<F: Future>(connection: &Connection, work: F) -> F::Output {
     }
 }
 
-async fn open(player: &Player) -> Option<Connection> {
+enum Handshake<T> {
+    Done(T),
+    Superseded(Result<Change, RecvError>),
+}
+
+/// Wait for an in-flight handshake step while ignoring updates for the exact
+/// same `Arc<Remote>` target (which only change playback state on the object
+/// being opened) and returning immediately on supersession or channel close.
+async fn await_or_supersede<T, F: Future<Output = T>>(
+    player: &Arc<Remote>,
+    updates: &Receiver<Change>,
+    work: F,
+) -> Handshake<T> {
+    let work = work.fuse();
+    pin_mut!(work);
+    loop {
+        select_biased! {
+            change = updates.recv().fuse() => match change {
+                Ok(Some(input)) if Arc::ptr_eq(&input, player) => {}
+                other => return Handshake::Superseded(other),
+            },
+            result = work => return Handshake::Done(result),
+        }
+    }
+}
+
+async fn connect(player: &Player) -> Option<Connection> {
     let address = Address::session().ok()?;
     // A session address may specify TCP or a helper executable. Do not
     // contact those, a configured system bus, or a different user's bus.
     if !local(&address) || Address::system().is_ok_and(|s| s.transport() == address.transport()) {
         return None;
     }
-    let uid = std::fs::metadata("/proc/self").ok()?.uid();
-    let connection = Builder::address(address)
+    Builder::address(address)
         .ok()?
         .internal_executor(false)
         .method_timeout(TIMEOUT)
@@ -66,18 +91,31 @@ async fn open(player: &Player) -> Option<Connection> {
         .ok()?
         .build()
         .await
-        .ok()?;
-    if connection.peer_creds().await.ok()?.unix_user_id() != Some(uid) || !player.0.online(false) {
-        return None;
+        .ok()
+}
+
+async fn claim(connection: &Connection, player: &Player) -> bool {
+    let Some(uid) = std::fs::metadata("/proc/self").ok().map(|m| m.uid()) else {
+        return false;
+    };
+    if connection
+        .peer_creds()
+        .await
+        .ok()
+        .and_then(|creds| creds.unix_user_id())
+        != Some(uid)
+        || !player.0.online(false)
+    {
+        return false;
     }
     // Do not queue or request replacement if another instance owns NAME.
     let reply = drive(
-        &connection,
+        connection,
         connection.request_name_with_flags(NAME, RequestNameFlags::DoNotQueue.into()),
     )
     .await
-    .ok()?;
-    (reply == RequestNameReply::PrimaryOwner).then_some(connection)
+    .ok();
+    reply == Some(RequestNameReply::PrimaryOwner)
 }
 
 async fn serve(
@@ -123,19 +161,45 @@ pub(super) async fn run(updates: Receiver<Change>, executor: BackgroundExecutor)
             continue;
         };
         let player = Player(input);
-        // Abort the handshake on supersession or exit. A slow or missing
-        // session bus must not disable the local command path.
-        let connection = select_biased! {
-            change = updates.recv().fuse() => {
+        // Abort the handshake on supersession or exit, while ignoring state
+        // updates for the exact same `Remote` target so playback toggles never
+        // interrupt or race our own `RequestName(DoNotQueue)`.
+        let connection =
+            match await_or_supersede(&player.0, &updates, bounded(&executor, connect(&player)))
+                .await
+            {
+                Handshake::Superseded(change) => {
+                    next = change;
+                    continue;
+                }
+                Handshake::Done(Some(Some(connection))) => connection,
+                Handshake::Done(_) => {
+                    next = updates.recv().await;
+                    continue;
+                }
+            };
+        let claimed = match await_or_supersede(
+            &player.0,
+            &updates,
+            bounded(&executor, claim(&connection, &player)),
+        )
+        .await
+        {
+            Handshake::Superseded(change) => {
+                // Always finish closing this connection before a replacement
+                // target requests NAME with DoNotQueue.
+                let _ = bounded(&executor, drive(&connection, connection.clone().close())).await;
                 next = change;
                 continue;
-            },
-            opened = bounded(&executor, open(&player)).fuse() => opened.flatten(),
+            }
+            Handshake::Done(Some(true)) => true,
+            Handshake::Done(_) => false,
         };
-        let Some(connection) = connection else {
+        if !claimed {
+            let _ = bounded(&executor, drive(&connection, connection.clone().close())).await;
             next = updates.recv().await;
             continue;
-        };
+        }
         next = if player.0.online(true) {
             drive(
                 &connection,
@@ -173,5 +237,54 @@ mod tests {
         ] {
             assert!(!local(&address.parse().unwrap()));
         }
+    }
+
+    #[test]
+    fn ir089_handshake_ignores_same_remote_updates_and_yields_on_supersession() {
+        use super::super::Publication;
+        let make_remote = || {
+            Arc::new(Remote::new(
+                Publication {
+                    generation: 1,
+                    playing: Some(true),
+                },
+                Arc::new(|_| true),
+            ))
+        };
+        let a = make_remote();
+        let b = make_remote();
+
+        // Same Arc<Remote> update during handshake must not interrupt `work`.
+        let (tx, rx) = async_channel::bounded(4);
+        tx.try_send(Some(Arc::clone(&a))).unwrap();
+        let (done_tx, done_rx) = async_channel::bounded::<u32>(1);
+        done_tx.try_send(42).unwrap();
+        let outcome = futures::executor::block_on(await_or_supersede(&a, &rx, async move {
+            done_rx.recv().await.unwrap()
+        }));
+        assert!(matches!(outcome, Handshake::Done(42)));
+
+        // Different Arc<Remote> or None supersedes immediately.
+        let (tx, rx) = async_channel::bounded(4);
+        tx.try_send(Some(Arc::clone(&a))).unwrap();
+        tx.try_send(Some(Arc::clone(&b))).unwrap();
+        let outcome = futures::executor::block_on(await_or_supersede(
+            &a,
+            &rx,
+            futures::future::pending::<()>(),
+        ));
+        match outcome {
+            Handshake::Superseded(Ok(Some(next))) => assert!(Arc::ptr_eq(&next, &b)),
+            _ => panic!("expected supersession by distinct Remote"),
+        }
+
+        let (tx, rx) = async_channel::bounded(4);
+        tx.try_send(None).unwrap();
+        let outcome = futures::executor::block_on(await_or_supersede(
+            &a,
+            &rx,
+            futures::future::pending::<()>(),
+        ));
+        assert!(matches!(outcome, Handshake::Superseded(Ok(None))));
     }
 }

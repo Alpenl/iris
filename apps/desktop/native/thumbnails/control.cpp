@@ -74,14 +74,26 @@ struct Key {
 
 void removeValues(HANDLE tx, const wstring& path, std::initializer_list<PCWSTR> names) {
     {
-        Key k(tx, path, true);
-        for (auto name : names) checked(RegDeleteValueW(k.key, name));
+        HKEY raw = nullptr;
+        auto openStatus =
+            RegOpenKeyTransactedW(HKEY_CURRENT_USER, path.c_str(), 0, KEY_READ | KEY_WRITE, &raw, tx, nullptr);
+        if (openStatus == ERROR_FILE_NOT_FOUND || openStatus == ERROR_PATH_NOT_FOUND) return;
+        checked(openStatus);
+        struct Guard {
+            HKEY key;
+            ~Guard() { RegCloseKey(key); }
+        } guard{raw};
+        for (auto name : names) {
+            auto delStatus = RegDeleteValueW(raw, name);
+            if (delStatus != ERROR_FILE_NOT_FOUND) checked(delStatus);
+        }
         DWORD children = 0, values = 0;
-        checked(RegQueryInfoKeyW(k.key, nullptr, nullptr, nullptr, &children, nullptr, nullptr,
+        checked(RegQueryInfoKeyW(raw, nullptr, nullptr, nullptr, &children, nullptr, nullptr,
                                  &values, nullptr, nullptr, nullptr, nullptr));
         if (children || values) return;
     }
-    checked(RegDeleteKeyTransactedW(HKEY_CURRENT_USER, path.c_str(), 0, 0, tx, nullptr));
+    auto keyStatus = RegDeleteKeyTransactedW(HKEY_CURRENT_USER, path.c_str(), 0, 0, tx, nullptr);
+    if (keyStatus != ERROR_FILE_NOT_FOUND && keyStatus != ERROR_PATH_NOT_FOUND) checked(keyStatus);
 }
 
 // Normal enable never shadows third-party handlers. An explicit preference
@@ -237,10 +249,14 @@ const char* run(const wstring& action, const fs::path& root) {
     fs::path active;
     fs::path staged;
     try {
-        if (action == L"enable" && !prior) {
-            if (free.empty()) return "blocked";
-            for (auto& key : free) Key(tx.tx, key, true).set(nullptr, id);
-            ours = free;
+        if (action == L"enable") {
+            if (ours.empty() && free.empty()) {
+                if (!prior) return "blocked";
+            } else if (!free.empty()) {
+                for (auto& key : free) Key(tx.tx, key, true).set(nullptr, id);
+                ours.insert(ours.end(), free.begin(), free.end());
+                changed = true;
+            }
         }
         if (ours.empty()) {
             if (prior) {
@@ -279,11 +295,15 @@ int wmain(int argc, wchar_t** argv) {
     wstring action(argv[1]);
     if (action != L"enable" && action != L"prefer" && action != L"disable" &&
         action != L"status" && action != L"sync") return 2;
-    // Serialize UI, automatic refresh and uninstaller, including file collection.
-    HANDLE guard = CreateMutexW(nullptr, FALSE, L"Global\\Iris.ExplorerThumbnails." IRIS_WIDE(IRIS_THUMBNAIL_CLSID));
+    // Serialize UI, automatic refresh and uninstaller for this user's session.
+    // Scope to `Local\` so other users on the same host never collide on DACLs.
+    HANDLE guard = CreateMutexW(nullptr, FALSE, L"Local\\Iris.ExplorerThumbnails." IRIS_WIDE(IRIS_THUMBNAIL_CLSID));
     if (!guard) return 1;
     auto wait = WaitForSingleObject(guard, 5000);
-    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) return 1;
+    if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
+        CloseHandle(guard);
+        return 1;
+    }
     int result = 1;
     try {
         wchar_t exe[32768];

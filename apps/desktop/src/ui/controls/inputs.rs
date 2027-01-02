@@ -1347,4 +1347,64 @@ mod tests {
             assert_eq!(single_viewer_review_path(&batch), None);
         }
     }
+
+    #[test]
+    fn ir036_stale_resolving_token_rejection_rearms_deferred_eof_advancement() {
+        use iris_app::{
+            LocalInput, Phase, Player, QueueAction, QueueStep, State,
+            resume::{ContentId, ContentRevision, MediaKey, ProfileId},
+        };
+        use std::path::PathBuf;
+
+        let batch = LocalBatch::route([
+            LocalInput::File(PathBuf::from("/tmp/ir036-a.mp4")),
+            LocalInput::File(PathBuf::from("/tmp/ir036-b.mp4")),
+        ]);
+        let mut player = Player::default();
+        let active = player.open_batch(&batch, 0).unwrap().id();
+        assert!(player.observe(active, State::default()));
+
+        let insert_key = MediaKey {
+            profile: ProfileId(1),
+            content: ContentId(7),
+            revision: ContentRevision(9),
+        };
+        player
+            .play_next(active, insert_key.profile, &[insert_key])
+            .unwrap();
+
+        // Reach EOF -> advance_on_eof stages the queued play_next insert request.
+        assert!(player.observe(
+            active,
+            State {
+                ended: true,
+                ..State::default()
+            }
+        ));
+        assert_eq!(player.phase(), Phase::Ended);
+        let Some(QueueAction::Resolve(insert_req)) = player.advance_on_eof(active) else {
+            panic!("EOF must stage queued play_next insert");
+        };
+        assert!(player.waiting_playlist());
+        // Simulate inputs.resolving being replaced/cleared without opening a new load:
+        // stale-token path calls reject_playlist_request -> player.reject_playlist(&req)
+        // followed by defer_eof_if_ended -> player.advance_on_eof(active).
+        let original = crate::library::Request::default();
+        let original_token = original.token();
+        let mut resolving = Some(original);
+        assert!(resolving.as_ref().is_some_and(|g| g.owns(&original_token)));
+        resolving = Some(crate::library::Request::default());
+        assert!(!resolving.as_ref().is_some_and(|g| g.owns(&original_token)));
+        assert!(player.reject_playlist(&insert_req));
+        assert!(!player.waiting_playlist());
+        // Deferred EOF auto-advance must now proceed to row 1 instead of stalling at EOF.
+        let Some(QueueAction::Open(next)) = player.advance_on_eof(active) else {
+            panic!("IR-036: rejecting stale-token insert must allow EOF to advance to next row");
+        };
+        assert_eq!(next.path(), PathBuf::from("/tmp/ir036-b.mp4"));
+        // Normal control: once a new load started, rejecting an older stale request is a no-op.
+        assert!(player.observe(next.id(), State::default()));
+        assert!(!player.reject_playlist(&insert_req));
+        assert!(player.can_step_queue(QueueStep::Previous));
+    }
 }

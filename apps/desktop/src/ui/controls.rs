@@ -605,12 +605,16 @@ impl Desktop {
         let a = self.workspace_appearance(cx);
         let t = a.tokens();
         let owner = self.media.as_ref().map(|media| media.id());
-        let can_step = self.player.queue_target().is_some() && self.player.queue_order().len() > 1;
+        let can_step = self.player.can_step_queue(step);
         let (id, label, glyph) = match step {
             QueueStep::Previous => ("dock-prev", a.label("上一个", "Previous"), Glyph::Prev),
             QueueStep::Next => ("dock-next", a.label("下一个", "Next"), Glyph::Next),
         };
-        let reason = a.label("当前列表仅有一项", "Only one item in list");
+        let reason = if step == QueueStep::Previous && self.player.can_step_queue(QueueStep::Next) {
+            a.label("没有上一项", "No previous item")
+        } else {
+            a.label("当前列表仅有一项", "Only one item in list")
+        };
         let base = if can_step {
             command_button(id, label, focus, cx, move |view, window, cx| {
                 if let Some(owner) = owner {

@@ -348,14 +348,16 @@ fn still_commands_rotate_and_flip_pixels_and_reset_on_new_load() {
         (VideoAction::FlipVertical, (3, 2, vec![1, 2, 3, 4, 5, 6])),
     ] {
         let cmd = session.command(Action::Video(action)).unwrap();
-        assert!(apply_still_command(&mut viewer, &mut current, cmd));
+        apply_command_batch(&mut viewer, &mut current, std::iter::once(cmd), false);
+        let update = shared.latest.lock().unwrap().take().unwrap().unwrap();
+        assert_eq!(update.receipts, vec![Receipt::Applied(cmd)]);
         assert_eq!(pixels(&current), expected);
+        assert_eq!(pixels(update.frame.as_ref().unwrap()), expected);
     }
     let cw = session
         .command(Action::Video(VideoAction::RotateClockwise))
         .unwrap();
-    assert!(apply_still_command(&mut viewer, &mut current, cw));
-    publish_batch(&viewer, &current, true, vec![Receipt::Applied(cw)]);
+    apply_command_batch(&mut viewer, &mut current, std::iter::once(cw), false);
     let update = shared.latest.lock().unwrap().take().unwrap().unwrap();
     assert!(update.video.is_none() && update.full_size == Some((20, 30)));
     assert_eq!(
@@ -380,5 +382,100 @@ fn still_commands_rotate_and_flip_pixels_and_reset_on_new_load() {
         transform: Transform::default(),
         ..viewer
     };
-    assert!(!apply_still_command(&mut fresh, &mut current, cw));
+    apply_command_batch(&mut fresh, &mut current, std::iter::once(cw), false);
+    let rejected = shared.latest.lock().unwrap().take().unwrap().unwrap();
+    assert_eq!(rejected.receipts, vec![Receipt::Rejected(cw)]);
+    assert!(rejected.frame.is_none());
+}
+
+#[test]
+fn ir053_oom_clone_failure_preserves_frame_pixels_and_viewer_metadata() {
+    let mut session = iris_core::Session::default();
+    let id = session.begin().unwrap();
+    let state = State {
+        still_image: true,
+        animated_image: true,
+        paused: true,
+        ..State::default()
+    };
+    assert!(session.observe(id, state));
+    let shared = Shared::new(crate::VideoOutput::Software);
+    let tmp = tempfile::tempfile().unwrap();
+    let stamp = FileStamp::from_file(&tmp, &tmp.metadata().unwrap()).unwrap();
+    let noop = || {};
+    let mut viewer = Viewer {
+        embedded_sensor: Some(EmbeddedSensor {
+            format: RawFormat::Arw,
+            size: (300, 200),
+        }),
+        full_size: Some((30, 20)),
+        id,
+        revision: stamp,
+        shared: &shared,
+        notify: &noop,
+        state,
+        transform: Transform::default(),
+    };
+    let initial_bgra: Vec<u8> = (1u8..=6).flat_map(|v| [v, 0, 0, 255]).collect();
+    let mut current = Frame::Bgra {
+        width: 3,
+        height: 2,
+        bgra: initial_bgra.clone(),
+    };
+
+    // Fail on clone #1 (staging) and clone #2 (publish copy): in BOTH cases
+    // `current`, `viewer.transform`, `full_size`, and `embedded_sensor` must
+    // stay intact, while Toggle on an animated image still commits cleanly.
+    for fail_on_call in [1usize, 2usize] {
+        let cw = session
+            .command(Action::Video(VideoAction::RotateClockwise))
+            .unwrap();
+        let toggle = session.command(Action::Toggle).unwrap();
+        let before_paused = viewer.state.paused;
+        let mut calls = 0usize;
+        apply_command_batch_with(
+            &mut viewer,
+            &mut current,
+            [toggle, cw].into_iter(),
+            true,
+            |frame| {
+                calls += 1;
+                if calls == fail_on_call {
+                    None
+                } else {
+                    clone_frame(frame)
+                }
+            },
+        );
+        let update = shared.latest.lock().unwrap().take().unwrap().unwrap();
+        assert!(update.frame.is_none());
+        assert_eq!(
+            update.receipts,
+            vec![Receipt::Applied(toggle), Receipt::Rejected(cw)]
+        );
+        assert_eq!(viewer.state.paused, !before_paused);
+        assert_eq!(viewer.transform, Transform::default());
+        assert_eq!(viewer.full_size, Some((30, 20)));
+        assert_eq!(
+            viewer.embedded_sensor,
+            Some(EmbeddedSensor {
+                format: RawFormat::Arw,
+                size: (300, 200),
+            })
+        );
+        assert_eq!(update.full_size, Some((30, 20)));
+        assert_eq!(update.embedded_sensor, viewer.embedded_sensor);
+        match &current {
+            Frame::Bgra {
+                width,
+                height,
+                bgra,
+            } => {
+                assert_eq!((*width, *height), (3, 2));
+                assert_eq!(bgra, &initial_bgra);
+            }
+            #[cfg(target_os = "macos")]
+            Frame::Surface(_) => panic!("unexpected surface"),
+        }
+    }
 }

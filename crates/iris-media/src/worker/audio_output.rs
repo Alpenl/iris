@@ -158,10 +158,18 @@ impl AudioOutput {
             self.lost = true;
         }
         // Even A → B → A should not authorize an outstanding A choice.
-        if let Some(attempt) = &mut self.attempt {
+        // Rollback restores the already-committed route/graph, so unrelated
+        // device-list churn must not abort it; if the committed device itself
+        // disappeared, `self.lost` lets rollback finish writes and degrade
+        // gracefully to Reselect instead of retiring with Error::Audio.
+        if let Some(attempt) = &mut self.attempt
+            && !attempt.restoring
+        {
             attempt.invalid = true;
         }
-        if let Some(edit) = &mut self.edit {
+        if let Some(edit) = &mut self.edit
+            && !edit.restoring
+        {
             edit.invalid = true;
         }
     }
@@ -224,6 +232,11 @@ impl AudioOutput {
         let Some(mut attempt) = self.attempt.take() else {
             return Progress::Wait;
         };
+        if attempt.restoring && !attempt.invalid && attempt.writes_done() && self.lost {
+            // Safe rollback writes have completed, but the committed device
+            // disappeared and cannot supply a live output clock.
+            return Progress::Rejected;
+        }
         let step = attempt.poll(now, moving, issue, serial);
         match step {
             Step::Sent | Step::Wait => {
@@ -712,6 +725,60 @@ mod captured {
         assert!(af.is_empty() && recovered.status == OutputStatus::Reselect);
         assert!(recovered.actual.is_none() && recovered.selected.is_none());
         assert!(recovered.menu().is_some() && !out.busy());
+    }
+
+    #[test]
+    fn ir050_device_list_change_during_rollback_degrades_gracefully_without_retiring() {
+        // 1. Effect rollback + committed device disappears from audio-device-list:
+        //    must finish reading back the restored filter graph and degrade to Reselect
+        //    (Progress::Rejected) instead of aborting into Progress::Retire (Error::Audio).
+        let (mut out, now, mut af) = (pcm(), Instant::now(), String::new());
+        out.devices
+            .replace([("wasapi/headset", "Headset")].into_iter());
+        out.committed.device = "wasapi/headset".into();
+        out.observe(
+            &prop_ev(1, "audio-device", Value::Str("wasapi/headset".into())),
+            now,
+        );
+        let dev = out.snapshot().selected.unwrap();
+        assert!(out.begin_effects(dev, voice(), now));
+        assert_eq!(run(&mut out, now, 2, &mut af, true), Progress::Wait);
+        assert_eq!(out.snapshot().status, OutputStatus::Restoring);
+        // Simulate hotplug removing the committed device mid-rollback.
+        out.devices.replace([("wasapi/other", "Other")].into_iter());
+        out.changed_list();
+        assert_eq!(
+            run(&mut out, now, 30, &mut af, false),
+            Progress::Rejected,
+            "IR-050: device-list change during effect rollback retired instead of degrading"
+        );
+        assert!(af.is_empty());
+        assert_eq!(out.snapshot().status, OutputStatus::Reselect);
+
+        // 2. Effect rollback + unrelated device hotplug:
+        //    committed device still exists, so rollback must complete cleanly to Ready.
+        let (mut out, mut af) = (pcm(), String::new());
+        out.devices
+            .replace([("wasapi/headset", "Headset")].into_iter());
+        out.committed.device = "wasapi/headset".into();
+        out.observe(
+            &prop_ev(1, "audio-device", Value::Str("wasapi/headset".into())),
+            now,
+        );
+        let dev = out.snapshot().selected.unwrap();
+        assert!(out.begin_effects(dev, voice(), now));
+        assert_eq!(run(&mut out, now, 2, &mut af, true), Progress::Wait);
+        assert_eq!(out.snapshot().status, OutputStatus::Restoring);
+        out.devices
+            .replace([("wasapi/headset", "Headset"), ("wasapi/usb", "USB")].into_iter());
+        out.changed_list();
+        assert_eq!(
+            run(&mut out, now, 30, &mut af, false),
+            Progress::Rejected,
+            "IR-050: unrelated device hotplug aborted effect rollback into Retire"
+        );
+        assert!(af.is_empty());
+        assert_eq!(out.snapshot().status, OutputStatus::Ready);
     }
 }
 

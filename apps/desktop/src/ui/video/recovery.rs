@@ -1,6 +1,6 @@
 //! A failed load relinquishes its player identity. Only this window can
 //! retain the interrupted occurrence, until the next input or media load.
-use crate::{startup::Mode, ui::Desktop};
+use crate::ui::Desktop;
 use gpui::{Context, FocusHandle, Window};
 use iris_app::{
     LoadId, LocalBatch, Phase, Player, QueueAction, playlist::SourceBrowser, resume::ProfileId,
@@ -127,6 +127,7 @@ impl Point {
 pub(in crate::ui) struct Recovery {
     point: Point,
     stop: CancelToken,
+    drain: Option<async_channel::Receiver<()>>,
     focus: FocusHandle,
     ready: Option<SoftwareResume>,
     opening: Option<LoadId>,
@@ -153,12 +154,50 @@ impl Recovery {
 
 impl Desktop {
     fn recovery_eligible(&self) -> bool {
-        self.mode == Mode::Normal
+        self.mode.allows_surface_recovery()
             && self.reference.is_none()
             && self.source_playback.is_none()
             && !self.inputs.loading_inputs()
             && !self.inputs.slide_resolving()
             && !self.gallery.slideshow_active()
+    }
+
+    /// Cancel and chain all in-flight standalone `libmpv` preview tasks
+    /// (`SoftwareProbe::check`, Home `resume_frame`, gallery `poster`) into
+    /// `self.retiring` so window close and app quit wait for libmpv teardown.
+    // Wired from `Desktop::stop` in `ui/mod.rs` by `@integrator`; remove this allow on merge.
+    #[allow(dead_code)]
+    pub(in crate::ui) fn attach_preview_drains(&mut self, cx: &mut Context<Self>) {
+        use futures::FutureExt;
+        let mut drains = Vec::new();
+        if let Some(recovery) = &mut self.recovery {
+            recovery.stop.cancel();
+            if let Some(rx) = recovery.drain.take()
+                && !rx.is_closed()
+            {
+                drains.push(rx);
+            }
+        }
+        drains.extend(self.home.take_drains());
+        drains.extend(self.gallery.take_preview_drains());
+        if drains.is_empty() {
+            return;
+        }
+        let earlier = self.retiring.take();
+        self.retiring = Some(
+            cx.background_executor()
+                .spawn(async move {
+                    let prior = match earlier {
+                        Some(task) => task.await,
+                        None => Ok(()),
+                    };
+                    for rx in drains {
+                        let _ = rx.recv().await;
+                    }
+                    prior
+                })
+                .shared(),
+        );
     }
 
     fn active_recovery_source(&self) -> Option<(&SourceBrowser, u64)> {
@@ -219,9 +258,11 @@ impl Desktop {
             "Native video output stopped. Retry or select the media again.",
         ));
         let stop = CancelToken::new();
+        let (done_tx, done_rx) = async_channel::bounded::<()>(1);
         self.recovery = Some(Recovery {
             point,
             stop: stop.clone(),
+            drain: Some(done_rx),
             focus: cx.focus_handle().tab_index(10).tab_stop(true),
             ready: None,
             opening: None,
@@ -235,18 +276,27 @@ impl Desktop {
                 true
             };
             let checked = if retired && !stop.is_cancelled() {
-                cx.background_executor().spawn(async move { probe.check(&stop) }).await
+                cx.background_executor()
+                    .spawn(async move {
+                        let _done = done_tx;
+                        probe.check(&stop)
+                    })
+                    .await
             } else {
+                drop(done_tx);
                 None
             };
             let _ = view.update_in(cx, |view, _, cx| {
                 if !view.recovery_current(point.load, point.row) {
-                    let _ = view.recovery.take_if(|r| r.point.load == point.load && r.opening.is_none());
+                    let _ = view
+                        .recovery
+                        .take_if(|r| r.point.load == point.load && r.opening.is_none());
                     return;
                 }
                 if let Some(ticket) = checked {
                     if let Some(offer) = view.recovery.as_mut() {
                         offer.ready = Some(ticket);
+                        offer.drain = None;
                     }
                 } else {
                     view.recovery = None;
@@ -257,7 +307,8 @@ impl Desktop {
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
 
     fn recovery_current(&self, id: LoadId, row: usize) -> bool {
@@ -285,10 +336,7 @@ impl Desktop {
         })
     }
 
-    pub(in crate::ui) fn software_offer(
-        &self,
-        row: usize,
-    ) -> Option<(LoadId, &FocusHandle, String)> {
+    pub(crate) fn software_offer(&self, row: usize) -> Option<(LoadId, &FocusHandle, String)> {
         let offer = self.recovery.as_ref()?;
         offer.ready.as_ref()?;
         let point = offer.point;
@@ -306,7 +354,7 @@ impl Desktop {
         ))
     }
 
-    pub(in crate::ui) fn recover_video(
+    pub(crate) fn recover_video(
         &mut self,
         id: LoadId,
         row: usize,

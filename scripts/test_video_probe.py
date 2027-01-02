@@ -85,10 +85,24 @@ class VideoProbeTests(unittest.TestCase):
         probe_video.validate(0, good, "", root)
         software = good.replace("output iosurface", "output software")
         split = rows.index("reopened 253 46 0")
-        loss = sample(*rows[:split], "injected surface loss", rows[split], marker, "output software", *rows[split+3:])
+        loss = sample(
+            *rows[:split],
+            "injected surface loss",
+            "software offer ready",
+            marker,
+            "recovered in place",
+            rows[split],
+            marker,
+            "output software",
+            *rows[split + 3:],
+        )
         probe_video.validate(0, good, "", root, "iosurface")
         probe_video.validate(0, software, "", root, "software")
         probe_video.validate(0, loss, "", root, "loss")
+        # Loss mode must reject logs that skip the in-place software recovery offer/frame.
+        shallow_loss = sample(*rows[:split], "injected surface loss", rows[split], marker, "output software", *rows[split + 3:])
+        with self.assertRaises(RuntimeError):
+            probe_video.validate(0, shallow_loss, "", root, "loss")
         release = sample(*rows[:split], "injected release failure", *rows[split:-2],
                          "AX release pending", *rows[-2:])
         probe_video.validate(0, release, "", root, "release")

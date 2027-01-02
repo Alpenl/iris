@@ -42,6 +42,18 @@ impl Mode {
     pub(crate) fn reports_selection(self) -> bool {
         matches!(self, Self::Normal | Self::Safe)
     }
+
+    /// Regular windows and the devtools video probe may offer in-place
+    /// software recovery after native surface loss. Safe and private modes
+    /// stay isolated without automatic recovery offers.
+    pub(crate) fn allows_surface_recovery(self) -> bool {
+        match self {
+            Self::Normal => true,
+            #[cfg(feature = "devtools")]
+            Self::Probe => true,
+            Self::Safe | Self::Private => false,
+        }
+    }
 }
 
 pub(crate) struct Launch {
@@ -229,12 +241,22 @@ mod tests {
         assert!(parse(&["--probe-video", "clip.y4m", "--private-window"]).is_err());
     }
 
+    #[test]
+    fn ir100_surface_recovery_mode_policy_keeps_safe_and_private_isolated() {
+        assert!(Mode::Normal.allows_surface_recovery());
+        assert!(!Mode::Safe.allows_surface_recovery());
+        assert!(!Mode::Private.allows_surface_recovery());
+        #[cfg(feature = "devtools")]
+        assert!(Mode::Probe.allows_surface_recovery());
+    }
+
     #[cfg(feature = "devtools")]
     #[test]
     fn probe_has_distinct_restricted_inputs() {
         let probe = parse(&["--probe-video", "clip.y4m"]).unwrap();
         assert_eq!(probe.mode, Mode::Probe);
         assert!(!probe.mode.accepts_associations());
+        assert!(probe.mode.allows_surface_recovery());
         assert_eq!(probe.literal, 0);
     }
 }

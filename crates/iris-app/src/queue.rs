@@ -1,5 +1,6 @@
-//! One active queue per player. Ordered rows from local gestures and from
-//! revisioned lists use the same shuffle, stepping and EOF rules.
+//! One active queue and at most one staged pending queue per player.
+//! Ordered rows from local gestures and from revisioned lists use the same
+//! shuffle, stepping and EOF rules.
 pub mod playlist;
 
 use super::{LoadId, LocalBatch, OpenRequest, Phase, Player};
@@ -311,6 +312,20 @@ impl Player {
     /// A failed switch stays navigable without pretending that it played.
     pub fn queue_target(&self) -> Option<usize> {
         self.queue.visible().target()
+    }
+
+    /// Whether manual navigation in `step` currently has a reachable target,
+    /// matching `step_queue` (including queued/active `play_next` inserts and
+    /// returning to a sole anchor).
+    pub fn can_step_queue(&self, step: QueueStep) -> bool {
+        let state = self.queue.visible();
+        if state.target().is_none() {
+            return false;
+        }
+        if state.entries.len() > 1 || state.playback.interrupted() {
+            return true;
+        }
+        matches!(step, QueueStep::Next) && state.playback.has_next()
     }
 
     pub fn playback_mode(&self) -> PlaybackMode {
