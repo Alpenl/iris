@@ -461,7 +461,7 @@ struct Tip {
 }
 
 fn tip_label_wraps(label: &str) -> bool {
-    label.chars().count() > 36 || label.contains('\\n') || label.contains('\\r')
+    label.chars().count() > 36 || label.contains('\n') || label.contains('\r')
 }
 
 impl Render for Tip {
@@ -549,7 +549,7 @@ mod tests {
     fn tooltip_long_comment_previews_use_wrapping_layout() {
         assert!(!tip_label_wraps("评论"));
         assert!(tip_label_wraps("评论：这是一条包含多行内容的较长评论预览".repeat(3).as_str()));
-        assert!(tip_label_wraps("第一行\\n第二行"));
+        assert!(tip_label_wraps("第一行\n第二行"));
     }
 
     #[test]
