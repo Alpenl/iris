@@ -44,11 +44,12 @@ def _inventory(root):
 def required_paths(root=ROOT):
     """Paths needed by a cold offline source archive, independently of Git."""
     spec = _inventory(root)
+    guests = tuple(f"crates/iris-plugin-{name.split('.')[1]}/"
+                   for name in spec["artifacts"] if name.endswith(".irisplugin"))
     return {"Cargo.toml", "Cargo.lock", (SNAPSHOT / "inputs.json").as_posix(),
             *((SNAPSHOT / p).as_posix() if p in spec["overlay"] else p for p in spec["files"]),
-            # Keep the active guest tests and manifests as well.
-            "crates/iris-plugin-guides/plugin.json", "crates/iris-plugin-webdav/plugin.json",
-            "crates/iris-plugin-guides/src/tests.rs", "crates/iris-plugin-webdav/src/tests.rs",
+            # Keep the active guest crate trees present alongside any frozen overlays.
+            *(p for p in spec["files"] if p.startswith(guests)),
             *spec["targets"], *((PLUGINS / p).as_posix() for p in spec["artifacts"])}
 
 
