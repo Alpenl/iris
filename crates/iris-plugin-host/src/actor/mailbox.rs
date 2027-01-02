@@ -90,6 +90,8 @@ pub(super) enum Message {
     Completed {
         queue_revision: Option<u64>,
         operation: u64,
+        /// True only for the completion of a task submitted in a user-initiated event chain.
+        user_initiated: bool,
         result: Result<IoOutcome, ErrorCode>,
         generation: Generation,
         window: Option<Id>,
@@ -151,6 +153,9 @@ impl Message {
         matches!(
             self,
             Self::Event {
+                user_initiated: true,
+                ..
+            } | Self::Completed {
                 user_initiated: true,
                 ..
             }
