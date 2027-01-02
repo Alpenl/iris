@@ -4,7 +4,7 @@ use super::{
     follow::destination,
     keep::{Waiting, pieces},
     progress::{Job, Progress},
-    tabs::{Frame, Leave, finish_frame, leave, neighbor, step},
+    tabs::{FlushState, Frame, Leave, finish_frame, leave, neighbor, step},
 };
 use crate::{
     profile::{ProfileClient, ProfileWorker},
@@ -95,7 +95,7 @@ fn read_only_failure_preserves_unsaved_text_without_busy_retries() {
     progress.want(Job::Save);
     assert_eq!(progress.next(), Some(Job::Save));
     progress.done(false);
-    assert!(progress.dirty() && progress.exposed() && progress.failed);
+    assert!(progress.dirty() && progress.exposed() && progress.failed());
     assert_eq!(leave(&progress, false), Leave::Stay);
 }
 
@@ -457,4 +457,136 @@ fn bench_notes_deliverable_hotspots() {
     hot("3_5k_same_name_disambiguations", 10, || {
         store::bench_twins(&same_name)
     });
+}
+
+#[test]
+fn a_corrupt_original_save_failure_during_flush_still_checkpoints_newer_text() {
+    use iris_data::{Profile, db::Database};
+    use iris_plugin_host::highlights::NoteTarget;
+    use std::fs;
+
+    // 1. Real profile + saved note whose original .md is corrupted externally (S3).
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
+    let mut db = Database::open(&profile).unwrap();
+    let created = store::create(&db, NoteTarget::General).unwrap();
+    let saved = store::save(&mut db, &created.work, "原稿".into()).unwrap();
+    let opened = store::open(&db, store::Key::Saved(saved.id)).unwrap();
+    let works = profile.works_dir().unwrap();
+    for entry in fs::read_dir(&works).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "md") {
+            fs::write(&path, "corrupted-by-external-writer").unwrap();
+        }
+    }
+
+    // 2. Simulate in-flight Job::Save(rev=2) while user types rev=3 and flush() starts.
+    let mut progress = Progress::opened(1, true, true);
+    progress.edited(2);
+    progress.want(Job::Save);
+    assert_eq!(progress.next(), Some(Job::Save));
+    // User types new text while Job::Save is in flight, then flush() starts.
+    progress.edited(3);
+    progress.clear_failure();
+    assert!(!progress.settled());
+
+    // 3. In-flight Job::Save fails with DbError::Corrupt on the real Database.
+    let err = store::save(&mut db, &opened.work, "原稿+A".into()).err();
+    assert_eq!(err, Some(DbError::Corrupt));
+    progress.done(false);
+    assert!(progress.failed());
+    assert_eq!(leave(&progress, false), Leave::Stay);
+
+    // 4. answer_flushes MUST still dispatch Job::Keep for the exposed rev=3 text!
+    assert!(
+        progress.needs_keep(),
+        "Job::Save failure must not block answer_flushes from dispatching Job::Keep"
+    );
+    progress.want(Job::Keep);
+    assert_eq!(progress.next(), Some(Job::Keep));
+
+    // 5. SQLite NoteDrafts checkpoint safely persists "原稿+A+B" despite corrupt .md,
+    //    and reopening the profile recovers the exact new text.
+    store::checkpoint(&mut db, &opened.work, "原稿+A+B".into()).unwrap();
+    progress.done(true);
+    assert!(!progress.exposed() && !progress.needs_keep() && progress.dirty());
+    drop((opened, db));
+
+    let reopened_db = Database::open(&profile).unwrap();
+    let rows = store::list(&reopened_db, "").unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    let recovered = store::open(&reopened_db, rows[0].key.latest()).unwrap();
+    assert_eq!(recovered.text, "原稿+A+B");
+}
+
+#[test]
+fn flush_waits_for_pending_insertions_creations_tabs_and_reports_failures() {
+    let settled_clean = FlushState {
+        pending_insertions: 0,
+        pending_creates: 0,
+        tabs_settled: true,
+        any_exposed: false,
+        waiting: Some(true),
+    };
+    assert_eq!(settled_clean.verdict(false), Some(true));
+
+    // Pending insertions (e.g. awaiting digest or note creation) must hold flush open.
+    assert_eq!(
+        FlushState {
+            pending_insertions: 1,
+            ..settled_clean
+        }
+        .verdict(false),
+        None
+    );
+
+    // Pending create_note (e.g. Piece::Excerpt / Piece::Page / insert-triggered) must hold flush open.
+    assert_eq!(
+        FlushState {
+            pending_creates: 1,
+            ..settled_clean
+        }
+        .verdict(false),
+        None
+    );
+
+    // In-flight tab jobs or unattached frames must hold flush open.
+    assert_eq!(
+        FlushState {
+            tabs_settled: false,
+            ..settled_clean
+        }
+        .verdict(false),
+        None
+    );
+
+    // In-flight kept text (Waiting) must hold flush open.
+    assert_eq!(
+        FlushState {
+            waiting: None,
+            ..settled_clean
+        }
+        .verdict(false),
+        None
+    );
+
+    // Any exposed tab, failed waiting write, or failed capture/create during flush reports false.
+    assert_eq!(
+        FlushState {
+            any_exposed: true,
+            ..settled_clean
+        }
+        .verdict(false),
+        Some(false)
+    );
+    assert_eq!(
+        FlushState {
+            waiting: Some(false),
+            ..settled_clean
+        }
+        .verdict(false),
+        Some(false)
+    );
+    assert_eq!(settled_clean.verdict(true), Some(false));
 }

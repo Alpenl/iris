@@ -74,8 +74,6 @@ pub(super) struct Host {
     /// The player whose file and clock the notes follow.
     player: Option<WindowHandle<Desktop>>,
     open_gate: OpenGate,
-    /// Pieces for the caret that arrived before the window did.
-    waiting: Vec<Piece>,
     /// Only this player is followed, whichever one is in front.
     fixed: bool,
     /// Put away together with the minimized player.
@@ -87,11 +85,11 @@ pub(super) struct Host {
 }
 
 /// Quitting waits for the text. When storing fails the first attempt is
-/// refused with a reason, and a second one gives the text up on purpose.
+/// refused with a reason, and a second one gives the same unstored state up on purpose.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Leaving {
     waiting: bool,
-    refused: bool,
+    refused: Option<u64>,
 }
 
 impl Leaving {
@@ -99,10 +97,14 @@ impl Leaving {
         !std::mem::replace(&mut self.waiting, true)
     }
 
-    fn may_leave(&mut self, stored: bool) -> bool {
+    fn clear_refusal(&mut self) {
+        self.refused = None;
+    }
+
+    fn may_leave(&mut self, stored: bool, version: u64) -> bool {
         self.waiting = false;
-        let leave = stored || self.refused;
-        self.refused = !leave;
+        let leave = stored || self.refused == Some(version);
+        self.refused = (!leave).then_some(version);
         leave
     }
 }
@@ -164,7 +166,6 @@ impl Windows {
             seat: Seat::Away,
             player: None,
             open_gate: Default::default(),
-            waiting: Vec::new(),
             fixed: false,
             tucked: false,
             refocus: false,
@@ -377,41 +378,21 @@ impl Windows {
     }
 
     fn hand_to_notes(piece: Piece, cx: &mut App) {
-        let Some(host) = cx.global_mut::<Self>().notes.as_mut() else {
+        let Some(host) = cx.global::<Self>().notes.as_ref() else {
             return;
         };
-        match host.seat {
-            Seat::Away if host.open_gate.opening => host.waiting.push(piece),
-            Seat::Away => {}
-            seat => {
-                let view = host.view.clone();
-                if let Seat::Beside(h) = seat {
-                    _ = h.update(cx, |v, _, cx| {
-                        v.tools.tell(&Tab::Notes);
-                        cx.notify();
-                    });
-                }
-                seat.with_window(cx, |_, cx| {
-                    view.update(cx, |v, cx| v.apply_piece(piece, cx))
-                });
-            }
+        let seat = host.seat;
+        if seat == Seat::Away && !host.open_gate.opening {
+            return;
         }
-    }
-
-    fn show_with_waiting(
-        view: &Entity<NotesView>,
-        docked: bool,
-        waiting: Vec<Piece>,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        raise(window);
-        view.update(cx, |view, cx| {
-            view.show(docked, window, cx);
-            for piece in waiting {
-                view.apply_piece(piece, cx);
-            }
-        });
+        let view = host.view.clone();
+        if let Seat::Beside(h) = seat {
+            _ = h.update(cx, |v, _, cx| {
+                v.tools.tell(&Tab::Notes);
+                cx.notify();
+            });
+        }
+        view.update(cx, |v, cx| v.apply_piece(piece, cx));
     }
 
     fn report_notes(zh: &'static str, en: &'static str, cx: &mut App) {
@@ -504,12 +485,12 @@ impl Windows {
             return;
         };
         host.open_gate.cancel();
-        let waiting = std::mem::take(&mut host.waiting);
         host.seat = Seat::Beside(player);
         let view = host.view.clone();
         _ = player.update(cx, |desktop, window, cx| {
             desktop.seat_notes(view.clone(), window, cx);
-            Self::show_with_waiting(&view, true, waiting, window, cx);
+            raise(window);
+            view.update(cx, |view, cx| view.show(true, window, cx));
         });
         Self::offer_notes(player, cx);
     }
@@ -536,7 +517,7 @@ impl Windows {
             return;
         };
         host.open_gate.cancel();
-        host.waiting.clear();
+        host.leaving.clear_refusal();
         host.refocus = false;
         let seat = std::mem::replace(&mut host.seat, Seat::Away);
         host.tucked = false;
@@ -632,9 +613,9 @@ impl Windows {
             return;
         };
         host.seat = Seat::Alone(handle);
-        let waiting = std::mem::take(&mut host.waiting);
         _ = handle.update(cx, |_, w, cx| {
-            Self::show_with_waiting(&view, false, waiting, w, cx)
+            raise(w);
+            view.update(cx, |view, cx| view.show(false, w, cx));
         });
         if let Some(player) = Self::notes_player(cx) {
             Self::offer_notes(player, cx);
@@ -777,10 +758,18 @@ impl Windows {
             return true;
         }
         Self::after_store(cx, move |stored, cx| {
+            let Some(version) = cx
+                .global::<Self>()
+                .notes
+                .as_ref()
+                .map(|host| host.view.read(cx).content_version())
+            else {
+                return leave(cx);
+            };
             let Some(host) = &mut cx.global_mut::<Self>().notes else {
                 return leave(cx);
             };
-            if host.leaving.may_leave(stored) {
+            if host.leaving.may_leave(stored, version) {
                 return leave(cx);
             }
             match host.seat {
@@ -819,6 +808,7 @@ impl Windows {
             host.seat = Seat::Away;
         }
         if own {
+            host.leaving.clear_refusal();
             host.refocus = false;
             let (player, view) = (host.player.take(), host.view.clone());
             detach_notes(player, Some(view), cx);
@@ -1093,17 +1083,52 @@ mod tests {
         let mut leaving = Leaving::default();
         assert!(leaving.begin());
         assert!(!leaving.begin());
-        assert!(leaving.may_leave(true));
+        assert!(leaving.may_leave(true, 1));
 
         assert!(leaving.begin());
-        assert!(!leaving.may_leave(false));
+        assert!(!leaving.may_leave(false, 1));
         // Stored after all: a later failure has to warn again.
         assert!(leaving.begin());
-        assert!(leaving.may_leave(true));
+        assert!(leaving.may_leave(true, 1));
         assert!(leaving.begin());
-        assert!(!leaving.may_leave(false));
+        assert!(!leaving.may_leave(false, 1));
+        // Immediate retry on the exact same unstored state discards on purpose.
         assert!(leaving.begin());
-        assert!(leaving.may_leave(false));
+        assert!(leaving.may_leave(false, 1));
+        // Normal control: after leaving, a subsequent failure warns again.
+        assert!(leaving.begin());
+        assert!(!leaving.may_leave(false, 1));
+    }
+
+    #[test]
+    fn further_edits_or_closing_notes_invalidate_a_prior_leave_refusal() {
+        // Path 1: refuse at content version 1, user edits further (version 2),
+        // next close fails -> MUST refuse again and never reuse stale discard decision.
+        let mut leaving = Leaving::default();
+        assert!(leaving.begin());
+        assert!(
+            !leaving.may_leave(false, 1),
+            "first failed close is refused"
+        );
+        assert!(leaving.begin());
+        assert!(
+            !leaving.may_leave(false, 2),
+            "further edits invalidate the prior refusal"
+        );
+        // Closing again without further edits at version 2 discards on purpose.
+        assert!(leaving.begin());
+        assert!(leaving.may_leave(false, 2));
+
+        // Path 2: refuse at version 3, user resolves and closes notes (vacate_notes
+        // clears refusal), later failure in the same session MUST warn again.
+        assert!(leaving.begin());
+        assert!(!leaving.may_leave(false, 3));
+        leaving.clear_refusal();
+        assert!(leaving.begin());
+        assert!(
+            !leaving.may_leave(false, 3),
+            "clearing refusal on vacate_notes/close_notes prevents stale discard"
+        );
     }
 
     #[test]

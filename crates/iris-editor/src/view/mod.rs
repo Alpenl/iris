@@ -60,6 +60,8 @@ pub struct Editor {
     drag: Option<Drag>,
     caret_on: bool,
     blink: Option<Task<()>>,
+    notify_input: bool,
+    notify_selection: bool,
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
@@ -107,12 +109,12 @@ impl Editor {
         self.model.limit = bytes;
     }
     /// Insert at every caret, for example a time from the player.
-    pub fn insert(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
-        self.edit(w, cx, |m| m.insert(text, Kind::Other));
+    pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.edit_in(None, cx, |m| m.insert(text, Kind::Other));
     }
     /// Select a byte range and scroll to it.
-    pub fn select(&mut self, sel: Selection, w: &mut Window, cx: &mut Context<Self>) {
-        self.step(w, cx, |m| m.select_one(sel));
+    pub fn select(&mut self, sel: Selection, cx: &mut Context<Self>) {
+        self.step_in(None, cx, |m| m.select_one(sel));
     }
 
     fn with(multiline: bool, style: Style, labels: Labels, cx: &mut Context<Self>) -> Self {
@@ -134,6 +136,8 @@ impl Editor {
             drag: None,
             caret_on: true,
             blink: None,
+            notify_input: false,
+            notify_selection: false,
         }
     }
 
@@ -202,10 +206,10 @@ impl Editor {
     }
 
     /// Change part of the text and leave the carets where they are.
-    pub fn replace(&mut self, r: Range<usize>, text: &str, w: &mut Window, cx: &mut Context<Self>) {
+    pub fn replace(&mut self, r: Range<usize>, text: &str, cx: &mut Context<Self>) {
         if self.model.text.get(r.clone()).is_some() {
             let clean = self.model.clean(text);
-            self.edit(w, cx, |m| m.apply(vec![(r, clean)], None, Kind::Other));
+            self.edit_in(None, cx, |m| m.apply(vec![(r, clean)], None, Kind::Other));
         }
     }
 
@@ -215,32 +219,64 @@ impl Editor {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut Model),
     ) {
-        self.edit(w, cx, |m| {
+        self.step_in(Some(w), cx, f);
+    }
+
+    fn step_in(
+        &mut self,
+        w: Option<&mut Window>,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Model),
+    ) {
+        self.edit_in(w, cx, |m| {
             f(m);
             true
         });
     }
 
     fn edit(&mut self, w: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut Model) -> bool) {
+        self.edit_in(Some(w), cx, f);
+    }
+
+    fn edit_in(
+        &mut self,
+        w: Option<&mut Window>,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Model) -> bool,
+    ) {
         let rev = self.model.revision;
         let marked = !self.model.marks.is_empty();
         if !f(&mut self.model) {
             cx.emit(EditorEvent::Full);
         }
         if marked || !self.model.marks.is_empty() || self.model.revision != rev {
-            w.notify_text_input_changed(&self.focus);
+            if let Some(w) = w.as_deref() {
+                self.notify_input = false;
+                w.notify_text_input_changed(&self.focus);
+            } else {
+                self.notify_input = true;
+            }
         }
         if self.model.revision != rev {
             cx.emit(EditorEvent::Changed);
         }
-        self.moved(w, cx);
+        self.moved_in(w, cx);
     }
 
     fn moved(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.moved_in(Some(w), cx);
+    }
+
+    fn moved_in(&mut self, w: Option<&mut Window>, cx: &mut Context<Self>) {
         self.reveal = true;
         self.caret_on = true;
         self.blink = None;
-        w.notify_text_selection_changed(&self.focus);
+        if let Some(w) = w {
+            self.notify_selection = false;
+            w.notify_text_selection_changed(&self.focus);
+        } else {
+            self.notify_selection = true;
+        }
         cx.notify();
     }
 
@@ -266,7 +302,13 @@ impl Editor {
 }
 
 impl Render for Editor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.notify_input) {
+            w.notify_text_input_changed(&self.focus);
+        }
+        if std::mem::take(&mut self.notify_selection) {
+            w.notify_text_selection_changed(&self.focus);
+        }
         let multi = self.model.multiline;
         let role = if multi {
             Role::MultilineTextInput

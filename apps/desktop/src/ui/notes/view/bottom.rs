@@ -102,7 +102,7 @@ impl NotesView {
     pub(super) fn render_foot(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let a = self.appearance;
         let (t, tab) = (a.tokens(), self.active()?);
-        let state = if tab.progress.failed {
+        let state = if tab.progress.failed() {
             Some((a.label("保存失败", "Not saved"), true))
         } else {
             tab.progress

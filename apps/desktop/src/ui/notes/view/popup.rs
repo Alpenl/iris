@@ -119,13 +119,11 @@ impl NotesView {
     }
 
     pub(super) fn go_to(&mut self, offset: usize, cx: &mut Context<Self>) {
-        self.later(cx, move |view, window, cx| {
-            if let Some(tab) = view.active() {
-                tab.editor
-                    .clone()
-                    .update(cx, |e, cx| e.select(Selection::caret(offset), window, cx));
-            }
-        });
+        if let Some(tab) = self.active() {
+            tab.editor
+                .clone()
+                .update(cx, |e, cx| e.select(Selection::caret(offset), cx));
+        }
         self.focus_editor(cx);
     }
 

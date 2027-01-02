@@ -30,7 +30,6 @@ use crate::{
     profile::{ProfileClient, SubmitError},
     ui::kit::{Appearance, BannerTone},
 };
-use futures::channel::oneshot;
 use gpui::{
     App, AsyncApp, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, Pixels, Render,
     SharedString, Subscription, Task, Window, div, font, prelude::*, px,
@@ -49,7 +48,7 @@ use std::{
     rc::Rc,
     time::Duration,
 };
-use tabs::Tab;
+use tabs::{FlushWaiter, Tab};
 use text::Piece;
 
 /// The widest the text gets in a window of its own.
@@ -60,8 +59,6 @@ const SEARCH_PAUSE: Duration = Duration::from_millis(200);
 const NOTICE_TIME: Duration = Duration::from_secs(6);
 const BUSY_PAUSE: Duration = Duration::from_millis(500);
 const BUSY_TRIES: usize = 10;
-
-type Later = Box<dyn FnOnce(&mut NotesView, &mut Window, &mut Context<NotesView>)>;
 
 pub(in crate::ui) struct NotesView {
     profile: ProfileClient,
@@ -96,16 +93,18 @@ pub(in crate::ui) struct NotesView {
     insertions: VecDeque<Insertion>,
     digests: HashMap<MediaKey, String>,
     digest_task: Option<(MediaKey, Task<()>)>,
-    creating: bool,
+    creating_for_insert: bool,
+    creating_notes: usize,
     waiting: Waiting,
+    content_version: u64,
     pub(super) marks_rev: u64,
 
     popup: Option<Popup>,
     notice: Option<(SharedString, BannerTone)>,
     /// Background refresh & notice tasks: `[listing, related, mentions, notice]`.
     tasks: [Option<Task<()>>; 4],
-    later: Vec<Later>,
-    flushes: Vec<oneshot::Sender<bool>>,
+    pending_focus: bool,
+    flushes: Vec<FlushWaiter>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -198,13 +197,15 @@ impl NotesView {
             insertions: VecDeque::new(),
             digests: HashMap::new(),
             digest_task: None,
-            creating: false,
+            creating_for_insert: false,
+            creating_notes: 0,
             waiting: Default::default(),
+            content_version: 0,
             marks_rev: 0,
             popup: None,
             notice: None,
             tasks: Default::default(),
-            later: Vec::new(),
+            pending_focus: false,
             flushes: Vec::new(),
             _subscriptions: subscriptions,
         }
@@ -274,9 +275,18 @@ impl NotesView {
         }
     }
 
+    pub(in crate::ui) fn content_version(&self) -> u64 {
+        self.content_version
+    }
+
+    pub(super) fn bump_content(&mut self) {
+        self.content_version = self.content_version.wrapping_add(1);
+    }
+
     pub(in crate::ui) fn apply_piece(&mut self, piece: super::Piece, cx: &mut Context<Self>) {
+        self.bump_content();
         match piece {
-            super::Piece::Page(media) => self.begin_note(media, false, cx),
+            super::Piece::Page(media) => self.begin_note(media, None, false, cx),
             super::Piece::Time(media, at) => self.insert(media, Piece::Time(at), cx),
             super::Piece::Frame(media, at, jpeg) => self.insert(media, Piece::frame(at, jpeg), cx),
             super::Piece::Caption(media, at, text) => {
@@ -289,13 +299,22 @@ impl NotesView {
         }
     }
 
-    pub(super) fn begin_note(&mut self, media: MediaKey, for_insert: bool, cx: &mut Context<Self>) {
-        let title = self
-            .media
+    pub(super) fn media_heading(&self, media: MediaKey) -> String {
+        self.media
             .as_ref()
             .filter(|open| open.key == Some(media))
             .map(|open| text::heading(&open.title))
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    pub(super) fn begin_note(
+        &mut self,
+        media: MediaKey,
+        title: Option<String>,
+        for_insert: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let title = title.unwrap_or_else(|| self.media_heading(media));
         self.create_note(NoteTarget::Media(media), title, for_insert, cx);
     }
 
@@ -352,21 +371,18 @@ impl NotesView {
         self.say(self.appearance.label(zh, en), BannerTone::Info, cx);
     }
 
-    fn later(
-        &mut self,
-        cx: &mut Context<Self>,
-        act: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) {
-        self.later.push(Box::new(act));
-        if self.later.len() == 1 {
-            cx.emit(NotesEvent::WindowWork);
-        }
+    pub(super) fn request_focus(&mut self, cx: &mut Context<Self>) {
+        self.pending_focus = true;
+        cx.emit(NotesEvent::WindowWork);
         cx.notify();
     }
 
     pub(in crate::ui) fn run_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for action in std::mem::take(&mut self.later) {
-            action(self, window, cx);
+        if std::mem::take(&mut self.pending_focus) {
+            let focus = self
+                .active()
+                .map_or_else(|| self.focus.clone(), |t| t.editor.focus_handle(cx));
+            window.focus(&focus, cx);
         }
     }
 
