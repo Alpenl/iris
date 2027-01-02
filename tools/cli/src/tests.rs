@@ -543,3 +543,214 @@ fn perf_bench_iris_cli() {
         "BENCH iris-cli: wasm_validate_x400={wasm_ms:.2}ms archive_wasm_x100={archive_ms:.2}ms inspect_board_x500={inspect_ms:.2}ms sandbox_counter_x50={sandbox_ms:.2}ms parse_cap_100k={parse_cap_ms:.2}ms"
     );
 }
+
+#[test]
+fn cli_script_sandbox_and_controls_match_host_rules() {
+    use iris_api::v2::{Capability, Manifest};
+    use iris_script::HostError;
+
+    // 1. Disallowed script capabilities (`ui_status`, `ui_overlay`, `ui_theme`) rejected everywhere.
+    for cap in [
+        Capability::UiStatus,
+        Capability::UiOverlay,
+        Capability::UiTheme,
+    ] {
+        assert!(
+            !samples::is_allowed_script_capability(cap),
+            "script capability should be rejected: {cap:?}"
+        );
+    }
+    for cap_name in ["ui_status", "ui_overlay", "ui_theme"] {
+        let single_file = format!(
+            "// @iris {{\"id\":\"demo.badcap\",\"permissions\":[\"{cap_name}\"]}}\nexport function panel() {{ return {{ controls: [{{ id: \"ok\", role: \"button\", label: \"Ok\" }}] }}; }}"
+        );
+        assert!(
+            samples::javascript_checked("bad.js", single_file.as_bytes()).is_err(),
+            "single-file header must reject {cap_name}"
+        );
+
+        let pkg_manifest_val = json!({
+            "id": "demo.badpkg", "name": "BadPkg", "version": "0.0.1", "protocol": 2, "abi": 2,
+            "api_version": "0.0.10", "entry": "plugin.js", "permissions": [cap_name]
+        });
+        let pkg_manifest: Manifest = serde_json::from_value(pkg_manifest_val.clone()).unwrap();
+        let pkg_js = r#"export function panel() { return { controls: [{ id: "ok", role: "button", label: "Ok" }] }; }"#;
+        let compiled = samples::compile_static("plugin.js", pkg_js).unwrap();
+        assert_eq!(
+            samples::validate_script_entries("plugin.js", &pkg_manifest, &compiled)
+                .unwrap_err()
+                .field,
+            "permissions",
+            "plugin.js package check must reject {cap_name}"
+        );
+        assert_eq!(
+            sandbox::run_script_tests("plugin.js", &pkg_manifest_val, pkg_js, None, None)
+                .unwrap_err()
+                .field,
+            "permissions",
+            "sandbox test must reject {cap_name}"
+        );
+    }
+
+    // 2. Semantic control & panel validation matches host char units, whitespace, value, and roles.
+    let panel_manifest = json!({
+        "id": "demo.panel", "name": "Panel", "version": "0.0.1", "protocol": 2, "abi": 2,
+        "api_version": "0.0.10", "entry": "plugin.js", "permissions": ["ui_sidebar"]
+    });
+    // Normal control: 90 Chinese chars (270 UTF-8 bytes, <= 120 chars) MUST PASS in CLI like host!
+    let cjk_90 = "中".repeat(90);
+    let cjk_panel = format!(
+        r#"export function panel() {{ return {{ title: "{cjk_90}", controls: [{{ id: "ok", role: "text", label: "{cjk_90}", value: "{cjk_90}" }}] }}; }}"#
+    );
+    assert_eq!(
+        sandbox::run_script_tests("plugin.js", &panel_manifest, &cjk_panel, None, None)
+            .expect("90-char CJK title/label/value (270 bytes) must pass")
+            .get("ok")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    // Counterexamples rejected by host must also be rejected by CLI.
+    let ascii_130 = "x".repeat(130);
+    let id_81 = "a".repeat(81);
+    let val_257 = "v".repeat(257);
+    for (case, js) in [
+        (
+            "blank_title",
+            r#"export function panel() { return { title: "   ", controls: [{ id: "ok", role: "button", label: "Ok" }] }; }"#.to_owned(),
+        ),
+        (
+            "line_sep_title",
+            "export function panel() { return { title: \"a\\u2028b\", controls: [{ id: \"ok\", role: \"button\", label: \"Ok\" }] }; }".to_owned(),
+        ),
+        (
+            "padded_id",
+            r#"export function panel() { return { controls: [{ id: " a ", role: "button", label: "Ok" }] }; }"#.to_owned(),
+        ),
+        (
+            "long_id_81",
+            format!(
+                r#"export function panel() {{ return {{ controls: [{{ id: "{id_81}", role: "button", label: "Ok" }}] }}; }}"#
+            ),
+        ),
+        (
+            "long_label_130",
+            format!(
+                r#"export function panel() {{ return {{ controls: [{{ id: "ok", role: "button", label: "{ascii_130}" }}] }}; }}"#
+            ),
+        ),
+        (
+            "value_nul",
+            r#"export function panel() { return { controls: [{ id: "ok", role: "text", label: "Ok", value: "a\u0000b" }] }; }"#.to_owned(),
+        ),
+        (
+            "value_bidi",
+            r#"export function panel() { return { controls: [{ id: "ok", role: "text", label: "Ok", value: "a\u202Eb" }] }; }"#.to_owned(),
+        ),
+        (
+            "value_257_chars",
+            format!(
+                r#"export function panel() {{ return {{ controls: [{{ id: "ok", role: "text", label: "Ok", value: "{val_257}" }}] }}; }}"#
+            ),
+        ),
+        (
+            "padded_layout_slot",
+            r#"export function panel() { return { layout: [" ok "], controls: [{ id: "ok", role: "button", label: "Ok" }] }; }"#.to_owned(),
+        ),
+        (
+            "unsupported_role_range",
+            r#"export function panel() { return { controls: [{ id: "ok", role: "range", label: "Ok" }] }; }"#.to_owned(),
+        ),
+        (
+            "unsupported_command_action",
+            r#"export function panel() { return { controls: [{ id: "ok", role: "button", label: "Ok", command: "unknown.cmd" }] }; }"#.to_owned(),
+        ),
+    ] {
+        assert!(
+            sandbox::run_script_tests("plugin.js", &panel_manifest, &js, None, None).is_err(),
+            "panel counterexample must fail: {case}"
+        );
+    }
+
+    // 3. Shared command + toast budget (64 per invocation) returns LimitExceeded ("sandbox").
+    let budget_manifest = json!({
+        "id": "demo.budget", "name": "Budget", "version": "0.0.1", "protocol": 2, "abi": 2,
+        "api_version": "0.0.10", "entry": "plugin.js",
+        "permissions": ["annotations", "notifications"]
+    });
+    let at_limit = r#"export function run(iris) {
+        for (let i = 0; i < 32; i++) iris.commands.run("bookmark.add");
+        for (let i = 0; i < 32; i++) iris.ui.toast("ok");
+    }"#;
+    assert_eq!(
+        sandbox::run_script_tests("plugin.js", &budget_manifest, at_limit, None, None)
+            .expect("32 commands + 32 toasts = 64 must pass")
+            .get("ok")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    let over_limit = r#"export function run(iris) {
+        for (let i = 0; i < 40; i++) iris.commands.run("bookmark.add");
+        for (let i = 0; i < 25; i++) iris.ui.toast("ok");
+    }"#;
+    let over_err = sandbox::run_script_tests("plugin.js", &budget_manifest, over_limit, None, None)
+        .unwrap_err();
+    assert_eq!(
+        over_err.field, "sandbox",
+        "expected sandbox limit error: {over_err:?}"
+    );
+    assert_eq!(over_err.code, "IRIS-PLUGIN-004");
+
+    // 4. media_state key/value limits return LimitExceeded ("sandbox", IRIS-PLUGIN-004), not InvalidArgument.
+    let state_manifest = json!({
+        "id": "demo.state", "name": "State", "version": "0.0.1", "protocol": 2, "abi": 2,
+        "api_version": "0.0.10", "entry": "plugin.js", "permissions": ["read_state"]
+    });
+    let too_many_keys = r#"export function run(iris) {
+        for (let i = 0; i < 65; i++) iris.state.media.set("k" + i, i);
+    }"#;
+    let key_err =
+        sandbox::run_script_tests("plugin.js", &state_manifest, too_many_keys, None, None)
+            .unwrap_err();
+    assert_eq!(
+        key_err.field, "sandbox",
+        "key limit must map to sandbox: {key_err:?}"
+    );
+    assert_eq!(key_err.code, "IRIS-PLUGIN-004");
+
+    let too_large_val = r#"export function run(iris) {
+        iris.state.media.set("big", "x".repeat(17000));
+    }"#;
+    let val_err =
+        sandbox::run_script_tests("plugin.js", &state_manifest, too_large_val, None, None)
+            .unwrap_err();
+    assert_eq!(
+        val_err.field, "sandbox",
+        "value limit must map to sandbox: {val_err:?}"
+    );
+    assert_eq!(val_err.code, "IRIS-PLUGIN-004");
+
+    // 5. Viewer Cursor::read_text short first read (< magic_hex prefix) returns PermissionDenied.
+    let magic_manifest = json!({
+        "id": "demo.magic", "name": "Magic", "version": "0.0.1", "protocol": 2, "abi": 2,
+        "api_version": "0.0.10", "entry": "plugin.js", "permissions": ["read_selected_resource"],
+        "viewer": { "experiment": 1, "extensions": ["srt"], "magic_hex": "310a3030" }
+    });
+    let mut cursor = viewer::Cursor::select(&magic_manifest, None).unwrap();
+    assert!(
+        matches!(cursor.read_text(2), Err(HostError::PermissionDenied(_))),
+        "short first read (< magic_hex prefix_len) must return HostError::PermissionDenied"
+    );
+    // Normal control: reading >= prefix_len succeeds.
+    assert!(cursor.read_text(4).is_ok());
+
+    let short_read_viewer =
+        r#"export function open(view) { view.resource.readText({ maxBytes: 2 }); return "ok"; }"#;
+    let short_err =
+        sandbox::run_script_tests("plugin.js", &magic_manifest, short_read_viewer, None, None)
+            .unwrap_err();
+    assert_eq!(
+        short_err.field, "permissions",
+        "short magic_hex first read must surface as permissions denied: {short_err:?}"
+    );
+    assert_eq!(short_err.code, "IRIS-PLUGIN-001");
+}

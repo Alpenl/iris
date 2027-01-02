@@ -609,7 +609,7 @@ fn script_viewer_package_receives_viewer_tag_in_plugin_center() {
         .inspect(|index, _| {
             let m = index.get(&owner).unwrap();
             m.entry.as_deref() == Some("plugin.js")
-                && !m.supports_viewer()
+                && m.supports_viewer()
                 && iris_plugin_host::manifest::supports_viewer(m)
         })
         .unwrap();

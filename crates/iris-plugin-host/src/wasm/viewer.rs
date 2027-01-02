@@ -173,6 +173,8 @@ impl Executor {
     ) -> Result<Vec<u8>, ErrorCode> {
         let manifest = auth.package.manifest();
         if auth.job.capability() != Capability::ReadSelectedResource
+            || crate::manifest::PackageEntry::from_manifest(manifest)
+                != Ok(crate::manifest::PackageEntry::Wasm)
             || !manifest.supports_viewer()
             || !auth.package.matches_registration(auth.job.registration())
             || !auth.job.manifest_matches(auth.package)

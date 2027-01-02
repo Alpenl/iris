@@ -54,7 +54,10 @@ impl SpeechService {
             .split_once(':')
             .map_or((authority, None), |(h, p)| (h, Some(p)));
         if port.is_some_and(|p| {
-            !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().unwrap_or(0) == 0
+            p.is_empty()
+                || p.starts_with('0')
+                || !p.bytes().all(|b| b.is_ascii_digit())
+                || p.parse::<u16>().unwrap_or(0) == 0
         }) || path
             .split('/')
             .any(|s| s.is_empty() || matches!(s, "." | "..") || !s.bytes().all(safe))
@@ -62,10 +65,8 @@ impl SpeechService {
                 && host == "127.0.0.1"
                 && port.is_some_and(|s| s.parse::<u16>().is_ok_and(|n| n >= 1024))
                 || scheme == "https"
-                    && host.contains('.')
-                    && host.split('.').all(|s| {
-                        !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    }))
+                    && crate::v2::manifest::is_valid_dns_domain(host)
+                    && crate::v2::enhance::is_public_domain(&host.to_ascii_lowercase()))
         {
             return Err("invalid speech endpoint");
         }
@@ -340,5 +341,53 @@ fn speech_endpoint_binds_an_explicit_service() {
         "https://example.org/asr?key=x",
     ] {
         assert!(!valid(url));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn speech_endpoint_rejects_ip_literals_reserved_domains_invalid_hyphens_and_leading_zero_ports() {
+    let valid = |endpoint: &str| {
+        SpeechService {
+            endpoint: endpoint.into(),
+            model: "whisper-1".into(),
+        }
+        .validate()
+        .is_ok()
+    };
+    // Normal controls: explicit loopback HTTP (>= 1024) and valid public HTTPS domains.
+    for ok in [
+        "http://127.0.0.1:8178/v1/audio/transcriptions",
+        "https://asr.example.org/v1/audio/transcriptions",
+        "https://asr.example.org:8443/v1/asr",
+        "https://a-b.sub-1.example.org/asr",
+    ] {
+        assert!(valid(ok), "expected valid speech endpoint: {ok}");
+    }
+    // Counterexamples: IPv4 literals (metadata/loopback/private/CGNAT/hex/public),
+    // reserved internal suffixes (case-insensitive & trailing dot), invalid DNS hyphens,
+    // and leading-zero / empty ports.
+    for bad in [
+        "https://169.254.169.254/latest/asr",
+        "https://127.0.0.1:22/asr",
+        "https://127.0.0.1/asr",
+        "https://10.0.0.1/asr",
+        "https://192.168.1.1/asr",
+        "https://100.64.0.1/asr",
+        "https://8.8.8.8/asr",
+        "https://0x7f.0.0.1/asr",
+        "https://a.local/asr",
+        "https://a.localhost/asr",
+        "https://a.internal/asr",
+        "https://A.LOCAL/asr",
+        "https://a.local./asr",
+        "https://-.-/asr",
+        "https://-a.example.org/asr",
+        "https://a-.example.org/asr",
+        "https://asr.example.org:0443/asr",
+        "https://asr.example.org:/asr",
+        "http://127.0.0.1:08178/asr",
+    ] {
+        assert!(!valid(bad), "expected rejected speech endpoint: {bad}");
     }
 }

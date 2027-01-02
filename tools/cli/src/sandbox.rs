@@ -9,7 +9,7 @@ use crate::{
     session::Options,
     viewer::{self, Cursor, SampleFile},
 };
-use iris_api::{v2::Capability, validate_single_line};
+use iris_api::v2::Capability;
 use iris_script::{
     CallbackId, CompiledModule, ControlAction, ControlDescriptor, EntryExport, HostBridge,
     HostError, Limits, PanelOutput, ScriptError, ScriptInstance, ViewerBlock, ViewerOutput,
@@ -26,7 +26,6 @@ use std::{
 
 const MAX_MEDIA_KEYS: usize = 64;
 const MAX_MEDIA_VALUE_BYTES: usize = 16 * 1024;
-const MAX_RECORDED_ITEMS: usize = 256;
 const MAX_TOAST_BYTES: usize = 1024;
 
 fn required_command_capability(id: &str) -> Option<Capability> {
@@ -45,9 +44,7 @@ fn is_ui_surface_capability(cap: Capability) -> bool {
         Capability::UiSidebar
             | Capability::UiToolbar
             | Capability::UiModal
-            | Capability::UiOverlay
             | Capability::UiDockPanel
-            | Capability::UiStatus
     )
 }
 
@@ -66,10 +63,13 @@ fn invalid_arg(msg: &str) -> HostError {
 }
 
 fn validate_media_key(key: &str) -> Result<(), HostError> {
-    if key.trim().is_empty() || validate_single_line(key, 128).is_err() {
-        return Err(invalid_arg(
-            "media state key must be a non-empty single-line string within 128 bytes",
-        ));
+    if key.is_empty()
+        || key.len() > 128
+        || key
+            .chars()
+            .any(|c| c.is_control() || iris_api::is_bidi_control(c))
+    {
+        return Err(invalid_arg("invalid media_state key"));
     }
     Ok(())
 }
@@ -99,6 +99,8 @@ struct CliHostBridge {
     position_secs: f64,
     grants: BTreeSet<Capability>,
     media_state: BTreeMap<String, Value>,
+    max_commands: usize,
+    call_commands: usize,
     commands: Vec<String>,
     toasts: Vec<String>,
     resource: Option<Cursor>,
@@ -114,12 +116,29 @@ impl CliHostBridge {
             position_secs: 0.0,
             grants,
             media_state: BTreeMap::new(),
+            max_commands: Limits::default().max_commands,
+            call_commands: 0,
             commands: Vec::new(),
             toasts: Vec::new(),
             resource: None,
             deadline,
             host_calls: AtomicUsize::new(0),
         }
+    }
+
+    fn begin_call(&mut self) {
+        self.call_commands = 0;
+    }
+
+    fn check_command_budget(&mut self) -> Result<(), HostError> {
+        if self.call_commands >= self.max_commands {
+            return Err(HostError::LimitExceeded(format!(
+                "script exceeded host command budget ({})",
+                self.max_commands
+            )));
+        }
+        self.call_commands += 1;
+        Ok(())
     }
 
     fn has_panel_grant(&self) -> bool {
@@ -162,9 +181,7 @@ impl HostBridge for CliHostBridge {
             HostError::PermissionDenied(format!("command `{id}` is not permitted"))
         })?;
         self.require(required, &format!("command `{id}`"))?;
-        if self.commands.len() >= MAX_RECORDED_ITEMS {
-            return Err(invalid_arg("command log exceeds sandbox limit"));
-        }
+        self.check_command_budget()?;
         self.commands.push(sanitize_text(id));
         Ok(())
     }
@@ -180,16 +197,19 @@ impl HostBridge for CliHostBridge {
         self.host_calls.fetch_add(1, Ordering::SeqCst);
         self.require(Capability::ReadState, "state.media.set")?;
         validate_media_key(key)?;
-        let exists = self.media_state.contains_key(key);
-        if !exists && self.media_state.len() >= MAX_MEDIA_KEYS {
-            return Err(invalid_arg("media state exceeds key limit"));
-        }
         let mut counter = ByteCounter {
             used: 0,
             limit: MAX_MEDIA_VALUE_BYTES,
         };
-        serde_json::to_writer(&mut counter, &value)
-            .map_err(|_| invalid_arg("media state value exceeds byte limit"))?;
+        serde_json::to_writer(&mut counter, &value).map_err(|_| {
+            HostError::LimitExceeded("media_state value exceeded 16 KiB limit".into())
+        })?;
+        let exists = self.media_state.contains_key(key);
+        if !exists && self.media_state.len() >= MAX_MEDIA_KEYS {
+            return Err(HostError::LimitExceeded(format!(
+                "media_state exceeded key limit ({MAX_MEDIA_KEYS})"
+            )));
+        }
         if let Some(slot) = self.media_state.get_mut(key) {
             *slot = value;
         } else {
@@ -211,9 +231,7 @@ impl HostBridge for CliHostBridge {
                 "toast text must be non-empty single-line text within 1024 bytes",
             ));
         }
-        if self.toasts.len() >= MAX_RECORDED_ITEMS {
-            return Err(invalid_arg("toast exceeds sandbox limit"));
-        }
+        self.check_command_budget()?;
         self.toasts.push(text.to_owned());
         Ok(())
     }
@@ -314,6 +332,7 @@ fn new_inst(
     limits: Limits,
     host: &mut CliHostBridge,
 ) -> Result<ScriptInstance, Diagnostic> {
+    host.begin_call();
     ScriptInstance::new(module, limits, host).map_err(|e| runtime_diagnostic(file, &e))
 }
 
@@ -469,12 +488,14 @@ impl LiveScript {
             }
             match action {
                 ControlAction::Callback(cb) => {
+                    self.host.begin_call();
                     self.instance
                         .invoke_callback(cb, &mut self.host)
                         .map_err(map_err)?;
                     "callback"
                 }
                 ControlAction::Command(cmd) => {
+                    self.host.begin_call();
                     self.host
                         .run_command(&cmd)
                         .map_err(|e| map_err(ScriptError::Host(e)))?;
@@ -493,9 +514,11 @@ impl LiveScript {
         } else {
             let is_cmd = self.command_ids.iter().any(|id| id == target);
             if (target == "run" || is_cmd) && self.has_entry(EntryExport::Run) {
+                self.host.begin_call();
                 self.instance.run(&mut self.host).map_err(map_err)?;
                 "run"
             } else if (target == "activate" || is_cmd) && self.has_entry(EntryExport::Activate) {
+                self.host.begin_call();
                 self.instance.activate(&mut self.host).map_err(map_err)?;
                 "activate"
             } else {
@@ -562,6 +585,7 @@ fn render_checked_panel(
         )
         .during_execution());
     }
+    host.begin_call();
     let output = inst
         .render_panel_output(host)
         .map_err(|err| runtime_diagnostic(file, &err))?;
@@ -598,15 +622,19 @@ fn open_checked_viewer(
         .retain(|cap| *cap == Capability::ReadSelectedResource);
     let mut inst = new_inst(file, module, Limits::default(), host)?;
     host.resource = Some(cursor.clone());
+    host.begin_call();
     let result = inst.open_viewer(host);
     inst.close();
     let read = host.resource.take().is_some_and(|cursor| cursor.was_read());
     let output = result.map_err(|err| match err {
         ScriptError::Host(HostError::InvalidArgument(_)) => Diagnostic::new(
-            "sample", "sample_file", "IRIS-PLUGIN-003",
+            "sample",
+            "sample_file",
+            "IRIS-PLUGIN-003",
             "invalid text range in viewer sample",
-            "Use UTF-8, a positive maxBytes, and include the entire magic prefix in the first read.",
-        ).during_execution(),
+            "Use UTF-8 and a positive maxBytes.",
+        )
+        .during_execution(),
         _ => runtime_diagnostic(file, &err),
     })?;
     if !read {
@@ -632,9 +660,13 @@ fn run_control_actions(
 ) -> Result<(), Diagnostic> {
     for ctrl in controls {
         match &ctrl.action {
-            ControlAction::Callback(cb) => handle(inst.invoke_callback(*cb, host))?,
+            ControlAction::Callback(cb) => {
+                host.begin_call();
+                handle(inst.invoke_callback(*cb, host))?;
+            }
             ControlAction::Command(cmd) => {
-                handle(host.run_command(cmd).map_err(ScriptError::Host))?
+                host.begin_call();
+                handle(host.run_command(cmd).map_err(ScriptError::Host))?;
             }
             ControlAction::None => {}
         }
@@ -651,6 +683,7 @@ fn execute_primary(
 ) -> Result<Vec<ControlDescriptor>, Diagnostic> {
     let map_err = |err| runtime_diagnostic(file, &err);
     if !prefer_panel && module.has_entry(EntryExport::Run) {
+        host.begin_call();
         inst.run(host).map_err(map_err)?;
         return if module.has_entry(EntryExport::Panel) {
             Ok(render_checked_panel(file, inst, host)?.controls)
@@ -664,8 +697,10 @@ fn execute_primary(
         return Ok(render_checked_panel(file, inst, host)?.controls);
     }
     if module.has_entry(EntryExport::Run) {
+        host.begin_call();
         inst.run(host).map_err(map_err)?;
     } else if module.has_entry(EntryExport::Activate) {
+        host.begin_call();
         inst.activate(host).map_err(map_err)?;
     } else {
         return Err(missing_entry_diag(file));
@@ -698,13 +733,16 @@ fn check_permission_refusal(
     let mut inst = new_inst(file, module, limits, &mut host)?;
     let mut denied = false;
     if module.has_entry(EntryExport::Run) {
+        host.begin_call();
         check_denied(file, inst.run(&mut host), &mut denied)?;
     }
     if module.has_entry(EntryExport::Activate) {
+        host.begin_call();
         check_denied(file, inst.activate(&mut host), &mut denied)?;
     }
     if module.has_entry(EntryExport::Panel) {
         denied |= declared.iter().copied().any(is_ui_surface_capability);
+        host.begin_call();
         if let Some(panel) = check_denied(file, inst.render_panel_output(&mut host), &mut denied)? {
             run_control_actions(&panel.controls, &mut inst, &mut host, |r| {
                 check_denied(file, r, &mut denied).map(drop)
@@ -824,6 +862,7 @@ fn test_viewer(
     // Exercise the bridge without binding the sample to the ungranted VM.
     let mut denied = CliHostBridge::new(1, BTreeSet::new(), None);
     let mut inst = new_inst(file, module, Limits::default(), &mut denied)?;
+    denied.begin_call();
     let rejected = inst.open_viewer(&mut denied);
     inst.close();
     if !matches!(
