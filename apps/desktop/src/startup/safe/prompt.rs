@@ -206,7 +206,9 @@ impl<R, S> PromptGate<R, S> {
     }
 }
 
-pub(super) struct PromptShutdown(Arc<PromptGate<Box<Review>, (Box<Session>, SourceRoot)>>);
+type SharedPromptGate = Arc<PromptGate<Box<Review>, (Box<Session>, SourceRoot)>>;
+
+pub(super) struct PromptShutdown(SharedPromptGate);
 
 impl PromptShutdown {
     pub(super) fn finish(&self) -> Result<(), &'static str> {
@@ -226,10 +228,7 @@ pub(super) struct ActiveLaunch(ActiveLaunchKind);
 
 enum ActiveLaunchKind {
     Prepared(Box<Session>, SourceRoot),
-    Prompt(
-        Arc<PromptGate<Box<Review>, (Box<Session>, SourceRoot)>>,
-        Offer,
-    ),
+    Prompt(SharedPromptGate, Offer),
 }
 
 impl Launch {

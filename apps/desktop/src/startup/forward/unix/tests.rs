@@ -155,16 +155,25 @@ fn unix_handshake_aborts_promptly_when_cancelled() {
     let listener = endpoint.listen().unwrap();
     let stop = CancelToken::new();
 
-    // Connect a stalled local peer that holds the socket open without echoing the ticket.
-    let _stalled = peer::dial(&listener.endpoint.name).unwrap();
+    // Connect a stalled local peer that reads the server challenge banner and
+    // holds the socket open without echoing the ticket.
+    let mut stalled = peer::dial(&listener.endpoint.name).unwrap();
+    stalled.set_nonblocking(false).unwrap();
+    stalled
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
     let cancel = stop.clone();
     let started = Instant::now();
-    let result = std::thread::scope(|s| {
-        s.spawn(move || {
-            std::thread::sleep(Duration::from_millis(30));
+    let (result, _stalled) = std::thread::scope(|s| {
+        let peer_handle = s.spawn(move || {
+            let mut banner = [0u8; 48];
+            stalled.read_exact(&mut banner).unwrap();
             cancel.cancel();
+            stalled
         });
-        listener.receive(&stop)
+        let result = listener.receive(&stop);
+        let stalled = peer_handle.join().unwrap();
+        (result, stalled)
     });
     let elapsed = started.elapsed();
     drop(_stalled);

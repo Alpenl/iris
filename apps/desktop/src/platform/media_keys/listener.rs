@@ -429,6 +429,8 @@ mod tests {
         live_count: Rc<Cell<usize>>,
     }
 
+    type ReentrantAction = Box<dyn FnOnce(&Shared<ReentrantBackend>)>;
+
     struct ReentrantBackend {
         send: SendEvent,
         app_borrowed: Rc<Cell<bool>>,
@@ -436,7 +438,7 @@ mod tests {
         log: RefCell<Vec<Op>>,
         live_sessions: Rc<Cell<usize>>,
         load_nums: RefCell<Vec<(LoadId, u64)>>,
-        reentrant_actions: RefCell<VecDeque<Box<dyn FnOnce(&Shared<Self>)>>>,
+        reentrant_actions: RefCell<VecDeque<ReentrantAction>>,
         fail_next_publish: Cell<bool>,
     }
 

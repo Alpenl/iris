@@ -1308,6 +1308,11 @@ fn note_is_damaged(
     Ok(sha(text.as_bytes()) != doc.digest)
 }
 
+struct DamagedNotes {
+    works_dir: Option<PathBuf>,
+    keys: Vec<(Collection, String)>,
+}
+
 impl Database<'_> {
     pub fn note(&self, id: NoteId) -> Result<Note> {
         let key = id.key();
@@ -1345,24 +1350,24 @@ impl Database<'_> {
         Ok(self.delete_keys(self.session_id(), &[(Collection::Notes, key)])? > 0)
     }
 
-    fn collect_damaged_notes(&self) -> Result<(Option<PathBuf>, Vec<(Collection, String)>)> {
+    fn collect_damaged_notes(&self) -> Result<DamagedNotes> {
         self.profile().root()?;
         let works_dir = self.profile().validated_works_dir()?;
         let profile = self.profile_id();
-        let mut damaged = Vec::new();
+        let mut keys = Vec::new();
         self.for_each_prefix(Collection::Notes, "", |key, _, bytes| {
             if note_is_damaged(profile, key, bytes, works_dir.as_deref())? {
-                damaged.push((Collection::Notes, key.to_owned()));
+                keys.push((Collection::Notes, key.to_owned()));
             }
             Ok(())
         })?;
-        Ok((works_dir, damaged))
+        Ok(DamagedNotes { works_dir, keys })
     }
 
     /// Count definitively damaged `Collection::Notes` index entries using the
     /// exact fail-closed validation shared with [`Self::retire_all_damaged_notes`].
     pub fn damaged_note_count(&self) -> Result<usize> {
-        Ok(self.collect_damaged_notes()?.1.len())
+        Ok(self.collect_damaged_notes()?.keys.len())
     }
 
     /// Atomically retire every damaged `Collection::Notes` index entry (corrupt
@@ -1372,15 +1377,15 @@ impl Database<'_> {
         if self.is_read_only() {
             return Err(DbError::ReadOnly);
         }
-        let (works_dir, damaged) = self.collect_damaged_notes()?;
-        if damaged.is_empty() {
+        let damaged = self.collect_damaged_notes()?;
+        if damaged.keys.is_empty() {
             return Ok(0);
         }
         self.profile().root()?;
-        if self.profile().validated_works_dir()? != works_dir {
+        if self.profile().validated_works_dir()? != damaged.works_dir {
             return Err(DbError::Stale);
         }
-        self.delete_keys(self.session_id(), &damaged)
+        self.delete_keys(self.session_id(), &damaged.keys)
     }
 
     /// Return identities only. A reader must obtain the current revision

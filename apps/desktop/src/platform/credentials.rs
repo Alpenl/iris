@@ -64,12 +64,14 @@ impl Drop for ZeroizingBytes {
     }
 }
 
+type SlotEntries = HashMap<(String, String), Weak<Mutex<()>>>;
+
 /// Process-wide per-`(namespace, key)` lock table serializing concurrent
 /// `store`, `load`, and `remove_if_matches` operations on the same vault slot
 /// so a delayed revocation cannot delete a newer credential written concurrently.
 #[derive(Default)]
 pub(super) struct SlotLocks {
-    entries: Mutex<HashMap<(String, String), Weak<Mutex<()>>>>,
+    entries: Mutex<SlotEntries>,
 }
 
 impl SlotLocks {
