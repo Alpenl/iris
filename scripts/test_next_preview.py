@@ -230,6 +230,114 @@ class NextPreviewTests(fixtures._Fixture):
                 self.assertNotIn("runner.os", step)
                 self.assertNotIn("continue-on-error", step)
 
+    def test_verify_and_build_enforce_clean_head_in_git_and_allow_pinned_standalone_verify(self):
+        import io
+        import subprocess
+        import sys
+
+        self.create("linux-x86_64")
+        # Build an isolated standalone non-Git directory with Cargo.toml + rust-toolchain.toml.
+        standalone = self.root / "standalone-src"
+        standalone.mkdir()
+        (standalone / "Cargo.toml").write_text(
+            f'[workspace]\nmembers = []\n[workspace.package]\nversion = "{self.version}"\n',
+            encoding="utf-8",
+        )
+        (standalone / "rust-toolchain.toml").write_bytes((preview.ROOT / "rust-toolchain.toml").read_bytes())
+
+        base_verify_argv = [
+            "verify", "--target", self.target, "--commit", self.commit,
+            "--build", "18", "--output", str(self.receipt.parent),
+            "--dev-build-sha256", self.pin,
+        ]
+        # Counterexample 1: outside Git without explicit --source-tree-sha256 fails closed.
+        with patch.object(preview, "ROOT", standalone):
+            with self.assertRaisesRegex(ValueError, "clean Git commit"):
+                preview.main(base_verify_argv)
+
+            # Normal control: standalone offline verification outside Git works with pinned --source-tree-sha256.
+            with patch.object(sys, "stdout", io.StringIO()) as out:
+                preview.main([*base_verify_argv, "--source-tree-sha256", "6" * 64])
+            self.assertIn("Iris-Next-dev-", out.getvalue())
+
+            # Counterexample 2: wrong --source-tree-sha256 fails closed.
+            with self.assertRaisesRegex(ValueError, "unexpected development build identity"):
+                preview.main([*base_verify_argv, "--source-tree-sha256", "0" * 64])
+
+        # Repo-side mode: build and verify enforce clean Git checkout matching --commit.
+        repo = self.root / "git-repo"
+        repo.mkdir()
+        (repo / "Cargo.toml").write_text(
+            f'[workspace]\nmembers = []\n[workspace.package]\nversion = "{self.version}"\n',
+            encoding="utf-8",
+        )
+        (repo / "rust-toolchain.toml").write_bytes((preview.ROOT / "rust-toolchain.toml").read_bytes())
+        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        git_env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        with patch.dict(os.environ, git_env, clear=True):
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-qm", "fixture"],
+                cwd=repo,
+                check=True,
+            )
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+            # Normal control: clean Git checkout at HEAD == --commit passes repo-side verify.
+            # (Uses a mocked clean inventory for the synthetic repo so required_inputs doesn't
+            # require all 300 real workspace files, while still executing real clean-HEAD checks.)
+            clean_digest = hashlib.sha256(b'{"Cargo.toml":"' + b"a" * 64 + b'"}').hexdigest()
+            self.save(commit=head, source_tree_sha256=clean_digest)
+            real_run_path = preview.runpy.run_path
+
+            def stub_manifest_verifier(path):
+                mod = real_run_path(path)
+                orig_require = mod["require_clean_checkout"]
+
+                def checked_manifest(root, *, commit=None):
+                    orig_require(root, commit)
+                    return {"Cargo.toml": "a" * 64}
+
+                return {**mod, "source_manifest": checked_manifest}
+
+            with patch.object(preview, "ROOT", repo), patch.object(preview.runpy, "run_path", side_effect=stub_manifest_verifier):
+                # Re-sign portable archive with matching commit in a clean verify call on repo-side path.
+                with patch.object(preview, "verify", return_value={"ok.zip": {"sha256": "b" * 64}}) as verify_mock, \
+                        patch.object(sys, "stdout", io.StringIO()) as out:
+                    preview.main([
+                        "verify", "--target", self.target, "--commit", head,
+                        "--build", "18", "--output", str(self.receipt.parent),
+                        "--dev-build-sha256", self.pin,
+                    ])
+                self.assertEqual(verify_mock.call_args.args[5], clean_digest)
+                self.assertIn("ok.zip", out.getvalue())
+
+            # Counterexample 3: next_preview verify rejects wrong HEAD commit (repo HEAD != --commit).
+            with patch.object(preview, "ROOT", repo):
+                with self.assertRaisesRegex(ValueError, f"expected {self.commit}"):
+                    preview.main(base_verify_argv)
+
+            # Counterexample 4: dirty Git checkout fails both verify and build before running Cargo.
+            (repo / "Cargo.toml").write_text(
+                f'[workspace]\nmembers = []\n[workspace.package]\nversion = "{self.version}"\n# dirty\n',
+                encoding="utf-8",
+            )
+            with patch.object(preview, "ROOT", repo):
+                with self.assertRaisesRegex(ValueError, "clean Git commit"):
+                    preview.main([
+                        "verify", "--target", self.target, "--commit", head,
+                        "--build", "18", "--output", str(self.receipt.parent),
+                        "--dev-build-sha256", self.pin,
+                    ])
+                with patch.object(preview, "prepare_cargo") as prep_mock, \
+                        patch.object(preview.runpy, "run_path") as media_mock:
+                    with self.assertRaisesRegex(ValueError, "clean checkout"):
+                        preview.build(self.root / "out-dirty", self.target, head, 18, self.version)
+                    prep_mock.assert_not_called()
+                    media_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
