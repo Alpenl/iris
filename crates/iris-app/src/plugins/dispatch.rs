@@ -629,6 +629,9 @@ impl PluginController {
             ActionKind::CopyToClipboard { text } => {
                 out.effects.push(PluginSideEffect::CopyToClipboard { text });
             }
+            ActionKind::CopyImageToClipboard { bytes } => {
+                out.effects.push(PluginSideEffect::CopyImageToClipboard { bytes });
+            }
             ActionKind::ActivatePreset { active } => {
                 out.effects.push(PluginSideEffect::ActivatePluginPreset {
                     plugin_id: pid,
