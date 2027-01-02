@@ -421,10 +421,6 @@ impl Panel {
             && self.direct_cancel.is_none()
     }
 
-    fn disconnect(&mut self) {
-        self.disconnect_with_dispatcher(None);
-    }
-
     fn disconnect_with_dispatcher(&mut self, dispatcher: Option<session::RevokeDispatcher>) {
         self.cancel_reading();
         if let Some(related) = self.related_selection.take() {

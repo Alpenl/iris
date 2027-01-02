@@ -299,13 +299,16 @@ impl View {
                 el.on_mouse_down(
                     gpui::MouseButton::Right,
                     cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                        let Some(live_index) = view.gallery.validate_playlist_menu_target(&target)
-                        else {
+                        if view
+                            .gallery
+                            .validate_playlist_menu_target(&target)
+                            .is_none()
+                        {
                             return;
-                        };
+                        }
                         let path = view.playlist_row_path(target.session(), target.media());
                         view.open_playlist_row_menu(
-                            live_index,
+                            target,
                             path,
                             reorder,
                             event.position,

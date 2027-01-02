@@ -447,10 +447,7 @@ async fn ask(
             view.respond(Choice::Safe, window);
             return;
         }
-        #[cfg(windows)]
         platform::request_foreground(window);
-        #[cfg(not(windows))]
-        window.activate_window();
         cx.activate(true);
     });
     let choice = answer.await.unwrap_or(Choice::Cancel);

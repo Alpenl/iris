@@ -113,7 +113,7 @@ enum ContextMenuTarget {
         path: Option<std::path::PathBuf>,
     },
     GalleryPlaylist {
-        index: usize,
+        target: gallery::PlaylistMenuTarget,
         path: Option<std::path::PathBuf>,
     },
 }
@@ -445,7 +445,6 @@ impl Desktop {
         })
         .detach();
         view.sync_presentation(window, cx);
-        view.refresh_recent_items(cx);
         view
     }
 
@@ -725,6 +724,9 @@ impl Desktop {
         self.diagnostics.close();
         // Cancel feedback export and draft jobs before anything else can wait.
         self.feedback = None;
+        self.stage_menu = None;
+        self.preset_menu_open = false;
+        self.attach_preview_drains(cx);
         self.clear_recent_items(cx);
         self.clock_task = None;
         self.inputs.stop();
@@ -1411,7 +1413,7 @@ impl Desktop {
     }
 
     pub(in crate::ui) fn toggle_favorite_uri(&mut self, uri: String, cx: &mut Context<Self>) {
-        if uri.is_empty() || uri.len() > 4096 {
+        if self.player.phase() == Phase::Closed || uri.is_empty() || uri.len() > 4096 {
             return;
         }
         if self.mode == startup::Mode::Normal {
@@ -1423,6 +1425,9 @@ impl Desktop {
     }
 
     pub(in crate::ui) fn toggle_current_favorite(&mut self, cx: &mut Context<Self>) {
+        if self.player.phase() == Phase::Closed {
+            return;
+        }
         if let Some(uri) = self.current_favorite_uri() {
             self.toggle_favorite_uri(uri, cx);
         }
@@ -1456,7 +1461,8 @@ impl Desktop {
         }
         let a = self.workspace_appearance(cx);
         let state = self.player.state();
-        let can_step = self.player.queue_target().is_some() && self.player.queue_order().len() > 1;
+        let can_prev = self.player.can_step_queue(iris_app::QueueStep::Previous);
+        let can_next = self.player.can_step_queue(iris_app::QueueStep::Next);
         let fav_uri = self.current_favorite_uri();
         let is_fav = fav_uri
             .as_deref()
@@ -1478,8 +1484,8 @@ impl Desktop {
             )
             .shortcut("Space"),
             MenuEntry::toggle("mute", a.label("静音", "Mute"), state.muted).shortcut("M"),
-            MenuEntry::action("prev", a.label("上一个", "Previous")).enabled(can_step),
-            MenuEntry::action("next", a.label("下一个", "Next")).enabled(can_step),
+            MenuEntry::action("prev", a.label("上一个", "Previous")).enabled(can_prev),
+            MenuEntry::action("next", a.label("下一个", "Next")).enabled(can_next),
             MenuEntry::Separator,
         ];
         if !is_photo {
@@ -1560,6 +1566,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.player.phase() == Phase::Closed {
+            return;
+        }
         let path = match &target {
             ContextMenuTarget::GalleryFile { path, .. }
             | ContextMenuTarget::GalleryPlaylist { path, .. } => path.as_deref(),
@@ -1607,7 +1616,11 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.modal_open() || self.choosing || self.gallery_row_info(index).is_none() {
+        if self.player.phase() == Phase::Closed
+            || self.modal_open()
+            || self.choosing
+            || self.gallery_row_info(index).is_none()
+        {
             return;
         }
         let path = self
@@ -1632,14 +1645,21 @@ impl Desktop {
 
     pub(in crate::ui) fn open_playlist_row_menu(
         &mut self,
-        index: usize,
+        target: gallery::PlaylistMenuTarget,
         path: Option<std::path::PathBuf>,
         reorder: (bool, bool),
         position: gpui::Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.modal_open() || self.choosing {
+        if self.player.phase() == Phase::Closed
+            || self.modal_open()
+            || self.choosing
+            || self
+                .gallery
+                .validate_playlist_menu_target(&target)
+                .is_none()
+        {
             return;
         }
         let play_label = self.workspace_appearance(cx).label("播放", "Play");
@@ -1647,10 +1667,21 @@ impl Desktop {
             play_label,
             Some(reorder),
             position,
-            ContextMenuTarget::GalleryPlaylist { index, path },
+            ContextMenuTarget::GalleryPlaylist { target, path },
             window,
             cx,
         );
+    }
+
+    pub(in crate::ui) fn dismiss_playlist_menu(&mut self, cx: &mut Context<Self>) {
+        if self
+            .stage_menu
+            .as_ref()
+            .is_some_and(|menu| matches!(menu.target, ContextMenuTarget::GalleryPlaylist { .. }))
+        {
+            self.stage_menu = None;
+            cx.notify();
+        }
     }
 
     fn dismiss_stage_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1691,6 +1722,10 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.player.phase() == Phase::Closed {
+            self.stage_menu = None;
+            return;
+        }
         let Some(menu) = self.stage_menu.take() else {
             return;
         };
@@ -1720,12 +1755,22 @@ impl Desktop {
                 "play" => self.activate_gallery_row(index, window, cx),
                 _ => self.activate_path_menu_action(action_id, path, cx),
             },
-            ContextMenuTarget::GalleryPlaylist { index, path } => match action_id {
-                "play" => self.playlist_context_action(index, "play", window, cx),
-                "move-up" => self.playlist_context_action(index, "up", window, cx),
-                "move-down" => self.playlist_context_action(index, "down", window, cx),
-                _ => self.activate_path_menu_action(action_id, path, cx),
-            },
+            ContextMenuTarget::GalleryPlaylist { target, path } => {
+                if self
+                    .gallery
+                    .validate_playlist_menu_target(&target)
+                    .is_none()
+                {
+                    cx.notify();
+                    return;
+                }
+                match action_id {
+                    "play" => self.playlist_context_action(target, "play", window, cx),
+                    "move-up" => self.playlist_context_action(target, "up", window, cx),
+                    "move-down" => self.playlist_context_action(target, "down", window, cx),
+                    _ => self.activate_path_menu_action(action_id, path, cx),
+                }
+            }
         }
         cx.notify();
     }
@@ -1763,6 +1808,9 @@ impl Desktop {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
+        if self.player.phase() == Phase::Closed {
+            return None;
+        }
         let menu = self.stage_menu.as_ref()?;
         let a = self.workspace_appearance(cx);
         let size = window.viewport_size();

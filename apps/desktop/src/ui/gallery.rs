@@ -20,6 +20,7 @@ mod collection;
 mod filmstrip;
 pub(in crate::ui) use filmstrip::PhotoGridEntry;
 mod lists;
+pub(in crate::ui) use lists::PlaylistMenuTarget;
 mod local;
 mod marks;
 mod menu;

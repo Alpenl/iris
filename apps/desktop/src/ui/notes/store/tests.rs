@@ -628,6 +628,78 @@ fn export_distinguishes_missing_and_damaged_attachments_and_keeps_note_intact() 
 }
 
 #[test]
+fn prepared_picture_and_staged_export_run_off_writer_with_cancel_and_revalidation() {
+    open_db!(f, db);
+    let picture_bytes = jpeg([12, 34, 56]);
+    let digest = sha(&picture_bytes);
+    let body = format!("正文\n![图](attachment:{digest})\n");
+    let note = create(db, GENERAL).unwrap();
+    attach(db, &note.work, body.clone(), &picture_bytes).unwrap();
+    let id = save(db, &note.work, body).unwrap().id;
+    let tab = open(db, Key::Saved(id)).unwrap();
+
+    // Off-writer picture decode respects cancellation and swaps RGBA -> BGRA.
+    let prepared_cancelled = prepare_picture(db, &tab.work, &digest).unwrap();
+    let cancelled = CancelToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        decode_picture(prepared_cancelled, &cancelled),
+        Err(DbError::Stale)
+    );
+    let prepared = prepare_picture(db, &tab.work, &digest).unwrap();
+    let img = decode_picture(prepared, &CancelToken::new())
+        .unwrap()
+        .unwrap();
+    let [b, _, r, a] = img.get_pixel(0, 0).0;
+    assert!(b > r && a == 255);
+
+    // Off-writer export staging publishes cleanly when note revision is unchanged.
+    let folder = f.root.join("staged_export");
+    fs::create_dir(&folder).unwrap();
+    let ok_path = folder.join("ok.zip");
+    let ok_export = Export::selected(&ok_path).unwrap();
+    let prepared_ok = ok_export.prepare(db, &tab.work, || true).unwrap();
+    let staged_ok = ok_export.stage(prepared_ok, || true).unwrap();
+    assert!(
+        ok_export
+            .publish(db, staged_ok, || true)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(ok_path.is_file());
+
+    // A concurrent save during off-writer staging must fail closed at publish
+    // without leaving the target file or scratch files behind.
+    let stale_path = folder.join("stale.zip");
+    let stale_export = Export::selected(&stale_path).unwrap();
+    let prepared_stale = stale_export.prepare(db, &tab.work, || true).unwrap();
+    let staged_stale = stale_export.stage(prepared_stale, || true).unwrap();
+    let peer = open(db, Key::Saved(id)).unwrap();
+    save(db, &peer.work, "并发保存覆盖".into()).unwrap();
+    assert_eq!(
+        stale_export.publish(db, staged_stale, || true),
+        Err(DbError::Conflict)
+    );
+    assert!(!stale_path.exists());
+
+    // Cancellation during publish must also fail closed with Stale and clean up.
+    let latest_tab = open(db, Key::Saved(id)).unwrap();
+    let cancelled_path = folder.join("cancelled.zip");
+    let cancelled_export = Export::selected(&cancelled_path).unwrap();
+    let prepared_cancel = cancelled_export
+        .prepare(db, &latest_tab.work, || true)
+        .unwrap();
+    let staged_cancel = cancelled_export.stage(prepared_cancel, || true).unwrap();
+    assert_eq!(
+        cancelled_export.publish(db, staged_cancel, || false),
+        Err(DbError::Stale)
+    );
+    assert!(!cancelled_path.exists());
+    let entries: Vec<_> = fs::read_dir(&folder).unwrap().collect();
+    assert_eq!(entries.len(), 1);
+}
+
+#[test]
 #[ignore = "benchmark"]
 fn bench_store_workloads() {
     use crate::ui::notes::view::tests::bench_run;

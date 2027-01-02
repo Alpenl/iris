@@ -204,8 +204,10 @@ fn complete_shutdown(
     finish_session: impl FnOnce() -> Result<(), &'static str>,
     #[cfg(feature = "devtools")] announce: impl FnOnce(),
 ) -> Result<(), &'static str> {
-    // Always drain prompt, plugin and session resources, even when on_app_quit
-    // never ran, failed in an earlier phase, or hit GPUI's native quit deadline.
+    // Always drain preview, prompt, plugin and session resources, even when
+    // on_app_quit never ran, failed in an earlier phase, or hit GPUI's native
+    // quit deadline.
+    iris_media::drain_previews();
     let prompt = finish_prompt();
     let plugin = finish_plugin();
     let session = finish_session();
@@ -764,10 +766,7 @@ impl Windows {
                         if open.deliver(view.profile.clone(), |batch| {
                             view.accept_inputs(batch, window, cx)
                         }) {
-                            #[cfg(windows)]
                             platform::request_foreground(window);
-                            #[cfg(not(windows))]
-                            window.activate_window();
                         }
                     });
                 }
@@ -870,6 +869,7 @@ impl Windows {
             if !windows.quitting && !windows.notes_quitting() {
                 ran_init.set(true);
                 initialize(&root, window, cx);
+                root.update(cx, |view, cx| view.refresh_recent_items(cx));
                 Self::refresh_settings_metadata(mode, cx);
             }
             root

@@ -165,8 +165,6 @@ impl Desktop {
     /// Cancel and chain all in-flight standalone `libmpv` preview tasks
     /// (`SoftwareProbe::check`, Home `resume_frame`, gallery `poster`) into
     /// `self.retiring` so window close and app quit wait for libmpv teardown.
-    // Wired from `Desktop::stop` in `ui/mod.rs` by `@integrator`; remove this allow on merge.
-    #[allow(dead_code)]
     pub(in crate::ui) fn attach_preview_drains(&mut self, cx: &mut Context<Self>) {
         use futures::FutureExt;
         let mut drains = Vec::new();

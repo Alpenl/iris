@@ -52,6 +52,7 @@ impl Desktop {
     }
 
     pub(super) fn close_playlists(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_playlist_menu(cx);
         self.gallery.lists.view = None;
         self.gallery.mount = Mount::default();
         self.gallery.focus_list(window, cx);
@@ -356,6 +357,7 @@ impl Desktop {
         let token = request.token();
         let cancel = token.clone();
         let load = self.command_owner();
+        self.dismiss_playlist_menu(cx);
         let view = self.gallery.lists.view.as_mut().unwrap();
         view.pending = Some(Pending {
             request,
@@ -403,6 +405,7 @@ impl Desktop {
         };
         let focused = view.focused(window) && self.gallery_enabled();
         if self.playlist_scope() != Some(view.scope) || self.gallery.panel.is_none() {
+            self.dismiss_playlist_menu(cx);
             if focused {
                 self.gallery.focus_list(window, cx);
             }
@@ -540,6 +543,7 @@ impl Desktop {
             return;
         }
         if updated {
+            self.dismiss_playlist_menu(cx);
             view.reset(current, cx);
         } else {
             view.load = current;
@@ -562,15 +566,24 @@ impl Desktop {
 
     pub(in crate::ui) fn playlist_context_action(
         &mut self,
-        index: usize,
+        target: PlaylistMenuTarget,
         action: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(index) = self.gallery.validate_playlist_menu_target(&target) else {
+            return;
+        };
+        let Some(scope) = self.playlist_scope() else {
+            return;
+        };
+        if self.gallery_stale() {
+            return;
+        }
         let Some(view) = self.gallery.lists.view.as_mut() else {
             return;
         };
-        if index >= view.count() {
+        if view.scope != scope {
             return;
         }
         view.cursor = index;

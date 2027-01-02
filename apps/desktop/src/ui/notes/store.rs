@@ -3,10 +3,14 @@ use super::{Kind, Place, preview};
 use iris_app::{OpenIntent, file_intent, is_video, resume::MediaKey};
 use iris_base::{
     fs_util::new_file::{NewFile, content_sha256},
+    rt::CancelToken,
     text::hex_encode,
 };
 use iris_data::{
-    annotations::{Draft, FrameIssue, Latest, Note, NoteId, Original},
+    annotations::{
+        Draft, FrameIssue, Latest, Note, NoteId, Original, PreparedExport, PreparedPicture,
+        StagedExport,
+    },
     db::{Database, DbError},
     library::{IndexError, LibraryFile, LibraryIndex},
 };
@@ -321,13 +325,22 @@ pub(super) fn attach(db: &mut Database<'_>, work: &Work, text: String, jpeg: &[u
     Ok(Key::draft(&d).latest())
 }
 
-/// `None` when missing. BGRA, ready for `RenderImage`.
-pub(super) fn picture(
+/// Validate session, digest, and works root on the profile writer so JPEG
+/// disk reads and decoding run off-writer without blocking other queries.
+pub(super) fn prepare_picture(
     db: &Database<'_>,
     work: &Work,
     digest: &str,
+) -> Result<PreparedPicture> {
+    work.lock()?.prepare_picture(db, digest)
+}
+
+/// `None` when missing. BGRA, ready for `RenderImage`.
+pub(super) fn decode_picture(
+    prepared: PreparedPicture,
+    cancel: &CancelToken,
 ) -> Result<Option<image::RgbaImage>> {
-    let mut pic = work.lock()?.picture(db, digest)?;
+    let mut pic = prepared.decode(cancel)?;
     if let Some(img) = &mut pic {
         img.as_mut()
             .as_chunks_mut::<4>()
@@ -336,6 +349,15 @@ pub(super) fn picture(
             .for_each(|px| px.swap(0, 2));
     }
     Ok(pic)
+}
+
+#[cfg(test)]
+pub(super) fn picture(
+    db: &Database<'_>,
+    work: &Work,
+    digest: &str,
+) -> Result<Option<image::RgbaImage>> {
+    decode_picture(prepare_picture(db, work, digest)?, &CancelToken::new())
 }
 
 fn describe(file: &LibraryFile) -> Place {
@@ -487,15 +509,46 @@ impl Export {
         Ok(Self { path, anchor })
     }
 
+    pub fn prepare(
+        &self,
+        db: &Database<'_>,
+        work: &Work,
+        active: impl Fn() -> bool,
+    ) -> Result<PreparedExport> {
+        active().then_some(()).ok_or(DbError::Stale)?;
+        self.anchor.check()?;
+        let note = work.lock()?.saved_note(db)?;
+        note.prepare_export(db, &self.path)
+    }
+
+    pub fn stage(
+        &self,
+        prepared: PreparedExport,
+        active: impl Fn() -> bool,
+    ) -> Result<StagedExport> {
+        prepared.stage(|| active() && self.anchor.check().is_ok())
+    }
+
+    pub fn publish(
+        &self,
+        db: &Database<'_>,
+        staged: StagedExport,
+        active: impl Fn() -> bool,
+    ) -> Result<Vec<FrameIssue>> {
+        active().then_some(()).ok_or(DbError::Stale)?;
+        self.anchor.check()?;
+        staged.publish(db, || active() && self.anchor.check().is_ok())
+    }
+
+    #[cfg(test)]
     pub fn write(
         &self,
         db: &Database<'_>,
         work: &Work,
         active: impl Fn() -> bool,
     ) -> Result<Vec<FrameIssue>> {
-        active().then_some(()).ok_or(DbError::Stale)?;
-        self.anchor.check()?;
-        let note = work.lock()?.saved_note(db)?;
-        note.export_checked(db, &self.path, || active() && self.anchor.check().is_ok())
+        let prepared = self.prepare(db, work, &active)?;
+        let staged = self.stage(prepared, &active)?;
+        self.publish(db, staged, active)
     }
 }

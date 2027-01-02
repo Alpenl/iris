@@ -186,7 +186,6 @@ impl Gallery {
 
     /// Cancel active gallery previews and return drain receivers for any
     /// in-flight local video poster (`iris_media::poster`) tasks.
-    #[allow(dead_code)]
     pub(in crate::ui) fn take_preview_drains(&mut self) -> Vec<async_channel::Receiver<()>> {
         self.previews.queue.cancel();
         self.previews

@@ -1,6 +1,6 @@
 //! Exporting, going back to the saved text, and finding lost originals.
 use super::super::{preview, store};
-use super::{NotesView, ask, popup::Popup, progress::Job, text};
+use super::{BUSY_PAUSE, BUSY_TRIES, NotesView, ask, ask_once, popup::Popup, progress::Job, text};
 use gpui::Context;
 use iris_data::{annotations::FrameIssue, db::DbError};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -80,12 +80,51 @@ impl NotesView {
                 });
                 match state {
                     Ok(Some((true, true))) => {
-                        let active = selected.clone();
-                        break ask(&profile, cx, move |db| {
-                            let out = destination.as_ref().map_err(|e| *e)?;
-                            out.write(db, &work, || active.strong_count() != 0)
-                        })
-                        .await;
+                        let out = match destination {
+                            Ok(out) => out,
+                            Err(e) => break Err(e),
+                        };
+                        let mut tries = 0;
+                        break loop {
+                            let prep_out = Arc::clone(&out);
+                            let prep_work = work.clone();
+                            let prep_active = selected.clone();
+                            let prepared = match ask(&profile, cx, move |db| {
+                                prep_out.prepare(db, &prep_work, || prep_active.strong_count() != 0)
+                            })
+                            .await
+                            {
+                                Ok(prepared) => prepared,
+                                Err(e) => break Err(e),
+                            };
+                            let stage_out = Arc::clone(&out);
+                            let stage_active = selected.clone();
+                            let staged = match cx
+                                .background_executor()
+                                .spawn(async move {
+                                    stage_out.stage(prepared, || stage_active.strong_count() != 0)
+                                })
+                                .await
+                            {
+                                Ok(staged) => staged,
+                                Err(e) => break Err(e),
+                            };
+                            let pub_out = Arc::clone(&out);
+                            let pub_active = selected.clone();
+                            match ask_once(&profile, move |db| {
+                                pub_out.publish(db, staged, || pub_active.strong_count() != 0)
+                            })
+                            .await
+                            {
+                                Err(DbError::Busy)
+                                    if tries < BUSY_TRIES && selected.strong_count() != 0 =>
+                                {
+                                    tries += 1;
+                                    cx.background_executor().timer(BUSY_PAUSE).await;
+                                }
+                                result => break result,
+                            }
+                        };
                     }
                     Ok(Some((false, ..))) => {
                         cx.background_executor().timer(Duration::from_millis(100)).await;

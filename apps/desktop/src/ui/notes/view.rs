@@ -116,6 +116,23 @@ impl Focusable for NotesView {
     }
 }
 
+fn submit_error(error: SubmitError) -> DbError {
+    match error {
+        SubmitError::Storage(e) => e,
+        SubmitError::Busy => DbError::Busy,
+        SubmitError::Disabled => DbError::ReadOnly,
+        SubmitError::Closed | SubmitError::Worker => DbError::Storage,
+    }
+}
+
+async fn ask_once<T: Send + 'static>(
+    profile: &ProfileClient,
+    job: impl FnOnce(&mut Database<'_>) -> store::Result<T> + Send + 'static,
+) -> store::Result<T> {
+    let pending = profile.submit_wait(job).await.map_err(submit_error)?;
+    pending.recv().await.map_err(submit_error)?
+}
+
 async fn ask<T: Send + 'static>(
     profile: &ProfileClient,
     cx: &AsyncApp,
@@ -129,16 +146,13 @@ async fn attempt<T: Send + 'static, W: Future>(
     job: impl Fn(&mut Database<'_>) -> store::Result<T> + Clone + Send + 'static,
     pause: impl Fn() -> W,
 ) -> store::Result<T> {
-    let fail = |e| match e {
-        SubmitError::Storage(e) => e,
-        SubmitError::Busy => DbError::Busy,
-        SubmitError::Disabled => DbError::ReadOnly,
-        SubmitError::Closed | SubmitError::Worker => DbError::Storage,
-    };
     let mut tries = 0;
     loop {
-        let pending = profile.submit_wait(job.clone()).await.map_err(fail)?;
-        match pending.recv().await.map_err(fail)? {
+        let pending = profile
+            .submit_wait(job.clone())
+            .await
+            .map_err(submit_error)?;
+        match pending.recv().await.map_err(submit_error)? {
             Err(DbError::Busy) if tries < BUSY_TRIES => {
                 tries += 1;
                 pause().await;

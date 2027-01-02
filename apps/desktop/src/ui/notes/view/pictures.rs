@@ -6,6 +6,8 @@ use super::super::{
 use super::{NotesView, ask};
 use gpui::{App, Context, RenderImage, Task};
 use image::RgbaImage;
+use iris_base::rt::CancelToken;
+use iris_data::db::DbError;
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -13,13 +15,21 @@ use std::{
 
 const WIDTH: u32 = 1440;
 
+struct CancelOnDrop(CancelToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Pictures {
     pub page: Page,
     page_rev: Option<(u64, u64)>,
     tab: Option<u64>,
     pub ready: HashMap<String, Picture>,
-    loading: Option<(String, Task<()>)>,
+    loading: Option<(String, CancelOnDrop, Task<()>)>,
     dirty: bool,
     shown_tab: Option<u64>,
 }
@@ -34,7 +44,7 @@ impl Pictures {
     }
 
     pub fn forget(&mut self, digest: &str, cx: &mut App) {
-        if self.loading.as_ref().is_some_and(|(d, _)| d == digest) {
+        if self.loading.as_ref().is_some_and(|(d, _, _)| d == digest) {
             self.loading = None;
         }
         if let Some(picture) = self.ready.remove(digest) {
@@ -163,19 +173,34 @@ impl NotesView {
             return;
         };
         let key = digest.clone();
+        let cancel = CancelToken::new();
+        let guard = CancelOnDrop(cancel.clone());
         let task = cx.spawn(async move |this, cx| {
             let wanted = digest.clone();
-            let picture =
-                match ask(&profile, cx, move |db| store::picture(db, &work, &wanted)).await {
-                    Ok(Some(img)) => {
-                        let img = cx
-                            .background_executor()
-                            .spawn(async move { shrink(img) })
-                            .await;
-                        Picture::Ready(Arc::new(RenderImage::new([image::Frame::new(img)])))
+            let picture = match ask(&profile, cx, move |db| {
+                store::prepare_picture(db, &work, &wanted)
+            })
+            .await
+            {
+                Ok(prepared) => {
+                    let decode_cancel = cancel.clone();
+                    match cx
+                        .background_executor()
+                        .spawn(async move {
+                            Ok::<_, DbError>(
+                                store::decode_picture(prepared, &decode_cancel)?.map(shrink),
+                            )
+                        })
+                        .await
+                    {
+                        Ok(Some(img)) => {
+                            Picture::Ready(Arc::new(RenderImage::new([image::Frame::new(img)])))
+                        }
+                        _ => Picture::Missing,
                     }
-                    _ => Picture::Missing,
-                };
+                }
+                _ => Picture::Missing,
+            };
             _ = this.update(cx, |v, cx| {
                 v.pictures.loading = None;
                 if v.pictures.tab == Some(id)
@@ -192,7 +217,7 @@ impl NotesView {
                 cx.notify();
             });
         });
-        self.pictures.loading = Some((key, task));
+        self.pictures.loading = Some((key, guard, task));
     }
 
     pub(super) fn set_split(&mut self, on: bool, cx: &mut Context<Self>) {
