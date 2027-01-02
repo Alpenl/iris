@@ -209,6 +209,7 @@ impl Actor {
                     read: None,
                     window: None,
                     request_cancel: None,
+                    user_initiated: false,
                 };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut instance = match Instance::with_reservation(
@@ -600,7 +601,7 @@ fn run(
             }
             _ => None,
         };
-        instance.begin_event(generation, read, queue_revision);
+        instance.begin_event(generation, read, queue_revision, user_initiated);
         let initialization = matches!(
             &message,
             Message::Event {
