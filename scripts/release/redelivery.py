@@ -196,6 +196,7 @@ def program_files(archive, prefix):
              "empty or oversized desktop ZIP")
     files = {}
     install._unique([m.filename for m in members])
+    total_actual = 0
     for entry in members:
         mode = entry.external_attr >> 16
         require(entry.orig_filename == entry.filename and entry.filename.startswith(prefix)
@@ -204,8 +205,16 @@ def program_files(archive, prefix):
         path = entry.filename[len(prefix):]
         _program_name(path)
         with archive.open(entry) as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        files[path] = dict(size=entry.file_size, sha256=digest, executable=bool(mode & 0o111))
+            hasher = hashlib.sha256()
+            actual_size = 0
+            limit = min(entry.file_size, install.MAX_PACKAGE - total_actual)
+            while chunk := stream.read(65536):
+                actual_size += len(chunk)
+                require(actual_size <= limit, "ZIP member size mismatch")
+                hasher.update(chunk)
+            require(actual_size == entry.file_size, "ZIP member size mismatch")
+        total_actual += actual_size
+        files[path] = dict(size=actual_size, sha256=hasher.hexdigest(), executable=bool(mode & 0o111))
     return files
 
 

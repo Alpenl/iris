@@ -906,6 +906,71 @@ class Redelivery(unittest.TestCase):
         with patch.object(tool.release.sign, "verify_manifest_signature", side_effect=change):
             self.reject("changed during comparison")
 
+    def test_program_files_rejects_declared_zip_file_size_mismatch(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            info = zipfile.ZipInfo("Iris/iris.exe", date_time=(2026, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o100755 << 16
+            zf.writestr(info, b"hello")
+        good_raw = buf.getvalue()
+
+        # Normal control: declared file_size matches actual extracted byte count.
+        with zipfile.ZipFile(io.BytesIO(good_raw), "r") as zf:
+            files = tool.program_files(zf, "Iris/")
+        self.assertEqual(files["iris.exe"]["size"], 5)
+        self.assertEqual(files["iris.exe"]["sha256"], digest(b"hello"))
+
+        # Counterexample A (IR-104): patch both Local File Header (offset +22) and Central
+        # Directory (offset +24) uncompressed size to 9999 for a 5-byte deflated member.
+        # Python's zipfile accepts this without BadZipFile; program_files must fail closed.
+        cd_pos = good_raw.index(b"PK\x01\x02")
+        inflated = bytearray(good_raw)
+        inflated[22:26] = (9999).to_bytes(4, "little")
+        inflated[cd_pos + 24 : cd_pos + 28] = (9999).to_bytes(4, "little")
+        with zipfile.ZipFile(io.BytesIO(inflated), "r") as zf:
+            self.assertEqual(zf.infolist()[0].file_size, 9999)
+            with self.assertRaisesRegex(tool.Mismatch, "ZIP member size mismatch"):
+                tool.program_files(zf, "Iris/")
+
+        # Counterexample B: under-declared file_size in ZIP header is also rejected.
+        truncated = bytearray(good_raw)
+        truncated[22:26] = (2).to_bytes(4, "little")
+        truncated[cd_pos + 24 : cd_pos + 28] = (2).to_bytes(4, "little")
+        with zipfile.ZipFile(io.BytesIO(truncated), "r") as zf:
+            with self.assertRaises((tool.Mismatch, zipfile.BadZipFile)):
+                tool.program_files(zf, "Iris/")
+
+        # Counterexample C: stream yielding more bytes than declared file_size aborts early.
+        class _CountingStream(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.bytes_read = 0
+
+            def read(self, size=-1):
+                chunk = super().read(size)
+                self.bytes_read += len(chunk)
+                return chunk
+
+        class _OverrunArchive:
+            def __init__(self):
+                entry = zipfile.ZipInfo("Iris/iris.exe")
+                entry.external_attr = 0o100755 << 16
+                entry.file_size = 10
+                self._entry = entry
+                self.stream = _CountingStream(b"A" * (256 * 1024))
+
+            def infolist(self):
+                return [self._entry]
+
+            def open(self, _entry):
+                return self.stream
+
+        overrun = _OverrunArchive()
+        with self.assertRaisesRegex(tool.Mismatch, "ZIP member size mismatch"):
+            tool.program_files(overrun, "Iris/")
+        self.assertLess(overrun.stream.bytes_read, 256 * 1024)
+
 
 if __name__ == "__main__":
     unittest.main()

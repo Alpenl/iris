@@ -43,6 +43,36 @@ class UpgradeTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 upgrade.semver(invalid)
 
+    def test_latest_pair_paginates_past_first_page_and_fails_on_truncation(self):
+        page1 = [{"tag_name": f"media-sdk-v{i}", "draft": False, "prerelease": True} for i in range(100)]
+        page2 = [
+            {"tag_name": "v0.0.9", "draft": False, "prerelease": False},
+            {"tag_name": "v0.0.10", "draft": False, "prerelease": False},
+        ]
+        seen = []
+
+        def fake_check_output(cmd):
+            seen.append(cmd[-1])
+            if cmd[-1].endswith("page=1"):
+                return json.dumps(page1)
+            if cmd[-1].endswith("page=2"):
+                return json.dumps(page2)
+            raise AssertionError(f"unexpected gh api call: {cmd}")
+
+        with patch.object(upgrade.subprocess, "check_output", side_effect=fake_check_output):
+            self.assertEqual(upgrade.latest_pair("owner/repo"), ("0.0.9", "0.0.10"))
+        self.assertEqual(
+            seen,
+            [
+                "repos/owner/repo/releases?per_page=100&page=1",
+                "repos/owner/repo/releases?per_page=100&page=2",
+            ],
+        )
+
+        with patch.object(upgrade.subprocess, "check_output", return_value=json.dumps(page1)):
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                upgrade.latest_pair("owner/repo")
+
     def test_missing_delta_does_not_turn_into_full_only_success(self):
         row = {"platform": "windows-x86_64", "from_version": "0.0.9", "inno_compatible": True,
                "name": "Iris-0.0.9-to-0.0.10-windows-x86_64.delta.zip"}

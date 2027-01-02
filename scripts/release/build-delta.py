@@ -37,7 +37,11 @@ DEFAULT_MAX_RATIO = 0.85
 ZIP_FIXED_DT = (2026, 1, 1, 0, 0, 0)
 SEMVER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-RESERVED_UNINSTALLERS = frozenset({"unins000.exe", "unins000.dat", "unins001.exe", "unins001.dat"})
+RESERVED_UNINSTALLER_RE = re.compile(r"^unins[0-9]{3}\.(?:exe|dat|msg)$")
+
+
+def _is_reserved_uninstaller(rel: str) -> bool:
+    return bool(RESERVED_UNINSTALLER_RE.fullmatch(rel.lower()))
 
 PLATFORM_SPECS = {
     "macos-arm64": ("Iris.app", "mac_app_zip"),
@@ -317,9 +321,11 @@ def _read_zip_tree(zip_path: Path, root_dir: str) -> dict[str, dict]:
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
             name = info.filename
-            if info.is_dir() or name.endswith("/") or name.startswith("__MACOSX/"):
+            if root_dir == "Iris.app" and name.startswith("__MACOSX/"):
                 continue
             if not name.startswith(prefix):
+                raise ValueError(f"Unexpected ZIP entry outside {prefix!r} in {zip_path.name}: {name!r}")
+            if info.is_dir() or name.endswith("/"):
                 continue
             rel = name[len(prefix):]
             posix = PurePosixPath(rel)
@@ -437,7 +443,7 @@ def build_delta_archive(
 
     for rel in sorted(new_tree):
         new_item = new_tree[rel]
-        if rel.lower() in RESERVED_UNINSTALLERS:
+        if _is_reserved_uninstaller(rel):
             raise ValueError(f"Release archive must not contain reserved uninstaller file: {rel}")
         if new_item["kind"] == "symlink":
             entries.append({"op": "symlink", "path": rel, "link_target": new_item["link_target"]})
@@ -507,7 +513,7 @@ def build_delta_archive(
     deleted = sorted(
         rel
         for rel, item in old_tree.items()
-        if rel not in new_tree and item["kind"] == "file" and rel.lower() not in RESERVED_UNINSTALLERS
+        if rel not in new_tree and item["kind"] == "file" and not _is_reserved_uninstaller(rel)
     )
     target_tree_sha = canonical_tree_sha256(entries)
     manifest = {
@@ -607,6 +613,21 @@ def _build_delta_worker(task: tuple) -> dict | None:
     )
 
 
+def _list_releases(repo: str) -> list[dict]:
+    releases: list[dict] = []
+    for page in range(1, 11):
+        rows = _gh_json(["api", f"repos/{repo}/releases?per_page=100&page={page}"])
+        if not isinstance(rows, list) or len(rows) > 100:
+            raise RuntimeError(f"Invalid GitHub releases page {page} for {repo}")
+        for row in rows:
+            if not isinstance(row, dict):
+                raise RuntimeError(f"Invalid GitHub release entry on page {page} for {repo}")
+            releases.append(row)
+        if len(rows) < 100:
+            return releases
+    raise RuntimeError(f"GitHub releases list truncated after 1000 entries for {repo}")
+
+
 def generate_release_deltas(
     repo: str,
     version: str,
@@ -625,28 +646,24 @@ def generate_release_deltas(
     sign_mod = _load_sign_module()
     public_keys = sign_mod.parse_public_keys(public_keys_path.read_text(encoding="utf-8"))
     if not public_keys:
-        print("warning: no embedded update signing public keys; skipping delta generation", flush=True)
-        output_meta.write_text("[]\n", encoding="utf-8", newline="\n")
-        return []
+        raise RuntimeError(f"No embedded update signing public keys found in {public_keys_path}")
 
-    try:
-        releases = _gh_json(["api", f"repos/{repo}/releases?per_page=30"])
-    except Exception as err:
-        print(f"warning: failed to query prior releases for delta generation: {err}", flush=True)
-        output_meta.write_text("[]\n", encoding="utf-8", newline="\n")
-        return []
+    releases = _list_releases(repo)
 
     candidates = []
-    if isinstance(releases, list):
-        for rel in releases:
-            if not isinstance(rel, dict) or rel.get("draft") or rel.get("prerelease"):
-                continue
-            tag = str(rel.get("tag_name") or "")
-            sem = parse_semver(tag)
-            if sem is not None and sem < cur_sem:
-                candidates.append((sem, tag))
+    for rel in releases:
+        if rel.get("draft") or rel.get("prerelease"):
+            continue
+        tag = str(rel.get("tag_name") or "")
+        sem = parse_semver(tag)
+        if sem is not None and sem < cur_sem:
+            candidates.append((sem, tag))
     candidates.sort(reverse=True)
     if not candidates:
+        if retain_base is not None:
+            raise RuntimeError(
+                f"No prior stable release found before v{clean_cur}; cannot retain signed base"
+            )
         print(f"no prior stable release found before v{clean_cur}; skipping delta generation", flush=True)
         output_meta.write_text("[]\n", encoding="utf-8", newline="\n")
         return []
@@ -667,16 +684,18 @@ def generate_release_deltas(
         prior_manifest_path = tmp / "latest.json"
         prior_sig_path = tmp / "latest.json.sig"
         if dl.returncode != 0 or not prior_manifest_path.is_file() or not prior_sig_path.is_file():
-            print(f"warning: prior release {prev_tag} lacks signed latest.json; skipping deltas", flush=True)
-            output_meta.write_text("[]\n", encoding="utf-8", newline="\n")
-            return []
+            detail = (dl.stderr or dl.stdout or "").strip()
+            raise RuntimeError(
+                f"Prior release {prev_tag} lacks downloadable latest.json / latest.json.sig"
+                + (f": {detail}" if detail else "")
+            )
 
         prior_manifest_bytes = prior_manifest_path.read_bytes()
         prior_sig_bytes = prior_sig_path.read_bytes()
         if not sign_mod.verify_manifest_signature(prior_manifest_bytes, prior_sig_bytes, public_keys):
-            print(f"warning: Ed25519 signature verification failed for prior {prev_tag} latest.json; skipping deltas", flush=True)
-            output_meta.write_text("[]\n", encoding="utf-8", newline="\n")
-            return []
+            raise RuntimeError(
+                f"Ed25519 signature verification failed for prior {prev_tag} latest.json"
+            )
 
         prior_doc = json.loads(prior_manifest_bytes.decode("utf-8"))
         if prior_doc.get("version") != clean_prev or prior_doc.get("tag") != prev_tag:
@@ -704,8 +723,11 @@ def generate_release_deltas(
             )
             old_zip = tmp / old_name
             if dl_zip.returncode != 0 or not old_zip.is_file():
-                print(f"warning: failed to download prior {old_name}; skipping delta for {platform}", flush=True)
-                return None
+                detail = (dl_zip.stderr or dl_zip.stdout or "").strip()
+                raise RuntimeError(
+                    f"Failed to download prior release asset {old_name} from {prev_tag}"
+                    + (f": {detail}" if detail else "")
+                )
             expected_old_sha = prior_meta["sha256"].strip().lower()
             actual_old_sha = _sha256_file(old_zip)
             if not HEX64_RE.fullmatch(expected_old_sha) or actual_old_sha != expected_old_sha:

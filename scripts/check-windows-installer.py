@@ -100,7 +100,14 @@ def check(installer, signed, wait_timeout=30.0, *, portable=None):
         primary_error = None
         try:
             run_setup(installer, f"/DIR={dest}", "/NOICONS")
-            if not exe.is_file() or not (dest / "iris-updater.exe").is_file() or not (dest / "unins000.exe").is_file() or not key_exists(UNINSTALL):
+            if (
+                not exe.is_file()
+                or not (dest / "iris-updater.exe").is_file()
+                or not (dest / "iris-pdf-worker.exe").is_file()
+                or not (dest / "iris-pdf-worker.sha256").is_file()
+                or not (dest / "unins000.exe").is_file()
+                or not key_exists(UNINSTALL)
+            ):
                 raise RuntimeError("Installation is incomplete")
             controller = dest / THUMBNAILS.CONTROL
             provider = dest / THUMBNAILS.SERVER
@@ -118,6 +125,7 @@ def check(installer, signed, wait_timeout=30.0, *, portable=None):
             if signed:
                 verify_signed(exe)
                 verify_signed(dest / "iris-updater.exe")
+                verify_signed(dest / "iris-pdf-worker.exe")
                 verify_signed(controller)
                 verify_signed(provider)
                 verify_signed(dest / "unins000.exe")
