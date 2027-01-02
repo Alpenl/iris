@@ -59,6 +59,158 @@ class ResultTests(unittest.TestCase):
             ), self.assertRaises(expected):
                 rust_tests.run_plugin_suite("lib", {})
 
+    def test_allow_ignored_permits_ignored_only_when_explicit_and_still_requires_passes(self):
+        mixed = (
+            "\nrunning 3 tests\n"
+            "test text::tests::alpha ... ok\n"
+            "test text::tests::beta ... ok\n"
+            "test text::tests::bench ... ignored\n\n"
+            "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.02s\n"
+        )
+        with self.assertRaisesRegex(ValueError, "worker"):
+            rust_tests.passed_tests("worker", mixed)
+        self.assertEqual(
+            rust_tests.passed_tests("worker", mixed, allow_ignored=True),
+            {"text::tests::alpha", "text::tests::beta"},
+        )
+        only_ignored = (
+            "\nrunning 1 test\n"
+            "test text::tests::bench ... ignored\n\n"
+            "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+        )
+        with self.assertRaisesRegex(ValueError, "worker"):
+            rust_tests.passed_tests("worker", only_ignored, allow_ignored=True)
+        mismatched_total = mixed.replace("running 3 tests", "running 4 tests")
+        with self.assertRaisesRegex(ValueError, "worker"):
+            rust_tests.passed_tests("worker", mismatched_total, allow_ignored=True)
+
+    def test_require_filter_coverage_rejects_any_zero_hit_filter_and_nested_masking(self):
+        filters = (
+            "platform::pdf",
+            "ui::document",
+            "ui::sources::session::tests::m0_6c",
+            "ui::media_keys",
+        )
+        all_names = {
+            "platform::pdf::tests::renders",
+            "ui::document::tests::zooms",
+            "ui::sources::session::tests::m0_6c_webdav_pdf",
+            "ui::media_keys::route::tests::routes",
+        }
+        rust_tests.require_filter_coverage("iris", all_names, filters)
+        for dropped in sorted(all_names):
+            missing_prefix = next(f for f in filters if dropped.startswith(f))
+            with self.subTest(dropped=dropped), self.assertRaisesRegex(ValueError, missing_prefix):
+                rust_tests.require_filter_coverage("iris", all_names - {dropped}, filters)
+        # Nested prefix match cannot satisfy both parent and child filters simultaneously.
+        with self.assertRaisesRegex(ValueError, r"ui::document"):
+            rust_tests.require_filter_coverage(
+                "iris",
+                {"ui::document::policy::tests::only_child"},
+                ("ui::document", "ui::document::policy"),
+            )
+
+    def test_cli_main_enforces_filter_coverage_and_allow_ignored(self):
+        argv = [
+            "-p", "iris", "--bin", "iris",
+            "--filter", "platform::pdf",
+            "--filter", "ui::document",
+            "--filter", "ui::sources::session::tests::m0_6c",
+            "--filter", "ui::media_keys",
+        ]
+        full_log = output(
+            "platform::pdf::tests::renders",
+            "ui::document::tests::zooms",
+            "ui::sources::session::tests::m0_6c_webdav_pdf",
+            "ui::media_keys::route::tests::routes",
+        )
+        with patch("sys.stdout", new_callable=io.StringIO), patch.object(
+            rust_tests.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["cargo", "test"], 0, stdout=full_log),
+        ) as mock_run:
+            self.assertEqual(rust_tests.main(argv), 0)
+        self.assertEqual(
+            mock_run.call_args.args[0],
+            [
+                "cargo", "test", "--locked", "-p", "iris", "--bin", "iris", "--",
+                "platform::pdf", "ui::document", "ui::sources::session::tests::m0_6c", "ui::media_keys",
+                "--format=pretty", "--color=never",
+            ],
+        )
+
+        # Counterexample: 3 of 4 filters pass and exit code is 0, but m0_6c matched 0 tests.
+        missing_one = output(
+            "platform::pdf::tests::renders",
+            "ui::document::tests::zooms",
+            "ui::media_keys::route::tests::routes",
+        )
+        for bad_log, pattern in (
+            (missing_one, r"ui::sources::session::tests::m0_6c"),
+            (output(), r"nonempty libtest run"),
+        ):
+            with self.subTest(pattern=pattern), patch("sys.stdout", new_callable=io.StringIO), patch.object(
+                rust_tests.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["cargo", "test"], 0, stdout=bad_log),
+            ), self.assertRaisesRegex(ValueError, pattern):
+                rust_tests.main(argv)
+
+        # --features devtools --bin iris --allow-ignored forwards features and accepts ignored benches.
+        devtools_log = (
+            "\nrunning 2 tests\n"
+            "test ui::document::tests::zooms ... ok\n"
+            "test ui::study::tests::bench ... ignored, benchmark\n\n"
+            "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.05s\n"
+        )
+        with patch("sys.stdout", new_callable=io.StringIO), patch.object(
+            rust_tests.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(["cargo", "test"], 0, stdout=devtools_log),
+        ) as mock_run:
+            self.assertEqual(
+                rust_tests.main(["-p", "iris", "--features", "devtools", "--bin", "iris", "--allow-ignored"]),
+                0,
+            )
+        self.assertEqual(
+            mock_run.call_args.args[0],
+            [
+                "cargo", "test", "--locked", "-p", "iris", "--features", "devtools",
+                "--bin", "iris", "--", "--format=pretty", "--color=never",
+            ],
+        )
+
+    def test_check_workflow_guards_pdf_document_and_gallery_tests_on_all_three_platforms(self):
+        workflow = (SCRIPTS.parent / ".github/workflows/check.yml").read_text(encoding="utf-8")
+        self.assertNotIn("cargo test --locked -p iris -- platform::pdf", workflow)
+        self.assertNotIn("cargo test --locked -p iris-pdf-worker\n", workflow)
+        self.assertNotIn("cargo test --locked -p iris --features devtools --bin iris --example ui_gallery", workflow)
+        jobs_section = workflow.split("\njobs:\n", 1)[1]
+        for job_key in ("linux-native", "macos", "windows"):
+            marker = f"\n  {job_key}:\n"
+            start = jobs_section.index(marker) + len(marker)
+            # Scan until the next top-level 2-space job key.
+            lines = jobs_section[start:].splitlines()
+            block_lines = []
+            for line in lines:
+                if line.startswith("  ") and not line.startswith("    ") and line.rstrip().endswith(":"):
+                    break
+                block_lines.append(line)
+            block = "\n".join(block_lines)
+            with self.subTest(job=job_key):
+                for snippet in (
+                    "scripts/rust_tests.py -p iris-pdf-worker --bin iris-pdf-worker --allow-ignored",
+                    "scripts/rust_tests.py -p iris-pdf-worker --test worker_e2e",
+                    "scripts/rust_tests.py -p iris --bin iris",
+                    "--filter platform::pdf",
+                    "--filter ui::document",
+                    "--filter ui::sources::session::tests::m0_6c",
+                    "--filter ui::media_keys",
+                    "scripts/rust_tests.py -p iris --features devtools --bin iris --allow-ignored",
+                    "scripts/rust_tests.py -p iris --features devtools --example ui_gallery",
+                ):
+                    self.assertIn(snippet, block)
+
     def test_ignored_inventory_requires_the_libtest_footer_even_for_empty_suites(self):
         self.assertEqual(ci.ignored_names("empty", "\n0 tests, 0 benchmarks\n"), set())
         self.assertEqual(ci.ignored_names("core", "foo::bar: test\r\n\r\n1 test, 0 benchmarks\r\n"), {"foo::bar"})

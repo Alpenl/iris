@@ -347,13 +347,22 @@ jobs:
           python3 -B scripts/probe_profile_maintenance.py --ordinary-bin target/debug/iris
           python3 -B tests/probes/legacy_profile/verify_import.py --ordinary-bin target/debug/iris
           python3 -B scripts/probe_update_preference.py --ordinary-bin target/debug/iris
-          IRIS_REQUIRE_PDF_WORKER=1 cargo test --locked -p iris-pdf-worker
+          IRIS_REQUIRE_PDF_WORKER=1 python3 -B scripts/rust_tests.py -p iris-pdf-worker --bin iris-pdf-worker --allow-ignored
+          IRIS_REQUIRE_PDF_WORKER=1 python3 -B scripts/rust_tests.py -p iris-pdf-worker --test worker_e2e
           cargo test --locked -p iris -p iris-media -p iris-mpv
-          IRIS_REQUIRE_PDF_WORKER=1 cargo test --locked -p iris -- platform::pdf ui::document ui::sources::session::tests::m0_6c ui::media_keys
+          IRIS_REQUIRE_PDF_WORKER=1 python3 -B scripts/rust_tests.py -p iris --bin iris \
+            --filter platform::pdf \
+            --filter ui::document \
+            --filter ui::sources::session::tests::m0_6c \
+            --filter ui::media_keys
           python3 -B scripts/test_component_probe.py
           python3 -B scripts/dev.py test playback
       - name: Verify development-only probes and control gallery
-        run: cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/rust_tests.py -p iris --features devtools --bin iris --allow-ignored
+          python3 -B scripts/rust_tests.py -p iris --features devtools --example ui_gallery
       - name: Verify the accessibility tree of the ordinary desktop on X11 and Wayland
         timeout-minutes: 8
         shell: bash
@@ -614,8 +623,13 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked -p iris-pdf-worker
-          IRIS_REQUIRE_PDF_WORKER=1 cargo test --locked -p iris-pdf-worker
-          IRIS_REQUIRE_PDF_WORKER=1 cargo test --locked -p iris -- platform::pdf ui::document ui::sources::session::tests::m0_6c ui::media_keys
+          IRIS_REQUIRE_PDF_WORKER=1 python3 -B scripts/rust_tests.py -p iris-pdf-worker --bin iris-pdf-worker --allow-ignored
+          IRIS_REQUIRE_PDF_WORKER=1 python3 -B scripts/rust_tests.py -p iris-pdf-worker --test worker_e2e
+          IRIS_REQUIRE_PDF_WORKER=1 python3 -B scripts/rust_tests.py -p iris --bin iris \
+            --filter platform::pdf \
+            --filter ui::document \
+            --filter ui::sources::session::tests::m0_6c \
+            --filter ui::media_keys
       - name: Verify non-empty Next playback tests using the workspace binaries
         id: playback_tests
         if: steps.workspace_tests.outcome == 'success'
@@ -631,7 +645,11 @@ jobs:
           python3 -B scripts/probe_update_preference.py --ordinary-bin target/debug/iris
       - name: Verify development-only probes and control gallery
         if: steps.workspace_tests.outcome == 'success'
-        run: cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/rust_tests.py -p iris --features devtools --bin iris --allow-ignored
+          python3 -B scripts/rust_tests.py -p iris --features devtools --example ui_gallery
       - name: Check macOS gallery linkage without opening a window
         if: steps.workspace_tests.outcome == 'success'
         run: cargo run --locked -p iris --features devtools --example ui_gallery -- --help
@@ -841,9 +859,11 @@ jobs:
         run: |
           cargo build --locked -p iris-pdf-worker
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked -p iris-pdf-worker
+          python -B scripts/rust_tests.py -p iris-pdf-worker --bin iris-pdf-worker --allow-ignored
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked -p iris -- platform::pdf ui::document ui::sources::session::tests::m0_6c ui::media_keys
+          python -B scripts/rust_tests.py -p iris-pdf-worker --test worker_e2e
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B scripts/rust_tests.py -p iris --bin iris --filter platform::pdf --filter ui::document --filter ui::sources::session::tests::m0_6c --filter ui::media_keys
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Verify non-empty Next playback tests using the workspace binaries
         id: playback_tests
@@ -865,7 +885,12 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Verify development-only probes and control gallery
         if: steps.workspace_tests.outcome == 'success'
-        run: cargo test --locked -p iris --features devtools --bin iris --example ui_gallery
+        shell: pwsh
+        run: |
+          python -B scripts/rust_tests.py -p iris --features devtools --bin iris --allow-ignored
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B scripts/rust_tests.py -p iris --features devtools --example ui_gallery
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Build the standalone updater and PDF worker for DLL import checks
         id: build_updater
         if: steps.workspace_tests.outcome == 'success'

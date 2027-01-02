@@ -7,12 +7,17 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import textwrap
 import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+
+ROOT = str(Path(__file__).resolve().parents[1])
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
 from scripts.release import package
 from scripts.release.release_notes import macos_local_note
@@ -192,3 +197,7 @@ class WorkflowMetadataTests(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stderr)
                 values = dict(line.split("=", 1) for line in output.read_text().splitlines())
                 self.assertEqual((values["mode"], values["publish"]), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

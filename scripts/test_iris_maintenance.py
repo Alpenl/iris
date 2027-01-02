@@ -178,9 +178,10 @@ class Claims(Repository):
             pending = self.command(*self.checkpoint(first["generation"], "--stage", "waiting",
                                                      "--pending", "probe-a", probe.pid))["current"]
             self.assertIn("probe-a", pending["outstanding"])
+            self.assertEqual(pending["outstanding"]["probe-a"]["status"], "observed")
+            self.assertIsNotNone(pending["outstanding"]["probe-a"]["started"])
             ready = self.checkpoint(pending["generation"], "--stage", "handoff")
-            if pending["outstanding"]["probe-a"]["status"] == "observed":
-                self.command(*ready, "--resolved", "probe-a", RECEIPT, expected=1)
+            self.command(*ready, "--resolved", "probe-a", RECEIPT, expected=1)
             probe.communicate(timeout=15)
         self.command(*ready, expected=1)
         self.command(*ready, "--resolved", "probe-b", RECEIPT, expected=1)
@@ -189,6 +190,57 @@ class Claims(Repository):
         saved = self.command(*ready, "--resolved", "probe-a", RECEIPT)["current"]
         self.assertEqual(saved["resolved"], {"probe-a": RECEIPT})
         self.assertEqual(saved["outstanding"], {})
+
+    def test_resolved_rejects_identity_mismatch_and_input_drift(self):
+        first = self.command(*self.claim())["current"]
+        with subprocess.Popen([sys.executable, "-B", "-c", "import sys; sys.stdin.read()"],
+                              stdin=subprocess.PIPE, env=self.env) as probe:
+            pending = self.command(*self.checkpoint(first["generation"], "--stage", "waiting",
+                                                     "--pending", "probe-a", probe.pid))["current"]
+            self.assertEqual(pending["outstanding"]["probe-a"]["status"], "observed")
+            probe.communicate(timeout=15)
+        changed = "crates/iris-core/src/player.rs"
+        self.commit({changed: "fn value() -> bool { true }\n"})
+        for stage in ("handoff", "delivered", "active", "waiting"):
+            with self.subTest(stage=stage):
+                rejected = self.command(
+                    *self.checkpoint(pending["generation"], "--stage", stage, "--file", changed,
+                                     "--resolved", "probe-a", RECEIPT),
+                    expected=1,
+                )
+                self.assertIn("mismatch", rejected["reason"])
+        status = self.command(*self.case("status"))["current"]
+        self.assertEqual(status["generation"], pending["generation"])
+        self.assertIn("probe-a", status["outstanding"])
+
+        # PID/identity drift on the exact same commit must also block --resolved.
+        self.git("worktree", "add", "-qb", "peer-mismatch", self.peer)
+        other = self.command(*self.claim(tree=self.peer, issue=9))["current"]
+        with subprocess.Popen([sys.executable, "-B", "-c", "import sys; sys.stdin.read()"],
+                              stdin=subprocess.PIPE, env=self.env) as first_probe:
+            tracked = self.command(
+                *self.case("checkpoint", "--tree", self.peer, "--actor", "writer",
+                           "--generation", other["generation"], "--receipt", RECEIPT,
+                           "--stage", "waiting", "--pending", "probe-b", first_probe.pid, issue=9)
+            )["current"]
+            self.assertEqual(tracked["outstanding"]["probe-b"]["status"], "observed")
+            first_probe.communicate(timeout=15)
+        with subprocess.Popen([sys.executable, "-B", "-c", "import sys; sys.stdin.read()"],
+                              stdin=subprocess.PIPE, env=self.env) as second_probe:
+            drifted = self.command(
+                *self.case("checkpoint", "--tree", self.peer, "--actor", "writer",
+                           "--generation", tracked["generation"], "--receipt", RECEIPT,
+                           "--stage", "waiting", "--pending", "probe-b", second_probe.pid, issue=9)
+            )["current"]
+            self.assertEqual(drifted["outstanding"]["probe-b"]["status"], "identity-mismatch")
+            second_probe.communicate(timeout=15)
+        blocked = self.command(
+            *self.case("checkpoint", "--tree", self.peer, "--actor", "writer",
+                       "--generation", drifted["generation"], "--receipt", RECEIPT,
+                       "--stage", "handoff", "--resolved", "probe-b", RECEIPT, issue=9),
+            expected=1,
+        )
+        self.assertIn("mismatch", blocked["reason"])
 
     def test_database_in_a_checkout_bad_state_and_links_cannot_be_overwritten(self):
         self.ledger = self.root / "local.sqlite"

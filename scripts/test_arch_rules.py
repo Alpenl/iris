@@ -406,6 +406,92 @@ class ArchitectureRuleEnforcementTests(unittest.TestCase):
             )
             CHECK.check_deny_targets(root)
 
+    def test_bidi_parity_fails_closed_on_missing_baseline_and_scans_apps_and_tools(self):
+        # Live repo passes.
+        CHECK.check_bidi_parity(ROOT)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Counterexample: missing crates/iris-base/src/text.rs must fail closed (never silently return).
+            with self.assertRaisesRegex(AssertionError, r"IRIS-ARCH-010.*text\.rs missing"):
+                CHECK.check_bidi_parity(root)
+
+            # Copy canonical baseline files.
+            for rel in ("crates/iris-base/src/text.rs", "crates/iris-api/src/manifest.rs"):
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes((ROOT / rel).read_bytes())
+
+            # Normal control: clean apps/ and tools/ Rust files pass (comments ignored).
+            for rel in ("apps/desktop/src/demo.rs", "tools/cli/src/demo.rs"):
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text("// fn is_bidi_format mentioned in comment only\npub fn ok() {}\n", encoding="utf-8")
+            CHECK.check_bidi_parity(root)
+
+            # Counterexamples: duplicate Bidi helpers or inline ranges in apps/ or tools/ must fail closed.
+            for rel in ("apps/desktop/src/demo.rs", "tools/cli/src/demo.rs"):
+                for label, snippet in (
+                    ("dup_format", "pub fn is_bidi_format(c: char) -> bool { c == '\\u{202A}' }\n"),
+                    ("dup_control", "fn is_bidi_control(c: char) -> bool { c == '\\u{202B}' }\n"),
+                    ("inline_range", "pub fn bad(c: char) -> bool { matches!(c, '\\u{202A}'..='\\u{202E}') }\n"),
+                ):
+                    with self.subTest(rel=rel, label=label):
+                        target = root / rel
+                        target.write_text(snippet, encoding="utf-8")
+                        with self.assertRaisesRegex(AssertionError, r"IRIS-ARCH-010"):
+                            CHECK.check_bidi_parity(root)
+                        target.write_text("pub fn ok() {}\n", encoding="utf-8")
+
+    def test_module_cycle_ratchet_covers_apps_and_tools_roots(self):
+        # Live apps/ and tools/ pass with zero cycles.
+        for directory in ("apps", "tools"):
+            CHECK.check_module_cycle_ratchet(ROOT / directory, baseline={})
+
+        # Counterexample: top-level module cycle inside apps/ or tools/ fails closed.
+        for directory, pkg in (("apps", "desktop"), ("tools", "cli")):
+            with self.subTest(directory=directory), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                src = root / directory / pkg / "src"
+                src.mkdir(parents=True)
+                (src / "lib.rs").write_text("mod alpha;\nmod beta;\n", encoding="utf-8")
+                (src / "alpha.rs").write_text("use crate::beta;\n", encoding="utf-8")
+                (src / "beta.rs").write_text("use crate::alpha;\n", encoding="utf-8")
+                with self.assertRaisesRegex(AssertionError, r"IRIS-ARCH-003"):
+                    CHECK.check_module_cycle_ratchet(root / directory, baseline={})
+
+    def test_clippy_disallowed_configs_unconditionally_requires_iris_script(self):
+        # Live repo passes.
+        CHECK.check_clippy_disallowed_configs(ROOT)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Copy Cargo.toml + apps/desktop, iris-app, iris-core clippy.toml, omitting crates/iris-script.
+            for rel in (
+                "Cargo.toml",
+                "apps/desktop/clippy.toml",
+                "crates/iris-app/clippy.toml",
+                "crates/iris-core/clippy.toml",
+            ):
+                dst = root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes((ROOT / rel).read_bytes())
+
+            with self.assertRaisesRegex(AssertionError, r"IRIS-ARCH-006.*crates/iris-script/clippy\.toml"):
+                CHECK.check_clippy_disallowed_configs(root)
+
+            # Adding intact crates/iris-script/clippy.toml passes.
+            script_clippy = root / "crates/iris-script/clippy.toml"
+            script_clippy.parent.mkdir(parents=True, exist_ok=True)
+            script_clippy.write_bytes((ROOT / "crates/iris-script/clippy.toml").read_bytes())
+            CHECK.check_clippy_disallowed_configs(root)
+
+            # Weakening crates/iris-script/clippy.toml by dropping std::fs::File fails closed.
+            original = script_clippy.read_text(encoding="utf-8")
+            script_clippy.write_text(original.replace("std::fs::File", "std::fs::Other"), encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, r"IRIS-ARCH-006.*std::fs::File"):
+                CHECK.check_clippy_disallowed_configs(root)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -334,3 +334,7 @@ class NativeWindowTests(unittest.TestCase):
         windows = pipeline.split("\n  windows:", 1)[1]
         self.assertLess(windows.index("windows_dependencies("),
                         windows.index("cargo build --locked -p iris --features iris/devtools"))
+
+
+if __name__ == "__main__":
+    unittest.main()

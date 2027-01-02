@@ -1435,6 +1435,66 @@ class VerifyPayload(unittest.TestCase):
                 self.assertFalse(out_prep_dirty.exists())
             tracked.write_bytes(original)
 
+    def test_write_distribution_checksums_rejects_stray_same_prefix_and_symlink_files(self):
+        import package
+
+        out = self.root / "dist-checksums"
+        out.mkdir()
+        artifact = "Iris-0.0.67-macos-arm64"
+        zip_path = out / f"{artifact}.zip"
+        dmg_path = out / f"{artifact}.dmg"
+        manifest_path = out / f"{artifact}.zip.build-manifest.json"
+        for p, data in ((zip_path, b"zip-bytes"), (dmg_path, b"dmg-bytes"), (manifest_path, b"{}\n")):
+            p.write_bytes(data)
+        # Unrelated metadata files with a different prefix must be ignored cleanly.
+        (out / "package-checkpoint.json").write_text("{}\n", encoding="utf-8")
+
+        expected = [zip_path, dmg_path, manifest_path]
+        result = package.write_distribution_checksums(out, artifact, expected)
+        self.assertEqual([p.name for p in result], sorted(p.name for p in expected))
+        sums_before = (out / "SHA256SUMS").read_text(encoding="utf-8")
+        self.assertEqual(len(sums_before.splitlines()), 3)
+        self.assertNotIn("package-checkpoint.json", sums_before)
+
+        # Counterexample 1: stray same-prefix regular file fails closed without modifying SHA256SUMS.
+        stray_file = out / f"{artifact}-stray.zip"
+        stray_file.write_bytes(b"stray")
+        with self.assertRaisesRegex(RuntimeError, "Unexpected same-prefix files"):
+            package.write_distribution_checksums(out, artifact, expected)
+        self.assertEqual((out / "SHA256SUMS").read_text(encoding="utf-8"), sums_before)
+        stray_file.unlink()
+
+        # Counterexample 2: stray same-prefix directory fails closed.
+        stray_dir = out / f"{artifact}-dir"
+        stray_dir.mkdir()
+        with self.assertRaisesRegex(RuntimeError, "Unexpected same-prefix files"):
+            package.write_distribution_checksums(out, artifact, expected)
+        stray_dir.rmdir()
+
+        # Counterexample 3: stray same-prefix symlink and symlinked expected file fail closed.
+        if os.name != "nt":
+            stray_link = out / f"{artifact}-link"
+            stray_link.symlink_to(zip_path)
+            with self.assertRaisesRegex(RuntimeError, "Unexpected same-prefix files"):
+                package.write_distribution_checksums(out, artifact, expected)
+            stray_link.unlink()
+
+            bad_expected = out / f"{artifact}-sym.zip"
+            bad_expected.symlink_to(zip_path)
+            with self.assertRaisesRegex(RuntimeError, "missing or not a regular file"):
+                package.write_distribution_checksums(out, artifact, [*expected, bad_expected])
+            bad_expected.unlink()
+
+        # Counterexample 4: missing, duplicate, or out-of-directory expected paths fail closed.
+        with self.assertRaisesRegex(RuntimeError, "missing or not a regular file"):
+            package.write_distribution_checksums(out, artifact, [*expected, out / f"{artifact}.missing"])
+        with self.assertRaisesRegex(RuntimeError, "Duplicate expected distribution file"):
+            package.write_distribution_checksums(out, artifact, [*expected, zip_path])
+        outside = self.root / f"{artifact}.outside"
+        outside.write_bytes(b"outside")
+        with self.assertRaisesRegex(RuntimeError, "outside output directory"):
+            package.write_distribution_checksums(out, artifact, [*expected, outside])
+
 
 if __name__ == "__main__":
     unittest.main()

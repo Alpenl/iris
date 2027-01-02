@@ -1,12 +1,14 @@
 """Offline handoff counterexamples. No test creates a Git object or starts a validation."""
 
 import contextlib
+from datetime import datetime
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -215,10 +217,37 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(query.call_args.args[0], ["ps", "-p", "423", "-o", "lstart=", "-o", "stat="])
             query.return_value = b"Fri Jan  2 03:04:05 2026 Z\n"
             self.assertIsNone(handoff.process_start(423))
+            query.return_value = b"malformed output\n"
+            self.assertIsNone(handoff.process_start(423))
         with (patch.object(handoff.sys, "platform", "win32"),
               patch.object(subprocess, "check_output", return_value=b"2026-01-02T03:04:05.1234567Z\r\n") as query):
             self.assertEqual(handoff.process_start(423), "2026-01-02T03:04:05.123456+00:00")
             self.assertIn("Get-Process -Id 423 ", query.call_args.args[0][-1])
+            query.return_value = b"not-a-timestamp\r\n"
+            self.assertIsNone(handoff.process_start(423))
+
+    def test_process_start_observes_real_subprocess_without_mocks(self):
+        own_first = handoff.process_start(os.getpid())
+        own_second = handoff.process_start(os.getpid())
+        self.assertIsNotNone(own_first)
+        self.assertIsNotNone(datetime.fromisoformat(own_first).tzinfo)
+        self.assertEqual(own_first, own_second)
+
+        with subprocess.Popen(
+            [sys.executable, "-B", "-c", "import sys; sys.stdin.read()"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ) as probe:
+            first = handoff.process_start(probe.pid)
+            second = handoff.process_start(probe.pid)
+            self.assertIsNotNone(first)
+            self.assertIsNotNone(datetime.fromisoformat(first).tzinfo)
+            self.assertEqual(first, second)
+            probe.communicate(timeout=15)
+            pid = probe.pid
+        after = handoff.process_start(pid)
+        self.assertNotEqual(after, first)
 
     def test_validation_loses_identity_when_branch_changes_at_the_same_commit(self):
         with patch.object(handoff, "process_start", return_value=self.start):

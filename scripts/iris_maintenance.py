@@ -171,6 +171,8 @@ def record_claim(args, history, entry, now):
                 handoff.require(run in prior["outstanding"] and run in pending and DIGEST.fullmatch(receipt),
                                 "unmatched validation receipt")
                 old = prior["outstanding"][run]
+                handoff.require(pending[run]["status"] != "identity-mismatch" and old["input"] == state["input"],
+                                "validation identity or input mismatch")
                 handoff.require(not old["started"] or handoff.process_start(old["pid"]) != old["started"],
                                 "validation still running")
                 resolved[run] = receipt
