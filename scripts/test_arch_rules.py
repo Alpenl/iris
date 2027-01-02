@@ -222,14 +222,30 @@ class ArchitectureRuleEnforcementTests(unittest.TestCase):
         self.assertIn("IRIS-ARCH-006 apps/desktop/src/demo.rs:3:", str(ctx.exception))
         CHECK.check_disallowed_lint_suppressions(sup_rel, "// #[allow(clippy::disallowed_methods)]\nfn ok() {}\n")
 
-        # IRIS-ARCH-007: UI target_os scatter + exact line
+        # IRIS-ARCH-007: UI target_os / OS-cfg scatter + exact line
         ui_rel = Path("apps/desktop/src/ui/demo.rs")
         ui_src = "fn a() {}\n// target_os in comment is ok\n#[cfg(target_os = \"macos\")]\nfn b() {}\n"
         with self.assertRaises(AssertionError) as ctx:
             CHECK.check_ui_target_os(ui_rel, ui_src)
         self.assertIn("IRIS-ARCH-007 apps/desktop/src/ui/demo.rs:3:", str(ctx.exception))
         self.assertIn("apps/desktop/src/platform/", str(ctx.exception))
-        CHECK.check_ui_target_os(ui_rel, "// target_os mentioned in comment only\nfn ok() {}\n")
+        for bad_line, snippet in (
+            (2, "fn a() {}\n#[cfg(windows)]\nfn b() {}\n"),
+            (2, "fn a() {}\n#[cfg(not(windows))]\nfn b() {}\n"),
+            (2, "fn a() {\n    let _ = cfg!(unix);\n}\n"),
+            (2, "fn a() {}\n#[cfg(target_family = \"unix\")]\nfn b() {}\n"),
+        ):
+            with self.assertRaises(AssertionError) as ctx:
+                CHECK.check_ui_target_os(ui_rel, snippet)
+            self.assertIn(f"IRIS-ARCH-007 apps/desktop/src/ui/demo.rs:{bad_line}:", str(ctx.exception))
+        CHECK.check_ui_target_os(
+            ui_rel,
+            "// target_os and #[cfg(windows)] in comment only\n"
+            "#[cfg(feature = \"devtools\")]\n"
+            "fn windows() {}\n"
+            "#[cfg(test)]\n"
+            "mod tests { fn p() { let _ = cfg!(windows); } }\n",
+        )
 
         # IRIS-ARCH-008: missing devtools gate + exact line
         dev_rel = "apps/desktop/src/startup.rs"

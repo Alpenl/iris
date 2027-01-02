@@ -1123,15 +1123,53 @@ def check_disallowed_lint_suppressions(rel: Path, raw_text: str, *, sanitized: s
         )
 
 
-def check_ui_target_os(rel: Path, raw_text: str):
-    if "target_os" not in raw_text:
-        return
-    no_comments = strip_comments(raw_text)
-    match = re.search(r"\btarget_os\b", no_comments)
-    if match is not None:
-        line = _line_number(no_comments, match.start())
+UI_OS_KEY_RE = re.compile(r"\b(?:target_os|target_family)\b")
+UI_CFG_HEAD_RE = re.compile(r"\bcfg(?:_attr)?!?\s*\(")
+UI_OS_PRED_RE = re.compile(r"\b(?:windows|unix|macos|linux)\b")
+
+
+def _find_ui_os_cfg(prod_code: str) -> tuple[int, str] | None:
+    hit = UI_OS_KEY_RE.search(prod_code)
+    best = (hit.start(), hit.group(0)) if hit is not None else None
+    for head in UI_CFG_HEAD_RE.finditer(prod_code):
+        if best is not None and head.start() >= best[0]:
+            break
+        depth = 0
+        end = head.end()
+        for idx in range(head.end() - 1, len(prod_code)):
+            ch = prod_code[idx]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end = idx + 1
+                    break
+        snippet = prod_code[head.start():end]
+        if UI_OS_PRED_RE.search(snippet):
+            best = (head.start(), snippet)
+            break
+    return best
+
+
+def check_ui_target_os(rel: Path, raw_text: str, *, prod_code: str | None = None):
+    if "target_os" in raw_text:
+        no_comments = strip_comments(raw_text)
+        match = re.search(r"\btarget_os\b", no_comments)
+        if match is not None:
+            line = _line_number(no_comments, match.start())
+            raise AssertionError(
+                f"IRIS-ARCH-007 {rel.as_posix()}:{line}: {rel} scatters target_os cfg in UI layer\n"
+                "  Move OS-specific logic into `apps/desktop/src/platform/` and expose a platform-neutral helper to UI."
+            )
+    if prod_code is None:
+        prod_code = strip_cfg_test_items(strip_comments_and_literals(raw_text))
+    found = _find_ui_os_cfg(prod_code)
+    if found is not None:
+        pos, snippet = found
+        line = _line_number(prod_code, pos)
         raise AssertionError(
-            f"IRIS-ARCH-007 {rel.as_posix()}:{line}: {rel} scatters target_os cfg in UI layer\n"
+            f"IRIS-ARCH-007 {rel.as_posix()}:{line}: {rel} scatters OS-specific cfg in UI layer (`{snippet}`)\n"
             "  Move OS-specific logic into `apps/desktop/src/platform/` and expose a platform-neutral helper to UI."
         )
 
@@ -1144,13 +1182,15 @@ def check_rust_sources(root: Path, *, read_raw=None, read_no_literals=None, read
         raw = read_raw(path) if read_raw else path.read_text(encoding="utf-8")
         sanitized = read_no_literals(path) if read_no_literals else strip_comments_and_literals(raw)
         check_disallowed_lint_suppressions(rel, raw, sanitized=sanitized)
-        if posix.startswith(("crates/iris/src/ui/", "apps/desktop/src/ui/")):
-            check_ui_target_os(rel, raw)
         if is_standalone_test_file(path, rel):
+            if posix.startswith(("crates/iris/src/ui/", "apps/desktop/src/ui/")):
+                check_ui_target_os(rel, raw, prod_code="")
             continue
         if CONTROL_SYMBOLS.search(raw):
             check_control_gate(posix, raw)
         prod = read_prod(path) if read_prod else strip_cfg_test_items(sanitized)
+        if posix.startswith(("crates/iris/src/ui/", "apps/desktop/src/ui/")):
+            check_ui_target_os(rel, raw, prod_code=prod)
         check_lock_poisoning(rel, raw, prod_code=prod)
         check_thread_spawns(rel, raw, prod_code=prod)
     for directory in NEXT_PACKAGE_ROOTS:

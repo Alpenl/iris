@@ -68,7 +68,12 @@ impl NotesView {
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let tab = self.active().filter(|tab| tab.damaged)?;
-        let (a, id, name) = (self.appearance, tab.id, "notes-save-copy");
+        let (a, id, name, retire) = (
+            self.appearance,
+            tab.id,
+            "notes-save-copy",
+            "notes-save-copy-retire",
+        );
         let t = a.tokens();
         Some(
             banner_strip(t)
@@ -94,6 +99,17 @@ impl NotesView {
                         .focus_handle(&focus(window, name, cx))
                         .disabled(!tab.progress.idle())
                         .on_activate(cx, move |v, _, cx| v.save_copy(id, cx)),
+                )
+                .child(
+                    Button::secondary(
+                        retire,
+                        a.label("另存副本并移除损坏记录", "Save copy & retire damaged"),
+                        t,
+                    )
+                    .accessibility_id(retire)
+                    .focus_handle(&focus(window, retire, cx))
+                    .disabled(!tab.progress.idle())
+                    .on_activate(cx, move |v, _, cx| v.save_copy_and_retire(id, cx)),
                 ),
         )
     }

@@ -1345,13 +1345,7 @@ impl Database<'_> {
         Ok(self.delete_keys(self.session_id(), &[(Collection::Notes, key)])? > 0)
     }
 
-    /// Atomically retire every damaged `Collection::Notes` index entry (corrupt
-    /// index rows or missing/corrupt `.md` originals), preserving healthy notes
-    /// and leaving all disk files intact. Fails closed on invalid/unreadable `works/`.
-    pub fn retire_all_damaged_notes(&mut self) -> Result<usize> {
-        if self.is_read_only() {
-            return Err(DbError::ReadOnly);
-        }
+    fn collect_damaged_notes(&self) -> Result<(Option<PathBuf>, Vec<(Collection, String)>)> {
         self.profile().root()?;
         let works_dir = self.profile().validated_works_dir()?;
         let profile = self.profile_id();
@@ -1362,6 +1356,23 @@ impl Database<'_> {
             }
             Ok(())
         })?;
+        Ok((works_dir, damaged))
+    }
+
+    /// Count definitively damaged `Collection::Notes` index entries using the
+    /// exact fail-closed validation shared with [`Self::retire_all_damaged_notes`].
+    pub fn damaged_note_count(&self) -> Result<usize> {
+        Ok(self.collect_damaged_notes()?.1.len())
+    }
+
+    /// Atomically retire every damaged `Collection::Notes` index entry (corrupt
+    /// index rows or missing/corrupt `.md` originals), preserving healthy notes
+    /// and leaving all disk files intact. Fails closed on invalid/unreadable `works/`.
+    pub fn retire_all_damaged_notes(&mut self) -> Result<usize> {
+        if self.is_read_only() {
+            return Err(DbError::ReadOnly);
+        }
+        let (works_dir, damaged) = self.collect_damaged_notes()?;
         if damaged.is_empty() {
             return Ok(0);
         }

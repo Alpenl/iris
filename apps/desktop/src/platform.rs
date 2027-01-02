@@ -282,7 +282,6 @@ pub(crate) fn capture_window_png(
 // only focus transition. Show without activating, then ask Windows once
 // after the adapter has been installed. Respect foreground restrictions.
 // Cross-platform entry point so UI/startup callers never scatter `#[cfg(windows)]`.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn request_foreground(window: &gpui::Window) {
     #[cfg(target_os = "windows")]
     {

@@ -316,7 +316,7 @@ jobs:
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev \
             mesa-vulkan-drivers fonts-dejavu-core fonts-noto-cjk dbus-daemon xvfb xauth weston \
             at-spi2-core libxtst6 libglib2.0-0t64 libx11-6 pulseaudio pulseaudio-utils \
-            libpoppler-glib8t64 libcairo2
+            libpoppler-glib8t64 libcairo2 ffmpeg
       - name: Provide a private, clocked audio output for desktop tests
         shell: bash
         run: |
@@ -356,6 +356,7 @@ jobs:
             --filter ui::sources::session::tests::m0_6c \
             --filter ui::media_keys
           python3 -B scripts/test_component_probe.py
+          IRIS_REQUIRE_MEDIA_TOOLS=1 python3 -B scripts/test_timeline_probe.py
           python3 -B scripts/dev.py test playback
       - name: Verify development-only probes and control gallery
         shell: bash

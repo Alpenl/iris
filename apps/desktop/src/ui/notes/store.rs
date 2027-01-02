@@ -184,6 +184,7 @@ pub(super) struct SaveError {
 pub(super) struct Saved {
     pub id: NoteId,
     pub copied: bool,
+    pub retired: bool,
 }
 
 fn bound(target: &NoteTarget) -> Option<MediaKey> {
@@ -281,6 +282,7 @@ fn save_with(
             Ok(Saved {
                 id,
                 copied: copy || id != before,
+                retired: false,
             })
         }
         Err(error) => {
@@ -308,14 +310,33 @@ pub(super) fn save_copy(
     save_with(db, work, text, true)
 }
 
+/// Save a healthy copy first; only once the copy is persisted on disk and in
+/// the database, retire the old damaged note record (leaving disk files intact).
+pub(super) fn save_copy_and_retire(
+    db: &mut Database<'_>,
+    work: &Work,
+    text: String,
+) -> std::result::Result<Saved, SaveError> {
+    let old_id = work
+        .lock()
+        .map_err(|error| SaveError { error, kept: None })?
+        .id();
+    let mut saved = save_with(db, work, text, true)?;
+    if saved.id != old_id {
+        saved.retired = matches!(db.retire_damaged_note(old_id), Ok(true));
+    }
+    Ok(saved)
+}
+
 /// Reload the latest saved original read-only without dispatching `Job::Save`.
 /// Reading `db.note(id)` first ensures a damaged original fails closed before
 /// discarding any draft checkpoint.
 pub(super) fn revert(db: &mut Database<'_>, work: &Work) -> Result<Opened> {
     let id = work.lock()?.id();
     let note = db.note(id)?;
-    // Post-merge wiring with `fix-c` #116 adds:
-    // if !db.is_read_only() { work.lock()?.discard_checkpoint(db)?; }
+    if !db.is_read_only() {
+        work.lock()?.discard_checkpoint(db)?;
+    }
     Ok(Opened::new(note.edit()?, true))
 }
 pub(super) fn attach(db: &mut Database<'_>, work: &Work, text: String, jpeg: &[u8]) -> Result<Key> {

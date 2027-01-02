@@ -157,15 +157,7 @@ impl Desktop {
                                 let prep_guard = guard.clone();
                                 let prepared = cx
                                     .background_executor()
-                                    .spawn(async move {
-                                        snapshot.prepare(&prep_guard).map_err(|err| {
-                                            if prep_guard.is_cancelled() {
-                                                Issue::Cancelled
-                                            } else {
-                                                inspect::archive_issue(err)
-                                            }
-                                        })
-                                    })
+                                    .spawn(async move { snapshot.prepare(&prep_guard) })
                                     .await;
                                 match prepared {
                                     Ok(plan) => match client.submit(move |db| {
@@ -176,7 +168,20 @@ impl Desktop {
                                         Ok(reply) => reply.recv().await.unwrap_or(Err(Issue::Busy)),
                                         Err(_) => Err(Issue::Busy),
                                     },
-                                    Err(issue) => Err(issue),
+                                    Err(_) if guard.is_cancelled() => Err(Issue::Cancelled),
+                                    Err(iris_data::db::DbError::Corrupt) => {
+                                        match client.submit(move |db| {
+                                            inspect::review_damaged_notes_for_archive(
+                                                db, owner, &guard, english,
+                                            )
+                                        }) {
+                                            Ok(reply) => {
+                                                reply.recv().await.unwrap_or(Err(Issue::Busy))
+                                            }
+                                            Err(_) => Err(Issue::Busy),
+                                        }
+                                    }
+                                    Err(err) => Err(inspect::archive_issue(err)),
                                 }
                             }
                             Err(issue) => Err(issue),

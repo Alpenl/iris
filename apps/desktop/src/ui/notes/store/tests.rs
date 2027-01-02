@@ -700,6 +700,66 @@ fn prepared_picture_and_staged_export_run_off_writer_with_cancel_and_revalidatio
 }
 
 #[test]
+fn revert_discards_checkpoint_and_save_copy_and_retire_unblocks_damaged_note() {
+    let f = fixture();
+    let id = {
+        let mut db = Database::open(&f.profile).unwrap();
+        let id = written(&mut db, GENERAL, "原始正文");
+        let tab = open(&db, Key::Saved(id)).unwrap();
+        checkpoint(&mut db, &tab.work, "临时草稿改动".into()).unwrap();
+        assert!(matches!(list(&db, "").unwrap().rows[0].key, Key::Draft(..)));
+        id
+    };
+
+    // Read-only revert reloads saved text without mutating the database.
+    {
+        let mut ro = Database::open_read_only(&f.profile).unwrap();
+        let ro_tab = open(&ro, Key::Saved(id)).unwrap();
+        let ro_reverted = revert(&mut ro, &ro_tab.work).unwrap();
+        assert_eq!(ro_reverted.text, "原始正文");
+        assert!(matches!(list(&ro, "").unwrap().rows[0].key, Key::Draft(..)));
+    }
+
+    let mut raw_db = Database::open(&f.profile).unwrap();
+    let db = &mut raw_db;
+    let tab = open(db, Key::Saved(id)).unwrap();
+
+    // Writable revert discards the open checkpoint so reopening does not resurrect it.
+    let reverted = revert(db, &tab.work).unwrap();
+    assert_eq!(reverted.text, "原始正文");
+    assert_eq!(keys(&list(db, "").unwrap().rows), [Key::Saved(id)]);
+    assert!(db.drafts().unwrap().open.is_empty());
+
+    // Corrupt the saved note's .md file on disk while keeping a draft checkpoint.
+    let edited = open(db, Key::Saved(id)).unwrap();
+    checkpoint(db, &edited.work, "抢救中的正文".into()).unwrap();
+    let works = f.profile.works_dir().unwrap();
+    let original_md = fs::read_dir(&works)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("md"))
+        .unwrap();
+    fs::write(&original_md, b"externally tampered").unwrap();
+
+    // Revert must fail closed BEFORE discarding the open checkpoint.
+    assert_eq!(revert(db, &edited.work).err(), Some(DbError::Corrupt));
+    assert_eq!(db.drafts().unwrap().open.len(), 1);
+
+    // save_copy_and_retire saves the recovered copy, retires the damaged index
+    // record, preserves the tampered .md file on disk, and unblocks backup.
+    let recovered = save_copy_and_retire(db, &edited.work, "抢救后的正文".into()).unwrap();
+    assert!(recovered.copied && recovered.retired && recovered.id != id);
+    assert_eq!(db.note(recovered.id).unwrap().markdown(), "抢救后的正文");
+    assert_eq!(fs::read(&original_md).unwrap(), b"externally tampered");
+    assert_eq!(list(db, "").unwrap().unavailable, 0);
+    let archive = f.root.join("backup-after-retire");
+    fs::create_dir(&archive).unwrap();
+    let plan = iris_data::backup::preview_create(db, &archive).unwrap();
+    assert_eq!(plan.report().notes, 1);
+    assert_eq!(plan.report().damaged_originals, 1);
+}
+
+#[test]
 #[ignore = "benchmark"]
 fn bench_store_workloads() {
     use crate::ui::notes::view::tests::bench_run;

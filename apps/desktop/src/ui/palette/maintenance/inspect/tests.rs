@@ -449,3 +449,89 @@ fn archive_review_and_commit_run_off_writer_and_report_damaged_unindexed_origina
     );
     assert!(!archive2.join("library.sqlite3").exists());
 }
+
+#[test]
+fn damaged_note_blocks_archive_offers_retire_operation_and_fails_closed_on_read_only_or_bad_works()
+{
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap();
+    let profile = setup(&parent);
+    let mut db = Database::open_current(&profile).unwrap();
+
+    let mut healthy =
+        iris_data::annotations::Draft::new(&db, iris_plugin_host::highlights::NoteTarget::General)
+            .unwrap();
+    healthy.markdown = "keep healthy".into();
+    let healthy_id = healthy.save(&mut db).unwrap().id();
+
+    let mut doomed =
+        iris_data::annotations::Draft::new(&db, iris_plugin_host::highlights::NoteTarget::General)
+            .unwrap();
+    doomed.markdown = "will be tampered".into();
+    let doomed_id = doomed.save(&mut db).unwrap().id();
+
+    let works = profile.works_dir().unwrap();
+    let doomed_md = fs::read_dir(&works)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension().and_then(|ext| ext.to_str()) == Some("md")
+                && fs::read_to_string(path).ok().as_deref() == Some("will be tampered")
+        })
+        .unwrap();
+    let _ = doomed_id;
+    fs::write(&doomed_md, b"externally ruined").unwrap();
+
+    let archive = parent.join("archive-blocked");
+    fs::create_dir(&archive).unwrap();
+    let token = CancelToken::new();
+
+    // Read-only database fails closed instead of offering retirement.
+    drop(db);
+    {
+        let ro = Database::open_read_only(&profile).unwrap();
+        let ro_owner = (ro.profile_id(), ro.session_id());
+        assert_eq!(
+            review_damaged_notes_for_archive(&ro, ro_owner, &token, true).err(),
+            Some(Issue::Archive)
+        );
+    }
+
+    let mut db = Database::open_current(&profile).unwrap();
+    let owner = (db.profile_id(), db.session_id());
+
+    // Writable Topic::Archive review catches DbError::Corrupt and offers RetireDamagedNotes.
+    let (summary, op) = read(&db, owner, &archive, Topic::Archive, &token, true).unwrap();
+    assert!(summary.contains("Found 1 damaged"), "{summary}");
+    let op = op.unwrap();
+    assert!(matches!(op, Operation::RetireDamagedNotes));
+    assert_eq!(op.label().1, "Retire damaged note records");
+
+    // Committing RetireDamagedNotes removes only the damaged record, keeps the
+    // disk file and healthy note intact, and unblocks subsequent backup.
+    op.commit(owner, &mut db).unwrap();
+    assert_eq!(db.note(healthy_id).unwrap().markdown(), "keep healthy");
+    assert_eq!(fs::read(&doomed_md).unwrap(), b"externally ruined");
+    let (ok_summary, ok_op) = read(&db, owner, &archive, Topic::Archive, &token, true).unwrap();
+    assert!(
+        ok_summary.contains("Excluded 1 damaged unindexed original(s)"),
+        "{ok_summary}"
+    );
+    assert!(matches!(ok_op, Some(Operation::Archive(_))));
+
+    // Tampered works/ directory (symlink) fails closed on review_damaged_notes_for_archive.
+    #[cfg(unix)]
+    {
+        let decoy = parent.join("decoy-works");
+        fs::create_dir(&decoy).unwrap();
+        let moved = parent.join("moved-works");
+        fs::rename(&works, &moved).unwrap();
+        std::os::unix::fs::symlink(&decoy, &works).unwrap();
+        assert_eq!(
+            review_damaged_notes_for_archive(&db, owner, &token, true).err(),
+            Some(Issue::Archive)
+        );
+        fs::remove_file(&works).unwrap();
+        fs::rename(&moved, &works).unwrap();
+    }
+}

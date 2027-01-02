@@ -151,6 +151,7 @@ impl Desktop {
         };
         let ticket = std::rc::Rc::new(());
         let cancel = matches!(operation, Operation::Archive(_)).then(CancelToken::new);
+        let retiring_damaged_notes = matches!(operation, Operation::RetireDamagedNotes);
         self.present_prompt(
             topic.title(self.appearance.english()),
             self.appearance
@@ -233,6 +234,12 @@ impl Desktop {
                     Issue::Changed.text(en)
                 } else if let Err(issue) = result {
                     issue.text(en)
+                } else if retiring_damaged_notes {
+                    view.refresh_note_history(cx);
+                    view.appearance.label(
+                        "已移除损坏的笔记索引，磁盘原件未改动。现在可以重新备份资料库。",
+                        "Retired damaged note records. Files on disk were left untouched. You can back up the library now.",
+                    )
                 } else if topic == Topic::Archive {
                     view.appearance.label(
                         "已备份资料库和作品。请妥善保管副本，媒体和偏好需另存。",

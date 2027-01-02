@@ -51,6 +51,14 @@ pub(super) struct Frame {
     pub sha: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SaveMode {
+    #[default]
+    Normal,
+    Copy,
+    CopyAndRetire,
+}
+
 pub(super) struct Tab {
     pub id: u64,
     pub key: Key,
@@ -65,7 +73,7 @@ pub(super) struct Tab {
     pub frames: VecDeque<Frame>,
     pub closing: bool,
     pub damaged: bool,
-    copy: bool,
+    save_mode: SaveMode,
     listed: Option<(Key, String, bool)>,
     pub pause: Option<Task<()>>,
     pub reverting: Option<Task<()>>,
@@ -84,7 +92,7 @@ pub(super) fn revert_may_apply(
 
 enum SavedDone {
     Kept(Key),
-    Saved(store::Saved, Arc<str>, bool),
+    Saved(store::Saved, Arc<str>, SaveMode),
 }
 
 type JobOutcome = std::result::Result<SavedDone, store::SaveError>;
@@ -287,7 +295,7 @@ impl NotesView {
                 frames: VecDeque::new(),
                 closing: false,
                 damaged: false,
-                copy: false,
+                save_mode: SaveMode::Normal,
                 listed: None,
                 pause: None,
                 reverting: None,
@@ -427,7 +435,11 @@ impl NotesView {
             return self.settled(id, cx);
         };
         let text: Arc<str> = committed.into();
-        let copy = job == Job::Save && std::mem::take(&mut tab.copy);
+        let save_mode = if job == Job::Save {
+            std::mem::take(&mut tab.save_mode)
+        } else {
+            SaveMode::Normal
+        };
         let work = tab.work.clone();
         self.run_db(
             cx,
@@ -440,9 +452,13 @@ impl NotesView {
                         .map(SavedDone::Kept)
                         .map_err(|error| store::SaveError { error, kept: None }),
                     (None, Job::Save) => {
-                        let save = if copy { store::save_copy } else { store::save };
+                        let save = match save_mode {
+                            SaveMode::Normal => store::save,
+                            SaveMode::Copy => store::save_copy,
+                            SaveMode::CopyAndRetire => store::save_copy_and_retire,
+                        };
                         save(db, &work, text.to_string())
-                            .map(|n| SavedDone::Saved(n, text.clone(), copy))
+                            .map(|n| SavedDone::Saved(n, text.clone(), save_mode))
                     }
                 };
                 match outcome {
@@ -488,17 +504,27 @@ impl NotesView {
                     self.sync_pictures(cx);
                 }
             }
-            Ok(SavedDone::Saved(note, text, asked)) => {
+            Ok(SavedDone::Saved(note, text, mode)) => {
                 let moved = tab.key.id() != note.id;
                 (tab.key, tab.saved_text, tab.damaged) = (Key::Saved(note.id), Some(text), false);
-                if asked {
-                    self.tell("已另存为副本。", "Saved as a copy.", cx);
-                } else if note.copied || moved {
-                    self.tell(
+                match mode {
+                    SaveMode::CopyAndRetire if note.retired => self.tell(
+                        "已另存为副本并移除损坏记录。",
+                        "Saved as a copy and retired the damaged record.",
+                        cx,
+                    ),
+                    SaveMode::CopyAndRetire => self.tell(
+                        "已另存为副本，损坏记录未移除。",
+                        "Saved as a copy; the damaged record was left in place.",
+                        cx,
+                    ),
+                    SaveMode::Copy => self.tell("已另存为副本。", "Saved as a copy.", cx),
+                    SaveMode::Normal if note.copied || moved => self.tell(
                         "这篇笔记在别处改动过，你写的内容已另存为一份副本。",
                         "This note was changed elsewhere, so your text was saved as a separate copy.",
                         cx,
-                    );
+                    ),
+                    SaveMode::Normal => {}
                 }
             }
             Err(store::SaveError { error, kept }) => {
@@ -531,7 +557,14 @@ impl NotesView {
 
     pub(super) fn save_copy(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(tab) = self.tab_mut(id) {
-            tab.copy = true;
+            tab.save_mode = SaveMode::Copy;
+            self.want(id, Job::Save, cx);
+        }
+    }
+
+    pub(super) fn save_copy_and_retire(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tab_mut(id) {
+            tab.save_mode = SaveMode::CopyAndRetire;
             self.want(id, Job::Save, cx);
         }
     }

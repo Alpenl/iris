@@ -256,10 +256,7 @@ fn group_labels(group: Group) -> (&'static str, &'static str) {
 }
 
 pub(super) fn raise_window(window: &mut Window) {
-    #[cfg(windows)]
     crate::platform::request_foreground(window);
-    #[cfg(not(windows))]
-    window.activate_window();
 }
 
 fn with_target(

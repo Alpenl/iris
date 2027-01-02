@@ -263,6 +263,7 @@ pub(in crate::ui::palette) enum Operation {
     Note(Box<notes::Preview>),
     Archive(Box<backup::Creation>),
     RepairWorks(Box<backup::Preview>),
+    RetireDamagedNotes,
 }
 
 impl Operation {
@@ -274,6 +275,7 @@ impl Operation {
             Self::Note(plan) if plan.copy_of().is_some() => ("另存独立副本", "Import as copy"),
             Self::Archive(_) => ("确认备份", "Confirm backup"),
             Self::RepairWorks(_) => ("补回缺失原件", "Recover originals"),
+            Self::RetireDamagedNotes => ("移除损坏笔记索引", "Retire damaged note records"),
             _ => ("确认导入", "Confirm import"),
         }
     }
@@ -287,10 +289,47 @@ impl Operation {
             Self::Note(mut plan) => plan.confirm(db).map(drop).map_err(Into::into),
             Self::Archive(plan) => plan.create(db).map(drop).map_err(archive_issue),
             Self::RepairWorks(plan) => plan.repair(db).map(drop).map_err(archive_issue),
+            Self::RetireDamagedNotes => db
+                .retire_all_damaged_notes()
+                .map(drop)
+                .map_err(archive_issue),
             // Only the active preference writer can apply this review.
             Self::Preferences(_) => Err(Issue::Profile),
         }
     }
+}
+
+pub(super) fn review_damaged_notes_for_archive(
+    db: &Database<'_>,
+    owner: (u64, u64),
+    token: &CancelToken,
+    en: bool,
+) -> Result<(String, Option<Operation>), Issue> {
+    if token.is_cancelled() {
+        return Err(Issue::Cancelled);
+    }
+    if (db.profile_id(), db.session_id()) != owner {
+        return Err(Issue::Changed);
+    }
+    if db.is_read_only() {
+        return Err(Issue::Archive);
+    }
+    // Fail closed if the profile root or works directory itself is tampered
+    // (symlink, non-directory, or bad permissions) rather than offering retirement.
+    let damaged = db.damaged_note_count().map_err(archive_issue)?;
+    if damaged == 0 {
+        return Err(Issue::Archive);
+    }
+    let text = if en {
+        format!(
+            "Found {damaged} damaged or missing-original note record(s) blocking library backup.\n\nRetiring these damaged index records leaves all .md and picture files on disk untouched and preserves every healthy note. After confirming, run Back up library again."
+        )
+    } else {
+        format!(
+            "检测到 {damaged} 条原文件损坏或缺失的笔记索引，导致资料库备份无法继续。\n\n移除这些损坏索引不会改动磁盘上的任何 .md 或图片原件，也不会影响其他完好笔记。确认移除后，请重新执行“备份资料库”。"
+        )
+    };
+    Ok((text, Some(Operation::RetireDamagedNotes)))
 }
 
 pub(super) fn verify_archive_live(
@@ -527,12 +566,15 @@ pub(super) fn read(
         return Err(invalid_folder);
     }
     let review = match topic {
-        Topic::Archive => {
-            let plan = backup::preview_create(db, &folder).map_err(archive_issue)?;
-            let text = archive_summary(plan.report(), false, en);
-            let action = (!db.is_read_only()).then(|| Operation::Archive(Box::new(plan)));
-            (text, action)
-        }
+        Topic::Archive => match backup::preview_create(db, &folder) {
+            Ok(plan) => {
+                let text = archive_summary(plan.report(), false, en);
+                let action = (!db.is_read_only()).then(|| Operation::Archive(Box::new(plan)));
+                (text, action)
+            }
+            Err(DbError::Corrupt) => review_damaged_notes_for_archive(db, owner, token, en)?,
+            Err(err) => return Err(archive_issue(err)),
+        },
         Topic::RepairWorks => {
             let plan = backup::preview_repair(db, &folder).map_err(archive_issue)?;
             let text = archive_summary(plan.report(), true, en);
