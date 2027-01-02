@@ -487,7 +487,7 @@ impl<'p> Database<'p> {
     }
 
     /// Remove all records matching a literal case-sensitive prefix in one
-    /// transaction and resync `state.revision` to the remaining max revision.
+    /// transaction and advance `state.revision` monotonically when rows change.
     /// Does not touch unrelated namespaces or write when nothing matches.
     pub fn delete_prefix(
         &mut self,

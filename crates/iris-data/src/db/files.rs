@@ -125,14 +125,73 @@ fn absolute(path: &Path) -> Result<PathBuf, DbError> {
         .canonicalize()?
         .join(path.file_name().ok_or(DbError::Invalid)?))
 }
-fn staged(parent: &Path, prefix: &str) -> Result<NamedTempFile, DbError> {
-    Ok(Builder::new()
-        .prefix(prefix)
-        .suffix(".sqlite3")
-        .tempfile_in(parent)?)
+/// A staged SQLite file keeps cleanup disabled until drop proves the path
+/// still names our own open handle, so an external replacement is never unlinked.
+struct Staged(Option<NamedTempFile>);
+
+impl Staged {
+    fn new(parent: &Path, prefix: &str) -> Result<Self, DbError> {
+        let mut file = Builder::new()
+            .prefix(prefix)
+            .suffix(".sqlite3")
+            .tempfile_in(parent)?;
+        file.disable_cleanup(true);
+        Ok(Self(Some(file)))
+    }
+
+    fn inner(&self) -> &NamedTempFile {
+        self.0.as_ref().expect("staged file still active")
+    }
+
+    fn path(&self) -> &Path {
+        self.inner().path()
+    }
+
+    fn as_file(&self) -> &std::fs::File {
+        self.inner().as_file()
+    }
+
+    fn persist(mut self, target: &Path) -> Result<std::fs::File, DbError> {
+        let temp = self.0.take().ok_or(DbError::Stale)?;
+        temp.persist(target).map_err(|err| {
+            self.0 = Some(err.file);
+            DbError::from(err.error)
+        })
+    }
+
+    fn persist_noclobber(mut self, target: &Path) -> Result<std::fs::File, DbError> {
+        let temp = self.0.take().ok_or(DbError::Stale)?;
+        temp.persist_noclobber(target).map_err(|err| {
+            self.0 = Some(err.file);
+            DbError::from(err.error)
+        })
+    }
+
+    fn keep(mut self) -> Result<PathBuf, DbError> {
+        let temp = self.0.take().ok_or(DbError::Stale)?;
+        temp.keep().map(|(_, path)| path).map_err(|err| {
+            self.0 = Some(err.file);
+            DbError::from(err.error)
+        })
+    }
 }
 
-fn verify(temp: &NamedTempFile, profile: u64, expected: (i64, u64)) -> Result<FileStamp, DbError> {
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some(file) = &mut self.0
+            && let Ok(Some(current)) = fs_util::open_regular_file(file.path())
+            && fs_util::same_directory(file.as_file(), &current).unwrap_or(false)
+        {
+            file.disable_cleanup(false);
+        }
+    }
+}
+
+fn staged(parent: &Path, prefix: &str) -> Result<Staged, DbError> {
+    Staged::new(parent, prefix)
+}
+
+fn verify(temp: &Staged, profile: u64, expected: (i64, u64)) -> Result<FileStamp, DbError> {
     temp.as_file().sync_all()?;
     let (reader, stamp) = read_only(temp.path())?;
     (schema::inspect(&reader, profile)? == expected)
@@ -148,11 +207,10 @@ fn verify(temp: &NamedTempFile, profile: u64, expected: (i64, u64)) -> Result<Fi
 // At publication the path AND the original handle must still name the
 // inspected image. A replacement at the staging name is not ours to delete.
 fn preflight(
-    temp: &mut NamedTempFile,
+    temp: &Staged,
     verified: FileStamp,
     check: impl FnOnce(&Path) -> Result<(), DbError>,
 ) -> Result<(), DbError> {
-    temp.disable_cleanup(true);
     let result = check(temp.path()).and_then(|_| reject_sidecars(temp.path()));
     let file = temp.as_file();
     let handle = FileStamp::from_file(file, &file.metadata()?)?;
@@ -163,7 +221,6 @@ fn preflight(
     if current.object_id().is_none() || current.object_id() != handle.object_id() {
         return Err(DbError::Stale);
     }
-    temp.disable_cleanup(false);
     result?;
     (single && current == verified && handle == verified)
         .then_some(())
@@ -173,7 +230,7 @@ fn preflight(
 fn copy(
     source: &Connection,
     profile: u64,
-    target: &NamedTempFile,
+    target: &Staged,
 ) -> Result<(i64, u64, FileStamp), DbError> {
     let expected = schema::inspect(source, profile)?;
     let mut output = connect(target.path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -201,13 +258,13 @@ pub(super) fn snapshot(
         .then_some(())
         .ok_or(DbError::Conflict)?;
     reject_sidecars(&path)?;
-    let mut temp = staged(parent, "iris-backup-")?;
+    let temp = staged(parent, "iris-backup-")?;
     let (_, revision, verified) = copy(source, profile.id(), &temp)?;
-    preflight(&mut temp, verified, |stage| {
+    preflight(&temp, verified, |stage| {
         check(stage)?;
         reject_sidecars(&path)
     })?;
-    temp.persist_noclobber(path).map_err(|e| e.error)?;
+    temp.persist_noclobber(&path)?;
     Ok(revision)
 }
 
@@ -221,7 +278,7 @@ fn install(
 ) -> Result<FileStamp, DbError> {
     let profile = lease.profile.id();
     let path = lease.path()?;
-    let mut temp = staged(lease.profile.root()?, "library-stage-")?;
+    let temp = staged(lease.profile.root()?, "library-stage-")?;
     let ((version, revision), baseline) = if let Some(source) = source {
         let source = absolute(source)?;
         let (reader, stamp) = read_only(&source)?;
@@ -248,13 +305,12 @@ fn install(
         schema::upgrade(&mut db, profile, check)?;
     }
     let verified = verify(&temp, profile, (schema::VERSION, revision))?;
-    preflight(&mut temp, verified, |_| check())?;
+    preflight(&temp, verified, |_| check())?;
     let file = if original.is_some() {
-        temp.persist(&path)
+        temp.persist(&path)?
     } else {
-        temp.persist_noclobber(&path)
-    }
-    .map_err(|e| e.error)?;
+        temp.persist_noclobber(&path)?
+    };
     Ok(FileStamp::published(&path, file)?)
 }
 
@@ -308,11 +364,11 @@ pub(super) fn open<'p>(
         if version == schema::VERSION {
             original
         } else {
-            let mut backup = staged(profile.root()?, "library-before-upgrade-")?;
+            let backup = staged(profile.root()?, "library-before-upgrade-")?;
             let (_, _, verified) = copy(&reader, profile.id(), &backup)?;
             drop(reader);
-            preflight(&mut backup, verified, |_| lease.check(&original))?;
-            backup.keep().map_err(|e| e.error)?;
+            preflight(&backup, verified, |_| lease.check(&original))?;
+            backup.keep()?;
             install(&lease, Some(&path), Some(&original), || Ok(()))?
         }
     };
@@ -348,4 +404,48 @@ fn inherited_descriptor_does_not_extend_a_database_lease() {
     drop(lease);
     writer.try_lock().unwrap();
     drop(inherited);
+}
+
+#[test]
+fn ir038_counterexample_replaced_staging_file_is_not_deleted_on_failure() {
+    let room = tempfile::tempdir().unwrap();
+    let parent = room.path().canonicalize().unwrap();
+
+    // Counterexample 1: drop after external replacement preserves external file.
+    let temp = staged(&parent, "iris-backup-").unwrap();
+    let stage_path = temp.path().to_owned();
+    let displaced = parent.join("displaced.sqlite3");
+    std::fs::rename(&stage_path, &displaced).unwrap();
+    std::fs::write(&stage_path, b"external-owner-file").unwrap();
+    drop(temp);
+    assert_eq!(
+        std::fs::read(&stage_path).ok().as_deref(),
+        Some(b"external-owner-file".as_slice())
+    );
+
+    // Counterexample 2: persist_noclobber failure after external replacement preserves replacement.
+    let conflict = parent.join("existing.sqlite3");
+    std::fs::write(&conflict, b"existing").unwrap();
+    let temp2 = staged(&parent, "iris-backup-").unwrap();
+    let stage2 = temp2.path().to_owned();
+    let displaced2 = parent.join("displaced2.sqlite3");
+    std::fs::rename(&stage2, &displaced2).unwrap();
+    std::fs::write(&stage2, b"external-owner-file-2").unwrap();
+    assert!(temp2.persist_noclobber(&conflict).is_err());
+    assert_eq!(
+        std::fs::read(&stage2).ok().as_deref(),
+        Some(b"external-owner-file-2".as_slice())
+    );
+
+    // Normal control: unreplaced staging file IS cleaned up on drop and on persist_noclobber error.
+    let owned = staged(&parent, "iris-backup-").unwrap();
+    let owned_path = owned.path().to_owned();
+    assert!(owned_path.exists());
+    drop(owned);
+    assert!(!owned_path.exists());
+
+    let owned2 = staged(&parent, "iris-backup-").unwrap();
+    let owned2_path = owned2.path().to_owned();
+    assert!(owned2.persist_noclobber(&conflict).is_err());
+    assert!(!owned2_path.exists());
 }

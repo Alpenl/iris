@@ -611,6 +611,45 @@ impl Document {
         }
         Ok(text)
     }
+
+    fn verified_stamp(&self, db: &Database<'_>) -> Result<(PathBuf, fs_util::FileStamp)> {
+        let root = existing_works_for_read(db)?;
+        let path = root.join(self.file_name());
+        crate::profile::single_file(&path)
+            .map_err(|_| DbError::Corrupt)?
+            .ok_or(DbError::Corrupt)?;
+        let (text, stamp) = fs_util::read_stamped_utf8_bounded(&path, NOTE_BYTES)
+            .map_err(|_| DbError::Corrupt)?
+            .ok_or(DbError::Corrupt)?;
+        if sha(text.as_bytes()) != self.digest {
+            return Err(DbError::Corrupt);
+        }
+        fs_util::FileStamp::verify(&path, Some(&stamp)).map_err(|_| DbError::Stale)?;
+        Ok((path, stamp))
+    }
+}
+
+fn verify_work_stamps(
+    profile: &crate::Profile,
+    files: &[(PathBuf, fs_util::FileStamp)],
+) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let root = profile
+        .validated_works_dir()
+        .map_err(|_| DbError::Stale)?
+        .ok_or(DbError::Stale)?;
+    for (path, stamp) in files {
+        if path.parent() != Some(root.as_path()) {
+            return Err(DbError::Stale);
+        }
+        crate::profile::single_file(path)
+            .map_err(|_| DbError::Stale)?
+            .ok_or(DbError::Stale)?;
+        fs_util::FileStamp::verify(path, Some(stamp)).map_err(|_| DbError::Stale)?;
+    }
+    Ok(())
 }
 
 fn existing_works_for_read(db: &Database<'_>) -> Result<PathBuf> {
@@ -943,24 +982,28 @@ impl Draft {
         let mut files = Vec::new();
         for digest in frames {
             let path = root.join(doc.card.frame_name(digest));
-            let stamp = fs_util::FileStamp::read(&path)?.ok_or(DbError::Stale)?;
-            read_frame(&root, &doc.card, digest)?.ok_or(DbError::Stale)?;
+            crate::profile::single_file(&path)
+                .map_err(|_| DbError::Corrupt)?
+                .ok_or(DbError::Stale)?;
+            let (bytes, stamp) = fs_util::read_stamped_file_bounded(&path, IMAGE_LIMIT)
+                .map_err(|err| match err.kind() {
+                    io::ErrorKind::InvalidInput | io::ErrorKind::IsADirectory => DbError::Corrupt,
+                    _ => DbError::from(err),
+                })?
+                .ok_or(DbError::Stale)?;
+            decode_frame(digest, &bytes)?;
+            fs_util::FileStamp::verify(&path, Some(&stamp)).map_err(|_| DbError::Stale)?;
             files.push((path, stamp));
         }
-        let path = root.join(doc.file_name());
-        let stamp = fs_util::FileStamp::read(&path)?.ok_or(DbError::Stale)?;
-        doc.contents(db)?;
-        files.push((path, stamp));
+        files.push(doc.verified_stamp(db)?);
         let key = self.card.id.key();
+        let profile = db.profile();
         db.commit_checked(
             self.session,
             &[change(Collection::Notes, &key, None, &index)],
             || {
                 preflight()?;
-                for (path, stamp) in &files {
-                    fs_util::FileStamp::verify(path, Some(stamp)).map_err(|_| DbError::Stale)?;
-                }
-                Ok(())
+                verify_work_stamps(profile, &files)
             },
         )?;
         Ok(())
@@ -1084,10 +1127,11 @@ impl Draft {
         }
         let (doc, index) = publish_doc(db, card, &self.markdown, files)?;
         let receipt = encode(&Checkpoint::Saved(doc.card.id))?;
+        let mut verified = Vec::with_capacity(2);
         if let Some(old) = &previous {
-            old.contents(db)?;
+            verified.push(old.verified_stamp(db)?);
         }
-        doc.contents(db)?;
+        verified.push(doc.verified_stamp(db)?);
         let (dk, ck) = (doc.card.id.key(), self.checkpoint.key());
         let ops = [
             change(Collection::Notes, &dk, expected, &index),
@@ -1098,7 +1142,11 @@ impl Draft {
                 &receipt,
             ),
         ];
-        let revision = db.commit_checked(self.session, &ops, || files.check())?;
+        let profile = db.profile();
+        let revision = db.commit_checked(self.session, &ops, || {
+            files.check()?;
+            verify_work_stamps(profile, &verified)
+        })?;
         self.card = doc.card.clone();
         (self.base, self.checkpoint_revision) = (Some(revision), Some(revision));
         Ok(Note {
@@ -1127,6 +1175,7 @@ impl Draft {
             Some(self.card.assets),
             &mut Publication::default(),
         )
+        .map(drop)
     }
 
     /// The editor can hold a newer text than this draft, so the digest need
@@ -1504,7 +1553,7 @@ fn publish_immutable(
     bytes: &[u8],
     frames: Option<NoteId>,
     publication: &mut Publication<'_>,
-) -> Result<()> {
+) -> Result<(PathBuf, fs_util::FileStamp)> {
     publication.check()?;
     let _guard = db.profile().publish_guard()?;
     db.writable_stamp()?;
@@ -1518,10 +1567,13 @@ fn publish_immutable(
         if !fs_util::has_single_link(&file).map_err(|_| DbError::Corrupt)? {
             return Err(DbError::Corrupt);
         }
-        return (file.metadata()?.len() == bytes.len() as u64
-            && fs_util::file_matches_bytes(file, bytes)?)
-        .then_some(())
-        .ok_or(DbError::Corrupt);
+        let meta = file.metadata()?;
+        let stamp = fs_util::FileStamp::from_file(&file, &meta)?;
+        if meta.len() != bytes.len() as u64 || !fs_util::file_matches_bytes(file, bytes)? {
+            return Err(DbError::Corrupt);
+        }
+        fs_util::FileStamp::verify(&destination, Some(&stamp)).map_err(|_| DbError::Stale)?;
+        return Ok((destination, stamp));
     }
     if let Some(owner) = frames {
         let prefix = format!("{}-", owner.key());
@@ -1555,11 +1607,13 @@ fn publish_immutable(
         }
         publication.check()
     })?;
+    let stamp = fs_util::FileStamp::published(&destination, file)?;
     if publication.authorize.is_some() {
-        let stamp = fs_util::FileStamp::published(&destination, file)?;
-        publication.created.push((destination, stamp, revision));
+        publication
+            .created
+            .push((destination.clone(), stamp, revision));
     }
-    Ok(())
+    Ok((destination, stamp))
 }
 
 fn decode_frame(expected: &str, bytes: &[u8]) -> Result<image::DynamicImage> {
@@ -1759,7 +1813,7 @@ impl Card {
         target: AppendTarget,
         item: Addition,
         publication: &mut Publication<'_>,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<(PathBuf, fs_util::FileStamp)>)> {
         let attachment = match &item {
             Addition::Frame { jpeg, .. } if jpeg.len() > IMAGE_LIMIT => return Err(DbError::Limit),
             Addition::Frame { jpeg, .. } => Some(sha(jpeg)),
@@ -1780,20 +1834,22 @@ impl Card {
             return Err(DbError::Limit);
         }
         body.insert_str(pos, &format!("{pre}{fragment}{suf}"));
-        if let (Addition::Frame { jpeg, .. }, Some(digest)) = (item, attachment) {
+        let frame = if let (Addition::Frame { jpeg, .. }, Some(digest)) = (item, attachment) {
             has_frame_ref(&body, &digest)
                 .then_some(())
                 .ok_or(DbError::Invalid)?;
             verify_jpeg(&digest, &jpeg)?;
-            publish_immutable(
+            Some(publish_immutable(
                 db,
                 &self.frame_name(&digest),
                 &jpeg,
                 Some(self.assets),
                 publication,
-            )?;
-        }
-        Ok(body)
+            )?)
+        } else {
+            None
+        };
+        Ok((body, frame))
     }
 }
 
@@ -1874,6 +1930,7 @@ impl Database<'_> {
             return Err(DbError::Stale);
         }
         let id = NoteId(target.note);
+        let mut verified = Vec::with_capacity(3);
         let (collection, key, value, body) = if let Some(draft) = target.draft {
             let checkpoint = NoteId(draft);
             let (card, base, text) = load_open_checkpoint(self, checkpoint, target.revision)?;
@@ -1890,10 +1947,15 @@ impl Database<'_> {
             if prior.as_ref().map(|r| r.revision) != base {
                 return Err(DbError::Conflict);
             }
-            if let Some(row) = prior {
-                verify_note_card(self, &note_key, &card, &row)?;
+            let old = prior
+                .as_ref()
+                .map(|row| verify_note_card(self, &note_key, &card, row))
+                .transpose()?;
+            let (text, frame) = card.appended(self, text, target, item, publication)?;
+            if let Some(old) = old {
+                verified.push(old.verified_stamp(self)?);
             }
-            let text = card.appended(self, text, target, item, publication)?;
+            verified.extend(frame);
             let encoded = encode(&Checkpoint::Open {
                 id: checkpoint,
                 card,
@@ -1914,19 +1976,25 @@ impl Database<'_> {
                 }
                 Ok(())
             })?;
-            let body =
+            let (body, frame) =
                 note.doc
                     .card
                     .appended(self, note.markdown.clone(), target, item, publication)?;
             let (doc, value) = publish_doc(self, note.doc.card.clone(), &body, publication)?;
             note.verify(self)?;
-            doc.contents(self)?;
+            verified.extend(frame);
+            verified.push(note.doc.verified_stamp(self)?);
+            verified.push(doc.verified_stamp(self)?);
             (Collection::Notes, id.key(), value, body)
         };
+        let profile = self.profile();
         let rev = self.commit_checked(
             target.session,
             &[change(collection, &key, Some(target.revision), &value)],
-            || publication.check(),
+            || {
+                publication.check()?;
+                verify_work_stamps(profile, &verified)
+            },
         )?;
         Ok((rev, body))
     }
