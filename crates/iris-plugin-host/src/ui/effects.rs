@@ -112,6 +112,9 @@ pub enum ActionKind {
     CopyToClipboard {
         text: String,
     },
+    CopyImageToClipboard {
+        bytes: Vec<u8>,
+    },
     ActivatePreset {
         active: bool,
     },
@@ -418,6 +421,15 @@ pub(super) fn classify_command(
                 return None;
             }
             ActionKind::CopyToClipboard { text: text.clone() }
+        }
+        HostCommand::CopyImageToClipboard { image } => {
+            if !update.user_initiated {
+                return None;
+            }
+            let blob = update.blobs.get(image)?;
+            ActionKind::CopyImageToClipboard {
+                bytes: blob.data.bytes.clone(),
+            }
         }
         HostCommand::ActivatePreset { active } => {
             if !update.user_initiated {
