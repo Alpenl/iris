@@ -35,7 +35,8 @@ pub enum DeliveryOutcome {
 
 pub const ABI_VERSION: u32 = 2;
 pub const MESSAGE_LIMIT: usize = 64 * 1024;
-pub const CHUNK_LIMIT: usize = 1024 * 1024;
+/// Maximum size of one opaque plugin Blob. Images use this bounded transfer for native clipboard copy.
+pub const CHUNK_LIMIT: usize = 8 * 1024 * 1024;
 pub const JSON_DEPTH_LIMIT: usize = 32;
 pub const COMMAND_LIMIT: usize = 64;
 
