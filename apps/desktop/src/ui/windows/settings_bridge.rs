@@ -171,23 +171,25 @@ impl BridgeState {
     }
 
     fn load_favorites(&mut self, favs: BTreeSet<String>, read_seq: u64) {
-        let newer: Vec<(String, bool, bool)> = self
+        let keep_confirmed: Vec<(String, bool)> = self
             .favorite_flights
             .iter()
-            .filter(|(_, flight)| flight.latest > read_seq || flight.in_flight > 0)
-            .map(|(uri, _)| {
-                (
-                    uri.clone(),
-                    self.favorites.contains(uri),
-                    self.favorite_confirmed.contains(uri),
-                )
-            })
+            .filter(|(_, flight)| flight.confirmed > read_seq)
+            .map(|(uri, _)| (uri.clone(), self.favorite_confirmed.contains(uri)))
+            .collect();
+        let keep_optimistic: Vec<(String, bool)> = self
+            .favorite_flights
+            .iter()
+            .filter(|(_, flight)| flight.in_flight > 0 || flight.confirmed > read_seq)
+            .map(|(uri, _)| (uri.clone(), self.favorites.contains(uri)))
             .collect();
         self.favorite_confirmed = favs.clone();
         self.favorites = favs;
-        for (uri, optimistic, confirmed) in newer {
-            Self::set_in_set(&mut self.favorites, &uri, optimistic);
+        for (uri, confirmed) in keep_confirmed {
             Self::set_in_set(&mut self.favorite_confirmed, &uri, confirmed);
+        }
+        for (uri, optimistic) in keep_optimistic {
+            Self::set_in_set(&mut self.favorites, &uri, optimistic);
         }
         self.bookmarks_count = self.favorites.len();
     }
@@ -1551,19 +1553,43 @@ mod tests {
         assert!(!both_err.favorites.contains(uri));
         assert_eq!(both_err.bookmarks_count, 0);
 
-        // 5. Stale refresh_settings_metadata read must not clobber newer toggle, while fresh read syncs.
+        // 5. Stale refresh_settings_metadata read must not clobber a newer confirmed toggle.
         let mut synced = BridgeState::default();
         let read_seq = synced.favorite_seq;
         let (n1, g1) = synced.apply_favorite_toggle(uri);
+        synced.finish_favorite_toggle(uri, g1, n1, true);
         synced.load_favorites(
             BTreeSet::from(["file:///tmp/other.mp4".to_owned()]),
             read_seq,
         );
         assert!(synced.favorites.contains(uri));
+        assert!(synced.favorite_confirmed.contains(uri));
         assert!(synced.favorites.contains("file:///tmp/other.mp4"));
-        synced.finish_favorite_toggle(uri, g1, n1, true);
-        assert!(synced.favorites.contains(uri));
         assert_eq!(synced.bookmarks_count, 2);
+
+        // 6. In-flight toggle racing with refresh_settings_metadata returning SQLite true,
+        //    followed by toggle failure, must reconcile to the refreshed SQLite true baseline.
+        let mut inflight_fail = BridgeState::default();
+        let read_seq = inflight_fail.favorite_seq;
+        let (n1, g1) = inflight_fail.apply_favorite_toggle(uri);
+        inflight_fail.load_favorites(BTreeSet::from([uri.to_owned()]), read_seq);
+        assert!(inflight_fail.favorite_confirmed.contains(uri));
+        assert!(inflight_fail.favorites.contains(uri));
+        inflight_fail.finish_favorite_toggle(uri, g1, n1, false);
+        assert!(inflight_fail.favorites.contains(uri));
+        assert_eq!(inflight_fail.bookmarks_count, 1);
+
+        // 7. Toggle failing (e.g. SubmitError::Busy) before refresh_settings_metadata returns
+        //    must still adopt SQLite true when the refresh completes.
+        let mut failed_then_refresh = BridgeState::default();
+        let read_seq = failed_then_refresh.favorite_seq;
+        let (n1, g1) = failed_then_refresh.apply_favorite_toggle(uri);
+        failed_then_refresh.finish_favorite_toggle(uri, g1, n1, false);
+        assert!(!failed_then_refresh.favorites.contains(uri));
+        failed_then_refresh.load_favorites(BTreeSet::from([uri.to_owned()]), read_seq);
+        assert!(failed_then_refresh.favorite_confirmed.contains(uri));
+        assert!(failed_then_refresh.favorites.contains(uri));
+        assert_eq!(failed_then_refresh.bookmarks_count, 1);
     }
 
     #[test]
