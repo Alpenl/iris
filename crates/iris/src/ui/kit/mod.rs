@@ -460,13 +460,15 @@ struct Tip {
     key: Option<SharedString>,
 }
 
+fn tip_label_wraps(label: &str) -> bool {
+    label.chars().count() > 36 || label.contains('\\n') || label.contains('\\r')
+}
+
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme.unwrap_or_else(|| ThemeTokens::of(cx));
         let fonts = ThemeFonts::of(cx);
-        let wrap_label = self.label.chars().count() > 36
-            || self.label.contains('\\n')
-            || self.label.contains('\\r');
+        let wrap_label = tip_label_wraps(&self.label);
         let label = if wrap_label {
             div().min_w(px(0.)).flex_1().child(self.label.clone())
         } else {
@@ -540,7 +542,15 @@ mod tests {
 
     use super::{
         ellipsis_text, ellipsis_text_lines, normalize_single_line, progressive_gray_title,
+        tip_label_wraps,
     };
+
+    #[test]
+    fn tooltip_long_comment_previews_use_wrapping_layout() {
+        assert!(!tip_label_wraps("评论"));
+        assert!(tip_label_wraps("评论：这是一条包含多行内容的较长评论预览".repeat(3).as_str()));
+        assert!(tip_label_wraps("第一行\\n第二行"));
+    }
 
     #[test]
     fn normalize_single_line_flattens_crlf_lf_cr_unicode_breaks_and_borrows_clean_text() {
