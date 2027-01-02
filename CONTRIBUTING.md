@@ -27,10 +27,16 @@ Iris Next 计划通过 GitHub 仓库 Topic `iris-plugin` 自动发现开源插�
 
 在仓库根目录用 `python3 -B scripts/dev.py doctor` 检查工具。运行 `python3 -B scripts/dev.py check --dry-run` 查看本地选测范围，移除 `--dry-run` 后执行。比较整个分支时用 `--base` 指定本地已有的目标分支基准。构建与专项测试见[开发手册](docs/DEVELOPMENT.md)，证据要求见[测试规范](docs/TESTING.md)。
 
-改文档后可单独运行离线检查。
+改文档、任务表或验收回执后，按 `.github/workflows/documentation.yml` 运行全部五组离线文档/治理/证据检查及完整历史审计（浅检出不可替代 `evidence audit`）：
 
 ```sh
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_docs.py
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_tasks.py
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_governance.py
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_evidence.py
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_user_docs.py
+python3 -B scripts/dev.py evidence audit
+git diff --cached --check
 ```
 
 新增离线 Python 单测放在 `scripts/test_*.py`。文档归属与更新规则见[文档治理](docs/GOVERNANCE.md)，选测与工作流见[仓库自动化](docs/AUTOMATION.md)。

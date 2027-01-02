@@ -27,7 +27,7 @@
 
 公开仓库里的任何路径都可能被读取。目录名、隐藏导航、分支和删除提交均不提供保密。图片、替代文本、附件、搜索索引、生成数据、缓存和历史副本同样适用。误公开先按[报告渠道](../SECURITY.md)受控处置，限制继续传播，核对缓存与镜像、受影响人员及撤销记录。不要在公开更正中重复敏感内容。
 
-下表是现有基线**允许选材的上限**。页面内容仍须逐段审核，链接目标不继承资格。变更记录只取指定发行段，禁止带出 Unreleased。安全政策仅引用有效的报告入口。导出两份作者指南的副本时，用 [pin_author_links](../scripts/docs_baseline.py) 将本仓 main 代码链接固定到清单指定的完整提交，其他版本错配时停下。[M0-4h](ACCEPTANCE.md#m0-4h) 用两份指南验证实际导出文件，核对目标内容及旧版随附授权差异。M3 发布前在作者实际取得的文档重验，不回写已发包。当前未授权部署任何站点。
+下表是现有基线**允许选材的上限**。页面内容仍须逐段审核，链接目标不继承资格。变更记录只取指定发行段，禁止带出 Unreleased。安全政策仅引用有效的报告入口。**两份 `0.0.9` 作者指南（`crates/iris-api/README.md`、`crates/iris-plugin-sdk/README.md`）的唯一权威源为冻结提交 `a0453e7320117f7a67bff1612b89a83cf6a1cd97` 的 Git blob**（与 [站点预览探针](../tests/probes/site/preview.py) 一致）；当工作树已推进至未发布候选版本（例如 `0.0.10`）时，禁止直接取工作树 README 作为 `0.0.9` 公开作者文档。导出副本时须先从冻结提交提取正文，再用 [pin_author_links](../scripts/docs_baseline.py) 将本仓 `main` 代码链接固定到清单指定的完整提交，其他版本或正文错配时停下。[M0-4h](ACCEPTANCE.md#m0-4h) 用两份指南验证实际导出文件，核对目标内容及旧版随附授权差异。M3 发布前在作者实际取得的文档重验，不回写已发包。当前未授权部署任何站点。
 
 | 受众 | 版本 | 语言 | 候选源 |
 | --- | --- | --- | --- |
@@ -36,8 +36,10 @@
 | 用户 | 0.0.67 | en | [CHANGELOG.md](../CHANGELOG.md) |
 | 用户 | 0.0.67 | zh-CN | [SECURITY.md](../SECURITY.md) |
 | 用户 | 0.0.67 | en | [SECURITY.md](../SECURITY.md) |
-| 作者 | 0.0.9 | en | [iris-api](../crates/iris-api/README.md) |
-| 作者 | 0.0.9 | en | [iris-plugin-sdk](../crates/iris-plugin-sdk/README.md) |
+| 作者 | 0.0.9 | en | [iris-api（冻结提交 a0453e73 对象）](../crates/iris-api/README.md) |
+| 作者 | 0.0.9 | en | [iris-plugin-sdk（冻结提交 a0453e73 对象）](../crates/iris-plugin-sdk/README.md) |
+
+> 注：上表末两行工作树相对路径仅用于仓库内路径定位；导出 `0.0.9` 公开作者指南时必须读取 `git cat-file blob a0453e7320117f7a67bff1612b89a83cf6a1cd97:crates/<name>/README.md`，严禁混入工作树未发布候选（如 `0.0.10`）内容。
 
 实际发布另列选取段落、产品或包版本、文档修订、语言、来源提交、站点提交、生成器版本、允许的页面与资源、文件摘要、前一恢复点及批准人。输出逐文件比对，多出、缺少、重定向越界、受控标记或版本不符都停发。先在隔离预览验证，发布后从用户入口逐项回读。翻译缺失明确标为缺译，不回退到另一版本。
 
@@ -114,6 +116,7 @@ python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_tasks.
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_governance.py
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_evidence.py
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_user_docs.py
+python3 -B scripts/dev.py evidence audit
 git diff --cached --check
 ```
 

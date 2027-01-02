@@ -8,7 +8,9 @@
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_docs.py
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_tasks.py
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_governance.py
+python3 -B scripts/check-project.py --python-unit-suite scripts/test_iris_evidence.py
 python3 -B scripts/check-project.py --python-unit-suite scripts/test_user_docs.py
+python3 -B scripts/dev.py evidence audit
 python3 -B scripts/dev.py task M3-2c
 ```
 
