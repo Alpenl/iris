@@ -248,9 +248,9 @@ jobs:
           compression-level: 0
           retention-days: 1
   macos:
-    # Avoid GitHub-hosted Apple Silicon runner allocation delays on PRs.
-    # Keep ARM64 macOS validation for pushes, workflow_dispatch, and schedules.
-    if: github.event_name != 'pull_request' || matrix.runner != 'macos-15'
+    # Avoid GitHub-hosted macOS runner allocation delays on PRs.
+    # Keep native macOS (including ARM64) validation for pushes, workflow_dispatch, and schedules.
+    if: github.event_name != 'pull_request'
     needs: [changes, official-plugins, wasm-fixtures]
     timeout-minutes: 30
     strategy:
