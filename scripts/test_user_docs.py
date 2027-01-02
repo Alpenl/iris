@@ -206,6 +206,15 @@ def problems(name, text):
     return [label for label, pattern in checks if not re.search(pattern, text)] + privacy_problems(name, text)
 
 
+def check_author_reference(crate, expected_version, readme, cargo_toml):
+    """Reject author READMEs whose crate Cargo.toml version drifted from the published guide."""
+    actual = tomllib.loads(cargo_toml)["package"]["version"]
+    if actual != expected_version:
+        raise ValueError(f"{crate} version drift: expected {expected_version}, got {actual}")
+    if expected_version not in readme:
+        raise ValueError(f"{crate} README does not mention published version {expected_version}")
+
+
 def _clean_git_env():
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_NO_LAZY_FETCH"] = "1"
@@ -306,14 +315,35 @@ class UserDocumentationTests(unittest.TestCase):
 
     def test_export_author_references_from_fixed_sources(self):
         sha = BASELINE["source"]
-        for name in GUIDE["crates"]:
-            text = read(f"crates/{name}/README.md")
-            export = pin_author_links(text, sha)
+        if not _frozen_source_present_or_shallow(ROOT, sha):
+            self.skipTest(f"shallow checkout omits frozen commit {sha}")
+        for name, expected_version in GUIDE["crates"].items():
+            frozen_readme = subprocess.check_output(
+                ["git", "--no-replace-objects", "show", f"{sha}:crates/{name}/README.md"],
+                cwd=ROOT,
+                env=_clean_git_env(),
+            ).decode()
+            frozen_cargo = subprocess.check_output(
+                ["git", "--no-replace-objects", "show", f"{sha}:crates/{name}/Cargo.toml"],
+                cwd=ROOT,
+                env=_clean_git_env(),
+            ).decode()
+            check_author_reference(name, expected_version, frozen_readme, frozen_cargo)
+            export = pin_author_links(frozen_readme, sha)
             self.assertNotRegex(export, r"github\.com/Alpenl/iris/(blob|tree)/main/")
             self.assertIn(f"/blob/{sha}/", export)
             self.assertEqual(export, pin_author_links(export, sha))
             with self.assertRaisesRegex(ValueError, "revision"):
                 pin_author_links(export.replace(sha, "other-branch", 1), sha)
+            worktree_cargo = read(f"crates/{name}/Cargo.toml")
+            worktree_readme = read(f"crates/{name}/README.md")
+            worktree_version = tomllib.loads(worktree_cargo)["package"]["version"]
+            if worktree_version != expected_version:
+                with self.assertRaisesRegex(ValueError, "version drift"):
+                    check_author_reference(name, expected_version, worktree_readme, worktree_cargo)
+            drifted_cargo = frozen_cargo.replace(f'version = "{expected_version}"', 'version = "0.0.10"', 1)
+            with self.assertRaisesRegex(ValueError, "version drift"):
+                check_author_reference(name, expected_version, frozen_readme, drifted_cargo)
         with self.assertRaises(ValueError):
             pin_author_links("content", "main")
 
