@@ -127,7 +127,9 @@ fn transfer(
             None => export_json(map),
         }?;
         save(&path.join(name(scope)), &bytes, token).map_err(|error| {
-            if error.kind() == ErrorKind::AlreadyExists {
+            if error.kind() == ErrorKind::Interrupted || token.is_cancelled() {
+                Issue::Cancelled
+            } else if error.kind() == ErrorKind::AlreadyExists {
                 Issue::Exists
             } else {
                 Issue::Write
