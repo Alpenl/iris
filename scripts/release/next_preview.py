@@ -12,10 +12,14 @@ import sys
 import tempfile
 import tomllib
 
-if __package__:
+if __package__ and "." in __package__:
     from . import next_install as install
     from . import rebuild
     from ..run_evidence import source_state
+elif __package__:
+    from . import next_install as install
+    from . import rebuild
+    from run_evidence import source_state
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import next_install as install
