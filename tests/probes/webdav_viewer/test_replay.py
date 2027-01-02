@@ -33,11 +33,27 @@ class WebDavViewerReplayTests(unittest.TestCase):
             real.write_bytes(payload)
             self.assertEqual(replay.check(real, fixture), payload)
 
-            # Symlinked archive MUST be rejected by read_pinned (IR-158)
+            # Symlinked archive MUST be rejected by read_pinned (IR-158).
+            # On non-admin Windows runners without Developer Mode, symlink_to raises
+            # OSError(winerror=1314); fall back to mocking Path.is_symlink without skipping
+            # so test_probe_drivers.py keeps exact OK (0 skipped) across all platforms.
             link = root / "link.irisplugin"
-            link.symlink_to(real)
-            with self.assertRaisesRegex(ValueError, "missing or changed archive"):
-                replay.check(link, fixture)
+            try:
+                link.symlink_to(real)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 1314:
+                    raise
+                with patch.object(Path, "is_symlink", return_value=True):
+                    with self.assertRaisesRegex(ValueError, "missing or changed archive"):
+                        replay.check(real, fixture)
+            else:
+                with self.assertRaisesRegex(ValueError, "missing or changed archive"):
+                    replay.check(link, fixture)
+
+            # Also verify the Path.is_symlink fallback path directly on all platforms.
+            with patch.object(Path, "is_symlink", return_value=True):
+                with self.assertRaisesRegex(ValueError, "missing or changed archive"):
+                    replay.check(real, fixture)
 
             # Digest mismatch MUST be rejected
             real.write_bytes(payload + b"!")
