@@ -75,9 +75,14 @@ pub(super) fn pieces(mut text: &str, limit: usize) -> Vec<&str> {
 
 impl NotesView {
     pub fn keep(&mut self, text: String, cx: &mut Context<Self>) {
+        let mut pushed = false;
         for piece in pieces(&text, LIMIT) {
             let id = self.waiting.push(piece.to_owned());
             self.store_waiting(id, cx);
+            pushed = true;
+        }
+        if pushed {
+            self.bump_content();
         }
     }
 

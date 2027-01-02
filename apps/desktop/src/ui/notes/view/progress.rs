@@ -13,7 +13,7 @@ pub(super) struct Progress {
     untouched: bool,
     wanted: Option<Job>,
     running: Option<(Job, u64)>,
-    pub failed: bool,
+    failed: Option<(Job, u64)>,
 }
 
 impl Progress {
@@ -25,7 +25,7 @@ impl Progress {
             untouched: !kept,
             wanted: None,
             running: None,
-            failed: false,
+            failed: None,
         }
     }
 
@@ -33,10 +33,14 @@ impl Progress {
         self.untouched = false;
     }
 
-    pub fn edited(&mut self, revision: u64) {
+    /// Returns `true` when `revision` is a new edit.
+    pub fn edited(&mut self, revision: u64) -> bool {
         if self.now != revision {
             self.now = revision;
             self.untouched = false;
+            true
+        } else {
+            false
         }
     }
 
@@ -58,6 +62,21 @@ impl Progress {
 
     pub fn settled(&self) -> bool {
         self.running.is_none() && self.wanted.is_none()
+    }
+
+    pub fn failed(&self) -> bool {
+        self.failed.is_some()
+    }
+
+    pub fn clear_failure(&mut self) {
+        self.failed = None;
+    }
+
+    /// A failed `Job::Save` (for example on a damaged original) never blocks
+    /// checkpointing the latest text to `NoteDrafts`, nor does an earlier
+    /// `Job::Keep` failure block a newer edit revision.
+    pub fn needs_keep(&self) -> bool {
+        self.settled() && self.exposed() && self.failed != Some((Job::Keep, self.now))
     }
 
     pub fn want(&mut self, job: Job) {
@@ -89,7 +108,7 @@ impl Progress {
         let Some((job, revision)) = self.running.take() else {
             return;
         };
-        self.failed = !ok;
+        self.failed = (!ok).then_some((job, revision));
         if ok {
             self.kept = Some(revision);
             if job == Job::Save {
@@ -141,11 +160,38 @@ mod tests {
         p.want(Save);
         p.next();
         p.done(false);
-        assert!(p.failed && p.exposed() && p.next().is_none());
+        assert!(p.failed() && p.exposed() && p.next().is_none());
+        // Save failure does not block flushing a draft checkpoint.
+        assert!(p.needs_keep());
         p.want(Keep);
         assert_eq!(p.next(), Some(Keep));
         p.done(true);
-        assert!(!p.failed && p.dirty());
+        assert!(!p.failed() && p.dirty() && !p.exposed() && !p.needs_keep());
+    }
+
+    #[test]
+    fn a_failed_keep_stops_looping_on_the_same_revision_but_retries_on_edit_or_next_flush() {
+        let mut p = Progress::opened(1, true, true);
+        p.edited(2);
+        p.want(Keep);
+        assert_eq!(p.next(), Some(Keep));
+        p.done(false);
+        assert!(p.failed() && p.exposed());
+        // Normal control: same-revision Keep failure does not spin during the same flush.
+        assert!(!p.needs_keep());
+
+        // A newer edit made after (or during) the failed Keep may still be checkpointed.
+        assert!(p.edited(3));
+        assert!(!p.edited(3));
+        assert!(p.needs_keep());
+        p.want(Keep);
+        assert_eq!(p.next(), Some(Keep));
+        p.done(false);
+        assert!(!p.needs_keep());
+
+        // A later flush explicitly clears the block and tries again.
+        p.clear_failure();
+        assert!(p.needs_keep());
     }
 
     #[test]

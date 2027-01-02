@@ -125,16 +125,28 @@ impl NotesView {
     }
 
     pub(super) fn revert(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.later(cx, move |v, w, cx| {
-            let Some(tab) = v.tab(id) else { return };
-            let Some(saved) = tab.saved_text.clone() else {
-                return;
-            };
-            tab.editor
-                .clone()
-                .update(cx, |e, cx| e.replace(0..e.text().len(), &saved, w, cx));
-            cx.defer_in(w, move |v, _, cx| v.want(id, Job::Save, cx));
-        });
+        let Some((saved, editor)) = self
+            .tab(id)
+            .and_then(|tab| Some((tab.saved_text.clone()?, tab.editor.clone())))
+        else {
+            return;
+        };
+        editor.update(cx, |e, cx| e.replace(0..e.text().len(), &saved, cx));
+        let (rev, committed) = {
+            let e = editor.read(cx);
+            (e.revision(), e.committed_text().into_owned())
+        };
+        let edited = if let Some(tab) = self.tab_mut(id) {
+            let edited = tab.progress.edited(rev);
+            tab.reading = text::Reading::of(&committed);
+            edited
+        } else {
+            false
+        };
+        if edited {
+            self.bump_content();
+        }
+        self.want(id, Job::Save, cx);
     }
 
     pub(super) fn find_originals(&mut self, cx: &mut Context<Self>) {

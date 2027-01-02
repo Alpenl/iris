@@ -9,7 +9,7 @@ use super::{
     text::{self, Reading},
 };
 use futures::channel::oneshot;
-use gpui::{Context, Entity, Focusable as _, Subscription, Task, prelude::*};
+use gpui::{Context, Entity, Subscription, Task, prelude::*};
 use iris_data::db::DbError;
 use iris_editor::{Editor, EditorEvent, Selection};
 use iris_plugin_host::highlights::NoteTarget;
@@ -17,6 +17,33 @@ use std::{collections::VecDeque, rc::Rc, sync::Arc, time::Duration};
 
 pub(super) const LIMIT: usize = 256 * 1024;
 const PAUSE: Duration = Duration::from_millis(800);
+
+pub(super) struct FlushWaiter {
+    reply: oneshot::Sender<bool>,
+    failed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FlushState {
+    pub pending_insertions: usize,
+    pub pending_creates: usize,
+    pub tabs_settled: bool,
+    pub any_exposed: bool,
+    pub waiting: Option<bool>,
+}
+
+impl FlushState {
+    /// `None` while any received capture, note creation, insertion, attachment,
+    /// checkpoint/save job, or kept-text write is still in progress.
+    /// Otherwise `Some(stored)` indicating whether all work reached storage.
+    pub fn verdict(self, failed: bool) -> Option<bool> {
+        if self.pending_insertions > 0 || self.pending_creates > 0 || !self.tabs_settled {
+            return None;
+        }
+        let waiting = self.waiting?;
+        Some(waiting && !failed && !self.any_exposed)
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Frame {
@@ -84,7 +111,7 @@ pub(super) enum Leave {
 pub(super) fn leave(progress: &Progress, blank: bool) -> Leave {
     if !progress.dirty() || (blank && progress.unrecorded()) {
         Leave::Remove
-    } else if progress.failed {
+    } else if progress.failed() {
         Leave::Stay
     } else {
         Leave::Save
@@ -144,26 +171,34 @@ impl NotesView {
         for_insert: bool,
         cx: &mut Context<Self>,
     ) {
+        self.creating_notes += 1;
+        if !start.is_empty() || for_insert {
+            self.bump_content();
+        }
         self.run_db(
             cx,
             move |db| store::create(db, target.clone()),
             move |v, opened, cx| {
+                v.creating_notes = v.creating_notes.saturating_sub(1);
                 if for_insert {
-                    v.creating = false;
+                    v.creating_for_insert = false;
                 }
                 match opened {
                     Ok(mut opened) => {
                         let quoted = !start.is_empty();
                         opened.text = start;
                         let id = v.open_tab(opened, false, cx);
-                        if quoted {
-                            v.want(id, Job::Keep, cx);
-                        }
                         if for_insert {
                             v.pump(Some(id), cx);
                         }
+                        if quoted {
+                            v.want(id, Job::Keep, cx);
+                        }
                     }
                     Err(_) => {
+                        if !start.is_empty() || for_insert {
+                            v.mark_flush_failed();
+                        }
                         if for_insert {
                             v.insertions.retain(|i| i.tab.is_some());
                             v.pump(None, cx);
@@ -175,6 +210,7 @@ impl NotesView {
                         );
                     }
                 }
+                v.answer_flushes(cx);
             },
         )
         .detach();
@@ -200,13 +236,8 @@ impl NotesView {
             e.set_limit(LIMIT);
             e.conceal(Rc::new(is_own), cx);
             e.set_text(&opened.text, cx);
+            e.select(Selection::caret(e.text().len()), cx);
             e
-        });
-        let fresh = editor.clone();
-        self.later(cx, move |_, window, cx| {
-            fresh.update(cx, |e, cx| {
-                e.select(Selection::caret(e.text().len()), window, cx)
-            });
         });
         self.next_tab += 1;
         let id = self.next_tab;
@@ -249,6 +280,7 @@ impl NotesView {
                 _events: events,
             },
         );
+        self.bump_content();
         cx.notify();
         id
     }
@@ -258,7 +290,7 @@ impl NotesView {
         tab.exporting = None;
         tab.closing = false;
         let editor = tab.editor.read(cx);
-        tab.progress.edited(editor.revision());
+        let edited = tab.progress.edited(editor.revision());
         tab.reading = Reading::of(&editor.committed_text());
         tab.pause = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PAUSE).await;
@@ -269,6 +301,9 @@ impl NotesView {
                 }
             });
         }));
+        if edited {
+            self.bump_content();
+        }
         if self.active == Some(id) {
             self.bump_marks();
             self.sync_page(cx);
@@ -277,12 +312,7 @@ impl NotesView {
     }
 
     pub(super) fn focus_editor(&mut self, cx: &mut Context<Self>) {
-        self.later(cx, |view, window, cx| {
-            let focus = view
-                .active()
-                .map_or_else(|| view.focus.clone(), |t| t.editor.focus_handle(cx));
-            window.focus(&focus, cx);
-        });
+        self.request_focus(cx);
     }
 
     pub(super) fn activate(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -321,7 +351,7 @@ impl NotesView {
         if let Some(tab) = self.tab_mut(id) {
             tab.exporting = None;
             tab.closing = true;
-            tab.progress.failed = false;
+            tab.progress.clear_failure();
             self.drive(id, cx);
         }
     }
@@ -329,6 +359,7 @@ impl NotesView {
     fn remove(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(at) = self.tab_pos(id) else { return };
         self.tabs.remove(at);
+        self.bump_content();
         if self.active == Some(id) {
             self.opening = None;
             self.active = None;
@@ -465,15 +496,33 @@ impl NotesView {
     }
 
     fn retract(&mut self, id: u64, sha: String, cx: &mut Context<Self>) {
-        self.later(cx, move |v, w, cx| {
-            if let Some(tab) = v.tab(id) {
-                tab.editor.clone().update(cx, |e, cx| {
-                    if let Some(range) = text::reference(e.text(), &sha) {
-                        e.replace(range, "", w, cx);
-                    }
-                });
+        if let Some(editor) = self.tab(id).map(|tab| tab.editor.clone()) {
+            let changed = editor.update(cx, |e, cx| {
+                if let Some(range) = text::reference(e.text(), &sha) {
+                    let before = e.revision();
+                    e.replace(range, "", cx);
+                    e.revision() != before
+                } else {
+                    false
+                }
+            });
+            if changed {
+                let (rev, committed) = {
+                    let e = editor.read(cx);
+                    (e.revision(), e.committed_text().into_owned())
+                };
+                let edited = if let Some(tab) = self.tab_mut(id) {
+                    let edited = tab.progress.edited(rev);
+                    tab.reading = Reading::of(&committed);
+                    edited
+                } else {
+                    false
+                };
+                if edited {
+                    self.bump_content();
+                }
             }
-        });
+        }
         self.warn_l(
             "画面没能存下来，只留下了时间。",
             "The picture could not be stored. Only its time was kept.",
@@ -497,38 +546,60 @@ impl NotesView {
         self.answer_flushes(cx);
     }
 
+    pub(super) fn mark_flush_failed(&mut self) {
+        for waiter in &mut self.flushes {
+            waiter.failed = true;
+        }
+    }
+
+    pub(super) fn flush_state(&self) -> FlushState {
+        FlushState {
+            pending_insertions: self.insertions.len(),
+            pending_creates: self.creating_notes,
+            tabs_settled: self
+                .tabs
+                .iter()
+                .all(|t| t.progress.settled() && t.frames.is_empty()),
+            any_exposed: self.tabs.iter().any(|t| t.progress.exposed()),
+            waiting: self.waiting.verdict(),
+        }
+    }
+
     pub fn flush(&mut self, cx: &mut Context<Self>) -> Task<bool> {
         for tab in &mut self.tabs {
             tab.exporting = None;
-            tab.progress.failed = false;
+            tab.progress.clear_failure();
         }
         self.waiting.ask_again();
         let (reply, answer) = oneshot::channel();
-        self.flushes.push(reply);
+        self.flushes.push(FlushWaiter {
+            reply,
+            failed: false,
+        });
         self.answer_flushes(cx);
         cx.spawn(async move |_, _| answer.await.unwrap_or(false))
     }
 
     pub(super) fn answer_flushes(&mut self, cx: &mut Context<Self>) {
+        self.flushes.retain(|w| !w.reply.is_canceled());
         if self.flushes.is_empty() {
             return;
         }
         let exposed: Vec<_> = self
             .tabs
             .iter()
-            .filter(|t| t.progress.settled() && t.progress.exposed() && !t.progress.failed)
+            .filter(|t| t.progress.needs_keep())
             .map(|t| t.id)
             .collect();
         exposed
             .into_iter()
             .for_each(|id| self.want(id, Job::Keep, cx));
-        let settled = self
-            .tabs
-            .iter()
-            .all(|t| t.progress.settled() && t.frames.is_empty());
-        if let Some(waiting) = self.waiting.verdict().filter(|_| settled) {
-            let stored = waiting && !self.tabs.iter().any(|t| t.progress.exposed());
-            self.flushes.drain(..).for_each(|r| _ = r.send(stored));
+        let state = self.flush_state();
+        if state.verdict(false).is_some() {
+            for waiter in self.flushes.drain(..) {
+                let stored = state.verdict(waiter.failed).unwrap_or(false);
+                _ = waiter.reply.send(stored);
+            }
         }
     }
 }
