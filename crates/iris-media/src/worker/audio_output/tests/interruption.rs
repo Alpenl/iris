@@ -150,3 +150,59 @@ fn normal_clock_ticks_do_not_starve_verification_and_null_revokes_a_live_route()
         assert!(!output.begin_effects(selected.device, AudioEffects::default(), now));
     }
 }
+
+#[test]
+fn ir050_route_rollback_tolerates_unrelated_hotplug_and_degrades_on_committed_loss() {
+    let (mut out, now) = (output(), Instant::now());
+    assert!(out.begin(request(&out, 1), now));
+    assert_eq!(drive(&mut out, now, 2, true, healthy), Progress::Applied);
+    let second = request(&out, 2);
+    assert!(out.begin(second, now));
+    assert_eq!(
+        out.advance(20, true, now, |op, _| op == Operation::Set(Field::Device)),
+        Progress::Sent
+    );
+    out.observe(&Event::CommandReply { id: 20, error: -1 }, now);
+    assert_eq!(out.advance(21, true, now, |_, _| panic!()), Progress::Wait);
+    assert_eq!(out.snapshot().status, OutputStatus::Restoring);
+    // Unrelated USB device appears while restoring wasapi/headset: rollback must succeed to Ready.
+    out.devices
+        .replace([("wasapi/headset", "Headset"), ("wasapi/usb", "USB")].into_iter());
+    out.changed_list();
+    assert_eq!(drive(&mut out, now, 22, true, healthy), Progress::Rejected);
+    assert_eq!(
+        out.snapshot().status,
+        OutputStatus::Ready,
+        "IR-050: unrelated hotplug aborted route rollback into Reselect"
+    );
+
+    // Now test committed device vanishing mid-rollback: must still finish safe policy writes
+    // and degrade gracefully to Reselect (Progress::Rejected, not Retire).
+    let (mut out, now) = (output(), Instant::now());
+    assert!(out.begin(request(&out, 1), now));
+    assert_eq!(drive(&mut out, now, 2, true, healthy), Progress::Applied);
+    let second = request(&out, 2);
+    assert!(out.begin(second, now));
+    assert_eq!(
+        out.advance(20, true, now, |op, _| op == Operation::Set(Field::Device)),
+        Progress::Sent
+    );
+    out.observe(&Event::CommandReply { id: 20, error: -1 }, now);
+    assert_eq!(out.advance(21, true, now, |_, _| panic!()), Progress::Wait);
+    assert_eq!(out.snapshot().status, OutputStatus::Restoring);
+    out.devices.replace([("wasapi/other", "Other")].into_iter());
+    out.changed_list();
+    let mut writes = 0usize;
+    let outcome = drive(&mut out, now, 22, true, |id, op, route| {
+        if matches!(op, Operation::DisablePassthrough | Operation::Set(_)) {
+            writes += 1;
+        }
+        healthy(id, op, route)
+    });
+    assert!(
+        writes > 0,
+        "rollback must finish safe policy writes before degrading"
+    );
+    assert_eq!(outcome, Progress::Rejected);
+    assert_eq!(out.snapshot().status, OutputStatus::Reselect);
+}

@@ -969,3 +969,65 @@ fn editing_a_pending_playlist_invalidates_stale_request_without_corrupting_activ
     };
     assert_eq!(next.path(), path(2));
 }
+
+#[test]
+fn ir037_can_step_queue_tracks_single_row_play_next_inserts_and_sole_anchor() {
+    let mut player = Player::default();
+    assert!(!player.can_step_queue(QueueStep::Previous));
+    assert!(!player.can_step_queue(QueueStep::Next));
+
+    // Single-row local queue without inserts: neither direction is reachable.
+    let single = LocalBatch::route([LocalInput::File(path(1))]);
+    let anchor = player.open_batch(&single, 0).unwrap();
+    assert!(player.observe(anchor.id(), State::default()));
+    assert!(!player.can_step_queue(QueueStep::Previous));
+    assert!(!player.can_step_queue(QueueStep::Next));
+
+    // Queue a play_next insert on the 1-row main queue: Next enters the insert,
+    // while Previous remains disabled while still on the sole anchor.
+    player.play_next(anchor.id(), PROFILE, &[key(2)]).unwrap();
+    assert_eq!(player.queue_order().len(), 1);
+    assert!(!player.can_step_queue(QueueStep::Previous));
+    assert!(player.can_step_queue(QueueStep::Next));
+
+    // Stepping Next stages/enters the insert: now BOTH Previous (anchor) and
+    // Next (sole_anchor return) are reachable.
+    let insert_req = resolving(player.step_queue(QueueStep::Next));
+    assert!(player.can_step_queue(QueueStep::Previous));
+    assert!(player.can_step_queue(QueueStep::Next));
+    let insert_id = resolve(&mut player, insert_req, 2);
+    assert!(player.is_current(insert_id));
+    assert!(player.can_step_queue(QueueStep::Previous));
+    assert!(player.can_step_queue(QueueStep::Next));
+
+    // Stepping Previous from insert 0 returns to the sole anchor while keeping
+    // the insert queued ahead: Previous is disabled, Next can re-enter it.
+    let Some(QueueAction::Open(back)) = player.step_queue(QueueStep::Previous) else {
+        panic!("expected return to sole anchor");
+    };
+    assert_eq!(back.path(), path(1));
+    assert!(player.observe(back.id(), State::default()));
+    assert!(!player.can_step_queue(QueueStep::Previous));
+    assert!(player.can_step_queue(QueueStep::Next));
+
+    // Re-entering the insert and stepping Next past the end clears inserts and
+    // returns to the sole anchor with neither direction reachable.
+    let again = resolving(player.step_queue(QueueStep::Next));
+    let _ = resolve(&mut player, again, 2);
+    assert!(player.can_step_queue(QueueStep::Previous));
+    assert!(player.can_step_queue(QueueStep::Next));
+    let Some(QueueAction::Open(done)) = player.step_queue(QueueStep::Next) else {
+        panic!("expected return to sole anchor after finishing insert");
+    };
+    assert_eq!(done.path(), path(1));
+    assert!(player.observe(done.id(), State::default()));
+    assert!(!player.can_step_queue(QueueStep::Previous));
+    assert!(!player.can_step_queue(QueueStep::Next));
+
+    // Multi-row queue allows both directions.
+    let pair = LocalBatch::route([LocalInput::File(path(1)), LocalInput::File(path(2))]);
+    let open = player.open_batch(&pair, 0).unwrap();
+    assert!(player.observe(open.id(), State::default()));
+    assert!(player.can_step_queue(QueueStep::Previous));
+    assert!(player.can_step_queue(QueueStep::Next));
+}

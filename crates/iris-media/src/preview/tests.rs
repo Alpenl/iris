@@ -202,3 +202,35 @@ fn a_poster_needs_no_player_and_respects_the_observed_file() {
         );
     }
 }
+
+#[test]
+fn ir054_preview_gate_aborts_and_waits_for_active_decoders_on_drain() {
+    let gate = Arc::new(PreviewGate::new());
+    let guard = gate.enter().expect("fresh gate admits decoder");
+    assert!(!gate.is_shutting_down());
+
+    let drainer = Arc::clone(&gate);
+    let drained = Arc::new(AtomicBool::new(false));
+    let drained_flag = Arc::clone(&drained);
+    let handle = std::thread::spawn(move || {
+        drainer.drain();
+        drained_flag.store(true, Ordering::Release);
+    });
+
+    // Wait until drain() has flipped shutting_down, while our guard is still held.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !gate.is_shutting_down() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    }
+    // New decoders must be rejected immediately once shutdown begins, and
+    // drain() must remain blocked until the active guard drops.
+    assert!(gate.enter().is_none());
+    thread::sleep(Duration::from_millis(15));
+    assert!(!drained.load(Ordering::Acquire));
+
+    drop(guard);
+    handle.join().unwrap();
+    assert!(drained.load(Ordering::Acquire));
+    assert!(gate.enter().is_none());
+}

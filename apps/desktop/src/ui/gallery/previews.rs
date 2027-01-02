@@ -87,9 +87,15 @@ pub(super) struct Previews {
     range: Range<usize>,
     queue: Queue<Retry>,
     tiles: Cache<Tile>,
+    /// Active background local video poster (`iris_media::poster`) tasks.
+    drains: Vec<async_channel::Receiver<()>>,
 }
 
 impl Previews {
+    fn prune_drains(&mut self) {
+        self.drains.retain(|rx| !rx.is_closed());
+    }
+
     fn trim(&mut self, window: &mut Window) {
         self.tiles.trim(
             self.queue.capacity(),
@@ -101,6 +107,7 @@ impl Previews {
     pub(super) fn suspend(&mut self, window: &mut Window) {
         self.range = 0..0;
         self.queue.cancel();
+        self.prune_drains();
         self.trim(window);
     }
 
@@ -111,6 +118,7 @@ impl Previews {
     pub(super) fn clear(&mut self, window: &mut Window) {
         self.range = 0..0;
         self.queue.cancel();
+        self.prune_drains();
         self.tiles.trim(0, |_| false, |tile| tile.release(window));
     }
 
@@ -121,6 +129,7 @@ impl Previews {
         window: &mut Window,
         cx: &Context<Desktop>,
     ) -> bool {
+        self.prune_drains();
         let id = job.row.id;
         let accepted = self.queue.finish(job, || {
             let refreshed = match result {
@@ -168,10 +177,23 @@ impl Gallery {
         self.previews.hidden = true;
         self.previews.range = 0..0;
         self.previews.queue.cancel();
+        self.previews.prune_drains();
         // Normal close retires the atlas via preview_visibility(false).
         // Application shutdown has no Window and destroys the atlas itself.
         // Release the remaining CPU images immediately in that path.
         self.previews.tiles = Cache::default();
+    }
+
+    /// Cancel active gallery previews and return drain receivers for any
+    /// in-flight local video poster (`iris_media::poster`) tasks.
+    #[allow(dead_code)]
+    pub(in crate::ui) fn take_preview_drains(&mut self) -> Vec<async_channel::Receiver<()>> {
+        self.previews.queue.cancel();
+        self.previews
+            .drains
+            .drain(..)
+            .filter(|rx| !rx.is_closed())
+            .collect()
     }
 
     /// Real preview worker backlog and GPU tile texture count: `(active, pending, tiles)`.
@@ -292,9 +314,19 @@ impl Desktop {
                 .tiles
                 .get(job.row.id)
                 .and_then(|tile| tile.revision);
-            let worker = cx
-                .background_executor()
-                .spawn(read(job.clone(), path, grant, known));
+            let done_tx = if job.row.video && !matches!(grant, Grant::Remote(_)) {
+                let (tx, rx) = async_channel::bounded::<()>(1);
+                self.gallery.previews.prune_drains();
+                self.gallery.previews.drains.push(rx);
+                Some(tx)
+            } else {
+                None
+            };
+            let worker_job = job.clone();
+            let worker = cx.background_executor().spawn(async move {
+                let _done = done_tx;
+                read(worker_job, path, grant, known).await
+            });
             cx.spawn_in(window, async move |weak, cx| {
                 let result = worker.await;
                 let _ = weak.update_in(cx, |view, window, cx| {

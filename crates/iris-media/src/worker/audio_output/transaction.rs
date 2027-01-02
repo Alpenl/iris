@@ -162,6 +162,14 @@ impl Attempt {
         }
     }
 
+    pub(super) fn writes_done(&self) -> bool {
+        self.writes.is_empty()
+            && !matches!(
+                self.pending,
+                Some((_, Operation::Set(_) | Operation::DisablePassthrough))
+            )
+    }
+
     pub(super) fn poll(
         &mut self,
         now: Instant,

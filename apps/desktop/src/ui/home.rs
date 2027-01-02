@@ -48,13 +48,35 @@ pub(super) struct Home {
     resume: Option<FocusHandle>,
     /// One lifetime for a history read, file checks, frames and their buttons.
     request: CancelToken,
+    /// Active background `iris_media::resume_frame` tasks awaiting libmpv exit.
+    drains: Vec<async_channel::Receiver<()>>,
 }
 
 impl Home {
     fn reset(&mut self) -> Vec<Item> {
-        let mut old = std::mem::take(self);
-        std::mem::take(&mut old.items)
+        self.request.cancel();
+        self.request = CancelToken::new();
+        self.resume = None;
+        self.drains.retain(|rx| !rx.is_closed());
+        std::mem::take(&mut self.items)
     }
+
+    pub(super) fn take_drains(&mut self) -> Vec<async_channel::Receiver<()>> {
+        self.request.cancel();
+        self.drains.drain(..).filter(|rx| !rx.is_closed()).collect()
+    }
+}
+
+fn recent_items_allowed(
+    mode: startup::Mode,
+    resume_playback: bool,
+    is_reference: bool,
+    phase: iris_app::Phase,
+) -> bool {
+    mode == startup::Mode::Normal
+        && resume_playback
+        && !is_reference
+        && phase != iris_app::Phase::Closed
 }
 
 impl Drop for Home {
@@ -152,15 +174,20 @@ impl Desktop {
         }
     }
 
+    pub(super) fn shows_recent_items(&self) -> bool {
+        recent_items_allowed(
+            self.mode,
+            self.local_preferences.resume_playback,
+            self.reference.is_some(),
+            self.player.phase(),
+        )
+    }
+
     pub(super) fn refresh_recent_items(&mut self, cx: &mut Context<Self>) {
         // A new request supersedes even a slow lookup that has not reached
         // the decoder yet. Invalidate its buttons before waiting for the DB.
         self.clear_recent_items(cx);
-        if self.mode != startup::Mode::Normal
-            || !self.local_preferences.resume_playback
-            || self.reference.is_some()
-            || self.player.phase() == iris_app::Phase::Closed
-        {
+        if !self.shows_recent_items() {
             return;
         }
         let Some(client) = self.profile.clone() else {
@@ -188,7 +215,7 @@ impl Desktop {
                 })
                 .await;
             let _ = weak.update(cx, |view, cx| {
-                if stop.is_cancelled() || found.is_empty() {
+                if stop.is_cancelled() || !view.shows_recent_items() || found.is_empty() {
                     return;
                 }
                 view.home.items = found
@@ -238,8 +265,21 @@ impl Desktop {
                 if stop.is_cancelled() {
                     return;
                 }
+                let (done_tx, done_rx) = async_channel::bounded::<()>(1);
+                let registered = weak.update(cx, |view, _| {
+                    if stop.is_cancelled() || !view.shows_recent_items() {
+                        return false;
+                    }
+                    view.home.drains.retain(|rx| !rx.is_closed());
+                    view.home.drains.push(done_rx);
+                    true
+                });
+                if !registered.unwrap_or(false) {
+                    return;
+                }
                 let worker = stop.clone();
                 let decode = cx.background_executor().spawn(async move {
+                    let _done = done_tx;
                     with_recent_file(&path, stamp, &worker, || {
                         let still = iris_media::resume_frame(&path, at, size, &worker).ok()?;
                         let pixels =
@@ -249,7 +289,8 @@ impl Desktop {
                 });
                 let still = decode.await;
                 let live = weak.update(cx, |view, cx| {
-                    if stop.is_cancelled() {
+                    view.home.drains.retain(|rx| !rx.is_closed());
+                    if stop.is_cancelled() || !view.shows_recent_items() {
                         return false;
                     }
                     let Some(still) = still else {
@@ -277,7 +318,12 @@ impl Desktop {
     ) -> impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Clone + 'static + use<> {
         let stop = self.home.request.clone();
         move |view, window, cx| {
-            if stop.is_cancelled() || !view.at_home() || view.modal_open() || view.choosing {
+            if stop.is_cancelled()
+                || !view.shows_recent_items()
+                || !view.at_home()
+                || view.modal_open()
+                || view.choosing
+            {
                 return;
             }
             let request = view.inputs.request();
@@ -295,6 +341,7 @@ impl Desktop {
                 let selection = work.await;
                 let _ = view.update_in(cx, |view, window, cx| {
                     if stop.is_cancelled()
+                        || !view.shows_recent_items()
                         || !view.inputs.current(request)
                         || !view.at_home()
                         || view.modal_open()
@@ -910,5 +957,67 @@ mod tests {
         assert!(resumes && (share_half - 0.5).abs() < 1e-5);
         assert_eq!(title(Path::new("/movies/spoof\u{202e}4pm.mkv")), "spoof4pm");
         assert_eq!(title(Path::new("/movies/.hidden")), ".hidden");
+    }
+
+    #[test]
+    fn ir098_reference_and_restricted_windows_never_allow_recent_items() {
+        use iris_app::Phase;
+        use startup::Mode;
+        assert!(recent_items_allowed(
+            Mode::Normal,
+            true,
+            false,
+            Phase::Empty
+        ));
+        assert!(!recent_items_allowed(
+            Mode::Normal,
+            true,
+            true,
+            Phase::Empty
+        ));
+        assert!(!recent_items_allowed(
+            Mode::Normal,
+            false,
+            false,
+            Phase::Empty
+        ));
+        assert!(!recent_items_allowed(
+            Mode::Normal,
+            true,
+            false,
+            Phase::Closed
+        ));
+        assert!(!recent_items_allowed(Mode::Safe, true, false, Phase::Empty));
+        assert!(!recent_items_allowed(
+            Mode::Private,
+            true,
+            false,
+            Phase::Empty
+        ));
+    }
+
+    #[test]
+    fn ir054_home_reset_cancels_request_and_retains_active_decode_drains_until_exit() {
+        let mut home = Home::default();
+        let old_token = home.request.clone();
+        let (done_tx, done_rx) = async_channel::bounded::<()>(1);
+        let (finished_tx, finished_rx) = async_channel::bounded::<()>(1);
+        drop(finished_tx);
+        home.drains.push(done_rx);
+        home.drains.push(finished_rx);
+
+        // Reset cancels the token and prunes finished drains, but keeps
+        // still-running decode drains so window shutdown can await them.
+        assert!(home.reset().is_empty());
+        assert!(old_token.is_cancelled());
+        assert!(!home.request.is_cancelled());
+        assert_eq!(home.drains.len(), 1);
+
+        let drains = home.take_drains();
+        assert_eq!(drains.len(), 1);
+        assert!(home.request.is_cancelled());
+        assert!(!drains[0].is_closed());
+        drop(done_tx);
+        assert!(drains[0].is_closed());
     }
 }

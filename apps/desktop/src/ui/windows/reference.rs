@@ -91,6 +91,9 @@ impl Desktop {
             });
             root.update(cx, |view, cx| {
                 view.reference = Some(Reference { source, mode });
+                // Cancel and clear any recent-items query/decode that may have
+                // started before `initialize` marked this child as a reference.
+                view.clear_recent_items(cx);
                 if !live || view.reference_scope() != scope {
                     view.request_close(window, cx);
                     return;

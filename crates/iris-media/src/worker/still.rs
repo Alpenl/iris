@@ -140,38 +140,84 @@ fn transform_frame(frame: &mut Frame, transform: Transform) -> bool {
     }
 }
 
-fn apply_still_command(viewer: &mut Viewer<'_>, current: &mut Frame, command: Command) -> bool {
-    if command.id() != viewer.id {
-        return false;
+fn stage_transformed_publish(
+    current: &mut Frame,
+    step: Transform,
+    mut clone: impl FnMut(&Frame) -> Option<Frame>,
+) -> Option<Frame> {
+    // Build the transformed replacement frame and its publish clone before
+    // mutating `current` or committing `viewer` transform metadata.
+    let mut next = clone(current)?;
+    if !transform_frame(&mut next, step) {
+        return None;
     }
-    let Action::Video(action) = command.action() else {
-        return false;
-    };
-    if !action.applies_to_still() {
-        return false;
-    }
-    let mut step = Transform::default();
-    step.apply(action);
-    if !transform_frame(current, step) {
-        return false;
-    }
-    viewer.transform.apply(action);
-    if matches!(
-        action,
-        VideoAction::RotateClockwise | VideoAction::RotateCounterclockwise
-    ) {
-        viewer.full_size = viewer.full_size.map(|(w, h)| (h, w));
-        if let Some(sensor) = &mut viewer.embedded_sensor {
-            sensor.size = (sensor.size.1, sensor.size.0);
-        }
-    }
-    true
+    let published = clone(&next)?;
+    *current = next;
+    Some(published)
 }
 
-fn publish_batch(viewer: &Viewer<'_>, current: &Frame, updated: bool, mut receipts: Vec<Receipt>) {
-    let frame = if updated {
-        match clone_frame(current) {
-            Some(copy) => Some(copy),
+fn apply_command_batch(
+    viewer: &mut Viewer<'_>,
+    current: &mut Frame,
+    commands: impl Iterator<Item = Command>,
+    allow_toggle: bool,
+) {
+    apply_command_batch_with(viewer, current, commands, allow_toggle, clone_frame);
+}
+
+fn apply_command_batch_with(
+    viewer: &mut Viewer<'_>,
+    current: &mut Frame,
+    commands: impl Iterator<Item = Command>,
+    allow_toggle: bool,
+    clone: impl FnMut(&Frame) -> Option<Frame>,
+) {
+    let mut receipts = Vec::new();
+    let mut step = Transform::default();
+    let mut next_transform = viewer.transform;
+    let mut next_full_size = viewer.full_size;
+    let mut next_sensor = viewer.embedded_sensor;
+    let mut video_updated = false;
+    for command in commands {
+        if allow_toggle
+            && command.id() == viewer.id
+            && command.action() == Action::Toggle
+            && viewer.state.can_toggle_animation()
+        {
+            viewer.state.paused = !viewer.state.paused;
+            receipts.push(Receipt::Applied(command));
+        } else if command.id() == viewer.id
+            && let Action::Video(action) = command.action()
+            && action.applies_to_still()
+        {
+            step.apply(action);
+            next_transform.apply(action);
+            if matches!(
+                action,
+                VideoAction::RotateClockwise | VideoAction::RotateCounterclockwise
+            ) {
+                next_full_size = next_full_size.map(|(w, h)| (h, w));
+                if let Some(sensor) = &mut next_sensor {
+                    sensor.size = (sensor.size.1, sensor.size.0);
+                }
+            }
+            video_updated = true;
+            receipts.push(Receipt::Applied(command));
+        } else {
+            receipts.push(Receipt::Rejected(command));
+        }
+    }
+    if receipts.is_empty() {
+        return;
+    }
+    let frame = if video_updated {
+        match stage_transformed_publish(current, step, clone) {
+            Some(published) => {
+                viewer.transform = next_transform;
+                viewer.full_size = next_full_size;
+                viewer.embedded_sensor = next_sensor;
+                Some(published)
+            }
             None => {
                 for receipt in &mut receipts {
                     if let Receipt::Applied(cmd) = *receipt
@@ -228,19 +274,7 @@ impl Viewer<'_> {
 
     fn present_static(&mut self, current: &mut Frame, commands: Receiver<Command>) {
         while !self.shared.stop.is_cancelled() {
-            let mut receipts = Vec::new();
-            let mut updated = false;
-            for command in commands.try_iter() {
-                if apply_still_command(self, current, command) {
-                    updated = true;
-                    receipts.push(Receipt::Applied(command));
-                } else {
-                    receipts.push(Receipt::Rejected(command));
-                }
-            }
-            if !receipts.is_empty() {
-                publish_batch(self, current, updated, receipts);
-            }
+            apply_command_batch(self, current, commands.try_iter(), false);
             if !self.shared.stop.is_cancelled() {
                 thread::park();
             }
