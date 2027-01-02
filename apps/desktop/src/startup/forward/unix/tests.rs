@@ -70,7 +70,7 @@ fn sender(root: &Path, case: &str) -> Child {
 fn receive(listener: &Listener, stop: &CancelToken) -> io::Result<(Vec<u8>, Reply)> {
     let until = Instant::now() + Duration::from_secs(5);
     loop {
-        match listener.receive() {
+        match listener.receive(stop) {
             Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < until => {
                 super::super::wait_for_io(stop, until)?;
             }
@@ -141,4 +141,41 @@ fn one_open_requires_an_ack_and_an_old_ticket_never_opens_twice() {
     fs::remove_file(name).unwrap();
     fs::remove_file(sample).unwrap();
     fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn unix_handshake_aborts_promptly_when_cancelled() {
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("iris-fwd-cancel-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let endpoint = Endpoint::new(&root, 13).unwrap();
+    let listener = endpoint.listen().unwrap();
+    let stop = CancelToken::new();
+
+    // Connect a stalled local peer that holds the socket open without echoing the ticket.
+    let _stalled = peer::dial(&listener.endpoint.name).unwrap();
+    let cancel = stop.clone();
+    let started = Instant::now();
+    let result = std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            cancel.cancel();
+        });
+        listener.receive(&stop)
+    });
+    let elapsed = started.elapsed();
+    drop(_stalled);
+    drop(listener);
+    let _ = fs::remove_dir_all(&root);
+
+    assert!(
+        matches!(&result, Err(e) if e.kind() == ErrorKind::Interrupted)
+            && elapsed < Duration::from_millis(300),
+        "Unix handshake must abort promptly on CancelToken (result={:?}, elapsed={:?})",
+        result.err().map(|e| e.kind()),
+        elapsed
+    );
 }

@@ -2,6 +2,7 @@
 //! The receiver issues a fresh ticket before any paths cross the socket.
 //! An unacknowledged gesture is never retried against another owner.
 use super::peer;
+use iris_base::rt::CancelToken;
 use std::{
     fs::{self, File},
     io::{self, ErrorKind, Read, Write},
@@ -15,7 +16,6 @@ use std::{
 
 const VERSION: &[u8; 8] = b"IRISOPN0";
 pub(super) const MAX_PAYLOAD: usize = 64 * 1024;
-const IO_SLICE: Duration = Duration::from_millis(40);
 const HANDSHAKE: Duration = Duration::from_millis(800);
 const ROUTE: Duration = Duration::from_secs(2);
 type Ticket = [u8; 16];
@@ -86,7 +86,11 @@ impl Endpoint {
 
     fn connect(&self) -> io::Result<(Link, Ticket)> {
         let stamp = socket_id(&self.name)?;
-        let mut link = Link::new(peer::dial(&self.name)?, HANDSHAKE + ROUTE)?;
+        let mut link = Link::new(
+            peer::dial(&self.name)?,
+            HANDSHAKE + ROUTE,
+            CancelToken::new(),
+        )?;
         let mut scope = [0; 32];
         link.read(&mut scope)?;
         require(scope == self.scope && stamp == socket_id(&self.name)?)?;
@@ -124,10 +128,13 @@ impl Drop for Listener {
 }
 
 impl Listener {
-    pub(super) fn receive(&self) -> io::Result<(Vec<u8>, Reply)> {
+    pub(super) fn receive(&self, stop: &CancelToken) -> io::Result<(Vec<u8>, Reply)> {
+        if stop.is_cancelled() {
+            return Err(ErrorKind::Interrupted.into());
+        }
         let (stream, _) = self.socket.accept()?;
         require(socket_id(&self.endpoint.name)? == self.stamp)?;
-        let mut link = Link::new(stream, HANDSHAKE)?;
+        let mut link = Link::new(stream, HANDSHAKE, stop.clone())?;
         let mut ticket = Ticket::default();
         File::open("/dev/urandom")?.read_exact(&mut ticket)?;
         link.write(&self.endpoint.scope)?;
@@ -142,7 +149,6 @@ impl Listener {
         let mut payload = vec![0; size];
         link.read(&mut payload)?;
         peer::verify(&link.stream)?;
-        link.stream.set_nonblocking(true)?;
         link.until = Instant::now() + ROUTE;
         let mut reply = Reply { link, ticket };
         require(reply.live())?;
@@ -163,30 +169,30 @@ impl Reply {
     /// EOF revokes a waiting handoff. A second frame on a connection is
     /// invalid, including a duplicate of the first request.
     pub(super) fn live(&mut self) -> bool {
-        Instant::now() < self.expires()
+        !self.link.stop.is_cancelled()
+            && Instant::now() < self.expires()
             && matches!(self.link.stream.read(&mut [0]), Err(e) if e.kind() == ErrorKind::WouldBlock)
     }
 
     pub(super) fn acknowledge(mut self) -> io::Result<()> {
         require(self.live())?;
-        self.link.stream.set_nonblocking(false)?;
         self.link.write(&self.ticket)
     }
 }
 
 struct Link {
     stream: UnixStream,
+    stop: CancelToken,
     until: Instant,
 }
 
 impl Link {
-    fn new(stream: UnixStream, timeout: Duration) -> io::Result<Self> {
+    fn new(stream: UnixStream, timeout: Duration, stop: CancelToken) -> io::Result<Self> {
         peer::verify(&stream)?;
-        stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(IO_SLICE))?;
-        stream.set_write_timeout(Some(IO_SLICE))?;
+        stream.set_nonblocking(true)?;
         Ok(Self {
             stream,
+            stop,
             until: Instant::now() + timeout,
         })
     }
@@ -206,17 +212,19 @@ impl Link {
     ) -> io::Result<()> {
         let mut at = 0;
         while at < len {
+            if self.stop.is_cancelled() {
+                return Err(ErrorKind::Interrupted.into());
+            }
             if Instant::now() >= self.until {
                 return Err(ErrorKind::TimedOut.into());
             }
             match operation(&mut self.stream, at) {
                 Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
                 Ok(count) => at += count,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
-                    ) => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    super::wait_for_io(&self.stop, self.until)?;
+                }
                 Err(e) => return Err(e),
             }
         }
