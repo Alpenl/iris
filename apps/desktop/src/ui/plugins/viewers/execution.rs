@@ -249,7 +249,7 @@ impl Picker {
         let offer = list
             .offers
             .get(list.row)
-            .filter(|o| o.viewer().is_some_and(|s| s.matches(None, b"%PDF-")))
+            .filter(|o| PluginCenter::is_pdf_offer(o))
             .ok_or(CHANGED)?;
         let lease = center.take_pdf_lease(self.target.profile, &active.lease, offer)?;
         let title = list.selection.title().to_owned();
@@ -289,8 +289,8 @@ impl Desktop {
             .viewer_picker
             .as_ref()
             .and_then(|p| p.candidates.as_ref())
-            .and_then(|l| l.offers.get(l.row)?.viewer())
-            .is_some_and(|spec| spec.matches(None, b"%PDF-"));
+            .and_then(|l| l.offers.get(l.row))
+            .is_some_and(PluginCenter::is_pdf_offer);
         if action == Action::Open
             && !pdf_viewer
             && self.profile.as_ref().is_none_or(|c| !c.persistent())

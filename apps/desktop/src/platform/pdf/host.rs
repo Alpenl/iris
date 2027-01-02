@@ -411,6 +411,69 @@ fn launch_isolated(
     Err(io::ErrorKind::Unsupported.into())
 }
 
+#[cfg(any(target_os = "windows", test))]
+mod win_dacl {
+    use std::{
+        io,
+        path::{Path, PathBuf},
+        sync::{Mutex, PoisonError},
+    };
+
+    /// Process-wide mutex serializing NTFS DACL read-modify-write sequences
+    /// (`GetNamedSecurityInfoW` -> `SetEntriesInAclW` -> `SetNamedSecurityInfoW`)
+    /// so concurrent AppContainer launches/drops (e.g. split-pane 2-slot rendering)
+    /// never overwrite each other's SID ACEs or leak orphan ACEs.
+    pub(super) struct DaclLock(Mutex<()>);
+
+    impl DaclLock {
+        pub(super) const fn new() -> Self {
+            Self(Mutex::new(()))
+        }
+
+        /// Grants temporary per-worker non-inheritable RX ACEs on `[parent, worker]`
+        /// atomically under the DACL lock. If granting `worker` fails after `parent`
+        /// succeeded, rolls back `parent` under the same lock before returning `Err`.
+        pub(super) fn grant_worker_paths(
+            &self,
+            worker: &Path,
+            granted_paths: &mut Vec<PathBuf>,
+            mut apply_grant: impl FnMut(&Path) -> io::Result<()>,
+            mut apply_revoke: impl FnMut(&Path) -> io::Result<()>,
+        ) -> io::Result<()> {
+            let _guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(parent) = worker.parent() {
+                let parent_buf = parent.to_path_buf();
+                apply_grant(&parent_buf)?;
+                granted_paths.push(parent_buf);
+            }
+            if let Err(err) = apply_grant(worker) {
+                for path in granted_paths.drain(..).rev() {
+                    let _ = apply_revoke(&path);
+                }
+                return Err(err);
+            }
+            granted_paths.push(worker.to_path_buf());
+            Ok(())
+        }
+
+        /// Revokes all previously granted per-worker ACEs in reverse order
+        /// (`worker`, then `parent`) atomically under the DACL lock.
+        pub(super) fn revoke_worker_paths(
+            &self,
+            granted_paths: &mut Vec<PathBuf>,
+            mut apply_revoke: impl FnMut(&Path) -> io::Result<()>,
+        ) {
+            if granted_paths.is_empty() {
+                return;
+            }
+            let _guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            for path in granted_paths.drain(..).rev() {
+                let _ = apply_revoke(&path);
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win_sandbox {
     use super::*;
@@ -441,6 +504,7 @@ mod win_sandbox {
     };
 
     static PROFILE_SEQ: AtomicU64 = AtomicU64::new(1);
+    static DACL_LOCK: super::win_dacl::DaclLock = super::win_dacl::DaclLock::new();
 
     const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
     const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
@@ -626,11 +690,12 @@ mod win_sandbox {
         fn drop(&mut self) {
             const REVOKE_ACCESS: u32 = 4;
             if !self.sid.is_null() {
+                let sid = self.sid;
                 // Revoke any temporary per-page NTFS ACEs in reverse order (worker, then parent)
-                // before freeing the SID and deleting the disposable profile.
-                for path in self.granted_paths.drain(..).rev() {
-                    let _ = update_sid_ace(&path, self.sid, 0, REVOKE_ACCESS);
-                }
+                // under the global DACL lock before freeing the SID and deleting the profile.
+                DACL_LOCK.revoke_worker_paths(&mut self.granted_paths, |path| {
+                    update_sid_ace(path, sid, 0, REVOKE_ACCESS)
+                });
                 // SAFETY: SID allocated by CreateAppContainerProfile.
                 unsafe {
                     FreeSid(self.sid);
@@ -875,28 +940,29 @@ mod win_sandbox {
     /// and its immediate directory object (never inheritable, so sibling files
     /// remain denied) when running from a developer/temp tree lacking
     /// ALL APPLICATION PACKAGES access — matching `probe_component_windows.py`.
-    /// Records every granted path on `profile` so `AcProfile::drop` always
-    /// revokes the temporary ACEs on both failure and worker exit.
+    /// Serialized via `DACL_LOCK` so concurrent AppContainer workers never
+    /// clobber each other's ACEs or leak orphan SIDs on drop.
     fn grant_worker_rx_only(worker: &Path, profile: &mut AcProfile) -> io::Result<()> {
         const FILE_GENERIC_READ_EXECUTE: u32 = 0x0012_00A9;
         const GRANT_ACCESS: u32 = 1;
+        const REVOKE_ACCESS: u32 = 4;
 
         let clean = win32_path(worker);
-        if let Some(parent) = clean.parent() {
-            let parent_buf = parent.to_path_buf();
-            update_sid_ace(
-                &parent_buf,
-                profile.sid,
-                FILE_GENERIC_READ_EXECUTE,
-                GRANT_ACCESS,
-            )
-            .map_err(|e| step_err("grant_non_inheritable_ace(parent)", e))?;
-            profile.granted_paths.push(parent_buf);
-        }
-        update_sid_ace(&clean, profile.sid, FILE_GENERIC_READ_EXECUTE, GRANT_ACCESS)
-            .map_err(|e| step_err("grant_non_inheritable_ace(worker)", e))?;
-        profile.granted_paths.push(clean);
-        Ok(())
+        let sid = profile.sid;
+        DACL_LOCK.grant_worker_paths(
+            &clean,
+            &mut profile.granted_paths,
+            |path| {
+                let label = if path == clean.as_path() {
+                    "grant_non_inheritable_ace(worker)"
+                } else {
+                    "grant_non_inheritable_ace(parent)"
+                };
+                update_sid_ace(path, sid, FILE_GENERIC_READ_EXECUTE, GRANT_ACCESS)
+                    .map_err(|e| step_err(label, e))
+            },
+            |path| update_sid_ace(path, sid, 0, REVOKE_ACCESS),
+        )
     }
 
     fn spawn_once(
@@ -1492,6 +1558,318 @@ mod tests {
             win_sandbox::dacl_ace_count(&root).expect("dacl_ace_count(root) after"),
             before_dir_aces,
             "worker parent directory leaked temporary AppContainer ACE"
+        );
+    }
+
+    #[test]
+    fn win_dacl_serialized_concurrent_grants_and_revokes_prevent_lost_aces_and_orphan_leaks() {
+        use std::{
+            collections::{BTreeMap, BTreeSet},
+            sync::{Barrier, Mutex, PoisonError},
+        };
+
+        /// Models non-atomic NTFS DACL read-modify-write (`GetNamedSecurityInfoW`
+        /// -> `SetEntriesInAclW` -> `SetNamedSecurityInfoW`): each step only locks
+        /// individual reads/writes so unsynchronized callers interleave and overwrite.
+        #[derive(Default)]
+        struct SimulatedNtfsDacls(Mutex<BTreeMap<PathBuf, BTreeSet<u64>>>);
+
+        impl SimulatedNtfsDacls {
+            fn snapshot(&self, path: &Path) -> BTreeSet<u64> {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_default()
+            }
+
+            fn write(&self, path: &Path, dacl: BTreeSet<u64>) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(path.to_path_buf(), dacl);
+            }
+
+            fn has_sid(&self, path: &Path, sid: u64) -> bool {
+                self.snapshot(path).contains(&sid)
+            }
+
+            fn non_empty_paths(&self) -> usize {
+                self.0
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .values()
+                    .filter(|s| !s.is_empty())
+                    .count()
+            }
+        }
+
+        let dir = PathBuf::from("/iris-win-stage");
+        let worker = dir.join("iris-pdf-worker.exe");
+
+        // 1. Counterexample (IR-008): lock-free RMW across 2 concurrent workers loses
+        //    a granted SID (ERROR_ACCESS_DENIED) and leaks an orphan SID on concurrent revoke.
+        let unguarded = SimulatedNtfsDacls::default();
+        let grant_barrier = Barrier::new(2);
+        std::thread::scope(|s| {
+            for sid in [1u64, 2u64] {
+                let unguarded = &unguarded;
+                let grant_barrier = &grant_barrier;
+                let worker = &worker;
+                s.spawn(move || {
+                    let mut dacl = unguarded.snapshot(worker);
+                    grant_barrier.wait();
+                    dacl.insert(sid);
+                    unguarded.write(worker, dacl);
+                });
+            }
+        });
+        assert_eq!(
+            unguarded.snapshot(&worker).len(),
+            1,
+            "lock-free concurrent grant RMW must clobber one worker's SID ACE"
+        );
+
+        unguarded.write(&worker, BTreeSet::from([10u64, 20u64]));
+        let revoke_barrier = Barrier::new(2);
+        std::thread::scope(|s| {
+            for sid in [10u64, 20u64] {
+                let unguarded = &unguarded;
+                let revoke_barrier = &revoke_barrier;
+                let worker = &worker;
+                s.spawn(move || {
+                    let mut dacl = unguarded.snapshot(worker);
+                    revoke_barrier.wait();
+                    dacl.remove(&sid);
+                    unguarded.write(worker, dacl);
+                });
+            }
+        });
+        assert_eq!(
+            unguarded.snapshot(&worker).len(),
+            1,
+            "lock-free concurrent revoke RMW must leak one orphan SID ACE"
+        );
+
+        // 2. Control: production `win_dacl::DaclLock` serializes 2 concurrent workers
+        //    across 50 rounds with deliberate interleaving yields -> 0 lost grants, 0 orphans.
+        let ntfs = SimulatedNtfsDacls::default();
+        let lock = win_dacl::DaclLock::new();
+        std::thread::scope(|s| {
+            for slot in 0..2u64 {
+                let ntfs = &ntfs;
+                let lock = &lock;
+                let dir = &dir;
+                let worker = &worker;
+                s.spawn(move || {
+                    for round in 0..50u64 {
+                        let sid = slot * 1000 + round + 1;
+                        let mut granted = Vec::new();
+                        lock.grant_worker_paths(
+                            worker,
+                            &mut granted,
+                            |p| {
+                                let mut dacl = ntfs.snapshot(p);
+                                std::thread::yield_now();
+                                dacl.insert(sid);
+                                ntfs.write(p, dacl);
+                                Ok(())
+                            },
+                            |p| {
+                                let mut dacl = ntfs.snapshot(p);
+                                dacl.remove(&sid);
+                                ntfs.write(p, dacl);
+                                Ok(())
+                            },
+                        )
+                        .expect("serialized grant succeeds");
+                        assert_eq!(granted, vec![dir.clone(), worker.clone()]);
+                        assert!(
+                            ntfs.has_sid(dir, sid) && ntfs.has_sid(worker, sid),
+                            "worker {sid} lost its RX ACE while active"
+                        );
+                        std::thread::yield_now();
+                        assert!(
+                            ntfs.has_sid(dir, sid) && ntfs.has_sid(worker, sid),
+                            "worker {sid} ACE was clobbered by peer launch/revoke"
+                        );
+                        lock.revoke_worker_paths(&mut granted, |p| {
+                            let mut dacl = ntfs.snapshot(p);
+                            std::thread::yield_now();
+                            dacl.remove(&sid);
+                            ntfs.write(p, dacl);
+                            Ok(())
+                        });
+                        assert!(granted.is_empty());
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            ntfs.non_empty_paths(),
+            0,
+            "all temporary AppContainer SID ACEs must be revoked with zero orphans"
+        );
+
+        // 3. Partial-grant failure rolls back parent directory ACE immediately under lock.
+        let mut partial = Vec::new();
+        let err = lock
+            .grant_worker_paths(
+                &worker,
+                &mut partial,
+                |p| {
+                    if p == worker.as_path() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "injected worker ACL error",
+                        ));
+                    }
+                    let mut dacl = ntfs.snapshot(p);
+                    dacl.insert(999);
+                    ntfs.write(p, dacl);
+                    Ok(())
+                },
+                |p| {
+                    let mut dacl = ntfs.snapshot(p);
+                    dacl.remove(&999);
+                    ntfs.write(p, dacl);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(partial.is_empty());
+        assert_eq!(ntfs.non_empty_paths(), 0);
+
+        // 4. Poison recovery: a panic while holding DaclLock does not break subsequent cleanups.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut tmp = Vec::new();
+            let _ = lock.grant_worker_paths(
+                &worker,
+                &mut tmp,
+                |_| panic!("simulated panic inside ACL grant"),
+                |_| Ok(()),
+            );
+        }));
+        let mut after_poison = Vec::new();
+        lock.grant_worker_paths(
+            &worker,
+            &mut after_poison,
+            |p| {
+                let mut dacl = ntfs.snapshot(p);
+                dacl.insert(777);
+                ntfs.write(p, dacl);
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .expect("poisoned DaclLock recovers cleanly");
+        lock.revoke_worker_paths(&mut after_poison, |p| {
+            let mut dacl = ntfs.snapshot(p);
+            dacl.remove(&777);
+            ntfs.write(p, dacl);
+            Ok(())
+        });
+        assert_eq!(ntfs.non_empty_paths(), 0);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_appcontainer_concurrent_renders_preserve_aces_without_leaks() {
+        use crate::platform::pdf::{channel::WorkerChannel, fixture, record};
+        use std::time::{Duration, Instant};
+
+        let stage = tempfile::tempdir().unwrap();
+        let root = stage.path().canonicalize().unwrap();
+        let Some(host) = crate::platform::pdf::stage_test_worker(&root) else {
+            assert!(
+                std::env::var_os("IRIS_REQUIRE_PDF_WORKER").is_none(),
+                "IRIS_REQUIRE_PDF_WORKER set but iris-pdf-worker.exe missing"
+            );
+            return;
+        };
+        let staged = root.join(WORKER_NAME);
+        let before_dir_aces = win_sandbox::dacl_ace_count(&root).expect("dacl_ace_count(root)");
+        let before_worker_aces =
+            win_sandbox::dacl_ace_count(&staged).expect("dacl_ace_count(staged)");
+        let pdf = fixture::sample(2);
+
+        let run_one = |page: u32| {
+            let (mut chan, endpoint) =
+                WorkerChannel::pair(Duration::from_millis(15)).expect("WorkerChannel::pair");
+            let deadline = Deadline::after(Duration::from_secs(12));
+            let mut child = host
+                .launch(endpoint, deadline)
+                .expect("concurrent host.launch (AppContainer) failed");
+            let mut ready = [0u8; 8];
+            let mut got = 0;
+            let start = Instant::now();
+            while got < ready.len() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                match chan.read(&mut ready[got..]) {
+                    Ok(0) => panic!("closed before READY (exit={:?})", child.try_wait()),
+                    Ok(n) => got += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => panic!("read READY failed: {e:?}"),
+                }
+            }
+            assert_eq!(ready, record::READY);
+
+            let mut req = Vec::with_capacity(8 + pdf.len());
+            req.extend_from_slice(&(pdf.len() as u32).to_le_bytes());
+            req.extend_from_slice(&page.to_le_bytes());
+            req.extend_from_slice(&pdf);
+            let mut sent = 0;
+            while sent < req.len() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                match chan.write(&req[sent..]) {
+                    Ok(0) => panic!("write returned 0"),
+                    Ok(n) => sent += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => panic!("write request failed: {e:?}"),
+                }
+            }
+            chan.shutdown_write().expect("shutdown_write");
+
+            let mut reply = Vec::new();
+            let mut chunk = [0u8; 65536];
+            loop {
+                assert!(start.elapsed() < Duration::from_secs(12));
+                match chan.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => reply.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => panic!("read reply failed: {e:?}"),
+                }
+            }
+            let code = loop {
+                if let Some(code) = child.try_wait().expect("try_wait") {
+                    break code;
+                }
+                assert!(start.elapsed() < Duration::from_secs(12));
+            };
+            assert_eq!(code, 0);
+            assert!(reply.len() >= 20);
+        };
+
+        for _ in 0..6 {
+            std::thread::scope(|s| {
+                let a = s.spawn(|| run_one(1));
+                let b = s.spawn(|| run_one(2));
+                a.join().unwrap();
+                b.join().unwrap();
+            });
+        }
+        assert_eq!(
+            win_sandbox::dacl_ace_count(&staged).expect("dacl_ace_count(staged) after"),
+            before_worker_aces,
+            "concurrent AppContainer renders leaked worker executable ACEs"
+        );
+        assert_eq!(
+            win_sandbox::dacl_ace_count(&root).expect("dacl_ace_count(root) after"),
+            before_dir_aces,
+            "concurrent AppContainer renders leaked parent directory ACEs"
         );
     }
 }
