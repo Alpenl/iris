@@ -920,6 +920,8 @@ fn validate_ui_command(command: &HostCommand) -> Result<(), ErrorCode> {
             }
         }
         CopyToClipboard { text: value } => validate_clipboard_text(value),
+        CopyImageToClipboard { image } if image.0 > 0 => Ok(()),
+        CopyImageToClipboard { .. } => Err(ErrorCode::InvalidArgument),
         SetOverlay { nodes } => overlay(nodes, true),
         OpenDockPanel { panel_id } => identifier(panel_id),
         SetDockPanel {
