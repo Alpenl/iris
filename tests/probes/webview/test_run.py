@@ -2,7 +2,9 @@
 import base64
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -11,6 +13,13 @@ import run
 
 
 class WebViewTest(unittest.TestCase):
+    def _require_node(self):
+        if shutil.which("node"):
+            return
+        if os.environ.get("CI"):
+            self.fail("node is required in CI for offline WebView script and GLB checks")
+        self.skipTest("node is not installed locally")
+
     def test_page_only_allows_its_own_script_and_embedded_model(self):
         html = run.page()
         self.assertEqual(html.count(b"<script>"), 1)
@@ -20,9 +29,15 @@ class WebViewTest(unittest.TestCase):
         self.assertIn(b"default-src 'none'", html)
         for forbidden in b"file:", b"http:", b"https:", b"unsafe-inline", b"unsafe-eval":
             self.assertNotIn(forbidden, html)
+
+    def test_page_script_syntax_under_node(self):
+        self._require_node()
+        html = run.page()
+        code = html.split(b"<script>")[1].split(b"</script>")[0]
         subprocess.run(["node", "--check", "-"], input=code, check=True, timeout=10)
 
     def test_actual_glb_decoder_under_node_without_dom(self):
+        self._require_node()
         report = run.probe("offline")
         self.assertEqual((report["vertices"], report["rejected"]), (12, 23))
         self.assertFalse(report["acceptance"])

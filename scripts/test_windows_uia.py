@@ -620,17 +620,25 @@ class WindowsUIATests(unittest.TestCase):
         self.binary.touch()
 
     def launch(self, *, timeout=False, leaked=False, code=0, output=OBSERVATIONS, helper_code=0, error="", m2=False,
-               shortcuts=False):
+               shortcuts=False, shortcut_import=False, devtools=False):
         player = MagicMock(pid=42)
         player.poll.return_value = None if (timeout or helper_code or error) else code
         player.wait.return_value = code
         self.player = player
 
         def automate(command, **kwargs):
+            if command == [self.binary, "--probe-video"]:
+                self.root = kwargs["cwd"]
+                self.assertFalse(any(key.startswith("IRIS_") for key in kwargs["env"]))
+                if devtools:
+                    return subprocess.CompletedProcess(
+                        command, 1, stdout=b"", stderr=b"iris-next-dev: the video probe requires its synthetic clip\n"
+                    )
+                return subprocess.CompletedProcess(command, 1, stdout=b"", stderr=b"usage: iris [options]\n")
             self.assertEqual(kwargs["cwd"], self.root)
             self.assertEqual(kwargs["env"]["IRIS_UIA_PID"], "42")
             self.assertNotIn("IRIS_SETTINGS", kwargs["env"])
-            self.assertEqual(kwargs["env"].get("IRIS_UIA_M2"), "1" if m2 or shortcuts else None)
+            self.assertEqual(kwargs["env"].get("IRIS_UIA_M2"), "1" if m2 or shortcuts or shortcut_import else None)
             if shortcuts:
                 self.assertEqual(command[-1], probe.shortcut_helper(importing=False))
             self.assertLess(len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2, 32767)
@@ -660,15 +668,25 @@ class WindowsUIATests(unittest.TestCase):
         ambient = {"IRIS_UIA_M2": "1", "SYSTEMROOT": str(self.binary.parent), "IRIS_UIA_PID": "99", "IRIS_SETTINGS": "real"}
         with patch.dict(probe.os.environ, ambient), patch.object(probe.sys, "platform", "win32"), \
              patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), \
-             patch.object(subprocess, "Popen", side_effect=launch_player), \
+             patch.object(subprocess, "Popen", side_effect=launch_player) as popen, \
              patch.object(subprocess, "run", side_effect=automate), \
              patch("builtins.print"):
-            if shortcuts:
+            self.popen = popen
+            if shortcut_import:
+                probe.run(self.binary, shortcut_import=True)
+            elif shortcuts:
                 probe.run(self.binary, shortcuts=True)
             elif m2:
                 probe.run(self.binary, m2=True)
             else:
                 probe.run(self.binary)
+
+    def test_ordinary_modes_reject_devtools_binary_before_starting_player(self):
+        for mode in ({}, {"m2": True}, {"shortcuts": True}, {"shortcut_import": True}):
+            with self.subTest(mode=mode), self.assertRaisesRegex(RuntimeError, "ordinary build without devtools"):
+                self.launch(devtools=True, **mode)
+            self.popen.assert_not_called()
+            self.assertFalse(self.root.exists())
 
     def test_isolated_ordinary_launch_and_teardown(self):
         self.launch()
@@ -746,10 +764,255 @@ class WindowsUIATests(unittest.TestCase):
             "Source-Button 'stop' '^停止点播并断开$'",
             "Wait-Iris 'photos-stopped'",
             "throw 'album retained'",
+            "Start-Sleep -Milliseconds 1500",
+            "$pause = Wait-Iris 'active-status'",
+            "Write-IrisNode $pause 'observed'",
+            "$pause = Get-IrisFocus 'more' '更多' $false",
         ):
             self.assertIn(expected, code)
         self.assertNotIn("palette-row-0", code)
         self.assertLess(len(subprocess.list2cmdline(["powershell", "-Command", code]).encode("utf-16-le")) // 2, 32000)
+
+    def test_source_probe_validate_checks_every_observation_in_order(self):
+        if __package__:
+            from . import probe_sources_uia as sources
+        else:
+            import probe_sources_uia as sources
+        addr = "http://127.0.0.1:43210/dav/"
+        for stage, dev in (("pointer", False), ("photos", False), ("photos", True),
+                           ("live", False), ("split", False), ("split", True)):
+            expected = sources.expected_observations(stage, address=None if stage == "pointer" else addr, dev_source=dev)
+            rows = [f"42 {line}" for line in expected]
+            sources.validate(42, stage, "\n".join(rows), address=None if stage == "pointer" else addr, dev_source=dev)
+            for idx in range(len(rows)):
+                for bad in (rows[:idx] + rows[idx + 1:], rows[:idx] + [rows[idx], rows[idx]] + rows[idx + 1:],
+                            rows[:idx] + ["43 " + expected[idx]] + rows[idx + 1:]):
+                    with self.subTest(stage=stage, dev=dev, idx=idx), self.assertRaises(RuntimeError):
+                        sources.validate(42, stage, "\n".join(bad),
+                                         address=None if stage == "pointer" else addr, dev_source=dev)
+            # Only matching the final two lines is rejected when earlier steps are omitted.
+            with self.assertRaises(RuntimeError):
+                sources.validate(42, stage, "\n".join(rows[-2:]),
+                                 address=None if stage == "pointer" else addr, dev_source=dev)
+
+    def test_source_probe_photos_records_write_disconnect_and_late_requests(self):
+        import http.client
+        from http.server import ThreadingHTTPServer
+        from threading import Thread
+        if __package__:
+            from . import probe_sources_uia as sources
+        else:
+            import probe_sources_uia as sources
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        directory = sources.Directory(root, "photos")
+        (root / "approved").write_bytes(b"")
+        target = directory.files["photo-00.png"]
+        etag = '"' + sources.digest(target) + '"'
+
+        # 1. Write disconnect in `photos` is recorded as an error rather than swallowed.
+        handler_cls = sources.handler(directory)
+
+        class BrokenWriter:
+            def write(self, _data):
+                raise BrokenPipeError("simulated client disconnect")
+
+        fake_req = MagicMock()
+        fake_req.path = "/dav/photo-00.png"
+        fake_req.headers = {"If-Match": etag, "Range": f"bytes=0-{len(target) - 1}"}
+        fake_req.wfile = BrokenWriter()
+        handler_cls.do_GET(fake_req)
+        self.assertEqual(directory.errors, ["unexpected disconnect"])
+        with self.assertRaisesRegex(RuntimeError, "unexpected disconnect"):
+            directory.verify()
+
+        # 2. Late request arriving after `stopped` marker is denied (403) and fails verify().
+        directory2 = sources.Directory(root, "photos")
+        (root / "stopped").write_bytes(b"")
+        with ThreadingHTTPServer(("127.0.0.1", 0), sources.handler(directory2)) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+                try:
+                    conn.request("GET", "/dav/photo-00.png",
+                                 headers={"If-Match": etag, "Range": f"bytes=0-{len(target) - 1}"})
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 403)
+                finally:
+                    conn.close()
+            finally:
+                server.shutdown()
+                thread.join(timeout=3)
+        self.assertEqual(directory2.errors, ["object"])
+        with self.assertRaisesRegex(RuntimeError, "object"):
+            directory2.verify()
+
+    def test_source_probe_ordinary_enforces_devtools_verify_profile_and_cleans_up_on_popen_error(self):
+        if __package__:
+            from . import probe_sources_uia as sources
+            from . import probe_batch4_webdav_v02 as webdav
+            from .official_packages import legacy
+        else:
+            import probe_sources_uia as sources
+            import probe_batch4_webdav_v02 as webdav
+            from official_packages import legacy
+
+        project = webdav.REPO_ROOT / "plugins/bundled/webdav"
+        pkg = self.binary.with_name("iris.webdav-v0.0.14.irisplugin")
+        pkg.write_bytes(legacy.packed({name: (project / name).read_bytes() for name in ("plugin.js", "plugin.json")}))
+
+        ambient = {"SYSTEMROOT": str(self.binary.parent)}
+
+        # 1. Ordinary mode rejects a devtools binary before spawning a player.
+        devtools_res = subprocess.CompletedProcess(
+            [self.binary, "--probe-video"], 1, stdout=b"",
+            stderr=b"iris-next-dev: the video probe requires its synthetic clip\n",
+        )
+        with patch.dict(sources.os.environ, ambient), \
+             patch.object(sources.base.subprocess, "run", return_value=devtools_res), \
+             patch.object(sources.subprocess, "Popen") as popen:
+            for stage, kw in (("pointer", {}), ("photos", {"webdav_package": pkg})):
+                with self.subTest(stage=stage), self.assertRaisesRegex(RuntimeError, "ordinary build without devtools"):
+                    sources.exercise(self.binary, stage, **kw)
+            popen.assert_not_called()
+
+        # 2. Popen raising OSError still runs server.shutdown() and joins the HTTP thread.
+        shutdown_called = []
+        orig_shutdown = sources.ThreadingHTTPServer.shutdown
+
+        def spy_shutdown(srv):
+            shutdown_called.append(True)
+            return orig_shutdown(srv)
+
+        ordinary_ok = subprocess.CompletedProcess(
+            [self.binary, "--probe-video"], 1, stdout=b"", stderr=b"usage: iris [options]\n"
+        )
+        with patch.dict(sources.os.environ, ambient), \
+             patch.object(sources.base.subprocess, "run", return_value=ordinary_ok), \
+             patch.object(sources.ThreadingHTTPServer, "shutdown", spy_shutdown), \
+             patch.object(sources.subprocess, "Popen", side_effect=OSError("spawn failed")):
+            with self.assertRaisesRegex(OSError, "spawn failed"):
+                sources.exercise(self.binary, "pointer")
+        self.assertEqual(shutdown_called, [True])
+
+        # 3. Ordinary source mode checks --verify-profile on root/profile and fails when verify fails;
+        #    also verifies clip.y4m is the sole file in <root>/media and split samples live in <root>/samples.
+        for verify_rc in (0, 1):
+            seen = {"verify_cmds": [], "sample_dir": None, "media_entries": None}
+
+            def fake_samples(dest):
+                seen["sample_dir"] = dest.name
+                dest.mkdir()
+                (dest / "bare.mp4").write_bytes(b"mp4-data")
+                (dest / "voice.m4a").write_bytes(b"m4a-data")
+
+            def fake_run(cmd, **kwargs):
+                if "--probe-video" in cmd:
+                    return ordinary_ok
+                if "--init-profile" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="iris-next: profile initialized\n", stderr="")
+                if "--verify-profile" in cmd:
+                    seen["verify_cmds"].append([str(c) for c in cmd])
+                    return subprocess.CompletedProcess(
+                        cmd, verify_rc,
+                        stdout=b"iris-next: profile verified\n" if verify_rc == 0 else b"",
+                        stderr=b"" if verify_rc == 0 else b"iris-next-dev: selected profile already in use\n",
+                    )
+                raise AssertionError(f"unexpected subprocess.run: {cmd}")
+
+            player = MagicMock(pid=77)
+            player.poll.return_value = 0
+            player.wait.return_value = 0
+
+            def fake_popen(cmd, **kwargs):
+                root = kwargs["cwd"]
+                seen["media_entries"] = [p.name for p in (root / "media").iterdir()]
+                return player
+
+            def fake_command(_cmd, _root, env, _timeout):
+                return "\n".join(
+                    f"77 {line}" for line in sources.expected_observations(
+                        "split", address=env["IRIS_LOOPBACK"], dev_source=False
+                    )
+                )
+
+            with self.subTest(verify_rc=verify_rc), \
+                 patch.dict(sources.os.environ, ambient), \
+                 patch.object(sources.samples, "generate", side_effect=fake_samples), \
+                 patch.object(sources.Directory, "verify"), \
+                 patch.object(sources.base.subprocess, "run", side_effect=fake_run), \
+                 patch.object(sources.webdav.subprocess, "run", side_effect=fake_run), \
+                 patch.object(sources.subprocess, "run", side_effect=fake_run), \
+                 patch.object(sources.subprocess, "Popen", side_effect=fake_popen), \
+                 patch.object(sources.profile, "_command", side_effect=fake_command), \
+                 patch("builtins.print"):
+                if verify_rc == 0:
+                    sources.exercise(self.binary, "split", webdav_package=pkg)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "profile lease or integrity verification failed"):
+                        sources.exercise(self.binary, "split", webdav_package=pkg)
+            self.assertEqual(seen["sample_dir"], "samples")
+            self.assertEqual(seen["media_entries"], ["clip.y4m"])
+            self.assertEqual(len(seen["verify_cmds"]), 1)
+            self.assertIn("--verify-profile", seen["verify_cmds"][0])
+            self.assertEqual(Path(seen["verify_cmds"][0][2]).name, "profile")
+
+    def test_source_install_development_enforces_sole_media_clip_fixture_layout(self):
+        if __package__:
+            from . import probe_source_install as source_install
+            from . import probe_batch4_webdav_v02 as webdav
+            from .official_packages import legacy
+        else:
+            import probe_source_install as source_install
+            import probe_batch4_webdav_v02 as webdav
+            from official_packages import legacy
+
+        project = webdav.REPO_ROOT / "plugins/bundled/webdav"
+        pkg = self.binary.with_name("iris.webdav-v0.0.14.irisplugin")
+        pkg.write_bytes(legacy.packed({name: (project / name).read_bytes() for name in ("plugin.js", "plugin.json")}))
+        candidate = webdav.checked_webdav_candidate(pkg)
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        # 1. Root-level clip.y4m is rejected before calling iris.
+        wrong_clip = root / "clip.y4m"
+        probe.write_clip(wrong_clip)
+        with patch.object(source_install.profile, "_inspect") as inspect_mock:
+            with self.assertRaisesRegex(ValueError, "media/clip.y4m"):
+                source_install.launch(self.binary, root, {}, wrong_clip, candidate=candidate,
+                                      development=True, initialize=lambda *_: None)
+            inspect_mock.assert_not_called()
+
+        # 2. Extra file alongside clip.y4m in <root>/media is rejected.
+        media = root / "media"
+        media.mkdir()
+        clip = media / "clip.y4m"
+        probe.write_clip(clip)
+        extra = media / "bare.mp4"
+        extra.write_bytes(b"extra")
+        with patch.object(source_install.profile, "_inspect") as inspect_mock:
+            with self.assertRaisesRegex(ValueError, "contain only clip.y4m"):
+                source_install.launch(self.binary, root, {}, clip, candidate=candidate,
+                                      development=True, initialize=lambda *_: None)
+            inspect_mock.assert_not_called()
+
+        # 3. Sole regular clip.y4m in <root>/media succeeds and passes it to --dev-profile.
+        extra.unlink()
+
+        def fake_inspect(_exe, _parent, _env, fixture, _mode):
+            fixture.mkdir()
+            return {"library": 0, "progress": 0}
+
+        with patch.object(source_install.profile, "_inspect", side_effect=fake_inspect):
+            args, meta, report = source_install.launch(
+                self.binary, root, {}, clip, candidate=candidate,
+                development=True, initialize=lambda *_: self.fail("ordinary path"),
+            )
+        self.assertEqual(args[1], "--dev-profile")
+        self.assertEqual(args[3], clip)
+        self.assertEqual(report["source_installation"], "devtools-third-party")
+        self.assertEqual(meta["IRIS_SOURCE_ID"], "trial.directory")
 
 
 if __name__ == "__main__":

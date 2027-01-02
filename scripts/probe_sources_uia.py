@@ -45,7 +45,7 @@ class Directory:
         self.events = []
         self.errors = []
         self.chunks = []
-        sample = root / "media"
+        sample = root / "samples"
         if stage == "split":
             for name in ("bare.mp4", "voice.m4a"):
                 data = (sample / name).read_bytes()
@@ -152,8 +152,7 @@ def handler(folder):
             try:
                 self.wfile.write(data)
             except (ConnectionError, OSError):
-                if folder.stage != "photos":
-                    folder.errors.append("unexpected disconnect")
+                folder.errors.append("unexpected disconnect")
 
     return Server
 
@@ -263,6 +262,8 @@ STEPS = r"""
         Invoke-IrisButton $row
         Invoke-IrisButton (Get-IrisFocus 'more' '更多' $true)
         $null = Wait-Iris 'zoom-out' { (Find-IrisNode 'video-rotate') -and !(Find-IrisNode 'video-geometry') }
+        Send-IrisKey 27
+        $pause = Get-IrisFocus 'more' '更多' $false
     } else {
         Invoke-IrisButton $pause
         $null = Get-IrisFocus 'transport' '播放' $false
@@ -298,6 +299,9 @@ STEPS = r"""
             if ($list -and $list.FindAll($scope,$cond).Count -ne 0) { throw 'album retained' }
             # With nothing open the column always stays, so it has no switch.
             if (Find-IrisNode 'tools') { throw 'column can be hidden' }
+            Start-Sleep -Milliseconds 1500
+            Assert-IrisOwner $window
+            if (Find-IrisNode 'photo-image') { throw 'photos resumed' }
         } elseif ($case -ceq 'split') {
             Source-Button 'video' '\.mp4'
             Source-Button 'choose-audio' '^选择独立音轨'
@@ -334,10 +338,74 @@ STEPS = r"""
             Mark 'stopped'
             if ($case -ceq 'live') { Start-Sleep -Milliseconds 2300 }
         }
+        $pause = Wait-Iris 'active-status' {
+            $status = Find-IrisNode 'media-status'
+            if ($status -and $status.Current.ControlType -eq $types::StatusBar -and
+                $status.Current.Name -ceq '已停止点播并断开来源。') { $status }
+        }
+        Write-IrisNode $pause 'observed'
     }
     Assert-IrisOwner $window
     [Console]::WriteLine(('{0} verified {1}' -f $player.Id,$case))
 """
+
+
+def expected_observations(stage, *, address=None, dev_source=False):
+    def focus(control, label):
+        return f"{control} ControlType.Button {label} focus=True"
+
+    def palette_pick(query, control, label):
+        return [
+            focus("open-palette", "命令面板"),
+            "dialog ControlType.Window 命令面板 background=hidden",
+            "palette-search ControlType.Edit 搜索命令和设置 focus=True",
+            f"text {query}",
+            focus(control, label),
+        ]
+
+    if stage == "pointer":
+        rows = [
+            focus("transport", "暂停"),
+            "volume ControlType.Slider 音量 0/30/100",
+            focus("screen", "退出全屏"),
+            *palette_pick("zoom_in", "palette-zoom_in", "放大画面"),
+            focus("more", "更多"),
+            focus("more", "更多"),
+            *palette_pick("zoom_out", "palette-zoom_out", "缩小画面"),
+            focus("more", "更多"),
+            focus("more", "更多"),
+        ]
+    elif stage in {"photos", "split", "live"}:
+        if not address:
+            raise ValueError("source stage validation requires loopback address")
+        rows = [
+            focus("transport", "暂停"),
+            focus("transport", "播放"),
+        ]
+        if dev_source:
+            rows.extend(palette_pick("插件中心", "palette-plugins", "插件中心"))
+        rows.extend([
+            *palette_pick("webdav", "palette-sources", "浏览来源"),
+            f"text {address}",
+        ])
+        if stage == "split":
+            rows.extend([
+                focus("transport", "暂停"),
+                focus("transport", "播放"),
+                "position ControlType.Slider 播放进度 0/8/12",
+            ])
+        rows.extend([
+            *palette_pick("webdav", "palette-sources", "浏览来源"),
+            "media-status ControlType.StatusBar 已停止点播并断开来源。 observed",
+        ])
+    else:
+        raise ValueError(f"unknown stage {stage!r}")
+    rows.extend([f"verified {stage}", "nodes removed"])
+    return rows
+
+
+def validate(pid, stage, output, *, address=None, dev_source=False):
+    base._compare(pid, output, expected_observations(stage, address=address, dev_source=dev_source))
 
 
 def helper():
@@ -363,12 +431,16 @@ def exercise(binary, stage, *, webdav_package=None, dev_source=False):
         candidate = webdav.checked_webdav_candidate(webdav_package)
     with tempfile.TemporaryDirectory(prefix="iris-src-") as temp:
         root = Path(temp).resolve()
-        if stage in {"split", "live"}:
-            samples.generate(root / "media")
-        directory = Directory(root, stage)
-        clip = root / "clip.y4m"
-        base.write_clip(clip)
         env = base.environment("windows", root, os.environ)
+        if not dev_source:
+            base.require_ordinary(binary, root, env)
+        if stage in {"split", "live"}:
+            samples.generate(root / "samples")
+        directory = Directory(root, stage)
+        media = root / "media"
+        media.mkdir()
+        clip = media / "clip.y4m"
+        base.write_clip(clip)
         args, metadata, report = [binary, clip], {}, {}
         if candidate:
             args, metadata, report = install.launch(
@@ -379,20 +451,20 @@ def exercise(binary, stage, *, webdav_package=None, dev_source=False):
         with ThreadingHTTPServer(("127.0.0.1", 0), handler(directory)) as server:
             address = f"http://127.0.0.1:{server.server_port}/dav/"
             thread = Thread(target=server.serve_forever, daemon=True)
+            player = None
             thread.start()
-            player = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.DEVNULL,
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
+                player = subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 settings = dict(env, **metadata, IRIS_UIA_PID=str(player.pid), IRIS_UIA_STAGE=stage,
                                 IRIS_UIA_M2="1", IRIS_LOOPBACK=address)
                 output = profile._command(
                     [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command", helper()],
                     root, settings, 45,
                 )
-                if player.wait(timeout=4) or output.splitlines()[-2:] != [
-                    f"{player.pid} verified {stage}", f"{player.pid} nodes removed"
-                ]:
+                if player.wait(timeout=4):
                     raise RuntimeError("incomplete UIA run")
+                validate(player.pid, stage, output, address=address, dev_source=dev_source)
             except RuntimeError as error:
                 events = directory.events
                 raise RuntimeError(
@@ -400,12 +472,20 @@ def exercise(binary, stage, *, webdav_package=None, dev_source=False):
                     f"GETs={len(events) - events.count('list')}, violations={len(directory.errors)}"
                 ) from None
             finally:
-                if player.poll() is None:
+                if player is not None and player.poll() is None:
                     player.kill()
                     player.wait(timeout=5)
                 server.shutdown()
                 thread.join(timeout=3)
         directory.verify()
+        if candidate and not dev_source:
+            verified = subprocess.run(
+                [binary, "--profile-dir", root / "profile", "--verify-profile"],
+                cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
+            )
+            if (verified.returncode != 0 or verified.stdout != b"iris-next: profile verified\n"
+                    or b"iris-next-dev:" in verified.stderr):
+                raise RuntimeError("profile lease or integrity verification failed")
         if any(root.glob("iris-next-dev-*")):
             raise RuntimeError("source session not cleaned up")
         mode = report.get("source_installation", "ordinary")

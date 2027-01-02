@@ -302,6 +302,13 @@ class SlideshowUIA(unittest.TestCase):
 
         def run(command, **kwargs):
             root = check(command, kwargs)
+            if command == [binary, "--probe-video"]:
+                self.assertFalse(any(key.startswith("IRIS_") for key in kwargs["env"]))
+                if fault == "devtools":
+                    return subprocess.CompletedProcess(
+                        command, 1, stdout=b"", stderr=b"iris-next-dev: the video probe requires its synthetic clip\n"
+                    )
+                return subprocess.CompletedProcess(command, 1, stdout=b"", stderr=b"usage: iris [options]\n")
             self.assertEqual(command[0], self.root / "System32/WindowsPowerShell/v1.0/powershell.exe")
             self.assertEqual(command[1:-1], ["-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command"])
             self.assertEqual(command[-1], probe.helper())
@@ -326,9 +333,17 @@ class SlideshowUIA(unittest.TestCase):
         env = {"SYSTEMROOT": str(self.root), "IRIS_SETTINGS": "private", "IRIS_UIA_PID": "999"}
         with patch.dict(probe.os.environ, env), patch.object(probe.sys, "platform", "win32"), \
              patch.object(subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), \
-             patch.object(subprocess, "Popen", side_effect=spawn), patch.object(subprocess, "run", side_effect=run), \
+             patch.object(subprocess, "Popen", side_effect=spawn) as popen, \
+             patch.object(subprocess, "run", side_effect=run), \
              patch("builtins.print"):
+            self.popen = popen
             probe.run(binary)
+
+    def test_devtools_binary_is_rejected_before_launching_slideshow(self):
+        with self.assertRaisesRegex(RuntimeError, "ordinary build without devtools"):
+            self.exercise("devtools")
+        self.popen.assert_not_called()
+        self.assertFalse(self.temp.exists())
 
     def test_disposable_inputs_process_watchdog_and_clean_exit(self):
         self.exercise()

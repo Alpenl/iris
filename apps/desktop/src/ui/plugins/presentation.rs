@@ -222,6 +222,7 @@ pub(super) fn reading(
 ) -> Stateful<Div> {
     vstack(12.)
         .id(id)
+        .accessibility_id(id)
         .role(Role::Group)
         .aria_label(label)
         .w_full()
@@ -1302,7 +1303,6 @@ impl Desktop {
         } else if let Some(Readout::Notification(text, _)) = &page.readout {
             dialog.child(
                 reading("plugins-notification", text.clone(), &page.list, t)
-                    .accessibility_id("plugins-notification")
                     .role(Role::Status)
                     .child(paragraph(text.clone(), false, t)),
             )

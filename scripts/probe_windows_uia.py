@@ -1578,6 +1578,20 @@ def run(binary: Path, *, m2=False, local_accessibility=False, shortcuts=False, s
         print("Verified M2 Tab order, audio controls, queue shortcuts and chapter navigation")
 
 
+def require_ordinary(binary: Path, root: Path, env: dict[str, str]):
+    """Reject a devtools binary before launching an ordinary Windows UIA trial."""
+    probe = subprocess.run(
+        [binary, "--probe-video"],
+        cwd=root,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=15,
+    )
+    if probe.returncode == 0 or probe.stdout or b"usage: iris " not in probe.stderr:
+        raise RuntimeError("an ordinary build without devtools is required")
+
+
 def _window(binary, *, m2, private=None, importing=None):
     local = private is not None
     shortcut = importing is not None
@@ -1589,6 +1603,9 @@ def _window(binary, *, m2, private=None, importing=None):
         script = local_helper(private=private) if local else UIA
     with tempfile.TemporaryDirectory(prefix="iris-uia-") as temp:
         root = Path(temp).resolve()
+        env = environment("windows", root, os.environ)
+        if not local:
+            require_ordinary(binary, root, env)
         if importing:
             if __package__:
                 from . import probe_library_uia as library
@@ -1607,7 +1624,6 @@ def _window(binary, *, m2, private=None, importing=None):
             chapters = root / "Iris 章节 #2.mka"
             write_chapters(chapters)
             inputs.append(chapters)
-        env = environment("windows", root, os.environ)
         shell = Path(env["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         streams = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         player = subprocess.Popen([binary, *inputs], cwd=root, env=env, **streams)
