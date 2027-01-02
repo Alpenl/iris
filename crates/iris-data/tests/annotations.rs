@@ -1048,3 +1048,252 @@ fn publish_immutable_rejects_hard_linked_existing_work_file() {
     drop(fs::remove_file(&alias));
     assert_eq!(db.note(saved.id()).unwrap().markdown(), "immutable body");
 }
+
+#[test]
+fn ir040_counterexample_before_commit_rechecks_work_file_stamps_for_save_and_append() {
+    use iris_core::annotations::Addition;
+    use std::cell::Cell;
+
+    // 1. Draft::save_checked: external replacement of newly published .md in TOCTOU window
+    //    between publish_doc and SQLite tx.commit() must abort commit and preserve open draft.
+    let (_tmp, profile) = temp_profile();
+    let mut db = Database::open(&profile).unwrap();
+    let mut draft = new_draft(&db, NoteTarget::General, "fresh unsaved body");
+    let works = profile.works_dir().unwrap();
+    let tampered = Cell::new(false);
+    let displaced = _tmp.path().join("displaced-save.md");
+    let save_res = draft.save_checked(&mut db, || {
+        if !tampered.get()
+            && let Some(md) = fs::read_dir(&works)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|e| e == "md"))
+        {
+            tampered.set(true);
+            fs::rename(&md, &displaced).unwrap();
+            fs::write(&md, b"externally tampered before commit").unwrap();
+        }
+        Ok(())
+    });
+    assert!(tampered.get(), "hook must trigger after publish_doc");
+    assert_eq!(save_res.err(), Some(DbError::Stale));
+    assert_eq!(db.drafts().unwrap().open.len(), 1);
+    assert_eq!(db.drafts().unwrap().open[0].markdown, "fresh unsaved body");
+    assert!(db.search_notes("").unwrap().matches.is_empty());
+
+    // 2. Database::append_note: external replacement of newly published .md in TOCTOU window
+    //    must abort commit and keep prior note revision intact.
+    let (_tmp2, profile2) = temp_profile();
+    let mut db2 = Database::open(&profile2).unwrap();
+    let saved = save_note(&mut db2, NoteTarget::General, "original note");
+    let works2 = profile2.works_dir().unwrap();
+    let orig_md = fs::read_dir(&works2)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "md"))
+        .unwrap();
+    let target = saved.append_target().unwrap();
+    let tampered2 = Cell::new(false);
+    let displaced2 = _tmp2.path().join("displaced-append.md");
+    let append_res = db2.append_note(target, Addition::Minutes("extra line".into()), || {
+        if !tampered2.get()
+            && let Some(new_md) = fs::read_dir(&works2)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|e| e == "md") && p != &orig_md)
+        {
+            tampered2.set(true);
+            fs::rename(&new_md, &displaced2).unwrap();
+            fs::write(&new_md, b"tampered append target").unwrap();
+        }
+        Ok(())
+    });
+    assert!(
+        tampered2.get(),
+        "hook must trigger after append publish_doc"
+    );
+    assert_eq!(append_res, Err(DbError::Stale));
+    assert_eq!(db2.note(saved.id()).unwrap().markdown(), "original note");
+    assert_eq!(db2.note(saved.id()).unwrap().revision(), saved.revision());
+
+    // 3. Draft::save_checked: tampering with the previous revision's .md in the before_commit
+    //    window (after publish_doc and verified_stamp) aborts the commit with Stale.
+    let (_tmp_prev, profile_prev) = temp_profile();
+    let mut db_prev = Database::open(&profile_prev).unwrap();
+    let saved_prev = save_note(&mut db_prev, NoteTarget::General, "original note");
+    let works_prev = profile_prev.works_dir().unwrap();
+    let orig_prev_md = find_work(&profile_prev, "md");
+    let mut edit = saved_prev.edit().unwrap();
+    edit.markdown = "edited body".to_owned();
+    let tampered_prev = Cell::new(false);
+    let displaced_prev = _tmp_prev.path().join("displaced-prev.md");
+    let edit_res = edit.save_checked(&mut db_prev, || {
+        if !tampered_prev.get()
+            && fs::read_dir(&works_prev)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| {
+                    let p = e.path();
+                    p.extension().is_some_and(|ext| ext == "md") && p != orig_prev_md
+                })
+        {
+            tampered_prev.set(true);
+            fs::rename(&orig_prev_md, &displaced_prev).unwrap();
+            fs::write(&orig_prev_md, b"tampered previous doc").unwrap();
+        }
+        Ok(())
+    });
+    assert!(tampered_prev.get());
+    assert_eq!(edit_res.err(), Some(DbError::Stale));
+    // Restore original file so normal control below can read and commit cleanly.
+    fs::rename(&displaced_prev, &orig_prev_md).unwrap();
+    assert_eq!(
+        db_prev.note(saved_prev.id()).unwrap().markdown(),
+        "original note"
+    );
+
+    // 4. Database::append_note with Addition::Frame: tampering with the newly published .jpg
+    //    between publish_immutable and SQLite tx.commit() aborts the commit.
+    let (_tmp3, profile3) = temp_profile();
+    let mut db3 = Database::open(&profile3).unwrap();
+    let m = media(&db3);
+    let mut draft3 = new_draft(&db3, NoteTarget::Media(m), "draft with frame");
+    draft3.checkpoint(&mut db3).unwrap();
+    let draft_target = draft3.append_target(&db3).unwrap();
+    let works3 = profile3.works_dir().unwrap();
+    let tampered3 = Cell::new(false);
+    let displaced3 = _tmp3.path().join("displaced-frame.jpg");
+    let frame = Addition::Frame {
+        at: iris_core::history::TimeLink {
+            position_ms: 1000,
+            media: Some(sha(b"synthetic")),
+        },
+        jpeg: sample_jpeg().0,
+    };
+    let frame_res = db3.append_note(draft_target, frame, || {
+        if !tampered3.get()
+            && let Some(jpg) = fs::read_dir(&works3)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|e| e == "jpg"))
+        {
+            tampered3.set(true);
+            fs::rename(&jpg, &displaced3).unwrap();
+            fs::write(&jpg, b"tampered frame bytes").unwrap();
+        }
+        Ok(())
+    });
+    assert!(tampered3.get(), "hook must trigger after frame publish");
+    assert_eq!(frame_res, Err(DbError::Stale));
+    assert_eq!(db3.drafts().unwrap().open[0].markdown, "draft with frame");
+
+    // 5. Normal control: untouched work files commit cleanly in save_checked & append_note.
+    let committed = edit.save_checked(&mut db_prev, || Ok(())).unwrap();
+    assert_eq!(committed.markdown(), "edited body");
+    let append_ok = db_prev
+        .append_note(
+            committed.append_target().unwrap(),
+            Addition::Minutes("clean append".into()),
+            || Ok(()),
+        )
+        .unwrap();
+    let reloaded = db_prev.note(committed.id()).unwrap();
+    assert_eq!(reloaded.revision(), append_ok);
+    assert!(reloaded.markdown().contains("clean append"));
+}
+
+#[test]
+fn ir046_prepared_picture_and_staged_export_run_off_writer_and_honor_cancel_and_staleness() {
+    use iris_base::rt::CancelToken;
+    use iris_data::annotations::{PreparedExport, PreparedPicture, StagedExport};
+    use std::cell::Cell;
+
+    fn assert_send<T: Send>() {}
+    assert_send::<PreparedPicture>();
+    assert_send::<PreparedExport>();
+    assert_send::<StagedExport>();
+
+    let (_tmp, profile) = temp_profile();
+    let mut db = Database::open(&profile).unwrap();
+    let (jpeg, digest) = sample_jpeg();
+    let body = format!("note body\n\n![frame](attachment:{digest})\n");
+    let mut draft = new_draft(&db, NoteTarget::General, &body);
+    draft.attach(&db, &digest, &jpeg).unwrap();
+
+    // 1. PreparedPicture: prepare on writer, decode off-writer with CancelToken.
+    let prepared_pic = draft.prepare_picture(&db, &digest).unwrap();
+    let cancelled_pic = draft.prepare_picture(&db, &digest).unwrap();
+    let missing_pic = draft.prepare_picture(&db, &sha(b"absent")).unwrap();
+    let saved = draft.save(&mut db).unwrap();
+
+    // Decode succeeds with active token; missing returns Ok(None); cancelled returns Stale.
+    let live = CancelToken::new();
+    let img = prepared_pic.decode(&live).unwrap().unwrap();
+    assert!(img.width() > 0 && img.height() > 0);
+    assert!(missing_pic.decode(&live).unwrap().is_none());
+    let revoked = CancelToken::new();
+    revoked.cancel();
+    assert_eq!(cancelled_pic.decode(&revoked).err(), Some(DbError::Stale));
+
+    // 2. PreparedExport -> StagedExport -> publish:
+    //    (a) Cancel mid-stage leaves zero temp files and zero destination ZIP.
+    let out_dir = tempfile::tempdir().unwrap();
+    let out_root = out_dir.path().canonicalize().unwrap();
+    let cancel_zip = out_root.join("cancelled.zip");
+    let prepared_cancel = saved.prepare_export(&db, &cancel_zip).unwrap();
+    let calls = Cell::new(0usize);
+    assert_eq!(
+        prepared_cancel
+            .stage(|| {
+                let n = calls.get();
+                calls.set(n + 1);
+                n == 0
+            })
+            .err(),
+        Some(DbError::Stale)
+    );
+    assert_eq!(fs::read_dir(&out_root).unwrap().count(), 0);
+
+    //    (b) Dropping StagedExport without publish cleans up scratch file cleanly.
+    let dropped_zip = out_root.join("dropped.zip");
+    let staged_drop = saved
+        .prepare_export(&db, &dropped_zip)
+        .unwrap()
+        .stage(|| true)
+        .unwrap();
+    drop(staged_drop);
+    assert_eq!(fs::read_dir(&out_root).unwrap().count(), 0);
+
+    //    (c) Normal off-writer stage + publish writes exact valid ZIP with frame attachment.
+    let ok_zip = out_root.join("ok.zip");
+    let prepared_ok = saved.prepare_export(&db, &ok_zip).unwrap();
+    let staged_ok = prepared_ok.stage(|| true).unwrap();
+    let issues = staged_ok.publish(&db, || true).unwrap();
+    assert!(issues.is_empty());
+    let mut archive = zip::ZipArchive::new(Cursor::new(fs::read(&ok_zip).unwrap())).unwrap();
+    let mut original = String::new();
+    archive
+        .by_name("original.md")
+        .unwrap()
+        .read_to_string(&mut original)
+        .unwrap();
+    assert_eq!(original, body);
+    assert!(
+        archive
+            .by_name(&format!("attachments/{digest}.jpg"))
+            .is_ok()
+    );
+
+    //    (d) Stale revision between stage and publish fails with Conflict and leaves no ZIP.
+    let stale_zip = out_root.join("stale.zip");
+    let staged_stale = saved
+        .prepare_export(&db, &stale_zip)
+        .unwrap()
+        .stage(|| true)
+        .unwrap();
+    let mut edit = saved.edit().unwrap();
+    edit.markdown = "updated revision".to_owned();
+    edit.save(&mut db).unwrap();
+    assert_eq!(staged_stale.publish(&db, || true), Err(DbError::Conflict));
+    assert!(!stale_zip.exists());
+}

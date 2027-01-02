@@ -96,6 +96,60 @@ impl Editor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftKeyAction {
+    FocusNext,
+    FocusPrev,
+    Keep,
+    Discard,
+}
+
+fn classify_draft_key(
+    key: &str,
+    shift: bool,
+    is_held: bool,
+    input_focused: bool,
+    composing: bool,
+    has_modifier: bool,
+) -> Option<DraftKeyAction> {
+    if composing || has_modifier {
+        return None;
+    }
+    match key {
+        "tab" | "f6" => Some(if shift {
+            DraftKeyAction::FocusPrev
+        } else {
+            DraftKeyAction::FocusNext
+        }),
+        "escape" if !is_held => Some(DraftKeyAction::Discard),
+        "enter" if !is_held && input_focused => Some(DraftKeyAction::Keep),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinishDecision {
+    Ignore,
+    Keep,
+    Discard,
+}
+
+fn decide_finish(
+    is_keep: bool,
+    is_discard: bool,
+    target_current: bool,
+    composing: bool,
+    has_error: bool,
+) -> FinishDecision {
+    if is_discard {
+        return FinishDecision::Discard;
+    }
+    if is_keep && target_current && !composing && !has_error {
+        return FinishDecision::Keep;
+    }
+    FinishDecision::Ignore
+}
+
 impl Desktop {
     pub(super) fn open_feed_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = &mut self.feed else { return };
@@ -147,39 +201,42 @@ impl Desktop {
         let Some(editor) = &panel.editor else { return };
         let lane = editor.lane;
         let source = &panel.reading.source;
-        if panel.reading.active != lane
-            || !source.current(editor.version, editor.target)
-            || panel.reading.views[lane].locator(source) != Some(editor.target)
-        {
-            return;
-        }
+        let target_current = panel.reading.active == lane
+            && source.current(editor.version, editor.target)
+            && panel.reading.views[lane].locator(source) == Some(editor.target);
         let input = &editor.field.read(cx).draft;
-        if input.mark.is_some() {
-            return;
-        }
-        if origin == &editor.keep {
-            if input.error.is_some()
-                || panel.reading.views[lane]
+        let decision = decide_finish(
+            origin == &editor.keep,
+            origin == &editor.discard,
+            target_current,
+            input.mark.is_some(),
+            input.error.is_some(),
+        );
+        let focus_lane = match decision {
+            FinishDecision::Ignore => return,
+            FinishDecision::Discard => panel.reading.active,
+            FinishDecision::Keep => {
+                if panel.reading.views[lane]
                     .keep_draft(source, editor.target, &input.text)
                     .is_err()
-            {
-                return;
+                {
+                    return;
+                }
+                panel.status = Some(if input.text.is_empty() {
+                    self.appearance
+                        .label("已清除当前条目的草稿", "Draft cleared for this row")
+                } else {
+                    self.appearance
+                        .label("已在当前视图中保留草稿", "Draft kept in this view")
+                });
+                lane
             }
-            panel.status = Some(if input.text.is_empty() {
-                self.appearance
-                    .label("已清除当前条目的草稿", "Draft cleared for this row")
-            } else {
-                self.appearance
-                    .label("已在当前视图中保留草稿", "Draft kept in this view")
-            });
-        } else if origin != &editor.discard {
-            return;
-        }
+        };
         panel.editor = None;
         for i in 0..panel.count() {
             panel.scroll(i);
         }
-        window.focus(&panel.focus[lane], cx);
+        window.focus(&panel.focus[focus_lane], cx);
         self.sync_feed_previews(window, cx);
         cx.notify();
     }
@@ -194,31 +251,109 @@ impl Desktop {
             return;
         };
         let key = &event.keystroke;
-        if editor.field.read(cx).draft.mark.is_some()
-            || key.modifiers.platform
-            || key.modifiers.control
-            || key.modifiers.alt
-        {
+        let Some(action) = classify_draft_key(
+            key.key.as_str(),
+            key.modifiers.shift,
+            event.is_held,
+            editor.focus.is_focused(window),
+            editor.field.read(cx).draft.mark.is_some(),
+            key.modifiers.platform || key.modifiers.control || key.modifiers.alt,
+        ) else {
             return;
-        }
-        match key.key.as_str() {
-            "tab" | "f6" => {
+        };
+        match action {
+            DraftKeyAction::FocusNext | DraftKeyAction::FocusPrev => {
                 let chain = [&editor.focus, &editor.discard, &editor.keep];
                 let index = chain
                     .iter()
                     .position(|handle| handle.is_focused(window))
                     .unwrap_or(0);
-                let next = (index + if key.modifiers.shift { 2 } else { 1 }) % chain.len();
-                window.focus(chain[next], cx);
+                let step = if action == DraftKeyAction::FocusPrev {
+                    2
+                } else {
+                    1
+                };
+                window.focus(chain[(index + step) % chain.len()], cx);
             }
-            "escape" | "enter"
-                if !event.is_held && (key.key == "escape" || editor.focus.is_focused(window)) =>
-            {
-                self.finish_feed_draft(&editor.keep.clone(), window, cx)
-            }
-            _ => return,
+            DraftKeyAction::Keep => self.finish_feed_draft(&editor.keep.clone(), window, cx),
+            DraftKeyAction::Discard => self.finish_feed_draft(&editor.discard.clone(), window, cx),
         }
         window.prevent_default();
         cx.stop_propagation();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ir056_escape_discards_even_with_validation_error_while_enter_keeps_valid_focused_input() {
+        // Counterexample 1: Escape routes to Discard (never Keep), regardless of input focus.
+        assert_eq!(
+            classify_draft_key("escape", false, false, true, false, false),
+            Some(DraftKeyAction::Discard)
+        );
+        assert_eq!(
+            classify_draft_key("escape", false, false, false, false, false),
+            Some(DraftKeyAction::Discard)
+        );
+
+        // Counterexample 2: Validation error (e.g. >512B or control char) or stale target never
+        // traps Discard, while still blocking Keep.
+        assert_eq!(
+            decide_finish(false, true, true, false, true),
+            FinishDecision::Discard
+        );
+        assert_eq!(
+            decide_finish(false, true, false, false, true),
+            FinishDecision::Discard
+        );
+        assert_eq!(
+            decide_finish(true, false, true, false, true),
+            FinishDecision::Ignore
+        );
+        assert_eq!(
+            decide_finish(true, false, false, false, false),
+            FinishDecision::Ignore
+        );
+        assert_eq!(
+            decide_finish(true, false, true, true, false),
+            FinishDecision::Ignore
+        );
+
+        // Normal controls: Enter keeps when focused and valid; Tab/F6 cycle; composing/held/mods ignored.
+        assert_eq!(
+            classify_draft_key("enter", false, false, true, false, false),
+            Some(DraftKeyAction::Keep)
+        );
+        assert_eq!(
+            classify_draft_key("enter", false, false, false, false, false),
+            None
+        );
+        assert_eq!(
+            decide_finish(true, false, true, false, false),
+            FinishDecision::Keep
+        );
+        assert_eq!(
+            classify_draft_key("escape", false, true, true, false, false),
+            None
+        );
+        assert_eq!(
+            classify_draft_key("escape", false, false, true, true, false),
+            None
+        );
+        assert_eq!(
+            classify_draft_key("escape", false, false, true, false, true),
+            None
+        );
+        assert_eq!(
+            classify_draft_key("tab", false, false, true, false, false),
+            Some(DraftKeyAction::FocusNext)
+        );
+        assert_eq!(
+            classify_draft_key("f6", true, false, false, false, false),
+            Some(DraftKeyAction::FocusPrev)
+        );
     }
 }

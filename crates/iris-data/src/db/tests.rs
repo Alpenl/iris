@@ -505,19 +505,21 @@ fn clear_progress_and_recent_only_delete_their_namespaces_and_keep_schema_valid(
     let mut db = Database::open_current(&profile).unwrap();
     assert_eq!(db.clear_progress(s), Ok(2));
     assert_eq!(db.count_prefix(Collection::Progress, "progress/"), Ok(0));
-    assert_eq!(db.revision(), Ok(1));
+    assert_eq!(db.revision(), Ok(3));
     for k in ["folder-skip/v1/abc", "viewer-passage/v1/def"] {
         assert!(db.get(Collection::Progress, k).unwrap().is_some());
     }
     assert_eq!(db.clear_recent(s), Ok(1));
     assert_eq!(db.count_prefix(Collection::Queue, "recent/"), Ok(0));
+    assert_eq!(db.revision(), Ok(4));
     for k in ["selected", "download/1"] {
         assert!(db.get(Collection::Queue, k).unwrap().is_some());
     }
     assert_eq!(db.clear_progress(s), Ok(0));
+    assert_eq!(db.revision(), Ok(4));
     drop(db);
     let reopened = Database::open_current(&profile).unwrap();
-    assert_eq!(reopened.revision(), Ok(1));
+    assert_eq!(reopened.revision(), Ok(4));
     assert_eq!(reopened.list(Collection::Progress, "").unwrap().len(), 2);
     assert_eq!(reopened.list(Collection::Queue, "").unwrap().len(), 2);
 }
@@ -1138,13 +1140,65 @@ fn prefix_upper_bound_and_revision_resync_are_exact_across_utf8_boundaries() {
     assert_eq!(db.count_prefix(col, "\u{D7FF}"), Ok(1));
     assert_eq!(db.count_prefix(col, "\u{10FFFF}"), Ok(2));
     assert_eq!(db.delete_prefix(s, col, "\u{D7FF}"), Ok(1));
-    assert_eq!(db.revision(), Ok(2));
+    assert_eq!(db.revision(), Ok(3));
     assert_eq!(db.count_prefix(col, "\u{E000}"), Ok(1));
     assert_eq!(db.delete_prefix(s, col, "\u{10FFFF}"), Ok(2));
-    assert_eq!(db.revision(), Ok(2));
+    assert_eq!(db.revision(), Ok(4));
     assert_eq!(db.delete_prefix(s, col, "top/"), Ok(1));
-    assert_eq!(db.revision(), Ok(1));
-    assert_eq!(schema::inspect(&db.conn, p.id()), Ok((schema::VERSION, 1)));
+    assert_eq!(db.revision(), Ok(5));
+    assert_eq!(schema::inspect(&db.conn, p.id()), Ok((schema::VERSION, 5)));
+    // Deleting 0 matching rows is a no-op and leaves revision unchanged.
+    assert_eq!(db.delete_prefix(s, col, "top/"), Ok(0));
+    assert_eq!(db.revision(), Ok(5));
+}
+
+#[test]
+fn ir039_counterexample_deletes_never_roll_back_revision_or_allow_cas_aba() {
+    let (_dir, p) = setup();
+    let s = p.session_id();
+    let mut db = Database::open(&p).unwrap();
+    assert_eq!(
+        db.commit(s, &[put(Collection::Library, "base", b"1")]),
+        Ok(1)
+    );
+    assert_eq!(
+        db.commit(s, &[put(Collection::Queue, "recent/1", b"/missing/a.mkv")]),
+        Ok(2)
+    );
+    assert_eq!(db.set_favorite(s, "top.mkv", true), Ok(true));
+    assert_eq!(db.revision(), Ok(3));
+
+    // Deleting the highest-revision record must advance revision, never roll back to 2.
+    assert_eq!(db.set_favorite(s, "top.mkv", false), Ok(true));
+    let after_unfav = db.revision().unwrap();
+    assert!(
+        after_unfav > 3,
+        "state.revision rolled back or stalled: {after_unfav}"
+    );
+    assert_eq!(
+        schema::inspect(&db.conn, p.id()),
+        Ok((schema::VERSION, after_unfav))
+    );
+
+    // Subsequent commit must allocate a strictly greater revision (no CAS ABA reuse of 3).
+    let next_rev = db
+        .commit(s, &[put(Collection::Library, "after", b"2")])
+        .unwrap();
+    assert!(next_rev > after_unfav);
+    assert_eq!(
+        db.commit(s, &[change(Collection::Library, "after", Some(3), b"aba")]),
+        Err(DbError::Conflict)
+    );
+
+    // Deleting the new highest record via delete_prefix also advances monotonically.
+    assert_eq!(db.delete_prefix(s, Collection::Library, "after"), Ok(1));
+    let after_del = db.revision().unwrap();
+    assert!(after_del > next_rev);
+    drop(db);
+    assert_eq!(
+        Database::open_current(&p).unwrap().revision(),
+        Ok(after_del)
+    );
 }
 
 #[test]

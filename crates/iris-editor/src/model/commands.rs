@@ -336,10 +336,17 @@ impl Model {
             return true;
         }
         let saved_folds: Vec<_> = self.folds.iter().map(|&at| shift_in(&shifts, at)).collect();
+        let limit = self.text.len();
         let moved = self
             .selections
             .iter()
-            .map(|s| Selection::new(shift_in(&shifts, s.anchor), shift_in(&shifts, s.head)))
+            .map(|s| {
+                let delta = shift_by(&shifts, s.range().start);
+                Selection::new(
+                    s.anchor.saturating_add_signed(delta).min(limit),
+                    s.head.saturating_add_signed(delta).min(limit),
+                )
+            })
             .collect();
         let ok = self.apply(edits, Some((moved, self.primary)), Kind::Other);
         if ok && !saved_folds.is_empty() {

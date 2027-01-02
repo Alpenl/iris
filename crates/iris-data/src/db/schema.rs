@@ -108,7 +108,7 @@ pub(super) fn inspect(conn: &Connection, profile: u64) -> Result<(i64, u64), DbE
         "SELECT coalesce(max(revision),0) FROM records"
     };
     let highest: i64 = conn.prepare_cached(max_sql)?.query_row([], |r| r.get(0))?;
-    if from_sql_int(highest)? != revision {
+    if from_sql_int(highest)? > revision {
         return Err(DbError::Corrupt);
     }
     let bad_sql = "SELECT EXISTS(SELECT 1 FROM records r LEFT JOIN changes c USING(collection,key)
@@ -236,30 +236,6 @@ pub(super) fn prefix_upper_bound(prefix: &str) -> Option<String> {
     None
 }
 
-fn delete_tx(
-    conn: &mut Connection,
-    profile: u64,
-    before_commit: impl FnOnce() -> Result<(), DbError>,
-    run: impl FnOnce(&rusqlite::Transaction<'_>, i64) -> Result<(usize, bool), DbError>,
-) -> Result<usize, DbError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let current = sql_int(revision(&tx, profile)?)?;
-    let (deleted, hit_max) = run(&tx, current)?;
-    if deleted == 0 {
-        return Ok(0);
-    }
-    if hit_max {
-        // `changes` mirrors every `(collection, key, revision)` without multi-MB blobs.
-        let max_sql = "SELECT coalesce(max(revision),0) FROM changes";
-        let highest: i64 = tx.prepare_cached(max_sql)?.query_row([], |r| r.get(0))?;
-        let set_sql = "UPDATE state SET revision=?1 WHERE slot=1";
-        tx.prepare_cached(set_sql)?.execute([highest])?;
-    }
-    before_commit()?;
-    tx.commit()?;
-    Ok(deleted)
-}
-
 pub(super) fn delete_prefix(
     conn: &mut Connection,
     profile: u64,
@@ -267,33 +243,28 @@ pub(super) fn delete_prefix(
     prefix: &str,
     before_commit: impl FnOnce() -> Result<(), DbError>,
 ) -> Result<usize, DbError> {
-    delete_tx(conn, profile, before_commit, |tx, current| {
+    advance_tx(conn, profile, before_commit, |tx, _| {
         let upper = prefix_upper_bound(prefix);
         let (c_sql, r_sql) = if upper.is_some() {
             (
                 "DELETE FROM changes WHERE collection=?1 AND key>=?2 AND key<?3",
-                "DELETE FROM records WHERE collection=?1 AND key>=?2 AND key<?3 RETURNING revision",
+                "DELETE FROM records WHERE collection=?1 AND key>=?2 AND key<?3",
             )
         } else {
             (
                 "DELETE FROM changes WHERE collection=?1 AND key>=?2",
-                "DELETE FROM records WHERE collection=?1 AND key>=?2 RETURNING revision",
+                "DELETE FROM records WHERE collection=?1 AND key>=?2",
             )
         };
         let (mut chg, mut rec) = (tx.prepare_cached(c_sql)?, tx.prepare_cached(r_sql)?);
-        let mut rows = if let Some(end) = upper.as_deref() {
+        let deleted = if let Some(end) = upper.as_deref() {
             chg.execute(params![collection, prefix, end])?;
-            rec.query(params![collection, prefix, end])?
+            rec.execute(params![collection, prefix, end])?
         } else {
             chg.execute(params![collection, prefix])?;
-            rec.query(params![collection, prefix])?
+            rec.execute(params![collection, prefix])?
         };
-        let (mut count, mut hit_max) = (0usize, false);
-        while let Some(row) = rows.next()? {
-            count += 1;
-            hit_max |= row.get::<_, i64>(0)? == current;
-        }
-        Ok((count, hit_max))
+        Ok((deleted, deleted > 0))
     })
 }
 
@@ -306,20 +277,15 @@ pub(super) fn delete_keys(
     if targets.is_empty() {
         return Ok(0);
     }
-    delete_tx(conn, profile, before_commit, |tx, current| {
+    advance_tx(conn, profile, before_commit, |tx, _| {
         let mut dc = tx.prepare_cached("DELETE FROM changes WHERE collection=?1 AND key=?2")?;
-        let r_sql = "DELETE FROM records WHERE collection=?1 AND key=?2 RETURNING revision";
-        let mut dr = tx.prepare_cached(r_sql)?;
-        let (mut deleted, mut hit_max) = (0usize, false);
+        let mut dr = tx.prepare_cached("DELETE FROM records WHERE collection=?1 AND key=?2")?;
+        let mut deleted = 0usize;
         for (col, key) in targets {
             dc.execute(params![col, key])?;
-            let q = dr.query_row(params![col, key], |r| r.get::<_, i64>(0));
-            if let Some(rev) = q.optional()? {
-                deleted += 1;
-                hit_max |= rev == current;
-            }
+            deleted += dr.execute(params![col, key])?;
         }
-        Ok((deleted, hit_max))
+        Ok((deleted, deleted > 0))
     })
 }
 

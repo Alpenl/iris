@@ -31,6 +31,7 @@ mod actions;
 mod keyboard;
 mod playlist;
 mod render;
+pub(in crate::ui) use render::PlaylistMenuTarget;
 #[cfg(test)]
 mod tests;
 
@@ -124,9 +125,19 @@ impl Gallery {
     pub(in crate::ui) fn playlist_path(&self, key: MediaKey, session: u64) -> Option<PathBuf> {
         self.lists.grants.path(session, key).cloned()
     }
+
+    pub(in crate::ui) fn validate_playlist_menu_target(
+        &self,
+        target: &PlaylistMenuTarget,
+    ) -> Option<usize> {
+        self.lists
+            .view
+            .as_ref()
+            .and_then(|view| view.validate_menu_target(target))
+    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Scope {
     profile: u64,
     session: u64,

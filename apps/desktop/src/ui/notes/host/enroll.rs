@@ -59,6 +59,7 @@ impl Desktop {
 
     pub(in crate::ui) fn clear_open_file(&mut self) {
         self.notes.opened = None;
+        self.notes.enrolling.clear();
     }
 
     pub(super) fn unlisted_file(&self) -> Option<(&Path, FileStamp)> {
@@ -146,7 +147,9 @@ impl Desktop {
         cx.spawn(async move |view, cx| {
             cx.background_executor().timer(PATIENCE).await;
             let _ = view.update(cx, |v, cx| {
-                if v.notes.enrolling.iter().any(|e| e.load == load) {
+                let has_entry = v.notes.enrolling.iter().any(|e| e.load == load);
+                if enrolling_notice_eligible(has_entry, v.player.is_current(load), v.player.phase())
+                {
                     let msg = v.appearance.label(
                         "文件较大，正在读取，读完就插入",
                         "This is a large file. It is being read and will be inserted shortly",
@@ -187,9 +190,20 @@ impl Desktop {
                 }
                 cx.notify();
             }
-            Err(error) => self.notify_notes(error.message(self.appearance.english()), true, cx),
+            Err(error) if enrolling_error_eligible(self.player.is_current(load)) => {
+                self.notify_notes(error.message(self.appearance.english()), true, cx);
+            }
+            Err(_) => {}
         }
     }
+}
+
+fn enrolling_notice_eligible(has_entry: bool, is_current: bool, phase: iris_app::Phase) -> bool {
+    has_entry && is_current && phase != iris_app::Phase::Closed
+}
+
+fn enrolling_error_eligible(is_current: bool) -> bool {
+    is_current
 }
 
 #[cfg(test)]
@@ -219,5 +233,52 @@ mod tests {
             opened.stamp_for(first, Path::new("relative/clip.mp4")),
             None
         );
+    }
+
+    #[test]
+    fn ir043_enrolling_cancel_and_current_load_guards_block_stale_notice_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let first_file = root.join("first.mp4");
+        let second_file = root.join("second.mp4");
+        std::fs::write(&first_file, b"a").unwrap();
+        std::fs::write(&second_file, b"b").unwrap();
+
+        let mut player = Player::default();
+        let first = player.open(first_file).unwrap().id();
+        let request = Request::default();
+        let token = request.token();
+        let mut enrolling = vec![Enrolling {
+            owner: (1, 1),
+            load: first,
+            waiting: Vec::new(),
+            _request: request,
+        }];
+
+        // Live current load is eligible for both 600ms notice and error toast.
+        assert!(enrolling_notice_eligible(
+            enrolling.iter().any(|e| e.load == first),
+            player.is_current(first),
+            player.phase()
+        ));
+        assert!(enrolling_error_eligible(player.is_current(first)));
+
+        // Switching media makes old load non-current -> blocks both notice and error toast.
+        let _second = player.open(second_file).unwrap().id();
+        assert!(!enrolling_notice_eligible(
+            enrolling.iter().any(|e| e.load == first),
+            player.is_current(first),
+            player.phase()
+        ));
+        assert!(!enrolling_error_eligible(player.is_current(first)));
+
+        // Clearing enrolling immediately cancels the underlying Request CancelToken.
+        assert!(!token.is_cancelled());
+        enrolling.clear();
+        assert!(token.is_cancelled());
+
+        // Closed phase blocks 600ms notice even if an entry somehow remained.
+        player.close();
+        assert!(!enrolling_notice_eligible(true, true, player.phase()));
     }
 }

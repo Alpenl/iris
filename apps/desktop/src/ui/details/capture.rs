@@ -6,10 +6,12 @@ use super::{
     photo::{ENCODE, destination},
 };
 use crate::platform::photo_actions::{
+    Clipboard,
     capture::{self, Capture, Content, Cues, Fonts, Format},
     clipboard_epoch,
 };
 use gpui::{Context, PathPromptOptions, Window};
+use iris_app::LoadId;
 use iris_base::rt::CancelToken;
 use std::{io::ErrorKind, path::PathBuf};
 
@@ -203,13 +205,12 @@ impl Desktop {
                         },
                         clip,
                     )) => {
-                        if let Some(Capture {
-                            content: Content::Clipboard(data),
-                            ..
-                        }) = clip
-                        {
-                            let _ = data.publish_frame(owner, &token, before, window, cx);
-                        }
+                        let deferred_clip = clip.and_then(|c| match c.content {
+                            Content::Clipboard(data) => {
+                                Some(DeferredClipboard::new(owner, before, data))
+                            }
+                            Content::File(_) => None,
+                        });
                         match content {
                             Content::Clipboard(data) => {
                                 dialog.status =
@@ -237,6 +238,7 @@ impl Desktop {
                                     dimensions: (width, height),
                                     bytes,
                                     captions,
+                                    clipboard: deferred_clip,
                                 };
                                 view.save_capture(prepared, default_dir, token, window, cx);
                             }
@@ -251,7 +253,7 @@ impl Desktop {
 
     fn save_capture(
         &self,
-        prepared: Prepared,
+        mut prepared: Prepared,
         default_dir: String,
         token: CancelToken,
         window: &mut Window,
@@ -323,11 +325,23 @@ impl Desktop {
                     }
                 }
             };
-            let _ = view.update(cx, |view, cx| {
-                if let Some(dialog) = view.share_details(&token) {
+            let _ = view.update_in(cx, |view, window, cx| {
+                let active = if let Some(dialog) = view.share_details(&token) {
                     dialog.status = status;
                     dialog.saved_size = saved.then_some(prepared.dimensions);
                     dialog.busy = false;
+                    true
+                } else {
+                    false
+                };
+                if active {
+                    if let Some((owner, before, data)) = prepared
+                        .clipboard
+                        .as_mut()
+                        .and_then(|clip| clip.take_if_saved(saved, view.command_owner(), &token))
+                    {
+                        let _ = data.publish_frame(owner, &token, before, window, cx);
+                    }
                     cx.notify();
                 }
             });
@@ -336,11 +350,46 @@ impl Desktop {
     }
 }
 
+/// Holds an auto-copy clipboard payload until `SaveFrame` finishes writing to
+/// disk; cancellation, save error, owner change, or revocation drops it without
+/// touching the system clipboard.
+struct DeferredClipboard<O, T> {
+    owner: O,
+    before: Option<u64>,
+    payload: Option<T>,
+}
+
+impl<O: Copy + PartialEq, T> DeferredClipboard<O, T> {
+    fn new(owner: O, before: Option<u64>, payload: T) -> Self {
+        Self {
+            owner,
+            before,
+            payload: Some(payload),
+        }
+    }
+
+    fn take_if_saved(
+        &mut self,
+        saved: bool,
+        live_owner: Option<O>,
+        token: &CancelToken,
+    ) -> Option<(O, Option<u64>, T)> {
+        if !saved || live_owner != Some(self.owner) || token.is_cancelled() {
+            self.payload = None;
+            return None;
+        }
+        self.payload
+            .take()
+            .map(|payload| (self.owner, self.before, payload))
+    }
+}
+
 struct Prepared {
     format: Format,
     dimensions: (u32, u32),
     bytes: Vec<u8>,
     captions: bool,
+    clipboard: Option<DeferredClipboard<LoadId, Clipboard>>,
 }
 
 impl Options {
@@ -353,5 +402,73 @@ impl Options {
             _ => label,
         };
         (name, caption)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ir045_deferred_clipboard_only_publishes_after_confirmed_save() {
+        let owner = 7u64;
+        let token = CancelToken::new();
+
+        // Counterexample 1: folder picker cancelled (saved=false) drops payload, never publishes.
+        let mut cancelled = DeferredClipboard::new(owner, Some(42), "frame-png");
+        assert!(
+            cancelled
+                .take_if_saved(false, Some(owner), &token)
+                .is_none()
+        );
+        // Cannot be released later even if retried with saved=true.
+        assert!(cancelled.take_if_saved(true, Some(owner), &token).is_none());
+
+        // Counterexample 2: disk save fails (AlreadyExists) -> never publishes clipboard.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let name = Format::Png.filename();
+        std::fs::write(root.join(name), b"existing").unwrap();
+        let fail_saved = destination(&root, name)
+            .and_then(|dest| capture::save(dest, b"png", &token))
+            .is_ok();
+        assert!(!fail_saved);
+        let mut on_err = DeferredClipboard::new(owner, Some(42), "frame-png");
+        assert!(
+            on_err
+                .take_if_saved(fail_saved, Some(owner), &token)
+                .is_none()
+        );
+
+        // Counterexample 3: playback owner changed or token cancelled -> never publishes.
+        let mut moved = DeferredClipboard::new(owner, Some(42), "frame-png");
+        assert!(moved.take_if_saved(true, Some(8u64), &token).is_none());
+        let revoked = CancelToken::new();
+        revoked.cancel();
+        let mut on_revoke = DeferredClipboard::new(owner, Some(42), "frame-png");
+        assert!(
+            on_revoke
+                .take_if_saved(true, Some(owner), &revoked)
+                .is_none()
+        );
+
+        // Normal control: real disk save succeeds + owner & token match -> releases once.
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh_root = fresh_dir.path().canonicalize().unwrap();
+        let ok_saved = capture::save(
+            destination(&fresh_root, name).unwrap(),
+            b"png-bytes",
+            &token,
+        )
+        .is_ok();
+        assert!(ok_saved);
+        assert_eq!(std::fs::read(fresh_root.join(name)).unwrap(), b"png-bytes");
+        let mut ok_clip = DeferredClipboard::new(owner, Some(99), "frame-png");
+        assert_eq!(
+            ok_clip.take_if_saved(ok_saved, Some(owner), &token),
+            Some((owner, Some(99), "frame-png"))
+        );
+        // Single-use: second release returns None.
+        assert!(ok_clip.take_if_saved(true, Some(owner), &token).is_none());
     }
 }

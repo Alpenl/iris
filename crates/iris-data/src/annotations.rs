@@ -7,6 +7,7 @@ use crate::{
 };
 use iris_base::{
     bounded_json, fs_util,
+    rt::CancelToken,
     text::{CaseInsensitiveNeedle, has_control_or_bidi, hex_encode},
 };
 use iris_core::{
@@ -573,7 +574,7 @@ impl Card {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
     card: Card,
@@ -611,6 +612,45 @@ impl Document {
         }
         Ok(text)
     }
+
+    fn verified_stamp(&self, db: &Database<'_>) -> Result<(PathBuf, fs_util::FileStamp)> {
+        let root = existing_works_for_read(db)?;
+        let path = root.join(self.file_name());
+        crate::profile::single_file(&path)
+            .map_err(|_| DbError::Corrupt)?
+            .ok_or(DbError::Corrupt)?;
+        let (text, stamp) = fs_util::read_stamped_utf8_bounded(&path, NOTE_BYTES)
+            .map_err(|_| DbError::Corrupt)?
+            .ok_or(DbError::Corrupt)?;
+        if sha(text.as_bytes()) != self.digest {
+            return Err(DbError::Corrupt);
+        }
+        fs_util::FileStamp::verify(&path, Some(&stamp)).map_err(|_| DbError::Stale)?;
+        Ok((path, stamp))
+    }
+}
+
+fn verify_work_stamps(
+    profile: &crate::Profile,
+    files: &[(PathBuf, fs_util::FileStamp)],
+) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let root = profile
+        .validated_works_dir()
+        .map_err(|_| DbError::Stale)?
+        .ok_or(DbError::Stale)?;
+    for (path, stamp) in files {
+        if path.parent() != Some(root.as_path()) {
+            return Err(DbError::Stale);
+        }
+        crate::profile::single_file(path)
+            .map_err(|_| DbError::Stale)?
+            .ok_or(DbError::Stale)?;
+        fs_util::FileStamp::verify(path, Some(stamp)).map_err(|_| DbError::Stale)?;
+    }
+    Ok(())
 }
 
 fn existing_works_for_read(db: &Database<'_>) -> Result<PathBuf> {
@@ -780,14 +820,16 @@ impl Note {
     }
 
     fn verify(&self, db: &Database<'_>) -> Result<()> {
-        check_session(db, self.session)?;
-        let cur = db.note(self.id())?;
-        (cur.revision == self.revision
-            && cur.doc.card == self.doc.card
-            && cur.doc.digest == self.doc.digest)
-            .then_some(())
-            .ok_or(DbError::Conflict)
+        verify_note_ref(db, self.session, self.revision, &self.doc)
     }
+}
+
+fn verify_note_ref(db: &Database<'_>, session: u64, revision: u64, doc: &Document) -> Result<()> {
+    check_session(db, session)?;
+    let cur = db.note(doc.card.id)?;
+    (cur.revision == revision && cur.doc.card == doc.card && cur.doc.digest == doc.digest)
+        .then_some(())
+        .ok_or(DbError::Conflict)
 }
 
 pub struct Draft {
@@ -943,24 +985,28 @@ impl Draft {
         let mut files = Vec::new();
         for digest in frames {
             let path = root.join(doc.card.frame_name(digest));
-            let stamp = fs_util::FileStamp::read(&path)?.ok_or(DbError::Stale)?;
-            read_frame(&root, &doc.card, digest)?.ok_or(DbError::Stale)?;
+            crate::profile::single_file(&path)
+                .map_err(|_| DbError::Corrupt)?
+                .ok_or(DbError::Stale)?;
+            let (bytes, stamp) = fs_util::read_stamped_file_bounded(&path, IMAGE_LIMIT)
+                .map_err(|err| match err.kind() {
+                    io::ErrorKind::InvalidInput | io::ErrorKind::IsADirectory => DbError::Corrupt,
+                    _ => DbError::from(err),
+                })?
+                .ok_or(DbError::Stale)?;
+            decode_frame(digest, &bytes)?;
+            fs_util::FileStamp::verify(&path, Some(&stamp)).map_err(|_| DbError::Stale)?;
             files.push((path, stamp));
         }
-        let path = root.join(doc.file_name());
-        let stamp = fs_util::FileStamp::read(&path)?.ok_or(DbError::Stale)?;
-        doc.contents(db)?;
-        files.push((path, stamp));
+        files.push(doc.verified_stamp(db)?);
         let key = self.card.id.key();
+        let profile = db.profile();
         db.commit_checked(
             self.session,
             &[change(Collection::Notes, &key, None, &index)],
             || {
                 preflight()?;
-                for (path, stamp) in &files {
-                    fs_util::FileStamp::verify(path, Some(stamp)).map_err(|_| DbError::Stale)?;
-                }
-                Ok(())
+                verify_work_stamps(profile, &files)
             },
         )?;
         Ok(())
@@ -1084,10 +1130,11 @@ impl Draft {
         }
         let (doc, index) = publish_doc(db, card, &self.markdown, files)?;
         let receipt = encode(&Checkpoint::Saved(doc.card.id))?;
+        let mut verified = Vec::with_capacity(2);
         if let Some(old) = &previous {
-            old.contents(db)?;
+            verified.push(old.verified_stamp(db)?);
         }
-        doc.contents(db)?;
+        verified.push(doc.verified_stamp(db)?);
         let (dk, ck) = (doc.card.id.key(), self.checkpoint.key());
         let ops = [
             change(Collection::Notes, &dk, expected, &index),
@@ -1098,7 +1145,11 @@ impl Draft {
                 &receipt,
             ),
         ];
-        let revision = db.commit_checked(self.session, &ops, || files.check())?;
+        let profile = db.profile();
+        let revision = db.commit_checked(self.session, &ops, || {
+            files.check()?;
+            verify_work_stamps(profile, &verified)
+        })?;
         self.card = doc.card.clone();
         (self.base, self.checkpoint_revision) = (Some(revision), Some(revision));
         Ok(Note {
@@ -1127,14 +1178,53 @@ impl Draft {
             Some(self.card.assets),
             &mut Publication::default(),
         )
+        .map(drop)
+    }
+
+    /// Validate session, digest and works root on the profile writer, returning
+    /// an off-writer token that reads and decodes the JPEG cooperatively.
+    pub fn prepare_picture(&self, db: &Database<'_>, digest: &str) -> Result<PreparedPicture> {
+        check_session(db, self.session)?;
+        valid_digest(digest).then_some(()).ok_or(DbError::Invalid)?;
+        Ok(PreparedPicture {
+            root: db.profile().works_dir()?,
+            card: self.card.clone(),
+            digest: digest.to_owned(),
+        })
     }
 
     /// The editor can hold a newer text than this draft, so the digest need
     /// not be referenced here. Only this note's own pictures can be selected.
     pub fn picture(&self, db: &Database<'_>, digest: &str) -> Result<Option<image::RgbaImage>> {
-        check_session(db, self.session)?;
-        valid_digest(digest).then_some(()).ok_or(DbError::Invalid)?;
-        decode_picture(db, &self.card, digest)
+        self.prepare_picture(db, digest)?
+            .decode(&CancelToken::new())
+    }
+}
+
+/// Verified off-writer handle to read and decode one note attachment without
+/// holding the profile writer thread.
+pub struct PreparedPicture {
+    root: PathBuf,
+    card: Card,
+    digest: String,
+}
+
+impl PreparedPicture {
+    pub fn decode(self, cancel: &CancelToken) -> Result<Option<image::RgbaImage>> {
+        (!cancel.is_cancelled())
+            .then_some(())
+            .ok_or(DbError::Stale)?;
+        let Some(bytes) = read_frame_bytes(&self.root, &self.card, &self.digest)? else {
+            return Ok(None);
+        };
+        (!cancel.is_cancelled())
+            .then_some(())
+            .ok_or(DbError::Stale)?;
+        let image = decode_frame(&self.digest, &bytes)?.into_rgba8();
+        (!cancel.is_cancelled())
+            .then_some(())
+            .ok_or(DbError::Stale)?;
+        Ok(Some(image))
     }
 }
 
@@ -1504,7 +1594,7 @@ fn publish_immutable(
     bytes: &[u8],
     frames: Option<NoteId>,
     publication: &mut Publication<'_>,
-) -> Result<()> {
+) -> Result<(PathBuf, fs_util::FileStamp)> {
     publication.check()?;
     let _guard = db.profile().publish_guard()?;
     db.writable_stamp()?;
@@ -1518,10 +1608,13 @@ fn publish_immutable(
         if !fs_util::has_single_link(&file).map_err(|_| DbError::Corrupt)? {
             return Err(DbError::Corrupt);
         }
-        return (file.metadata()?.len() == bytes.len() as u64
-            && fs_util::file_matches_bytes(file, bytes)?)
-        .then_some(())
-        .ok_or(DbError::Corrupt);
+        let meta = file.metadata()?;
+        let stamp = fs_util::FileStamp::from_file(&file, &meta)?;
+        if meta.len() != bytes.len() as u64 || !fs_util::file_matches_bytes(file, bytes)? {
+            return Err(DbError::Corrupt);
+        }
+        fs_util::FileStamp::verify(&destination, Some(&stamp)).map_err(|_| DbError::Stale)?;
+        return Ok((destination, stamp));
     }
     if let Some(owner) = frames {
         let prefix = format!("{}-", owner.key());
@@ -1555,11 +1648,13 @@ fn publish_immutable(
         }
         publication.check()
     })?;
+    let stamp = fs_util::FileStamp::published(&destination, file)?;
     if publication.authorize.is_some() {
-        let stamp = fs_util::FileStamp::published(&destination, file)?;
-        publication.created.push((destination, stamp, revision));
+        publication
+            .created
+            .push((destination.clone(), stamp, revision));
     }
-    Ok(())
+    Ok((destination, stamp))
 }
 
 fn decode_frame(expected: &str, bytes: &[u8]) -> Result<image::DynamicImage> {
@@ -1585,11 +1680,7 @@ pub enum FrameIssue {
     Damaged(String),
 }
 
-fn read_frame(
-    root: &Path,
-    card: &Card,
-    digest: &str,
-) -> Result<Option<(Vec<u8>, image::DynamicImage)>> {
+fn read_frame_bytes(root: &Path, card: &Card, digest: &str) -> Result<Option<Vec<u8>>> {
     let path = root.join(card.frame_name(digest));
     if crate::profile::single_file(&path)
         .map_err(|_| DbError::Corrupt)?
@@ -1597,12 +1688,18 @@ fn read_frame(
     {
         return Ok(None);
     }
-    let Some(bytes) =
-        fs_util::read_regular_file_bounded(&path, IMAGE_LIMIT).map_err(|err| match err.kind() {
-            io::ErrorKind::InvalidInput | io::ErrorKind::IsADirectory => DbError::Corrupt,
-            _ => DbError::from(err),
-        })?
-    else {
+    fs_util::read_regular_file_bounded(&path, IMAGE_LIMIT).map_err(|err| match err.kind() {
+        io::ErrorKind::InvalidInput | io::ErrorKind::IsADirectory => DbError::Corrupt,
+        _ => DbError::from(err),
+    })
+}
+
+fn read_frame(
+    root: &Path,
+    card: &Card,
+    digest: &str,
+) -> Result<Option<(Vec<u8>, image::DynamicImage)>> {
+    let Some(bytes) = read_frame_bytes(root, card, digest)? else {
         return Ok(None);
     };
     let pixels = decode_frame(digest, &bytes)?;
@@ -1635,21 +1732,39 @@ fn export_destination(db: &Database<'_>, path: &Path) -> Result<PathBuf> {
     }
 }
 
-impl Note {
-    /// The owning desktop window can lose its selection while the archive
-    /// is being assembled. Revocation drops the staging file. Recheck the
-    /// exact note, destination and caller after syncing, before publication.
-    pub fn export_checked(
-        &self,
-        db: &Database<'_>,
-        path: &Path,
-        mut active: impl FnMut() -> bool,
-    ) -> Result<Vec<FrameIssue>> {
+/// Verified snapshot of a note export assembled on the profile writer so
+/// heavy frame reads, ZIP writing, and `sync_all` can run off-writer.
+pub struct PreparedExport {
+    session: u64,
+    revision: u64,
+    doc: Document,
+    markdown: String,
+    own_media: Option<String>,
+    path: PathBuf,
+    target: PathBuf,
+    root: PathBuf,
+}
+
+/// A fully written, synced temporary ZIP archive ready for final revision
+/// verification and non-clobbering publication on the profile writer.
+/// Dropping without publishing safely cleans up only our own scratch file.
+pub struct StagedExport {
+    session: u64,
+    revision: u64,
+    doc: Document,
+    path: PathBuf,
+    target: PathBuf,
+    root: PathBuf,
+    staged: Staged,
+    issues: Vec<FrameIssue>,
+}
+
+impl PreparedExport {
+    /// Assemble and sync the ZIP archive off the profile writer, checking
+    /// `active()` before each attachment so cancellation aborts promptly.
+    pub fn stage(self, mut active: impl FnMut() -> bool) -> Result<StagedExport> {
         active().then_some(()).ok_or(DbError::Stale)?;
-        self.verify(db)?;
-        let (target, root) = (export_destination(db, path)?, db.profile().works_dir()?);
-        active().then_some(()).ok_or(DbError::Stale)?;
-        let mut staged = Staged::new(target.parent().ok_or(DbError::Invalid)?)?;
+        let mut staged = Staged::new(self.target.parent().ok_or(DbError::Invalid)?)?;
         let mut zip = ZipWriter::new(staged.file()?);
         let options = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Stored)
@@ -1661,19 +1776,7 @@ impl Note {
         };
         let refs = References::read(&self.markdown);
         let has_bare_times = refs.times.iter().any(|link| link.media.is_none());
-        // Use only the exact indexed revision. A same-name replacement at
-        // its old path is neither its content identity nor a file grant.
-        let own_media =
-            match self.target() {
-                NoteTarget::Media(key) if has_bare_times => LibraryIndex::entry(db, key)
-                    .ok()
-                    .and_then(|entry| match entry.location {
-                        Location::Local(file) => Some(hex_encode(&file.digest)),
-                        Location::Remote { .. } => None,
-                    }),
-                _ => None,
-            };
-        let unresolved_time_lines = if has_bare_times && own_media.is_none() {
+        let unresolved_time_lines = if has_bare_times && self.own_media.is_none() {
             References::timed_lines(&self.markdown)
                 .into_iter()
                 .filter_map(|(row, time)| time.media.is_none().then_some(row + 1))
@@ -1682,12 +1785,15 @@ impl Note {
             BTreeSet::new()
         };
         add("original.md", self.markdown.as_bytes())?;
-        add("note.md", refs.portable(own_media.as_deref()).as_bytes())?;
+        add(
+            "note.md",
+            refs.portable(self.own_media.as_deref()).as_bytes(),
+        )?;
         let (mut issues, mut available, frames) =
             (Vec::new(), FRAME_BUDGET, refs.frames().collect::<Vec<_>>());
         for &digest in &frames {
             active().then_some(()).ok_or(DbError::Stale)?;
-            match read_frame(&root, &self.doc.card, digest) {
+            match read_frame(&self.root, &self.doc.card, digest) {
                 Ok(None) => issues.push(FrameIssue::Missing(digest.to_owned())),
                 Err(DbError::Corrupt) => issues.push(FrameIssue::Damaged(digest.to_owned())),
                 Err(err) => return Err(err),
@@ -1716,16 +1822,87 @@ impl Note {
         };
         add("note.json", &encode(&summary)?)?;
         zip.finish().map_err(|_| DbError::Storage)?;
+        staged.file()?.sync_all()?;
+        active().then_some(()).ok_or(DbError::Stale)?;
+        Ok(StagedExport {
+            session: self.session,
+            revision: self.revision,
+            doc: self.doc,
+            path: self.path,
+            target: self.target,
+            root: self.root,
+            staged,
+            issues,
+        })
+    }
+}
+
+impl StagedExport {
+    /// Revalidate the exact note revision, works directory, destination path,
+    /// and caller activity under the profile publish guard before renaming.
+    pub fn publish(
+        self,
+        db: &Database<'_>,
+        mut active: impl FnMut() -> bool,
+    ) -> Result<Vec<FrameIssue>> {
         let _guard = db.profile().publish_guard()?;
-        staged.publish(&target, || {
-            self.verify(db)?;
-            (db.profile().works_dir()? == root
-                && export_destination(db, path)? == target
+        self.staged.publish(&self.target, || {
+            verify_note_ref(db, self.session, self.revision, &self.doc)?;
+            (db.profile().works_dir()? == self.root
+                && export_destination(db, &self.path)? == self.target
                 && active())
             .then_some(())
             .ok_or(DbError::Stale)
         })?;
-        Ok(issues)
+        Ok(self.issues)
+    }
+}
+
+impl Note {
+    /// Validate this note revision, export destination, and any media digest
+    /// binding on the profile writer so archive assembly can run off-writer.
+    pub fn prepare_export(&self, db: &Database<'_>, path: &Path) -> Result<PreparedExport> {
+        self.verify(db)?;
+        let (target, root) = (export_destination(db, path)?, db.profile().works_dir()?);
+        let refs = References::read(&self.markdown);
+        let has_bare_times = refs.times.iter().any(|link| link.media.is_none());
+        // Use only the exact indexed revision. A same-name replacement at
+        // its old path is neither its content identity nor a file grant.
+        let own_media =
+            match self.target() {
+                NoteTarget::Media(key) if has_bare_times => LibraryIndex::entry(db, key)
+                    .ok()
+                    .and_then(|entry| match entry.location {
+                        Location::Local(file) => Some(hex_encode(&file.digest)),
+                        Location::Remote { .. } => None,
+                    }),
+                _ => None,
+            };
+        Ok(PreparedExport {
+            session: self.session,
+            revision: self.revision,
+            doc: self.doc.clone(),
+            markdown: self.markdown.clone(),
+            own_media,
+            path: path.to_owned(),
+            target,
+            root,
+        })
+    }
+
+    /// The owning desktop window can lose its selection while the archive
+    /// is being assembled. Revocation drops the staging file. Recheck the
+    /// exact note, destination and caller after syncing, before publication.
+    pub fn export_checked(
+        &self,
+        db: &Database<'_>,
+        path: &Path,
+        mut active: impl FnMut() -> bool,
+    ) -> Result<Vec<FrameIssue>> {
+        active().then_some(()).ok_or(DbError::Stale)?;
+        let prepared = self.prepare_export(db, path)?;
+        let staged = prepared.stage(&mut active)?;
+        staged.publish(db, active)
     }
 }
 
@@ -1759,7 +1936,7 @@ impl Card {
         target: AppendTarget,
         item: Addition,
         publication: &mut Publication<'_>,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<(PathBuf, fs_util::FileStamp)>)> {
         let attachment = match &item {
             Addition::Frame { jpeg, .. } if jpeg.len() > IMAGE_LIMIT => return Err(DbError::Limit),
             Addition::Frame { jpeg, .. } => Some(sha(jpeg)),
@@ -1780,20 +1957,22 @@ impl Card {
             return Err(DbError::Limit);
         }
         body.insert_str(pos, &format!("{pre}{fragment}{suf}"));
-        if let (Addition::Frame { jpeg, .. }, Some(digest)) = (item, attachment) {
+        let frame = if let (Addition::Frame { jpeg, .. }, Some(digest)) = (item, attachment) {
             has_frame_ref(&body, &digest)
                 .then_some(())
                 .ok_or(DbError::Invalid)?;
             verify_jpeg(&digest, &jpeg)?;
-            publish_immutable(
+            Some(publish_immutable(
                 db,
                 &self.frame_name(&digest),
                 &jpeg,
                 Some(self.assets),
                 publication,
-            )?;
-        }
-        Ok(body)
+            )?)
+        } else {
+            None
+        };
+        Ok((body, frame))
     }
 }
 
@@ -1874,6 +2053,7 @@ impl Database<'_> {
             return Err(DbError::Stale);
         }
         let id = NoteId(target.note);
+        let mut verified = Vec::with_capacity(3);
         let (collection, key, value, body) = if let Some(draft) = target.draft {
             let checkpoint = NoteId(draft);
             let (card, base, text) = load_open_checkpoint(self, checkpoint, target.revision)?;
@@ -1890,10 +2070,15 @@ impl Database<'_> {
             if prior.as_ref().map(|r| r.revision) != base {
                 return Err(DbError::Conflict);
             }
-            if let Some(row) = prior {
-                verify_note_card(self, &note_key, &card, &row)?;
+            let old = prior
+                .as_ref()
+                .map(|row| verify_note_card(self, &note_key, &card, row))
+                .transpose()?;
+            let (text, frame) = card.appended(self, text, target, item, publication)?;
+            if let Some(old) = old {
+                verified.push(old.verified_stamp(self)?);
             }
-            let text = card.appended(self, text, target, item, publication)?;
+            verified.extend(frame);
             let encoded = encode(&Checkpoint::Open {
                 id: checkpoint,
                 card,
@@ -1914,19 +2099,25 @@ impl Database<'_> {
                 }
                 Ok(())
             })?;
-            let body =
+            let (body, frame) =
                 note.doc
                     .card
                     .appended(self, note.markdown.clone(), target, item, publication)?;
             let (doc, value) = publish_doc(self, note.doc.card.clone(), &body, publication)?;
             note.verify(self)?;
-            doc.contents(self)?;
+            verified.extend(frame);
+            verified.push(note.doc.verified_stamp(self)?);
+            verified.push(doc.verified_stamp(self)?);
             (Collection::Notes, id.key(), value, body)
         };
+        let profile = self.profile();
         let rev = self.commit_checked(
             target.session,
             &[change(collection, &key, Some(target.revision), &value)],
-            || publication.check(),
+            || {
+                publication.check()?;
+                verify_work_stamps(profile, &verified)
+            },
         )?;
         Ok((rev, body))
     }
