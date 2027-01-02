@@ -613,7 +613,7 @@ fn complete_favorite(
 }
 
 pub(in crate::ui) fn toggle_favorite(mode: startup::Mode, uri: String, cx: &mut App) {
-    if mode != startup::Mode::Normal {
+    if mode != startup::Mode::Normal || cx.global::<Windows>().quitting {
         return;
     }
     let pending = {
@@ -927,6 +927,7 @@ impl Windows {
                 raise_target(mode, &owner, cx, |v, w, cx| {
                     v.start_preset_transfer(export, w, cx)
                 });
+                Self::sync_settings_for(mode, Some(owner), None, cx);
             }
             SettingsCommand::SetGesture {
                 content,
