@@ -2,9 +2,10 @@
 //! actually produce a valid query and a complete ordering for each listing.
 use super::{
     Action, AuthMode, Desktop, Error, Folder, FolderNav, Mode, Panel, Session, SourceLease,
-    SourceOffer, message, resolve_folder_nav, session::Listing,
+    SourceOffer, message, resolve_folder_nav,
+    session::{Listing, RevokeDispatcher},
 };
-use crate::platform::credentials::SystemVault;
+use crate::platform::credentials::{CredentialVault, SystemVault};
 use gpui::{Context, Window};
 use iris_base::rt::CancelToken;
 use iris_plugin_host::webdav::{SourceInput, SourceOutput};
@@ -148,18 +149,18 @@ impl Desktop {
                 return;
             }
         };
+        let bg = cx.background_executor().clone();
         panel.loading = Some(cx.spawn_in(window, async move |weak, cx| {
             let ready = pending.recv().await;
-            let _ = weak.update_in(cx, |host, window, cx| {
+            let prepared = weak.update_in(cx, |host, window, cx| {
                 let profile = host.source_profile();
                 let Some(panel) = &mut host.sources else {
-                    return;
+                    return None;
                 };
                 if !panel.holds_source(&token) || panel.loading.is_none() {
-                    return;
+                    return None;
                 }
-                panel.loading = None;
-                let result = (|| {
+                let step = (|| {
                     let lease = panel.provider.as_ref().ok_or(Error::Cancelled)?;
                     if host.mode != Mode::Normal
                         || !lease.matches_window(profile, host.script_window_id)
@@ -174,8 +175,50 @@ impl Desktop {
                         return Err(Error::Response);
                     };
                     let review = panel.review.take().ok_or(Error::Cancelled)?;
-                    review.connect(lease, query, Arc::new(SystemVault::default()))
+                    review.prepare_connect(lease, query)
                 })();
+                match step {
+                    Ok(pending_conn) => Some(pending_conn),
+                    Err(error) => {
+                        panel.loading = None;
+                        panel.source_failed(error, host.appearance.english(), window, cx);
+                        None
+                    }
+                }
+            });
+            let Ok(Some(pending_conn)) = prepared else {
+                return;
+            };
+            let vault: Arc<dyn CredentialVault + Send + Sync> = Arc::new(SystemVault::default());
+            let revoke_bg = bg.clone();
+            let dispatcher: RevokeDispatcher = Arc::new(move |job| {
+                revoke_bg.spawn(async move { job() }).detach();
+            });
+            // Run OS credential vault I/O strictly off the GPUI main thread.
+            let mut connected = Some(
+                bg.spawn(async move { pending_conn.connect(vault, Some(dispatcher)) })
+                    .await,
+            );
+            let _ = weak.update_in(cx, |host, window, cx| {
+                let Some(result) = connected.take() else {
+                    return;
+                };
+                let profile = host.source_profile();
+                let Some(panel) = &mut host.sources else {
+                    return;
+                };
+                if !panel.holds_source(&token) || panel.loading.is_none() {
+                    return;
+                }
+                panel.loading = None;
+                let valid = panel.provider.as_ref().is_some_and(|lease| {
+                    host.mode == Mode::Normal
+                        && lease.matches_window(profile, host.script_window_id)
+                });
+                if !valid {
+                    panel.source_failed(Error::Cancelled, host.appearance.english(), window, cx);
+                    return;
+                }
                 match result {
                     Ok(session) => {
                         let folder = session.folder().clone();

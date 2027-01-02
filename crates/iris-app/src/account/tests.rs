@@ -390,7 +390,11 @@ fn expired_and_wrong_target_replies_are_never_installed_even_in_a_session() {
 fn no_vault_is_session_only_while_a_conflicting_slot_is_preserved() {
     let now = Instant::now();
     let mut account = profile();
-    for failure in [VaultError::ChangedOrUnreadable, VaultError::Unavailable] {
+    for failure in [
+        VaultError::ChangedOrUnreadable,
+        VaultError::SecretTooLong,
+        VaultError::Unavailable,
+    ] {
         let req = account
             .begin(Action::Login(GOOGLE), now, later(now))
             .unwrap();
@@ -410,11 +414,19 @@ fn no_vault_is_session_only_while_a_conflicting_slot_is_preserved() {
                 .finish(&req, Err(Error::Unavailable), now, |_| panic!())
                 .is_err()
         );
-        if failure == VaultError::Unavailable {
-            assert_eq!(result, Ok(Retention::SessionOnly));
-        } else {
-            assert_eq!(result, Err(Error::VaultConflict));
-            assert!(account.identity(now).is_none());
+        match failure {
+            VaultError::Unavailable | VaultError::SecretTooLong => {
+                assert_eq!(result, Ok(Retention::SessionOnly));
+                if failure == VaultError::SecretTooLong {
+                    let lease = account.lease(Authority::Iris(space(10)), now).unwrap();
+                    assert_eq!(lease.retention(), Retention::SessionOnly);
+                    assert!(account.logout().is_some());
+                }
+            }
+            VaultError::ChangedOrUnreadable => {
+                assert_eq!(result, Err(Error::VaultConflict));
+                assert!(account.identity(now).is_none());
+            }
         }
     }
     let lease = account.lease(Authority::Iris(space(10)), now).unwrap();

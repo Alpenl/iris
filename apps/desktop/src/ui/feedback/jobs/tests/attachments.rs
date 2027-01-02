@@ -41,7 +41,7 @@ fn cancelled_restore_and_picker_retry_keep_the_review_even_after_a_valid_image_s
     let mut details = iris_app::feedback::FeedbackDetails::default();
     assert!(details.attach_email("test@example.invalid"));
     details.environment = true;
-    let mut report = FeedbackPreview::with_details(author, &details, false).unwrap();
+    let mut report = FeedbackPreview::with_details(author, &details, &owner, false).unwrap();
     assert!(report.include_errors(&owner));
     let review = Arc::new(export::Review::new(report, Some(selected.png.clone())));
     let expected = &format!(
@@ -179,7 +179,8 @@ fn cancelled_restore_and_picker_retry_keep_the_review_even_after_a_valid_image_s
     let read = run(&fresh, drafts.request(Restore, None).unwrap());
     assert_eq!(drafts.accept(read, Restore, false), Ok(Storage::Reviewed));
     assert_eq!(drafts.shown(), Some(author));
-    let restored = FeedbackPreview::new(drafts.shown().unwrap()).unwrap();
+    let fresh_owner = diagnostics(Mode::Normal);
+    let restored = FeedbackPreview::new(drafts.shown().unwrap(), &fresh_owner).unwrap();
     export::Review::new(restored, None)
         .save(folder.path(), &CancelToken::new())
         .unwrap();

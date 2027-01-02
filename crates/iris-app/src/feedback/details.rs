@@ -153,7 +153,8 @@ mod tests {
                     d.remove_email();
                 }
                 d.environment = environment;
-                let mut review = FeedbackPreview::with_details(author, &d, english).unwrap();
+                let mut review =
+                    FeedbackPreview::with_details(author, &d, &owner, english).unwrap();
                 let before = review.text().to_owned();
                 assert_eq!(before.contains(address), contact);
                 assert_eq!(

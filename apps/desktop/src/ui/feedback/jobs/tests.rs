@@ -3,6 +3,7 @@
 use super::*;
 use crate::profile::{Pending, ProfileClient, ProfileWorker};
 use futures::executor::block_on;
+use iris_app::diagnostics::{Diagnostics, Scope};
 use iris_data::ProfileMode;
 use std::{fs, sync::mpsc, time::Duration};
 
@@ -10,10 +11,27 @@ mod attachments;
 
 type Reply = Pending<Result<Draft, DbError>>;
 
-fn queue(client: &ProfileClient, request: Request, token: CancelToken) -> Reply {
+fn queue_in(
+    client: &ProfileClient,
+    request: Request,
+    token: CancelToken,
+    window: WindowLive,
+) -> Reply {
     let (profile, session) = (client.profile_id(), client.session_id());
     client
-        .submit(move |db| request.run(db, profile, session, &token))
+        .submit(move |db| request.run(db, profile, session, &token, &window))
+        .unwrap()
+}
+
+fn queue(client: &ProfileClient, request: Request, token: CancelToken) -> Reply {
+    let owner = Diagnostics::new(Scope::Normal);
+    let window = owner.window_live();
+    let (profile, session) = (client.profile_id(), client.session_id());
+    client
+        .submit(move |db| {
+            let _keep_open = owner;
+            request.run(db, profile, session, &token, &window)
+        })
         .unwrap()
 }
 
@@ -52,8 +70,9 @@ fn a_reread_is_not_approval_and_a_late_restore_cannot_reinstate_a_peers_old_text
     let writer = start_worker(&root);
     let client = writer.client();
     let peer = writer.client();
+    let owner = Diagnostics::new(Scope::Normal);
     let mut drafts = Drafts::default();
-    let own = FeedbackPreview::new("当前未保存的文字").unwrap();
+    let own = FeedbackPreview::new("当前未保存的文字", &owner).unwrap();
     let first = run(&client, drafts.request(Retry, None).unwrap());
     let empty = first.revision();
     assert_eq!(drafts.accept(first, Retry, false), Ok(Storage::Empty));
@@ -149,7 +168,8 @@ fn replacing_a_draft_with_the_same_generation_and_length_requires_a_fresh_review
         drafts.accept(shown, ShowDraft, false),
         Ok(Storage::Reviewed)
     );
-    let current = FeedbackPreview::new("未保存的本次文字").unwrap();
+    let owner = Diagnostics::new(Scope::Normal);
+    let current = FeedbackPreview::new("未保存的本次文字", &owner).unwrap();
     let stale = [Restore, Replace, Delete].map(|cmd| drafts.request(cmd, Some(&current)).unwrap());
 
     // A restored file can legitimately carry the same counter. Retain
@@ -339,7 +359,7 @@ fn a_real_draft_and_text_export_keep_different_approved_fields() {
     );
     diagnostics.record_error(Fault::Decoder);
     assert!(diagnostics.current_local(&ticket.unwrap()));
-    let mut approved = FeedbackPreview::new("  原文与空格 🎬  ").unwrap();
+    let mut approved = FeedbackPreview::new("  原文与空格 🎬  ", &diagnostics).unwrap();
     assert!(approved.include_errors(&diagnostics));
     let initial = run(&first, Request::Read(None));
     let saved = run(
@@ -378,4 +398,43 @@ fn a_real_draft_and_text_export_keep_different_approved_fields() {
     let draft = run(&reopened.client(), Request::Read(None));
     assert_eq!(draft.text(), Some("  原文与空格 🎬  "));
     reopened.shutdown().unwrap();
+}
+
+#[test]
+fn closing_window_diagnostics_aborts_queued_draft_write_even_before_job_drop() {
+    let root = tempfile::tempdir().unwrap();
+    let writer = start_worker(&root);
+    let client = writer.client();
+    let initial = run(&client, Request::Read(None));
+    let saved = run(
+        &client,
+        Request::Replace(initial.revision(), Some("保留原草稿".into())),
+    );
+    let mut owner = Diagnostics::new(Scope::Normal);
+    let window_live = owner.window_live();
+    let (release, gate) = mpsc::channel();
+    let block = client
+        .submit(move |_| gate.recv_timeout(Duration::from_secs(5)).unwrap())
+        .unwrap();
+    // Simulate Desktop::stop calling diagnostics.close() while Job::drop has not yet run.
+    let job = Job {
+        token: CancelToken::new(),
+        command: Command::Replace,
+    };
+    let pending = queue_in(
+        &writer.client(),
+        Request::Replace(saved.revision(), Some("关窗后不应落盘的新草稿".into())),
+        job.token.clone(),
+        window_live,
+    );
+    owner.close();
+    release.send(()).unwrap();
+    block_on(block.recv()).unwrap();
+    assert!(matches!(finish(pending), Err(DbError::Stale)));
+    drop(job);
+    assert_eq!(
+        run(&writer.client(), Request::Read(None)).text(),
+        Some("保留原草稿")
+    );
+    writer.shutdown().unwrap();
 }

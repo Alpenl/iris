@@ -1,8 +1,9 @@
 //! macOS Keychain backend using direct Security.framework and CoreFoundation FFI.
 //! Never spawns the `security` CLI subprocess (no secret in argv/env).
 
-use super::MAX_ENVELOPE_BYTES;
-use iris_app::account::VaultError;
+use super::{MAX_ENVELOPE_BYTES, compare_and_delete_raw};
+use iris_app::account::{Id, VaultError};
+use iris_base::rt::CancelToken;
 use std::{ffi::c_void, ptr, slice};
 
 type CFTypeRef = *const c_void;
@@ -19,8 +20,10 @@ const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
 const ERR_SEC_SUCCESS: OSStatus = 0;
 const ERR_SEC_PARAM: OSStatus = -50;
+const ERR_SEC_AUTH_FAILED: OSStatus = -25293;
 const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
 const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
+const ERR_SEC_INTERACTION_NOT_ALLOWED: OSStatus = -25308;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -63,6 +66,8 @@ unsafe extern "C" {
     static kSecReturnData: CFStringRef;
     static kSecMatchLimit: CFStringRef;
     static kSecMatchLimitOne: CFStringRef;
+    static kSecUseAuthenticationUI: CFStringRef;
+    static kSecUseAuthenticationUIFail: CFStringRef;
 
     fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
     fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
@@ -140,19 +145,23 @@ fn base_query(namespace: &str, key: &str, capacity: CFIndex) -> Result<CfOwned, 
     let service = cf_string(namespace)?;
     let account = cf_string(key)?;
     // SAFETY: Linked Security framework constants are valid CFStringRefs.
+    // `kSecUseAuthenticationUIFail` prevents Keychain from presenting a blocking
+    // unlock/ACL modal and forces immediate `errSecInteractionNotAllowed` ->
+    // `VaultError::Unavailable` for clean `SessionOnly` degradation.
     unsafe {
         dict_set(&dict, kSecClass, kSecClassGenericPassword);
         dict_set(&dict, kSecAttrService, service.as_ptr());
         dict_set(&dict, kSecAttrAccount, account.as_ptr());
+        dict_set(&dict, kSecUseAuthenticationUI, kSecUseAuthenticationUIFail);
     }
     Ok(dict)
 }
 
 fn map_status(status: OSStatus) -> VaultError {
-    if status == ERR_SEC_PARAM {
-        VaultError::ChangedOrUnreadable
-    } else {
-        VaultError::Unavailable
+    match status {
+        ERR_SEC_PARAM => VaultError::ChangedOrUnreadable,
+        ERR_SEC_INTERACTION_NOT_ALLOWED | ERR_SEC_AUTH_FAILED => VaultError::Unavailable,
+        _ => VaultError::Unavailable,
     }
 }
 
@@ -168,8 +177,20 @@ fn set_secret_fields(dict: &CfOwned, data: &CfOwned) {
     }
 }
 
+pub(super) fn write_raw_cancellable(
+    namespace: &str,
+    key: &str,
+    payload: &[u8],
+    cancel: Option<&CancelToken>,
+) -> Result<(), VaultError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(VaultError::Unavailable);
+    }
+    write_raw(namespace, key, payload)
+}
+
 pub(super) fn write_raw(namespace: &str, key: &str, payload: &[u8]) -> Result<(), VaultError> {
-    let add_dict = base_query(namespace, key, 5)?;
+    let add_dict = base_query(namespace, key, 6)?;
     let data = cf_data(payload)?;
     set_secret_fields(&add_dict, &data);
     // SAFETY: `add_dict` is a valid CFDictionaryRef for SecItemAdd.
@@ -180,7 +201,7 @@ pub(super) fn write_raw(namespace: &str, key: &str, payload: &[u8]) -> Result<()
     if status != ERR_SEC_DUPLICATE_ITEM {
         return Err(map_status(status));
     }
-    let query = base_query(namespace, key, 3)?;
+    let query = base_query(namespace, key, 4)?;
     let updates = cf_dict(2)?;
     set_secret_fields(&updates, &data);
     // SAFETY: Both `query` and `updates` are valid CFDictionaryRefs.
@@ -191,7 +212,7 @@ pub(super) fn write_raw(namespace: &str, key: &str, payload: &[u8]) -> Result<()
 }
 
 pub(super) fn read_raw(namespace: &str, key: &str) -> Result<Option<Vec<u8>>, VaultError> {
-    let query = base_query(namespace, key, 5)?;
+    let query = base_query(namespace, key, 6)?;
     // SAFETY: Linked CoreFoundation/Security constants are valid CFTypeRefs.
     unsafe {
         dict_set(&query, kSecReturnData, kCFBooleanTrue);
@@ -231,12 +252,44 @@ pub(super) fn read_raw(namespace: &str, key: &str) -> Result<Option<Vec<u8>>, Va
 }
 
 pub(super) fn delete_raw(namespace: &str, key: &str) -> Result<bool, VaultError> {
-    let query = base_query(namespace, key, 3)?;
+    let query = base_query(namespace, key, 4)?;
     // SAFETY: `query` is a valid CFDictionaryRef for SecItemDelete.
     let status = unsafe { SecItemDelete(query.as_ptr()) };
     match status {
         ERR_SEC_SUCCESS => Ok(true),
         ERR_SEC_ITEM_NOT_FOUND => Ok(false),
         other => Err(map_status(other)),
+    }
+}
+
+pub(super) fn remove_if_matches(
+    namespace: &str,
+    key: &str,
+    expected: Id,
+) -> Result<bool, VaultError> {
+    compare_and_delete_raw(namespace, key, expected, read_raw, delete_raw)
+}
+
+#[cfg(test)]
+mod macos_tests {
+    use super::*;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
+    }
+
+    #[test]
+    fn macos_query_disables_blocking_auth_ui_and_maps_interaction_not_allowed() {
+        let query = base_query("org.iris.next.test", "v1:test", 6).unwrap();
+        let value = unsafe { CFDictionaryGetValue(query.as_ptr(), kSecUseAuthenticationUI) };
+        let expected = unsafe { kSecUseAuthenticationUIFail };
+        assert_eq!(value, expected);
+        assert_eq!(
+            map_status(ERR_SEC_INTERACTION_NOT_ALLOWED),
+            VaultError::Unavailable
+        );
+        assert_eq!(map_status(ERR_SEC_AUTH_FAILED), VaultError::Unavailable);
+        assert_eq!(map_status(ERR_SEC_PARAM), VaultError::ChangedOrUnreadable);
     }
 }

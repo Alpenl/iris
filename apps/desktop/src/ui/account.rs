@@ -53,12 +53,17 @@ impl VaultAdapter {
     ) -> Result<Retention, AccountError> {
         account.finish_response(request, response, now, |slot| {
             let stored = self.vault.store(slot, secret);
-            if stored != Err(VaultError::ChangedOrUnreadable) {
-                self.session
-                    .retain(|(s, _)| s.local != slot.local || s.authority != slot.authority);
-                if stored == Err(VaultError::Unavailable) {
+            match stored {
+                Ok(()) => {
+                    self.session
+                        .retain(|(s, _)| s.local != slot.local || s.authority != slot.authority);
+                }
+                Err(VaultError::Unavailable | VaultError::SecretTooLong) => {
+                    self.session
+                        .retain(|(s, _)| s.local != slot.local || s.authority != slot.authority);
                     self.session.push((slot, Secret(secret.to_vec())));
                 }
+                Err(VaultError::ChangedOrUnreadable) => {}
             }
             stored
         })
@@ -513,6 +518,38 @@ mod tests {
         );
         assert_eq!(adapter.logout(&mut account), Ok(Some(true)));
         assert_eq!(adapter.logout(&mut account), Ok(None));
+
+        // 3. Over-limit secret degrades cleanly to SessionOnly memory retention.
+        struct TooLongVault;
+        impl CredentialVault for TooLongVault {
+            fn store(&self, _: Slot, _: &[u8]) -> Result<(), VaultError> {
+                Err(VaultError::SecretTooLong)
+            }
+            fn load(&self, _: Slot) -> Result<Option<(Id, Vec<u8>)>, VaultError> {
+                Ok(None)
+            }
+            fn remove_if_matches(&self, _: Slot) -> Result<bool, VaultError> {
+                Ok(false)
+            }
+        }
+        let mut fallback = VaultAdapter::new(Box::new(TooLongVault));
+        let long_secret = vec![0xABu8; 3000];
+        assert_eq!(
+            login_google(&mut fallback, &mut account, 4, &long_secret),
+            Ok(Retention::SessionOnly)
+        );
+        let lease4 = account.lease(Authority::Iris(space), now).unwrap();
+        assert_eq!(lease4.retention(), Retention::SessionOnly);
+        assert_eq!(
+            fallback
+                .load_for_lease(&account, &lease4, Authority::Iris(space), now)
+                .unwrap()
+                .unwrap()
+                .0,
+            long_secret
+        );
+        assert_eq!(fallback.logout(&mut account), Ok(Some(true)));
+        assert_eq!(fallback.logout(&mut account), Ok(None));
     }
 
     #[test]
