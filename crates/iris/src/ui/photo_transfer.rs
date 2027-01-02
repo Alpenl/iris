@@ -426,6 +426,67 @@ impl WindowShell {
                 }))
     }
 
+    /// Copies the actual image bytes returned by a plugin to the native image clipboard.
+    pub(super) fn copy_plugin_image(
+        &mut self,
+        bytes: Vec<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let loc = self.ui_locale();
+        if !window.is_window_active() || self.settings().privacy_mode {
+            return;
+        }
+        let Some(board) = Clipboard::snapshot() else {
+            self.show_error_toast(loc.pick("剪贴板不可用", "Clipboard unavailable"), cx);
+            return;
+        };
+        self.photo_transfer.clipboard.cancel();
+        let epoch = self.app.privacy_epoch();
+        let flag = self.photo_transfer.clipboard.arm();
+        let cancelled = flag.clone();
+        let task = cx.background_executor().spawn(async move {
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            let rgba = photo_transfer::decode_clipboard_image(&bytes)?;
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            ClipboardData::image(&rgba)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let data = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.photo_transfer.clipboard.complete(&flag) {
+                    return;
+                }
+                if !window.is_window_active()
+                    || epoch != this.app.privacy_epoch()
+                    || this.settings().privacy_mode
+                {
+                    return;
+                }
+                let Some(data) = data else {
+                    this.show_error_toast(
+                        loc.pick("图片解码失败或图片过大", "Image is invalid or too large"),
+                        cx,
+                    );
+                    return;
+                };
+                if board.publish(window, data) {
+                    this.show_toast(loc.pick("图片已复制", "Image copied"), cx);
+                } else {
+                    this.show_error_toast(
+                        loc.pick("复制失败，剪贴板已更改或不可用", "Copy failed. Clipboard changed or unavailable."),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn copy_photo(
         &mut self,
         kind: CopyPhoto,
