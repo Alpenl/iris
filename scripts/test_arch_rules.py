@@ -278,6 +278,134 @@ class ArchitectureRuleEnforcementTests(unittest.TestCase):
                 "pub fn is_bidi_control(c: char) -> bool { matches!(c, '\\u{202B}') }",
             )
 
+    def test_cfg_const_fn_does_not_swallow_subsequent_production_code(self):
+        rel = Path("apps/desktop/src/demo.rs")
+        for header in (
+            "#[cfg(test)]\nconst fn helper() -> usize { let x = 1; x }\n",
+            "#[cfg(test)]\npub const fn helper() -> usize { 42 }\n",
+            "#[cfg(test)]\npub(crate) const unsafe fn helper() -> usize { 42 }\n",
+            '#[cfg(test)]\npub(super) const extern "C" fn helper() -> usize { 42 }\n',
+            '#[cfg(test)]\n#[inline]\nconst unsafe extern "C" fn helper() -> usize { 42 }\n',
+            "#[cfg(test)]\npub(crate)const fn helper() -> usize { 42 }\n",
+        ):
+            with self.subTest(header=header):
+                bad_thread = header + "pub fn prod_bad() { let _ = std::thread::spawn(|| {}); }\n"
+                bad_lock = header + "pub fn prod_bad(m: &Mutex<u8>) { let _ = m.lock().unwrap(); }\n"
+                expected_line = header.count("\n") + 1
+                with self.assertRaises(AssertionError) as thread_ctx:
+                    CHECK.check_thread_spawns(rel, bad_thread)
+                self.assertIn(f"IRIS-ARCH-005 {rel.as_posix()}:{expected_line}:", str(thread_ctx.exception))
+                with self.assertRaises(AssertionError) as lock_ctx:
+                    CHECK.check_lock_poisoning(rel, bad_lock)
+                self.assertIn(f"IRIS-ARCH-004 {rel.as_posix()}:{expected_line}:", str(lock_ctx.exception))
+
+        # Module cycle following a #[cfg(test)] const fn must still be caught.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "demo/src"
+            src.mkdir(parents=True)
+            (src / "lib.rs").write_text("mod a;\nmod b;\n", encoding="utf-8")
+            (src / "a.rs").write_text(
+                "#[cfg(test)]\nconst fn helper() -> usize { 1 }\nuse crate::b;\n",
+                encoding="utf-8",
+            )
+            (src / "b.rs").write_text("use crate::a;\n", encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, r"IRIS-ARCH-003"):
+                CHECK.check_module_cycle_ratchet(root, baseline={})
+
+        # Control gate must still catch unguarded symbols after #[cfg(feature = "devtools")] const fn.
+        for devtools_header in (
+            '#[cfg(feature = "devtools")]\nconst fn flag() -> bool { true }\n',
+            '#[cfg(feature = "devtools")]\npub const unsafe fn flag() -> bool { true }\n',
+        ):
+            with self.subTest(devtools_header=devtools_header):
+                leaked = devtools_header + 'pub fn prod_leak() { let _ = std::env::var("IRIS_CONTROL"); }\n'
+                with self.assertRaises(AssertionError) as ctx:
+                    CHECK.check_control_gate("apps/desktop/src/demo.rs", leaked)
+                self.assertIn("IRIS-ARCH-008 apps/desktop/src/demo.rs:3:", str(ctx.exception))
+
+        # Normal controls: cfg(test) const items with braces, fn-prefixed const identifiers,
+        # and cfg(test) const fn containing test-only spawns/unwraps must still be stripped cleanly.
+        controls = (
+            "#[cfg(test)]\nconst CFG: S = S { a: 1 };\npub fn ok() {}\n",
+            "#[cfg(test)]\nconst _: () = { let _ = std::thread::spawn(|| {}); };\npub fn ok() {}\n",
+            "#[cfg(test)]\nconst fn_count: usize = { let _ = m.lock().unwrap(); 1 };\npub fn ok() {}\n",
+            "#[cfg(test)]\npub const r#fn: usize = { 1 };\npub fn ok() {}\n",
+            "#[cfg(test)]\nconst fn test_only() { let _ = std::thread::spawn(|| {}); let _ = m.lock().unwrap(); }\npub fn ok() {}\n",
+        )
+        for clean in controls:
+            with self.subTest(clean=clean):
+                CHECK.check_thread_spawns(rel, clean)
+                CHECK.check_lock_poisoning(rel, clean)
+
+    def test_disallowed_lint_suppression_whitespace_variants_and_controls(self):
+        rel = Path("apps/desktop/src/demo.rs")
+        negatives = (
+            "#[allow(clippy :: style)]\nfn f() {}\n",
+            "#[allow(clippy :: all)]\nfn f() {}\n",
+            "#[allow(clippy\n    ::\n    style)]\nfn f() {}\n",
+            "#[allow (clippy :: disallowed_methods)]\nfn f() {}\n",
+            "#[expect(clippy :: disallowed_types)]\nstruct S;\n",
+            "#![expect(\n    clippy::pedantic,\n    clippy :: all,\n)]\n",
+            "#[cfg_attr(all(), allow ( clippy :: style ))]\nfn f() {}\n",
+            "#[allow(clippy/*x*/::/*y*/all)]\nfn f() {}\n",
+        )
+        for bad in negatives:
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(AssertionError, r"IRIS-ARCH-006"):
+                    CHECK.check_disallowed_lint_suppressions(rel, bad)
+
+        positives = (
+            "#[allow(clippy::too_many_arguments)]\nfn ok() {}\n",
+            "#[allow(clippy :: too_many_arguments)]\nfn ok() {}\n",
+            "#[allow(clippy::style_custom)]\nfn ok() {}\n",
+            "fn disallow(x: usize) { let _ = x; }\n",
+            "// #[allow(clippy :: style)]\nconst S: &str = \"#[allow(clippy :: all)]\";\nfn ok() {}\n",
+        )
+        for good in positives:
+            with self.subTest(good=good):
+                CHECK.check_disallowed_lint_suppressions(rel, good)
+
+    def test_deny_targets_cover_every_supported_desktop_rust_target(self):
+        # Normal control: live repository passes with Linux x86_64 included.
+        CHECK.check_deny_targets(ROOT)
+        deny_text = (ROOT / "deny.toml").read_text(encoding="utf-8")
+        self.assertIn("x86_64-unknown-linux-gnu", deny_text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest_dst = root / "scripts/release/package_manifest.py"
+            manifest_dst.parent.mkdir(parents=True)
+            manifest_dst.write_bytes((ROOT / "scripts/release/package_manifest.py").read_bytes())
+
+            # Missing deny.toml fails closed.
+            with self.assertRaisesRegex(AssertionError, r"deny\.toml missing"):
+                CHECK.check_deny_targets(root)
+
+            # Counterexample: omitting x86_64-unknown-linux-gnu fails closed.
+            missing_linux = deny_text.replace('    "x86_64-unknown-linux-gnu",\n', "")
+            self.assertNotEqual(missing_linux, deny_text)
+            (root / "deny.toml").write_text(missing_linux, encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, r"x86_64-unknown-linux-gnu"):
+                CHECK.check_deny_targets(root)
+
+            # Counterexample: empty targets fails closed.
+            (root / "deny.toml").write_text("[graph]\ntargets = []\n", encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, r"non-empty \[graph\]\.targets"):
+                CHECK.check_deny_targets(root)
+
+            # Normal control: table-form target entries are accepted when complete.
+            (root / "deny.toml").write_text(
+                '[graph]\ntargets = [\n'
+                '    { triple = "aarch64-apple-darwin" },\n'
+                '    { triple = "x86_64-apple-darwin" },\n'
+                '    { triple = "x86_64-pc-windows-msvc" },\n'
+                '    { triple = "x86_64-unknown-linux-gnu" },\n'
+                ']\n',
+                encoding="utf-8",
+            )
+            CHECK.check_deny_targets(root)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,9 +31,16 @@ SCRIPT_INPUTS = {
     "CHANGELOG.md",
     "README.md",
     "README.zh-CN.md",
+    # tests/probes/site/preview.py (via test_site_preview.py) pins SECURITY.md
+    # reporting lines; check-project.py (IRIS-ARCH-009) checks docs/ARCHITECTURE.md
+    # section 6; test_official_packages.py checks docs/PRODUCT.md. documentation.yml
+    # does not run those gates.
+    "SECURITY.md",
+    "docs/ARCHITECTURE.md",
     "docs/DECISIONS.md",
     "docs/GOVERNANCE.md",
     "docs/PLUGIN_V2_ARCHITECTURE.md",
+    "docs/PRODUCT.md",
     "docs/TESTING.md",
     # tools/cli/sdk_reference.py reads these as release inputs. The separate
     # documentation workflow does not run scripts/test_sdk_reference.py.
@@ -58,7 +65,6 @@ SCRIPT_INPUTS = {
     "scripts/legacy_snapshot.py",
     "scripts/fixtures/iris-legacy-release.json",
     "scripts/fixtures/iris-next-resources.json",
-    "tests/probes/component/worker.rs",
     "scripts/iris_tasks.py",
     "scripts/iris_evidence.py",
     ".agents/skills/iris-task/SKILL.md",
@@ -126,8 +132,11 @@ def official_crates(source: bytes) -> tuple[str, ...]:
     raise ValueError("missing official source list")
 
 
-# These fixtures affect native programs, but never enter an official bundle.
+# These fixtures and native sandbox probes require platform builds (including
+# linux-native for Landlock/seccomp), but never enter an official bundle.
 WINDOW_FIXTURES = frozenset({
+    "scripts/test_component_probe.py",
+    "tests/probes/component/worker.rs",
     "tests/probes/media/generate.py", "tests/probes/media/timeline.mkv",
     "tests/probes/plugin_ui/command.js", "tests/probes/plugin_ui/panel.jsx",
     "tests/probes/plugin_ui/plugin.json",
@@ -143,13 +152,14 @@ def classify(paths: list[str], crates: tuple[str, ...]) -> Selection:
     for path in paths:
         if path in REBUILD_FILES or path.startswith(rebuild_dirs):
             return full_rebuild(f"Build input or check policy changed at {path!a}.")
+        if path in WINDOW_FIXTURES:
+            other = other or path
         # Match the top-level unittest discovery in check-project.py.
-        if path in SCRIPT_INPUTS or re.fullmatch(r"scripts/test_[A-Za-z0-9_]+\.py", path):
+        elif path in SCRIPT_INPUTS or re.fullmatch(r"scripts/test_[A-Za-z0-9_]+\.py", path):
             script = script or path
         elif path.isprintable() and re.fullmatch(r"(?:docs/.*|[^/]+)\.md", path):
             continue
-        elif (path in WINDOW_FIXTURES
-              or path.startswith(("scripts/", ".agents/", ".github/", "docs/", "examples/plugins/"))
+        elif (path.startswith(("scripts/", ".agents/", ".github/", "docs/", "examples/plugins/"))
               or (path.startswith("apps/desktop/src/ui/") and path.endswith(".rs"))):
             other = other or path
         else:

@@ -244,7 +244,7 @@ FROZEN_WEBDAV_CYCLE_EDGES = frozenset({("config", "modal"), ("modal", "config")}
 # No inherited UI cycle or disallowed-lint exemptions in the new workspace.
 KNOWN_UI_CYCLE_EDGES: frozenset[tuple[str, str]] = frozenset()
 DISALLOWED_LINT_SUPPRESSION_RE = re.compile(
-    r"(?:#\s*!?\s*\[\s*)?(?:allow|expect)\s*\([^)]*\b(?:(?:clippy::)?disallowed_[A-Za-z0-9_]+|clippy::(?:style|all))\b[^)]*\)",
+    r"(?:#\s*!?\s*\[\s*)?\b(?:allow|expect)\s*\([^)]*\b(?:(?:clippy\s*::\s*)?disallowed_[A-Za-z0-9_]+|clippy\s*::\s*(?:style|all))\b[^)]*\)",
     re.S,
 )
 
@@ -391,7 +391,9 @@ def find_matching_brace(sanitized_src: str, open_idx: int) -> int:
 CFG_TEST_ATTR_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 OUTER_ATTR_RE = re.compile(r"#\s*\[[^\]]*\]")
 SEMI_TERMINATED_ITEM_RE = re.compile(
-    r"(?:pub(?:\s*\([^)]*\))?\s+)?(?:use|type|const|static|extern\s+crate)\b"
+    r"(?:pub(?:\s*\([^)]*\)\s*|\s+))?"
+    r"(?:use|type|static|extern\s+crate|"
+    r"const(?!\s+(?:unsafe\s+)?(?:extern(?:\s*\"[^\"]*\"\s*|\s+))?fn\b))\b"
 )
 _CFG_ITEM_DELIM_RE = re.compile(r"[{};]")
 
@@ -1691,6 +1693,34 @@ def _dependency_version(spec) -> str | None:
     return None
 
 
+def check_deny_targets(root: Path):
+    """Ensure deny.toml [graph].targets covers every supported desktop Rust target."""
+    deny_path = root / "deny.toml"
+    manifest_path = root / "scripts/release/package_manifest.py"
+    _require(deny_path.is_file(), "deny.toml missing for cargo-deny target policy check")
+    _require(manifest_path.is_file(), "scripts/release/package_manifest.py missing for cargo-deny target policy check")
+    deny = tomllib.loads(deny_path.read_text(encoding="utf-8"))
+    manifest = runpy.run_path(str(manifest_path))
+    expected = set(manifest["RUST_TARGETS"].values())
+    raw_targets = deny.get("graph", {}).get("targets")
+    _require(
+        isinstance(raw_targets, list) and bool(raw_targets),
+        "deny.toml must define non-empty [graph].targets",
+    )
+    configured: set[str] = set()
+    for entry in raw_targets:
+        if isinstance(entry, str):
+            configured.add(entry)
+        elif isinstance(entry, dict) and isinstance(entry.get("triple"), str):
+            configured.add(entry["triple"])
+    missing = sorted(expected - configured)
+    _require(
+        not missing,
+        f"deny.toml [graph].targets missing supported Rust target(s): {', '.join(missing)}\n"
+        "  Add every target from scripts/release/package_manifest.py RUST_TARGETS to deny.toml.",
+    )
+
+
 def check_vendored_d3d11_patch(root: Path):
     """Keep vendored `third_party/gpui_renderer_d3d11` synced with the pinned `gpui` version."""
     root_cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
@@ -1969,6 +1999,7 @@ def main():
         check_module_cycle_ratchet(ROOT / "crates", prod_code_reader=read_prod)
         check_ui_submodule_cycles(ui_dir, prod_code_reader=read_prod)
         active_rules.add("IRIS-ARCH-003")
+        check_deny_targets(ROOT)
         check_vendored_d3d11_patch(ROOT)
 
         resources = json.loads(read_raw(ROOT / "scripts/fixtures/iris-next-resources.json"))
