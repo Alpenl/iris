@@ -449,10 +449,12 @@ mod tests {
                 ..interrupted()
             }
         ));
-        assert!(
-            matches!(player.advance_on_eof(resumed), Some(QueueAction::Resolve(grant)) if grant.media() == next)
-        );
+        let Some(QueueAction::Resolve(grant)) = player.advance_on_eof(resumed) else {
+            panic!("recovered local EOF must still dispatch queued play_next insert");
+        };
+        assert_eq!(grant.media(), next);
         assert!(player.advance_on_eof(resumed).is_none());
+        drop(grant);
     }
 
     #[test]

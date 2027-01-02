@@ -22,13 +22,14 @@ pub enum QueueAction {
     Replay,
 }
 
+#[derive(Clone)]
 struct Entry {
     row: usize,
     destination: Destination,
 }
 
-#[derive(Default)]
-pub(super) struct Queue {
+#[derive(Clone, Default)]
+pub(super) struct QueueState {
     gesture: Weak<()>,
     entries: Vec<Entry>,
     cursor: usize,
@@ -36,6 +37,18 @@ pub(super) struct Queue {
     order: PlaybackMode,
     looping: bool,
     playback: Playback,
+}
+
+struct Pending {
+    token: Weak<u64>,
+    state: Box<QueueState>,
+    insert: Option<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct Queue {
+    active: QueueState,
+    pending: Option<Pending>,
 }
 
 impl LocalBatch {
@@ -56,7 +69,7 @@ impl LocalBatch {
     }
 }
 
-impl Queue {
+impl QueueState {
     fn from_batch(batch: &LocalBatch, row: usize) -> Option<Self> {
         let selected = batch.items().get(row)?;
         let mut cursor = None;
@@ -98,16 +111,33 @@ impl Queue {
         }
     }
 
-    pub(super) fn confirm(&mut self) {
-        // A delivery from the old media can still arrive while resolving
-        // the newly selected item. It cannot confirm that pending item.
-        if !self.playback.waiting() && !self.playback.interrupted() {
-            self.confirmed = self.target();
+    fn target(&self) -> Option<usize> {
+        self.entries.get(self.cursor).map(|entry| entry.row)
+    }
+
+    fn playback_mode(&self) -> PlaybackMode {
+        if self.looping {
+            PlaybackMode::Loop
+        } else {
+            self.order
         }
     }
 
-    fn target(&self) -> Option<usize> {
-        self.entries.get(self.cursor).map(|entry| entry.row)
+    fn set_playback_mode(&mut self, mode: PlaybackMode) {
+        use PlaybackMode::*;
+        if mode == Loop {
+            self.looping = true;
+            return;
+        }
+        if self.order != mode {
+            if mode == Shuffle {
+                self.start_shuffle();
+            } else if self.order == Shuffle {
+                self.restore_order();
+            }
+        }
+        self.looping = false;
+        self.order = mode;
     }
 
     fn start_shuffle(&mut self) {
@@ -160,6 +190,62 @@ impl Queue {
     }
 }
 
+impl Queue {
+    pub(super) fn waiting(&self) -> bool {
+        self.live_pending().is_some()
+    }
+
+    fn live_pending(&self) -> Option<&Pending> {
+        self.pending
+            .as_ref()
+            .filter(|pending| pending.token.strong_count() > 0)
+    }
+
+    fn live_pending_mut(&mut self) -> Option<&mut Pending> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.token.strong_count() == 0)
+        {
+            self.pending = None;
+        }
+        self.pending.as_mut()
+    }
+
+    pub(super) fn visible(&self) -> &QueueState {
+        self.live_pending()
+            .map_or(&self.active, |pending| &pending.state)
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        state: QueueState,
+        media: iris_core::library::MediaKey,
+        insert: Option<usize>,
+    ) -> Option<PlaylistRequest> {
+        let token = Arc::new(crate::playback_order()?);
+        self.pending = Some(Pending {
+            token: Arc::downgrade(&token),
+            state: Box::new(state),
+            insert,
+        });
+        Some(PlaylistRequest::new(token, media))
+    }
+
+    pub(super) fn commit(&mut self, state: QueueState) {
+        self.active = state;
+        self.pending = None;
+    }
+
+    pub(super) fn confirm(&mut self) {
+        // A delivery from the old media can still arrive while resolving
+        // the newly selected item. It cannot confirm that pending item.
+        if !self.waiting() && !self.active.playback.interrupted() {
+            self.active.confirmed = self.active.target();
+        }
+    }
+}
+
 // A fresh keyed hash of each slot provides the draws for this permutation.
 // Rows, including repeated paths, are drawn exactly once.
 fn shuffle(entries: &mut [Entry]) {
@@ -174,29 +260,35 @@ impl Player {
     pub fn open_batch(&mut self, batch: &LocalBatch, row: usize) -> Option<OpenRequest> {
         // The same gesture may also contain rows from a different directory.
         // Only an existing queue member keeps the last confirmation and mode.
-        if self.queue.gesture.ptr_eq(&Arc::downgrade(&batch.gesture))
-            && let Some(cursor) = self.queue.find_row(row)
+        if self
+            .queue
+            .active
+            .gesture
+            .ptr_eq(&Arc::downgrade(&batch.gesture))
+            && let Some(cursor) = self.queue.active.find_row(row)
         {
-            let request = self.begin(self.queue.entries[cursor].destination.local()?)?;
-            self.queue.select(cursor);
+            let request = self.begin(self.queue.active.entries[cursor].destination.local()?)?;
+            self.queue.active.select(cursor);
+            self.queue.pending = None;
             return Some(request);
         }
-        let queue = Queue::from_batch(batch, row)?;
-        let request = self.begin(queue.entries[queue.cursor].destination.local()?)?;
-        self.queue = queue;
+        let active = QueueState::from_batch(batch, row)?;
+        let request = self.begin(active.entries[active.cursor].destination.local()?)?;
+        self.queue.commit(active);
         Some(request)
     }
 
     pub fn recover_local(&mut self, batch: &LocalBatch, row: usize) -> Option<OpenRequest> {
         (self.phase() == Phase::Failed
             && self.follows_batch(batch)
-            && !self.queue.playback.waiting()
+            && !self.queue.waiting()
             && self.queue_row() == Some(row)
             && self.queue_target() == Some(row))
         .then(|| {
             self.queue
+                .active
                 .entries
-                .get(self.queue.cursor)?
+                .get(self.queue.active.cursor)?
                 .destination
                 .local()
         })
@@ -206,49 +298,39 @@ impl Player {
 
     /// Current queue permutation in occurrence order.
     pub fn queue_order(&self) -> impl ExactSizeIterator<Item = usize> {
-        self.queue.entries.iter().map(|entry| entry.row)
+        self.queue.visible().entries.iter().map(|entry| entry.row)
     }
 
     /// Last row confirmed by the active queue's backend, in original batch order.
     pub fn queue_row(&self) -> Option<usize> {
         (!self.playing_insert())
-            .then_some(self.queue.confirmed)
+            .then_some(self.queue.visible().confirmed)
             .flatten()
     }
 
     /// A failed switch stays navigable without pretending that it played.
     pub fn queue_target(&self) -> Option<usize> {
-        self.queue.target()
+        self.queue.visible().target()
     }
 
     pub fn playback_mode(&self) -> PlaybackMode {
-        if self.queue.looping {
-            PlaybackMode::Loop
-        } else {
-            self.queue.order
-        }
+        self.queue.visible().playback_mode()
     }
 
     pub fn toggle_loop(&mut self) -> PlaybackMode {
-        self.queue.looping = !self.queue.looping;
+        let looping = !self.queue.visible().looping;
+        self.queue.active.looping = looping;
+        if let Some(pending) = self.queue.live_pending_mut() {
+            pending.state.looping = looping;
+        }
         self.playback_mode()
     }
 
     pub fn set_playback_mode(&mut self, mode: PlaybackMode) {
-        use PlaybackMode::*;
-        if mode == Loop {
-            self.queue.looping = true;
-            return;
+        self.queue.active.set_playback_mode(mode);
+        if let Some(pending) = self.queue.live_pending_mut() {
+            pending.state.set_playback_mode(mode);
         }
-        if self.queue.order != mode {
-            if mode == Shuffle {
-                self.queue.start_shuffle();
-            } else if self.queue.order == Shuffle {
-                self.queue.restore_order();
-            }
-        }
-        self.queue.looping = false;
-        self.queue.order = mode;
     }
 
     pub fn cycle_playback_mode(&mut self) -> PlaybackMode {
@@ -266,29 +348,33 @@ impl Player {
 
     /// Manual navigation wraps even when automatic advancement would stop.
     pub fn step_queue(&mut self, step: QueueStep) -> Option<QueueAction> {
-        if self.queue.entries.len() < 2
-            && step == QueueStep::Previous
-            && !self.queue.playback.interrupted()
-        {
+        let mut next = self.queue.visible().clone();
+        if next.entries.len() < 2 && step == QueueStep::Previous && !next.playback.interrupted() {
             return None;
         }
-        let sole_anchor = self.queue.entries.len() == 1 && self.queue.playback.interrupted();
-        match self.queue.playback.step(step) {
-            InterludeStep::Play(media) => {
-                return Some(QueueAction::Resolve(self.queue.playback.request(media)?));
+        let sole_anchor = next.entries.len() == 1 && next.playback.interrupted();
+        match next.playback.step(step) {
+            InterludeStep::Play { media, index } => {
+                return Some(QueueAction::Resolve(self.queue.stage(
+                    next,
+                    media,
+                    Some(index),
+                )?));
             }
             InterludeStep::Anchor => {}
             InterludeStep::Continue if sole_anchor => {}
-            InterludeStep::Continue => self.queue.step(step)?,
+            InterludeStep::Continue => next.step(step)?,
         }
-        match &self.queue.entries.get(self.queue.cursor)?.destination {
+        match &next.entries.get(next.cursor)?.destination {
             Destination::Local(path) => {
                 let request = self.begin(path.clone())?;
-                self.queue.playback.clear_pending();
+                next.playback.clear_inserted_load();
+                self.queue.commit(next);
                 Some(QueueAction::Open(request))
             }
             Destination::Registered { media, .. } => {
-                Some(QueueAction::Resolve(self.queue.playback.request(*media)?))
+                let media = *media;
+                Some(QueueAction::Resolve(self.queue.stage(next, media, None)?))
             }
         }
     }
@@ -299,26 +385,26 @@ impl Player {
         if !self.is_current(id)
             || self.phase() != Phase::Ended
             || self.eof_handled
-            || self.queue.playback.waiting()
+            || self.queue.waiting()
         {
             return None;
         }
-        if self.queue.playback.has_next() {
+        if self.queue.active.playback.has_next() {
             // The pending request itself prevents duplicate dispatch. If its
             // grant fails, the original EOF must still reach the successor.
             return self.step_queue(QueueStep::Next);
         }
         self.eof_handled = true;
-        let len = self.queue.entries.len();
-        if self.queue.playback.interrupted() {
+        let len = self.queue.active.entries.len();
+        if self.queue.active.playback.interrupted() {
             // A manually queued interruption returns to the source successor.
             // Repeating a source must never loop an ephemeral insert.
             // A singleton has no distinct successor. Use the same one-time
             // return as manual Next, including its ordinary grant checks.
             if len == 1
-                || self.queue.cursor + 1 < len
+                || self.queue.active.cursor + 1 < len
                 || matches!(
-                    self.queue.order,
+                    self.queue.active.order,
                     PlaybackMode::RepeatAll | PlaybackMode::Shuffle
                 )
             {
@@ -328,7 +414,7 @@ impl Player {
         }
         match self.playback_mode() {
             PlaybackMode::Pause => None,
-            PlaybackMode::Next if self.queue.cursor + 1 >= len => None,
+            PlaybackMode::Next if self.queue.active.cursor + 1 >= len => None,
             PlaybackMode::Loop => Some(QueueAction::Replay),
             PlaybackMode::RepeatAll | PlaybackMode::Shuffle if len <= 1 => {
                 Some(QueueAction::Replay)
@@ -396,18 +482,19 @@ mod tests {
         let failed_row = player.queue_target().unwrap();
         let order = |queue: &Queue| {
             queue
+                .active
                 .entries
                 .iter()
                 .map(|item| item.row)
                 .collect::<Vec<_>>()
         };
         let round = order(&player.queue);
-        let cursor = player.queue.cursor;
+        let cursor = player.queue.active.cursor;
         assert!(player.failed(next.id()));
         let retry = player.open_batch(&batch, failed_row).unwrap();
         assert_eq!(retry.path(), next.path());
         assert_ne!(retry.id(), next.id());
-        assert_eq!(player.queue.cursor, cursor);
+        assert_eq!(player.queue.active.cursor, cursor);
         assert_eq!(order(&player.queue), round);
     }
 }
