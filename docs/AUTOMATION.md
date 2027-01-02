@@ -30,7 +30,7 @@ Windows 作业先查普通程序的 DLL 导入，再链接开发版探针。[mac
 
 M0-3a 的 `linux-headless` 检查 `iris-core` 与 `iris-app` 的真实测试输出。`Next macOS (macos-15)`、`Next macOS (macos-15-intel)` 和 `Next Windows` 检查桌面启动及会话。官方包仍按固定环境复建或比对，示例与契约夹具检查非空。旧版宿主忽略用例、照片实窗与账号流程只在冻结检出回放。未覆盖的能力依验收表保留待验。
 
-Intel macOS 运行器上曾出现随附插件首次调用超时。该作业用 `RUST_TEST_THREADS=2` 限制同时执行的 Rust 测试数，减少多个用例并行启动原生工作线程和编译 Wasm 时的争用。它不改变 Cargo 编译并行度、插件时限或测试范围。更换运行器后，先以默认并发复测冷启动和工作区，再评估移除此设置。
+Intel macOS 运行器上，即使只并行运行两个 Rust 用例，随附插件的 Wasm 冷启动仍出现过超时（[运行记录](https://github.com/Alpenl/iris/actions/runs/53285346827/job/165022919327)）。该作业用 `RUST_TEST_THREADS=1` 串行执行 Rust 用例，避免它们同时编译 Wasm 并争用 CPU。它不改变 Cargo 编译并行度、插件时限或测试范围。更换运行器后，先以默认并发复测冷启动和工作区，再评估移除此设置。
 
 现有[分类器](../scripts/ci-changes.py)在 PR 合并结果上与第一父提交比较，要求两个父提交可用。重命名同时考虑删除与新增。本地使用 [dev.py](../scripts/dev.py) 检查索引、未暂存和未跟踪改动。带 `--base` 时还比较已提交差异。本地始终运行项目检查。GitHub 上原 Checks 对纯文档可以跳过主要步骤，独立文档作业给出明确结果。
 

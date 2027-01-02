@@ -764,33 +764,23 @@ fn prune_missing_with_real_filesystem_preserves_existing_and_inaccessible_record
 
     let s = profile.session_id();
     let mut db = Database::open(&profile).unwrap();
-    let mut seed = vec![
-        (
-            Collection::Queue,
-            "recent/live",
-            live.to_str().unwrap().as_bytes().to_vec(),
-        ),
-        (
-            Collection::Queue,
-            "recent/missing",
-            missing.to_str().unwrap().as_bytes().to_vec(),
-        ),
-        (
-            Collection::Queue,
-            "recent/remote",
-            b"https://example.invalid/stream.mp4".to_vec(),
-        ),
-        (
-            Collection::Progress,
-            "progress/1/1/1",
-            b"\x01binary-resume".to_vec(),
-        ),
-        (
-            Collection::Progress,
-            "progress/1/2/1",
-            missing.to_str().unwrap().as_bytes().to_vec(),
-        ),
-    ];
+    let live = live.to_str().unwrap().as_bytes();
+    let missing = missing.to_str().unwrap().as_bytes();
+    db.commit(
+        s,
+        &[
+            put(Collection::Queue, "recent/live", live),
+            put(Collection::Queue, "recent/missing", missing),
+            put(
+                Collection::Queue,
+                "recent/remote",
+                b"https://example.invalid/stream.mp4",
+            ),
+            put(Collection::Progress, "progress/1/1/1", b"\x01binary-resume"),
+            put(Collection::Progress, "progress/1/2/1", missing),
+        ],
+    )
+    .unwrap();
 
     #[cfg(unix)]
     struct RestoreMode(std::path::PathBuf);
@@ -818,24 +808,21 @@ fn prune_missing_with_real_filesystem_preserves_existing_and_inaccessible_record
         if denied {
             let raw = protected.to_str().unwrap();
             assert!(!local_uri_missing(raw));
-            assert!(!local_uri_missing(&format!("file://{raw}")));
-            seed.push((Collection::Queue, "recent/locked", raw.as_bytes().to_vec()));
-            seed.push((
-                Collection::Progress,
-                "progress/1/3/1",
-                format!("file://{raw}").into_bytes(),
-            ));
+            let uri = format!("file://{raw}");
+            assert!(!local_uri_missing(&uri));
+            db.commit(
+                s,
+                &[
+                    put(Collection::Queue, "recent/locked", raw.as_bytes()),
+                    put(Collection::Progress, "progress/1/3/1", uri.as_bytes()),
+                ],
+            )
+            .unwrap();
         }
         (restore, denied)
     };
     #[cfg(not(unix))]
     let locked_checked = false;
-
-    let changes: Vec<_> = seed
-        .iter()
-        .map(|(col, key, value)| put(*col, key, value))
-        .collect();
-    db.commit(s, &changes).unwrap();
 
     assert_eq!(db.prune_missing(s, local_uri_missing), Ok(2));
     assert!(db.get(Collection::Queue, "recent/live").unwrap().is_some());
