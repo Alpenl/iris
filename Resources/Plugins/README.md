@@ -1,24 +1,39 @@
 # Official Wasm distribution
 
-These two `.irisplugin` archives and `index.json` are generated from
-`crates/iris-plugin-guides` and `crates/iris-plugin-webdav` through the public SDK.
-They are embedded into the host executable. The host trusts the compiled-in
-content digests; a user-writable manifest or index cannot claim an `iris.*` identity.
+These two `.irisplugin` archives and `index.json` are the frozen `0.0.9` official
+Wasm distributions generated from `crates/iris-plugin-guides` (`v0.0.7`) and
+`crates/iris-plugin-webdav` (`v0.0.13`) through the public SDK. They are embedded
+into the host executable for offline integrity inspection (`Bundled::embedded`) only.
 
-Rebuild after changes to the official sources, API, SDK or Rust toolchain:
+**Zero built-in trust roots**: embedding an archive or matching `index.json` does
+**not** grant trust or installation approval. `apps/desktop/src/ui/plugins/offline.rs`
+ships with `PLAYER_RELEASES = &[]`; installing or enabling any package requires an
+independent Ed25519 release approval checked against local revocations and explicit
+user confirmation. A user-writable manifest or index cannot claim a reserved `iris.*`
+identity.
+
+**Iris Next WebDAV source boundary**: the embedded `iris.webdav.irisplugin` (`v0.0.13`,
+`entry: "plugin.wasm"`, `api_version: "0.0.9"`) is retained as the frozen `0.0.67`
+Wasm artifact and is not enabled by Iris Next's “浏览来源” (`declares_provider`
+requires `entry: "plugin.js"` with `api_version: "0.0.10"`). For Iris Next WebDAV
+source browsing (including remote non-media files such as PDFs), assemble the script
+candidate under `plugins/bundled/webdav` (`v0.0.14`) via `scripts/official_packages.py assemble`.
+
+Rebuild or verify official packages after changes to official sources, API, SDK or Rust toolchain:
 
 ```text
 rustup target add wasm32-unknown-unknown
-python -B scripts/build-official-plugins.py --output Resources/Plugins
-python -B scripts/build-official-plugins.py --check --output Resources/Plugins
-python -B scripts/build-official-plugins.py --verify-embedded
-python -B scripts/test-plugin-v2-official.py
+python3 -B scripts/build-official-plugins.py --output Resources/Plugins
+python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
+python3 -B scripts/build-official-plugins.py --verify-embedded
+cargo test --locked -p iris-plugin-host --test bundled_runtime
+python3 -B scripts/official_packages.py verify <staged-dir>
 ```
 
 `--check` validates archive/content hashes, manifests and the source stamp without
 compilation. `--verify-embedded` rebuilds into `target/` and enforces byte-for-byte
-equality with this directory on all platforms (Windows, macOS, and Linux). Run native
-host tests with the required mpv SDK. Do not edit the generated archives or hashes by hand.
+equality with this directory on all platforms (Windows, macOS, and Linux). Do not edit
+the generated archives or hashes by hand.
 
 `scripts/build-official-plugins.py` uses `x86_64-unknown-linux-gnu` (`Rust 1.100.0`) as
 the single canonical build host: on Linux `x86_64` it builds natively, on macOS and
@@ -29,14 +44,13 @@ registry, and `rust-src` paths to POSIX prefixes (`/cargo/deps/...`, `/rustc/<co
 CI rebuilds inside the pinned `linux/amd64` container and enforces byte-for-byte
 `--verify-embedded` archive equality across Linux, macOS, and Windows.
 
-`iris --check-plugin-runtime` compiles both embedded guests to `pulley64` bytecode,
-verifies an in-memory cache hit, instantiates them and executes a callback in the
-actual host process. It emits JSON timings and checks that Store/handle accounting
-returns to zero. `scripts/benchmark-plugin-v2.py` records repeated cold-process/hot-cache
-samples, host identity and sampled peak RSS.
+`cargo test --locked -p iris-plugin-host --test bundled_runtime` compiles both embedded
+guests to `pulley64` bytecode, instantiates them under the real host `Executor`/`Runner`,
+verifies bounded handle/store accounting and revocation behavior, and validates all
+21+ example manifests.
 
 Wasmtime compiles plugin modules to `pulley64` interpreter bytecode stored in read-only
 memory (`PROT_READ` / `PAGE_READONLY`), never allocating executable pages (`PROT_EXEC`
 or `MAP_JIT`). `Resources/Iris.entitlements` is therefore an empty `<dict/>` with zero
 JIT or unsigned-executable-memory exceptions. The release packager verifies that signed
-entitlements match `<dict/>` and runs the staged host binary after signing.
+entitlements match `<dict/>`.

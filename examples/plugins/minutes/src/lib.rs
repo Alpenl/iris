@@ -118,12 +118,25 @@ impl Minutes {
                 window,
                 generation,
                 body,
-            } => self
+            } => Ok(self
                 .0
-                .route(window, generation, |_, _, _| {}, |s| s.handle(*body))
-                .ok_or(ErrorCode::QuotaExceeded),
+                .route(
+                    window,
+                    generation,
+                    |session, old, next| {
+                        if old.context != next.context && session.waiting.take().is_some() {
+                            session.receipt = Some("结果未知。请先查看笔记，避免重复保存。");
+                        }
+                    },
+                    |s| s.handle(*body),
+                )
+                .unwrap_or_default()),
             HostEvent::WindowClosed { window } => {
                 self.0.remove(window);
+                Ok(Vec::new())
+            }
+            HostEvent::Shutdown => {
+                self.0.clear();
                 Ok(Vec::new())
             }
             _ => Ok(Vec::new()),
@@ -135,6 +148,9 @@ iris_plugin_sdk::export_typed_plugin!(Minutes, |app, event| app.event(event));
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iris_plugin_sdk::api::v2::{Generation, source::PlaybackSnapshot};
+    use iris_plugin_sdk::testing::scoped_event;
+
     #[test]
     fn only_explicit_send_dispatches_and_unknown_never_replays() {
         let mut s = Session {
@@ -161,5 +177,122 @@ mod tests {
         ));
         assert_eq!(s.marks.len(), 1);
         assert!(s.waiting.is_none());
+    }
+
+    #[test]
+    fn fifth_window_is_ignored_without_error_and_context_reset_and_shutdown_unblock_waiting() {
+        let mut app = Minutes::default();
+        let gen0 = Generation {
+            media: Id(1),
+            seek: Id(0),
+            context: Id(1),
+        };
+        for win in 1..=4 {
+            assert!(
+                !app.event(scoped_event(
+                    win,
+                    gen0,
+                    HostEvent::WindowOpened { snapshot: None }
+                ))
+                .unwrap()
+                .is_empty()
+            );
+        }
+        // 5th window must be ignored with Ok(vec![]), never Err(QuotaExceeded).
+        assert!(
+            app.event(scoped_event(
+                5,
+                gen0,
+                HostEvent::WindowOpened { snapshot: None }
+            ))
+            .expect("5th window must not fail")
+            .is_empty()
+        );
+
+        let snap = PlaybackSnapshot {
+            media: Some(Id(1)),
+            position: 90.0,
+            title: Some("Clip".into()),
+            ..Default::default()
+        };
+        app.event(scoped_event(
+            1,
+            gen0,
+            HostEvent::Action {
+                id: "mark".into(),
+                value: None,
+                snapshot: Some(snap),
+            },
+        ))
+        .unwrap();
+        let sent = app
+            .event(scoped_event(
+                1,
+                gen0,
+                HostEvent::Action {
+                    id: "send".into(),
+                    value: None,
+                    snapshot: None,
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            sent.first(),
+            Some(HostCommand::DeliverText { .. })
+        ));
+
+        // Seek/media-only advance keeps waiting state intact.
+        let gen_seek = Generation {
+            media: Id(2),
+            seek: Id(3),
+            context: Id(1),
+        };
+        assert!(
+            app.event(scoped_event(
+                1,
+                gen_seek,
+                HostEvent::Action {
+                    id: "clear".into(),
+                    value: None,
+                    snapshot: None,
+                },
+            ))
+            .unwrap()
+            .is_empty()
+        );
+
+        // Context generation reset clears revoked waiting delivery so clear/send work again.
+        let gen_ctx = Generation {
+            media: Id(2),
+            seek: Id(3),
+            context: Id(2),
+        };
+        let cleared = app
+            .event(scoped_event(
+                1,
+                gen_ctx,
+                HostEvent::Action {
+                    id: "clear".into(),
+                    value: None,
+                    snapshot: None,
+                },
+            ))
+            .unwrap();
+        assert!(matches!(
+            cleared.as_slice(),
+            [HostCommand::SetSidebar { .. }]
+        ));
+
+        // Shutdown clears all window slots so a new window can immediately open.
+        assert!(app.event(HostEvent::Shutdown).unwrap().is_empty());
+        assert!(
+            !app.event(scoped_event(
+                5,
+                gen_ctx,
+                HostEvent::WindowOpened { snapshot: None }
+            ))
+            .unwrap()
+            .is_empty()
+        );
     }
 }

@@ -51,6 +51,13 @@ fn approval_text(release: Result<SystemTime, InstallError>) -> String {
     }
 }
 
+fn legacy_wasm_source_provider(manifest: &iris_plugin_host::manifest::Manifest) -> bool {
+    manifest.source_provider.is_some() && !iris_plugin_host::webdav::declares_provider(manifest)
+}
+
+const LEGACY_SOURCE_NOTICE: &str =
+    "此冻结 Wasm 包不在“浏览来源”中启用，需使用脚本来源包（如 WebDAV 0.0.14 候选包）。";
+
 pub(in crate::ui::plugins) enum Row {
     Package {
         package: Arc<Package>,
@@ -91,10 +98,15 @@ impl Row {
                 ..
             } => {
                 let manifest = package.manifest();
+                let source_note = if legacy_wasm_source_provider(manifest) {
+                    format!("\n来源兼容 · {LEGACY_SOURCE_NOTICE}")
+                } else {
+                    String::new()
+                };
                 format!(
                     "{} · 版本 {} · API {}\n播放器随附 · 包和内容摘要均与索引一致\n\
                      发行核验 · {}\n仅查本机记录，未联网查询最新撤销状态。\n本资料 · {state}\n\
-                     声明权限 · {}\n包 SHA-256 · {}\n内容 SHA-256 · {}",
+                     声明权限 · {}{source_note}\n包 SHA-256 · {}\n内容 SHA-256 · {}",
                     manifest.id,
                     manifest.version,
                     manifest.api_version.as_deref().unwrap_or("未声明"),
@@ -149,6 +161,13 @@ impl Row {
                 div().child(permission_list(&manifest.permissions)),
                 t,
             ))
+            .when(legacy_wasm_source_provider(manifest), |v| {
+                v.child(fact(
+                    "来源兼容",
+                    div().text_color(t.text_muted).child(LEGACY_SOURCE_NOTICE),
+                    t,
+                ))
+            })
             .child(fact("包 SHA-256", sha(package.sha256()), t))
             .child(fact("内容 SHA-256", sha(package.content_sha256()), t))
             .child(

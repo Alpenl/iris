@@ -27,6 +27,7 @@ pub const MAX_SUBTITLE_BYTES: usize = 1024 * 1024;
 const MAX_PENDING: usize = 8;
 
 struct Pending {
+    window: Option<Id>,
     transfer_id: Id,
     media: Id,
     generation: Generation,
@@ -51,8 +52,17 @@ impl Translator {
         event: HostEvent<Value>,
         host: &mut impl Host,
     ) -> Result<Vec<HostCommand>, ErrorCode> {
+        self.handle(None, event, host)
+    }
+
+    fn handle(
+        &mut self,
+        window: Option<Id>,
+        event: HostEvent<Value>,
+        host: &mut impl Host,
+    ) -> Result<Vec<HostCommand>, ErrorCode> {
         match event {
-            HostEvent::Window { body, .. } => self.event(*body, host),
+            HostEvent::Window { window, body, .. } => self.handle(Some(window), *body, host),
             HostEvent::SubtitleTranslateRequest {
                 request_id,
                 media,
@@ -114,6 +124,7 @@ impl Translator {
                 self.pending.insert(
                     request_id,
                     Pending {
+                        window,
                         transfer_id,
                         media,
                         generation,
@@ -177,6 +188,22 @@ impl Translator {
                     SubtitleFormat::WebVtt,
                     &text,
                 )?])
+            }
+            HostEvent::RequestCancelled { request_id } => {
+                self.pending.remove(&request_id);
+                Ok(Vec::new())
+            }
+            HostEvent::WindowClosed { window } => {
+                self.pending.retain(|_, p| p.window != Some(window));
+                Ok(Vec::new())
+            }
+            HostEvent::MediaClosed { .. } => {
+                if let Some(win) = window {
+                    self.pending.retain(|_, p| p.window != Some(win));
+                } else {
+                    self.pending.clear();
+                }
+                Ok(Vec::new())
             }
             HostEvent::Shutdown => {
                 self.pending.clear();
@@ -469,5 +496,99 @@ mod tests {
         let transfer = manifest.subtitle_transfer.expect("subtitle_transfer");
         assert_eq!(transfer.mode, SubtitleTransferMode::HostMediated);
         assert_eq!(transfer.endpoints, vec![ENDPOINT.to_owned()]);
+    }
+
+    fn request_in_window(
+        plugin: &mut Translator,
+        host: &mut MockHost,
+        window: u64,
+        request_id: u64,
+    ) -> Vec<HostCommand> {
+        let event = subtitle_translate_request_host_mediated(
+            host,
+            Id(request_id),
+            Id(7),
+            generation(),
+            3,
+            Some("en".into()),
+            "zh-Hans",
+            SubtitleFormat::WebVtt,
+        );
+        plugin
+            .event(scoped_event(window, generation(), event), host)
+            .unwrap()
+    }
+
+    #[test]
+    fn request_cancelled_window_closed_and_media_closed_reclaim_pending_quota() {
+        let mut plugin = Translator::default();
+        let mut host = MockHost::default();
+
+        // 1. 8 cancelled requests must reclaim all 8 slots so the 9th request still runs.
+        for id in 1..=8 {
+            let cmds = request_in_window(&mut plugin, &mut host, 1, id);
+            assert!(matches!(
+                cmds.as_slice(),
+                [HostCommand::ExecuteScopedSubtitleTransfer { .. }]
+            ));
+            let _ = host.detach_command_blobs(&cmds).unwrap();
+            plugin
+                .event(
+                    scoped_event(
+                        1,
+                        generation(),
+                        HostEvent::RequestCancelled { request_id: Id(id) },
+                    ),
+                    &mut host,
+                )
+                .unwrap();
+        }
+        let ninth = request_in_window(&mut plugin, &mut host, 1, 9);
+        assert!(matches!(
+            ninth.as_slice(),
+            [HostCommand::ExecuteScopedSubtitleTransfer { .. }]
+        ));
+        let _ = host.detach_command_blobs(&ninth).unwrap();
+
+        // 2. Fill remaining 7 slots on window 2 -> 9th active concurrent request hits busy cap.
+        for id in 10..=16 {
+            let cmds = request_in_window(&mut plugin, &mut host, 2, id);
+            assert!(matches!(
+                cmds.as_slice(),
+                [HostCommand::ExecuteScopedSubtitleTransfer { .. }]
+            ));
+            let _ = host.detach_command_blobs(&cmds).unwrap();
+        }
+        let busy = request_in_window(&mut plugin, &mut host, 2, 17);
+        assert!(matches!(
+            busy.as_slice(),
+            [HostCommand::Log { message, .. }] if message.contains("busy")
+        ));
+
+        // 3. MediaClosed on window 1 frees only window 1's slot (preserving window 2's 7 slots).
+        plugin
+            .event(
+                scoped_event(
+                    1,
+                    generation(),
+                    HostEvent::MediaClosed {
+                        generation: generation(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert_eq!(plugin.pending.len(), 7);
+
+        // 4. WindowClosed on window 2 frees all 7 slots on window 2.
+        plugin
+            .event(HostEvent::WindowClosed { window: Id(2) }, &mut host)
+            .unwrap();
+        assert!(plugin.pending.is_empty());
+        let resumed = request_in_window(&mut plugin, &mut host, 3, 18);
+        assert!(matches!(
+            resumed.as_slice(),
+            [HostCommand::ExecuteScopedSubtitleTransfer { .. }]
+        ));
     }
 }

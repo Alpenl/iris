@@ -69,7 +69,13 @@ enum Phase {
     Secret,
     State,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Save,
+    Remove,
+}
 pub(super) struct Transaction {
+    action: Action,
     phase: Phase,
     servers: Vec<WebDavConnection>,
     new_key: Option<String>,
@@ -183,6 +189,7 @@ impl WebDav {
                 self.config = ConfigState::Saving {
                     owner: window,
                     tx: Transaction {
+                        action: Action::Save,
                         phase,
                         servers,
                         new_key,
@@ -236,6 +243,7 @@ impl WebDav {
                 self.config = ConfigState::Saving {
                     owner: window,
                     tx: Transaction {
+                        action: Action::Remove,
                         phase: Phase::State,
                         servers,
                         new_key: None,
@@ -279,9 +287,15 @@ impl WebDav {
             // cancelled atomic write may already be durable. Reload to reconcile.
             self.config = ConfigState::Unloaded;
             let _ = self.ensure_window_load(window, state, host);
-            return Ok(modal::toast(
-                "没收到保存成功的确认，正在重新读取设置，原来的密码还在。读完后看一下改动有没有生效。",
-            ));
+            let msg = match tx.action {
+                Action::Save => {
+                    "没收到保存成功的确认，正在重新读取设置，原来的密码还在。读完后看一下改动有没有生效。"
+                }
+                Action::Remove => {
+                    "没收到移除成功的确认，正在重新读取设置，原来的密码还在。读完后看一下这个位置有没有移除。"
+                }
+            };
+            return Ok(modal::toast(msg));
         }
         match tx.phase {
             Phase::Secret => {
@@ -324,9 +338,12 @@ impl WebDav {
                         folder_id: None,
                     });
                 }
-                let msg = match tx.probe_items {
-                    Some(count) => format!("已连通 · {count} 项，已保存 WebDAV 位置"),
-                    None => "已保存 WebDAV 位置".into(),
+                let msg = match (tx.action, tx.probe_items) {
+                    (Action::Remove, _) => "已移除 WebDAV 位置".into(),
+                    (Action::Save, Some(count)) => {
+                        format!("已连通 · {count} 项，已保存 WebDAV 位置")
+                    }
+                    (Action::Save, None) => "已保存 WebDAV 位置".into(),
                 };
                 commands.extend(modal::toast(msg));
                 Ok(commands)

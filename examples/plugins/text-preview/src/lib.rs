@@ -33,12 +33,27 @@ impl Preview {
             body,
         } = e
         else {
-            if let Event::WindowClosed { window } = e {
-                self.windows.remove(window);
+            match e {
+                Event::WindowClosed { window } => {
+                    self.windows.remove(window);
+                }
+                Event::Shutdown => {
+                    self.windows.clear();
+                }
+                _ => {}
             }
             return Ok(vec![]);
         };
-        self.windows.route(window, generation, |_, _, _| {}, |_| {});
+        self.windows.route(
+            window,
+            generation,
+            |output, old, next| {
+                if old.context != next.context {
+                    *output = Output::default();
+                }
+            },
+            |_| {},
+        );
         let Some(s) = self.windows.get_mut(&window) else {
             return Ok(vec![]);
         };
@@ -153,3 +168,124 @@ impl Preview {
 }
 iris_plugin_sdk::export_typed_plugin!(Preview, |app, event| app
     .event(event, &mut iris_plugin_sdk::client::WasmHost));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_plugin_sdk::{
+        api::v2::Generation,
+        testing::{MockHost, scoped_event},
+    };
+
+    fn ready(session_id: u64) -> Event<Value> {
+        Event::TextAreaReady {
+            session_id: Id(session_id),
+            field_id: "output".into(),
+            document_id: "preview".into(),
+            surface: TextSurface::DockPanel { mount_id: Id(1) },
+        }
+    }
+
+    #[test]
+    fn context_reset_and_shutdown_clear_stale_pending_writes() {
+        let (mut app, mut host) = (Preview::default(), MockHost::default());
+        let gen1 = Generation {
+            media: Id(1),
+            seek: Id(0),
+            context: Id(1),
+        };
+        let gen_seek = Generation {
+            media: Id(2),
+            seek: Id(1),
+            context: Id(1),
+        };
+        let gen2 = Generation {
+            media: Id(2),
+            seek: Id(1),
+            context: Id(2),
+        };
+
+        let init = app
+            .event(scoped_event(1, gen1, ready(10)), &mut host)
+            .unwrap();
+        assert!(matches!(init.as_slice(), [Cmd::WriteTextArea { .. }]));
+        app.event(
+            scoped_event(
+                1,
+                gen1,
+                Event::TextAreaWriteResult {
+                    session_id: Id(10),
+                    request_id: Id(1),
+                    revision: WireU64(1),
+                    result: TextWriteResult::Applied,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+
+        // Start an append that leaves `pending = Some(...)`.
+        let append = app
+            .event(
+                scoped_event(
+                    1,
+                    gen1,
+                    Event::DockPanelAction {
+                        mount_id: Id(1),
+                        revision: WireU64(1),
+                        id: "append".into(),
+                        value: None,
+                        snapshot: None,
+                        editor: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(matches!(append.as_slice(), [Cmd::WriteTextArea { .. }]));
+
+        // Media/seek-only advance keeps pending state intact so duplicate append is blocked.
+        let dup = app
+            .event(
+                scoped_event(
+                    1,
+                    gen_seek,
+                    Event::DockPanelAction {
+                        mount_id: Id(1),
+                        revision: WireU64(1),
+                        id: "append".into(),
+                        value: None,
+                        snapshot: None,
+                        editor: None,
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(dup.is_empty());
+
+        // Context generation advance resets stale output/pending state; new session works cleanly.
+        app.event(
+            scoped_event(
+                1,
+                gen2,
+                Event::StateChanged {
+                    generation: gen2,
+                    snapshot: Default::default(),
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+        assert!(app.windows.get(&Id(1)).unwrap().pending.is_none());
+        assert!(app.windows.get(&Id(1)).unwrap().session.is_none());
+        let reinit = app
+            .event(scoped_event(1, gen2, ready(11)), &mut host)
+            .unwrap();
+        assert!(matches!(reinit.as_slice(), [Cmd::WriteTextArea { .. }]));
+
+        // Shutdown clears all window state.
+        assert!(app.event(Event::Shutdown, &mut host).unwrap().is_empty());
+        assert!(app.windows.get(&Id(1)).is_none());
+    }
+}

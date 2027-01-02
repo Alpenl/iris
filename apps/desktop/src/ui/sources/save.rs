@@ -337,14 +337,14 @@ fn failure(error: DownloadError) -> &'static str {
 }
 
 impl Desktop {
-    fn saving(&mut self, token: &CancelToken) -> Option<&mut Panel> {
+    fn saving(&mut self, token: &CancelToken, cx: &mut Context<Self>) -> Option<&mut Panel> {
         let profile = self.source_profile();
         let panel = self.sources.as_mut()?;
         if panel.profile != profile
             || self.mode != Mode::Normal
             || self.player.phase() == Phase::Closed
         {
-            panel.disconnect();
+            panel.disconnect_with_ui(cx);
             return None;
         }
         if panel
@@ -486,7 +486,7 @@ impl Panel {
                 _ => None,
             };
             let _ = weak.update_in(cx, |host, window, cx| {
-                let Some(panel) = host.saving(&watch) else {
+                let Some(panel) = host.saving(&watch, cx) else {
                     return;
                 };
                 match output {
@@ -590,7 +590,7 @@ impl Panel {
                     .unwrap_or(Update::Finished(Err(DownloadError::Closed)));
                 if !weak
                     .update_in(cx, |host, window, cx| {
-                        host.saving(&token)
+                        host.saving(&token, cx)
                             .is_some_and(|panel| panel.saved(event, index, window, cx))
                     })
                     .unwrap_or(false)
@@ -627,7 +627,7 @@ impl Panel {
                     Err(error) => failure(error),
                 });
                 if result == Ok(Outcome::Retained) {
-                    self.disconnect();
+                    self.disconnect_with_ui(cx);
                 }
                 if result == Ok(Outcome::Saved) {
                     self.return_to_row(index, window, cx);

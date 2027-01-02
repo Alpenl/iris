@@ -114,7 +114,7 @@ impl WebDav {
                 body,
             } => {
                 let Some(mut lease) = self.windows.checkout(window, generation) else {
-                    return Err(ErrorCode::QuotaExceeded);
+                    return Ok(Vec::new());
                 };
                 if let Some((old, next)) = lease.generation_changed()
                     && old.context != next.context
