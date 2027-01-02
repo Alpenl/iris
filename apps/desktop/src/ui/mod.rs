@@ -680,6 +680,9 @@ impl Desktop {
         self.preset_menu_open = false;
         self.release_contributions(cx);
         self.retire_study();
+        // Every way out of a load (new request, failure, source stop, close)
+        // passes here, so script panels and media state never outlive it.
+        self.advance_script_media_load(cx);
         self.details.clear();
         self.reset_progress();
         self.audio_output = output::OutputPanel::new();
@@ -720,6 +723,8 @@ impl Desktop {
             return false;
         }
         self.diagnostics.close();
+        // Cancel feedback export and draft jobs before anything else can wait.
+        self.feedback = None;
         self.clear_recent_items(cx);
         self.clock_task = None;
         self.inputs.stop();
@@ -730,7 +735,6 @@ impl Desktop {
         self.gallery.cancel_previews();
         self.gallery.album = None;
         self.release_document(cx);
-        self.sources = None;
         self.remote_queue.clear();
         self.palette = None;
         self.release_workspace(cx);
@@ -744,10 +748,11 @@ impl Desktop {
         {
             self.plugin_examples = None;
         }
-        self.feedback = None;
         self.jump = None;
         self.parent_title = None;
         self.retire(cx);
+        // Grants are cancelled here; the OS vault delete runs off this thread.
+        self.stop_sources(cx);
         true
     }
 
@@ -837,13 +842,6 @@ impl Desktop {
         self.dismiss_palette(window, cx);
         self.revoke_culling(window, cx);
         self.revoke_study(window, cx);
-        self.script_load_gen = self.script_load_gen.saturating_add(1).max(1);
-        let script_window = self.script_window_id;
-        let script_load = self.script_load_gen;
-        self.plugin_center.update(cx, |center, _| {
-            center.advance_media_load(script_window, script_load)
-        });
-        self.check_script_panels(cx);
         if !self.gallery.slideshow_loaded(request.id()) {
             self.stop_slideshow(window, cx);
         }

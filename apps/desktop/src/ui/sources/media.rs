@@ -1003,7 +1003,6 @@ impl Desktop {
         // Invalidate the generation first, without reporting a user stop as
         // a decoder failure. Never let a late timeout stop a replacement load.
         self.transport_retired(id, cx);
-        self.advance_script_media_load(cx);
         self.retire(cx);
         self.audio_controls.dismiss(window, cx);
         self.jump = None;
