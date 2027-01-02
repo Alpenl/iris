@@ -191,3 +191,32 @@ fn a_hundred_records_reopen_only_the_approved_package_and_leave_it_disabled() {
     assert_eq!(fs::read(path.join("sample.viewer.json")).unwrap(), original);
     writer.shutdown().unwrap();
 }
+
+#[test]
+fn cancel_on_drop_aborts_source_provider_scan_when_task_is_dropped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (writer, client) = start_worker(tmp.path());
+    let center = PluginCenter::new(Mode::Normal);
+    let scope = (client.profile_id(), client.session_id());
+
+    let token = CancelToken::new();
+    let guard = CancelOnDrop(token.clone());
+    assert!(!token.is_cancelled());
+
+    // Dropping a future that owns `CancelOnDrop` (e.g., closing the Sources panel while
+    // `scan_source_providers` is pending) cancels the token immediately before or mid-poll.
+    let pending = async move {
+        let _guard = guard;
+        std::future::pending::<()>().await;
+    };
+    assert!(!token.is_cancelled());
+    drop(pending);
+    assert!(token.is_cancelled());
+
+    let request = center.scan_request(scope).unwrap();
+    assert!(matches!(
+        block_on(open_store(&client, request, &token)),
+        Err(CANCELLED)
+    ));
+    writer.shutdown().unwrap();
+}

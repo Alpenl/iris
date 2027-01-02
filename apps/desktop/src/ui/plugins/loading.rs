@@ -69,6 +69,9 @@ pub(super) fn activation_review(
             {
                 "在命令面板选择“浏览来源”，确认来源和账号后再启用。"
             }
+            Some(manifest) if manifest.source_provider.is_some() => {
+                "此插件为旧版 Wasm 来源包，当前版本“浏览来源”仅启用脚本来源包（如 WebDAV 0.0.14 候选包）。"
+            }
             Some(_) if item.tags.has(super::catalog::Tag::Viewer) => {
                 "打开文件后选择此查看器，核对本次所需的权限后再启用。"
             }
@@ -87,6 +90,14 @@ pub(super) struct Loading {
 impl Drop for Loading {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+struct CancelOnDrop(CancelToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
     }
 }
 
@@ -161,14 +172,10 @@ impl Desktop {
         let center = self.plugin_center.read(cx);
         let request = center.scan_request(profile)?;
         let snapshot = center.snapshot(ProfileMode::Normal, super::Filters::default(), None);
+        let cancel = CancelOnDrop(CancelToken::new());
         Some(cx.spawn(async move |view, cx| {
-            let scan = scan_installations(
-                &client,
-                request,
-                &CancelToken::new(),
-                cx.background_executor(),
-            )
-            .await?;
+            let scan =
+                scan_installations(&client, request, &cancel.0, cx.background_executor()).await?;
             view.update(cx, |view, cx| {
                 if view.source_profile() != Some(profile) || view.player.phase() == Phase::Closed {
                     return Err(CANCELLED);

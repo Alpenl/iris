@@ -50,17 +50,37 @@ impl Study {
             body,
         } = event
         else {
-            if let Event::WindowClosed { window } = event {
-                self.windows.remove(window);
-                if self.writer.is_some_and(|w| w.0 == window) {
-                    self.epoch += 1;
-                    self.writer = None;
-                    self.append = None;
+            match event {
+                Event::WindowClosed { window } => {
+                    self.windows.remove(window);
+                    if self.writer.is_some_and(|w| w.0 == window) {
+                        self.epoch += 1;
+                        self.writer = None;
+                        self.append = None;
+                    }
                 }
+                Event::Shutdown => *self = Self::default(),
+                _ => {}
             }
             return Ok(vec![]);
         };
-        self.windows.route(window, generation, |_, _, _| {}, |_| {});
+        let mut context_reset = false;
+        self.windows.route(
+            window,
+            generation,
+            |note, old, next| {
+                if old.context != next.context {
+                    *note = Notebook::default();
+                    context_reset = true;
+                }
+            },
+            |_| {},
+        );
+        if context_reset && self.writer.is_some_and(|w| w.0 == window) {
+            self.epoch += 1;
+            self.writer = None;
+            self.append = None;
+        }
         // Never replace an editor with unsaved local changes.
         let editing = self.windows.values().any(|n| n.session.is_some());
         let Some(note) = self.windows.get_mut(&window) else {
@@ -319,5 +339,99 @@ mod tests {
             }]
         ));
         assert!(host.tasks.is_empty());
+    }
+
+    #[test]
+    fn context_reset_and_shutdown_release_in_flight_append_for_sibling_windows() {
+        use iris_plugin_sdk::api::v2::Generation;
+
+        let mut app = Study::default();
+        let mut host = MockHost::default();
+        let gen1 = Generation {
+            media: Id(1),
+            seek: Id(0),
+            context: Id(1),
+        };
+        let gen_seek = Generation {
+            media: Id(2),
+            seek: Id(1),
+            context: Id(1),
+        };
+        let gen2 = Generation {
+            media: Id(2),
+            seek: Id(1),
+            context: Id(2),
+        };
+        let deliver = |win: u64, generation: Generation, id: u64| Event::Window {
+            window: Id(win),
+            generation,
+            body: Box::new(Event::ReceiveText {
+                delivery_id: Id(id),
+                sender: "example.minutes".into(),
+                contract: DeliveryContract {
+                    id: "notes.append".into(),
+                    version: 1,
+                },
+                text: "Note".into(),
+            }),
+        };
+
+        // Window 1 begins an append (holding `writer` + `append`).
+        assert!(
+            app.event(deliver(1, gen1, 1), &mut host)
+                .unwrap()
+                .is_empty()
+        );
+        let (_read_op, _) = host.pop();
+
+        // Media/seek-only advance preserves the in-flight append so sibling window 2 is rejected.
+        app.event(
+            Event::Window {
+                window: Id(1),
+                generation: gen_seek,
+                body: Box::new(Event::StateChanged {
+                    generation: gen_seek,
+                    snapshot: Default::default(),
+                }),
+            },
+            &mut host,
+        )
+        .unwrap();
+        let blocked = app.event(deliver(2, gen1, 2), &mut host).unwrap();
+        assert!(matches!(
+            blocked.as_slice(),
+            [Cmd::ResolveDelivery {
+                delivery_id: Id(2),
+                outcome: DeliveryOutcome::Rejected,
+            }]
+        ));
+
+        // Context generation advance on window 1 releases `writer` + `append`, unblocking window 2.
+        app.event(
+            Event::Window {
+                window: Id(1),
+                generation: gen2,
+                body: Box::new(Event::StateChanged {
+                    generation: gen2,
+                    snapshot: Default::default(),
+                }),
+            },
+            &mut host,
+        )
+        .unwrap();
+        assert!(app.writer.is_none() && app.append.is_none());
+        assert!(
+            app.event(deliver(2, gen1, 3), &mut host)
+                .unwrap()
+                .is_empty()
+        );
+        let (read_op, Task::StateRead { .. }) = host.pop() else {
+            panic!("expected window 2 append read")
+        };
+        assert!(read_op.0 > 0);
+
+        // Shutdown clears all windows, writer and append state cleanly.
+        assert!(app.event(Event::Shutdown, &mut host).unwrap().is_empty());
+        assert!(app.writer.is_none() && app.append.is_none() && app.epoch == 0);
     }
 }

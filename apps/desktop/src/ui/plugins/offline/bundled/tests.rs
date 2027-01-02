@@ -282,3 +282,40 @@ fn ordinary_delivery_requires_separate_install_activation_and_grant_then_respect
         );
     }
 }
+
+#[test]
+fn bundled_legacy_wasm_webdav_is_distinguished_from_script_source_provider_contract() {
+    let center = PluginCenter::for_profile(ProfileMode::Normal);
+    let inventory = inspect(&CancelToken::new()).unwrap();
+    let webdav_pkg = inventory
+        .packages()
+        .iter()
+        .find(|p| p.manifest().id == "iris.webdav")
+        .expect("bundled iris.webdav");
+    let guides_pkg = inventory
+        .packages()
+        .iter()
+        .find(|p| p.manifest().id == "iris.guides")
+        .expect("bundled iris.guides");
+
+    // Frozen v0.0.13 Wasm archive is rejected by Next's script source-provider contract,
+    // whereas the v0.0.14 script candidate under plugins/bundled/webdav satisfies it.
+    assert!(!iris_plugin_host::webdav::declares_provider(
+        webdav_pkg.manifest()
+    ));
+    let candidate_raw = include_bytes!("../../../../../../../plugins/bundled/webdav/plugin.json");
+    let candidate_manifest = iris_plugin_host::manifest::parse_manifest(candidate_raw).unwrap();
+    assert!(iris_plugin_host::webdav::declares_provider(
+        &candidate_manifest
+    ));
+    assert!(legacy_wasm_source_provider(webdav_pkg.manifest()));
+    assert!(!legacy_wasm_source_provider(guides_pkg.manifest()));
+    assert!(!legacy_wasm_source_provider(&candidate_manifest));
+
+    let rows = describe(&center, Ok(inventory));
+    let webdav_row = rows.iter().find(|r| r.id() == Some("iris.webdav")).unwrap();
+    let guides_row = rows.iter().find(|r| r.id() == Some("iris.guides")).unwrap();
+    assert!(webdav_row.label().contains("来源兼容"));
+    assert!(webdav_row.label().contains("0.0.14"));
+    assert!(!guides_row.label().contains("来源兼容"));
+}

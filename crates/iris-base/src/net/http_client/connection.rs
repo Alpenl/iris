@@ -252,7 +252,6 @@ pub struct TimedSocket {
     last_read_timeout: Option<Duration>,
     last_write_timeout: Option<Duration>,
     read_recheck: Option<(Instant, HttpCancel)>,
-    #[cfg(windows)]
     read_cancel: Option<HttpCancel>,
 }
 
@@ -262,6 +261,7 @@ impl TimedSocket {
         deadline: Option<Instant>,
         idle_timeout: Duration,
         initial_timeout: Duration,
+        read_cancel: Option<HttpCancel>,
     ) -> io::Result<Self> {
         tcp.set_nodelay(true)?;
         let mut sock = Self {
@@ -271,8 +271,7 @@ impl TimedSocket {
             last_read_timeout: None,
             last_write_timeout: None,
             read_recheck: None,
-            #[cfg(windows)]
-            read_cancel: None,
+            read_cancel,
         };
         sock.set_timeouts(initial_timeout)?;
         Ok(sock)
@@ -382,17 +381,30 @@ impl TimedSocket {
         }
     }
 
+    fn ensure_readable(&self) -> io::Result<()> {
+        let Some(cancel) = &self.read_cancel else {
+            return Ok(());
+        };
+        if cancel.is_cancelled() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        #[cfg(windows)]
+        self.wait_readable(cancel)?;
+        Ok(())
+    }
+
     pub(super) fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         self.sync_timeout(false)?;
+        self.ensure_readable()?;
         self.tcp.peek(buf)
     }
 
     fn read_socket(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.sync_timeout(false)?;
-        #[cfg(windows)]
-        if let Some(cancel) = &self.read_cancel {
-            self.wait_readable(cancel)?;
-        }
+        self.ensure_readable()?;
         self.tcp.read(buf)
     }
 
@@ -499,13 +511,9 @@ impl Transport {
             Self::Tls(tls) => {
                 tls.sock.deadline = None;
                 // A reuse probe deliberately performs a nonblocking read.
-                #[cfg(windows)]
                 let cancel = tls.sock.read_cancel.take();
                 let res = tls.read(&mut byte);
-                #[cfg(windows)]
-                {
-                    tls.sock.read_cancel = cancel;
-                }
+                tls.sock.read_cancel = cancel;
                 res
             }
         };
@@ -741,7 +749,7 @@ fn connect_authorized_with_resolver(
         scope,
     };
     let proxied = if !scope.bypasses_proxy(url)
-        && let Some(proxy_ep) = proxy::resolve_for_url(url)
+        && let Some(proxy_ep) = proxy::resolve_for_url_with_cancel(url, cancel, connect_deadline)?
     {
         if scope.policy.is_some() {
             checked_addrs = Some(resolve_authorized_addresses(
@@ -838,16 +846,16 @@ fn connect_authorized_with_resolver(
         let reg = cancel.register(&sock)?;
         let timeout = remaining_timeout(cancel, deadline, idle_timeout)?;
         (
-            TimedSocket::from_connected(sock, deadline, idle_timeout, timeout)?,
+            TimedSocket::from_connected(
+                sock,
+                deadline,
+                idle_timeout,
+                timeout,
+                Some(cancel.clone()),
+            )?,
             reg,
         )
     };
-    // The request token belongs to the (possibly shared) transfer. Using
-    // the policy's source token would miss the last reader's withdrawal.
-    #[cfg(windows)]
-    if scope.policy.is_some() {
-        tcp.read_cancel = Some(cancel.clone());
-    }
     if options.negotiate_tls && matches!(url.scheme(), "https" | "wss") {
         let sni = ServerName::try_from(host.to_string()).map_err(|_| anyhow!("bad SNI: {host}"))?;
         let mut conn = rustls::ClientConnection::new(tls_config()?, sni)?;
@@ -1000,7 +1008,7 @@ mod tests {
         let (client, peer) = loopback_pair();
         client.set_read_timeout(Some(idle)).unwrap();
         (
-            TimedSocket::from_connected(client, None, idle, idle).unwrap(),
+            TimedSocket::from_connected(client, None, idle, idle, None).unwrap(),
             peer,
         )
     }
@@ -1144,6 +1152,7 @@ mod tests {
             Some(Instant::now() + short),
             Duration::from_secs(20),
             short,
+            None,
         )
         .unwrap();
         (timed, peer)
@@ -1195,5 +1204,74 @@ mod tests {
             err.downcast_ref::<super::HttpClientError>(),
             Some(&super::HttpClientError::Timeout)
         );
+    }
+
+    #[test]
+    fn direct_connect_without_policy_attaches_read_cancel_and_guards_peek_and_read() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = Url::parse(&format!("http://{addr}/asset.bin")).unwrap();
+        let scope = NetworkScope::new(url.clone());
+        assert!(scope.policy.is_none());
+        let cancel = HttpCancel::default();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.write_all(b"ok").unwrap();
+            peer
+        });
+        let (mut transport, _reg) = super::connect_transport(
+            &url,
+            &scope,
+            &cancel,
+            Some(Instant::now() + Duration::from_secs(5)),
+        )
+        .unwrap();
+        let _peer = server.join().unwrap();
+        assert!(
+            transport.socket().read_cancel.is_some(),
+            "non-policy direct socket must attach read_cancel unconditionally"
+        );
+        let mut peeked = [0u8; 2];
+        assert!(transport.socket_mut().peek(&mut peeked).unwrap() >= 1);
+        assert_eq!(peeked[0], b'o');
+        assert_eq!(transport.socket_mut().peek(&mut []).unwrap(), 0);
+
+        cancel.cancel();
+        assert_eq!(
+            transport.socket_mut().peek(&mut peeked).unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionAborted
+        );
+        assert_eq!(
+            transport.read(&mut peeked).unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionAborted
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_peek_cancellation_stops_an_idle_read_without_socket_shutdown() {
+        use std::sync::mpsc;
+        let (mut socket, _peer) = windows_read_pair(Duration::from_secs(8));
+        let cancel = HttpCancel::default();
+        socket.read_cancel = Some(cancel.clone());
+        std::thread::scope(|scope| {
+            let (done, result) = mpsc::channel();
+            let reader = scope.spawn(move || {
+                let mut byte = [0];
+                done.send(socket.peek(&mut byte)).unwrap();
+            });
+            assert!(matches!(
+                result.recv_timeout(Duration::from_millis(150)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            cancel.cancel();
+            let error = result
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted);
+            reader.join().unwrap();
+        });
     }
 }

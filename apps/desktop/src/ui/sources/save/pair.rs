@@ -416,7 +416,7 @@ impl Panel {
                 Err(message) => Err(message),
             };
             let _ = weak.update_in(cx, |host, window, cx| {
-                let Some(panel) = host.saving(&token) else {
+                let Some(panel) = host.saving(&token, cx) else {
                     return;
                 };
                 if !selection.current(panel.session.as_ref(), panel.selected) {
@@ -520,7 +520,7 @@ impl Panel {
                 let report = events.recv().await.unwrap_or(Err(DownloadError::Closed));
                 if !weak
                     .update_in(cx, |host, window, cx| {
-                        let Some(panel) = host.saving(&token) else {
+                        let Some(panel) = host.saving(&token, cx) else {
                             return false;
                         };
                         if !selection.current(panel.session.as_ref(), panel.selected) {
@@ -541,7 +541,7 @@ impl Panel {
                         jobs.receive(report);
                         let retained = jobs.progress.iter().filter(|p| p.status == Status::Retained).count();
                         if retained > 0 {
-                            panel.disconnect();
+                            panel.disconnect_with_ui(cx);
                             panel.notice = Some(if retained == 2 {
                                 "已保留两个断点并断开。下次请重新授权相同来源，选择原文件和两个原位置，也可分别恢复。"
                             } else {

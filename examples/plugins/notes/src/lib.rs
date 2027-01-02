@@ -40,16 +40,35 @@ impl Notes {
             body,
         } = event
         else {
-            if let Event::WindowClosed { window } = event {
-                self.windows.remove(window);
-                if self.writer.is_some_and(|w| w.0 == window) {
-                    self.epoch += 1;
-                    self.writer = None;
+            match event {
+                Event::WindowClosed { window } => {
+                    self.windows.remove(window);
+                    if self.writer.is_some_and(|w| w.0 == window) {
+                        self.epoch += 1;
+                        self.writer = None;
+                    }
                 }
+                Event::Shutdown => *self = Self::default(),
+                _ => {}
             }
             return Ok(vec![]);
         };
-        self.windows.route(window, generation, |_, _, _| {}, |_| {});
+        let mut context_reset = false;
+        self.windows.route(
+            window,
+            generation,
+            |note, old, next| {
+                if old.context != next.context {
+                    *note = Notebook::default();
+                    context_reset = true;
+                }
+            },
+            |_| {},
+        );
+        if context_reset && self.writer.is_some_and(|w| w.0 == window) {
+            self.epoch += 1;
+            self.writer = None;
+        }
         let Some(note) = self.windows.get_mut(&window) else {
             return Ok(vec![]);
         };
@@ -277,5 +296,122 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn context_reset_and_shutdown_release_writer_lock_for_sibling_windows() {
+        use iris_plugin_sdk::api::v2::Generation;
+
+        let (mut app, mut h) = (Notes::default(), MockHost::default());
+        let gen1 = Generation {
+            media: Id(1),
+            seek: Id(0),
+            context: Id(1),
+        };
+        let gen_seek = Generation {
+            media: Id(2),
+            seek: Id(1),
+            context: Id(1),
+        };
+        let gen2 = Generation {
+            media: Id(2),
+            seek: Id(1),
+            context: Id(2),
+        };
+
+        for win in [1, 2] {
+            app.event(scoped_event(win, gen1, ready(win)), &mut h)
+                .unwrap();
+            let (op, _) = h.pop();
+            app.event(
+                scoped_event(win, gen1, completed_ok(op, json!({"store_value":"init"}))),
+                &mut h,
+            )
+            .unwrap();
+        }
+
+        // Window 1 starts an in-flight write, holding `self.writer`.
+        h.insert_blob(Id(72), "w1".as_bytes());
+        assert!(
+            app.event(scoped_event(1, gen1, submit(1)), &mut h)
+                .unwrap()
+                .is_empty()
+        );
+        let (_write_op, _) = h.pop();
+
+        // Media/seek-only advance on window 1 does NOT release the in-flight write lock.
+        app.event(
+            scoped_event(
+                1,
+                gen_seek,
+                Event::StateChanged {
+                    generation: gen_seek,
+                    snapshot: Default::default(),
+                },
+            ),
+            &mut h,
+        )
+        .unwrap();
+        h.insert_blob(Id(72), "w2-blocked".as_bytes());
+        assert!(matches!(
+            app.event(scoped_event(2, gen1, submit(2)), &mut h)
+                .unwrap()
+                .as_slice(),
+            [Cmd::ResolveTextAreaSubmit {
+                outcome: Outcome::Rejected,
+                ..
+            }]
+        ));
+
+        // Context generation advance on window 1 revokes its write, releases `self.writer`,
+        // and bumps `self.epoch` so sibling window 2 can reload and save.
+        app.event(
+            scoped_event(
+                1,
+                gen2,
+                Event::StateChanged {
+                    generation: gen2,
+                    snapshot: Default::default(),
+                },
+            ),
+            &mut h,
+        )
+        .unwrap();
+        assert!(app.writer.is_none());
+
+        app.event(scoped_event(2, gen1, ready(2)), &mut h).unwrap();
+        let (op, _) = h.pop();
+        let init = app
+            .event(
+                scoped_event(2, gen1, completed_ok(op, json!({"store_value":"latest"}))),
+                &mut h,
+            )
+            .unwrap();
+        assert!(matches!(init.as_slice(), [Cmd::WriteTextArea { .. }]));
+        h.insert_blob(Id(72), "w2-saved".as_bytes());
+        assert!(
+            app.event(scoped_event(2, gen1, submit(2)), &mut h)
+                .unwrap()
+                .is_empty()
+        );
+        let (op2, _) = h.pop();
+        let accepted = app
+            .event(
+                scoped_event(2, gen1, completed_ok(op2, json!({"stored":true}))),
+                &mut h,
+            )
+            .unwrap();
+        assert!(matches!(
+            accepted.as_slice(),
+            [Cmd::ResolveTextAreaSubmit {
+                outcome: Outcome::Accepted,
+                ..
+            }]
+        ));
+
+        // Shutdown clears all windows and writer locks cleanly.
+        assert!(app.event(Event::Shutdown, &mut h).unwrap().is_empty());
+        assert!(app.writer.is_none());
+        assert_eq!(app.epoch, 0);
     }
 }

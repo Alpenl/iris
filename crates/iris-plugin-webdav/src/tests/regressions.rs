@@ -1031,3 +1031,112 @@ fn failed_remove_preserves_editing_target_and_reload_reconciles_deleted_targets(
     assert!(plugin.servers.is_empty());
     assert_eq!(plugin.windows[&Id(1)].editing, None);
 }
+
+#[test]
+fn extra_windows_past_cap_are_ignored_without_failing_plugin() {
+    let (mut plugin, mut host) = fixture("https://nas.example/dav/");
+    for window in 3..=4 {
+        plugin
+            .event(
+                scoped(window, HostEvent::WindowOpened { snapshot: None }),
+                &mut host,
+            )
+            .unwrap();
+    }
+    let fifth = plugin
+        .event(
+            scoped(5, HostEvent::WindowOpened { snapshot: None }),
+            &mut host,
+        )
+        .expect("5th window must not fail control actor with QuotaExceeded");
+    assert!(fifth.is_empty());
+    // Windows 1..=4 remain intact and usable after 5th window arrives.
+    let modal = plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::Command {
+                    id: "add_server".into(),
+                    snapshot: None,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(modal.as_slice(), [HostCommand::OpenModal { .. }]));
+}
+
+#[test]
+fn remove_config_reports_remove_toast_on_success_and_unconfirmed_remove_on_failure() {
+    // 1. Confirmed remove emits "已移除 WebDAV 位置" (never "已保存 WebDAV 位置").
+    let (mut plugin, mut host) = fixture("https://nas.example/dav/");
+    plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: SourceManageAction::Remove,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (write_op, task) = host.pop();
+    assert!(matches!(task, Task::StateWrite { .. }));
+    let cmds = plugin
+        .event(
+            scoped(
+                1,
+                done(write_op, json!({"ok":{"stored":true,"revision":"2"}})),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(
+        cmds.iter().any(
+            |c| matches!(c, HostCommand::ShowToast { message } if message == "已移除 WebDAV 位置")
+        ),
+        "expected remove confirmation toast, got {cmds:?}"
+    );
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, HostCommand::ShowToast { message } if message.contains("已保存"))),
+        "remove must never claim saved: {cmds:?}"
+    );
+
+    // 2. Unconfirmed remove emits remove-specific reconciliation toast.
+    let (mut plugin, mut host) = fixture("https://nas.example/dav/");
+    plugin
+        .event(
+            scoped(
+                1,
+                HostEvent::SourceManage {
+                    source_id: "nas".into(),
+                    action: SourceManageAction::Remove,
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    let (write_op, _) = host.pop();
+    let cmds = plugin
+        .event(
+            scoped(
+                1,
+                done(
+                    write_op,
+                    json!({"error":{"code": ErrorCode::IoError as i32, "message":"disk err"}}),
+                ),
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(
+        cmds.iter().any(
+            |c| matches!(c, HostCommand::ShowToast { message } if message.contains("没收到移除成功的确认"))
+        ),
+        "expected remove-unconfirmed toast, got {cmds:?}"
+    );
+}

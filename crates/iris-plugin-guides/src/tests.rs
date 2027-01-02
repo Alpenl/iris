@@ -548,3 +548,206 @@ fn desired_write_survives_submit_backpressure_and_bounds_retries() {
     assert!(after.is_empty());
     assert!(host.inner.tasks.is_empty());
 }
+
+struct FlakyReadHost {
+    inner: MockHost,
+    read_errors: std::collections::VecDeque<ErrorCode>,
+    read_attempts: usize,
+}
+
+impl Host for FlakyReadHost {
+    fn submit(&mut self, task: &Task) -> Result<Id, ErrorCode> {
+        if matches!(task, Task::StateRead { .. }) {
+            self.read_attempts += 1;
+            if let Some(err) = self.read_errors.pop_front() {
+                return Err(err);
+            }
+        }
+        self.inner.submit(task)
+    }
+
+    fn blob(&mut self, bytes: &[u8]) -> Result<Id, ErrorCode> {
+        self.inner.blob(bytes)
+    }
+
+    fn take_blob(&mut self, id: Id) -> Result<Vec<u8>, ErrorCode> {
+        self.inner.take_blob(id)
+    }
+
+    fn close(&mut self, id: Id) {
+        self.inner.close(id);
+    }
+
+    fn random(&mut self, bytes: &mut [u8]) -> Result<(), ErrorCode> {
+        self.inner.random(bytes)
+    }
+
+    fn clock(&mut self, monotonic: bool) -> Result<Id, ErrorCode> {
+        self.inner.clock(monotonic)
+    }
+}
+
+#[test]
+fn synchronous_state_read_denial_degrades_once_without_infinite_retries() {
+    let mut plugin = Guides::default();
+    let mut host = FlakyReadHost {
+        inner: MockHost::default(),
+        read_errors: std::collections::VecDeque::from([
+            ErrorCode::Denied,
+            ErrorCode::Denied,
+            ErrorCode::Denied,
+        ]),
+        read_attempts: 0,
+    };
+
+    let opened = plugin
+        .event(
+            scoped(1, 0, HostEvent::WindowOpened { snapshot: None }),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(host.read_attempts, 1);
+    assert!(
+        opened.iter().any(
+            |c| matches!(c, HostCommand::ShowToast { message } if message.contains("辅助线配置未读取"))
+        ),
+        "permanent sync read error must emit degraded notice immediately"
+    );
+
+    for _ in 0..5 {
+        let cmds = plugin
+            .event(
+                scoped(
+                    1,
+                    0,
+                    HostEvent::StateChanged {
+                        generation: Generation::default(),
+                        snapshot: Default::default(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(cmds.is_empty());
+    }
+    assert_eq!(
+        host.read_attempts, 1,
+        "denied initial StateRead must never be retried on subsequent events"
+    );
+}
+
+#[test]
+fn synchronous_state_read_backpressure_recovers_and_bounds_retries() {
+    // 1. Transient sync Backpressure succeeds on the next event.
+    let mut plugin = Guides::default();
+    let mut host = FlakyReadHost {
+        inner: MockHost::default(),
+        read_errors: std::collections::VecDeque::from([ErrorCode::Backpressure]),
+        read_attempts: 0,
+    };
+    let opened = plugin
+        .event(
+            scoped(1, 0, HostEvent::WindowOpened { snapshot: None }),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(host.read_attempts, 1);
+    assert!(!opened.iter().any(
+        |c| matches!(c, HostCommand::ShowToast { message } if message.contains("辅助线配置未读取"))
+    ));
+    plugin
+        .event(
+            scoped(
+                1,
+                0,
+                HostEvent::StateChanged {
+                    generation: Generation::default(),
+                    snapshot: Default::default(),
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert_eq!(host.read_attempts, 2);
+    let (read_op, _) = host.inner.pop();
+    let restored = plugin
+        .event(scoped(1, 0, completion(read_op.0, "thirds")), &mut host)
+        .unwrap();
+    assert!(
+        restored
+            .iter()
+            .any(|c| matches!(c, HostCommand::SetOverlay { nodes } if !nodes.is_empty()))
+    );
+
+    // 2. Persistent sync Backpressure stops after bounded budget (tries 0..=3) and emits toast once.
+    let mut plugin = Guides::default();
+    let mut host = FlakyReadHost {
+        inner: MockHost::default(),
+        read_errors: std::collections::VecDeque::from([
+            ErrorCode::Backpressure,
+            ErrorCode::Backpressure,
+            ErrorCode::Backpressure,
+            ErrorCode::Backpressure,
+            ErrorCode::Backpressure,
+        ]),
+        read_attempts: 0,
+    };
+    let opened = plugin
+        .event(
+            scoped(1, 0, HostEvent::WindowOpened { snapshot: None }),
+            &mut host,
+        )
+        .unwrap();
+    assert!(!opened.iter().any(
+        |c| matches!(c, HostCommand::ShowToast { message } if message.contains("辅助线配置未读取"))
+    ));
+    for _ in 0..2 {
+        let cmds = plugin
+            .event(
+                scoped(
+                    1,
+                    0,
+                    HostEvent::StateChanged {
+                        generation: Generation::default(),
+                        snapshot: Default::default(),
+                    },
+                ),
+                &mut host,
+            )
+            .unwrap();
+        assert!(cmds.is_empty());
+    }
+    let exhausted = plugin
+        .event(
+            scoped(
+                1,
+                0,
+                HostEvent::StateChanged {
+                    generation: Generation::default(),
+                    snapshot: Default::default(),
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(matches!(
+        exhausted.as_slice(),
+        [HostCommand::ShowToast { message }] if message.contains("辅助线配置未读取")
+    ));
+    assert_eq!(host.read_attempts, 4);
+    let after = plugin
+        .event(
+            scoped(
+                1,
+                0,
+                HostEvent::StateChanged {
+                    generation: Generation::default(),
+                    snapshot: Default::default(),
+                },
+            ),
+            &mut host,
+        )
+        .unwrap();
+    assert!(after.is_empty());
+    assert_eq!(host.read_attempts, 4);
+}

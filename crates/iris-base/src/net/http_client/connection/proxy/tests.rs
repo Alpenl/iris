@@ -615,14 +615,16 @@ fn os_proxy_probe_singleflight_deduplicates_concurrent_cache_misses() {
         let barrier = barrier.clone();
         handles.push(std::thread::spawn(move || {
             barrier.wait();
-            state.cached_os_proxy_with(|| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(40));
-                super::OsProxySnapshot {
-                    http: parse_proxy_endpoint("http://proxy.corp"),
-                    ..Default::default()
-                }
-            })
+            state
+                .cached_os_proxy_with(&HttpCancel::default(), None, |_, _| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(40));
+                    super::os_probe::OsProbeOutcome::Ready(Arc::new(super::OsProxySnapshot {
+                        http: parse_proxy_endpoint("http://proxy.corp"),
+                        ..Default::default()
+                    }))
+                })
+                .unwrap()
         }));
     }
     for h in handles {
@@ -870,7 +872,7 @@ fn wininet_proxy_settings_support_nonzero_dword_whitespace_schemes_and_auth_equa
     #[cfg(target_os = "windows")]
     {
         let started = Instant::now();
-        let _ = super::os_probe::probe_os_system_proxy();
+        let _ = super::os_probe::probe_os_system_proxy(&HttpCancel::default(), None);
         assert!(started.elapsed() < Duration::from_millis(50));
     }
 }
@@ -918,4 +920,235 @@ fn no_proxy_and_wininet_canonicalize_ipv6_and_mixed_case_schemes() {
         snap.socks.unwrap().canonical_string(),
         "socks5://127.0.0.1:1080"
     );
+}
+
+#[test]
+fn proxy_handshake_attaches_read_cancel_without_policy_and_cancels_blackhole_proxy() {
+    for scheme in ["http", "socks5h"] {
+        let (listener, proxy_addr) = loopback();
+        let (accepted_tx, accepted_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let _ = accepted_tx.send(());
+            // Keep connection open as a silent blackhole until client drops/cancels.
+            std::thread::sleep(Duration::from_millis(500));
+            drop(sock);
+        });
+        let proxy = ep(&format!("{scheme}://{proxy_addr}"));
+        let cancel = HttpCancel::default();
+        let cancel_trigger = cancel.clone();
+        let killer = std::thread::spawn(move || {
+            accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+            cancel_trigger.cancel();
+        });
+        let scope = NetworkScope::new(url("https://blackhole.example/"));
+        assert!(scope.policy.is_none());
+        let started = Instant::now();
+        let res = connect_via_proxy(
+            &proxy,
+            "blackhole.example",
+            443,
+            &ProxyConnectOptions {
+                idle_timeout: Duration::from_secs(10),
+                cancel: &cancel,
+                connect_deadline: Some(Instant::now() + Duration::from_secs(10)),
+                body_deadline: Some(Instant::now() + Duration::from_secs(10)),
+                scope: &scope,
+            },
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            res.is_err(),
+            "{scheme} blackhole handshake must abort on cancel"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "{scheme} proxy handshake took too long to cancel: {elapsed:?}"
+        );
+        killer.join().unwrap();
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn os_proxy_singleflight_allows_waiter_cancel_and_hands_off_when_leader_cancels() {
+    use super::os_probe::OsProbeOutcome;
+
+    let state = Arc::new(ProxyState::new());
+    let (leader_entered_tx, leader_entered_rx) = std::sync::mpsc::channel();
+    let leader_cancel = HttpCancel::default();
+    let leader_cancel_bg = leader_cancel.clone();
+    let state_leader = state.clone();
+    let leader = std::thread::spawn(move || {
+        state_leader.cached_os_proxy_with(&leader_cancel_bg, None, |cancel, _| {
+            leader_entered_tx.send(()).unwrap();
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            OsProbeOutcome::Cancelled
+        })
+    });
+    leader_entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+
+    // Waiter 1 cancels while leader is still probing: must exit promptly without blocking.
+    let waiter1_cancel = HttpCancel::default();
+    let waiter1_trigger = waiter1_cancel.clone();
+    let state_w1 = state.clone();
+    let w1_killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        waiter1_trigger.cancel();
+    });
+    let t0 = Instant::now();
+    let w1_err = state_w1
+        .cached_os_proxy_with(&waiter1_cancel, None, |_, _| {
+            panic!("waiter 1 should never run probe")
+        })
+        .unwrap_err();
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "cancelled waiter blocked on singleflight: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(
+        w1_err.downcast_ref::<HttpClientError>(),
+        Some(&HttpClientError::Cancelled)
+    );
+    w1_killer.join().unwrap();
+
+    // Waiter 2 stays active while leader cancels: must take over and succeed once leader exits.
+    let state_w2 = state.clone();
+    let waiter2 = std::thread::spawn(move || {
+        state_w2.cached_os_proxy_with(&HttpCancel::default(), None, |_, _| {
+            OsProbeOutcome::Ready(Arc::new(super::OsProxySnapshot {
+                http: parse_proxy_endpoint("http://proxy.corp:8080"),
+                ..Default::default()
+            }))
+        })
+    });
+    std::thread::sleep(Duration::from_millis(40));
+    leader_cancel.cancel();
+
+    let leader_err = leader.join().unwrap().unwrap_err();
+    assert_eq!(
+        leader_err.downcast_ref::<HttpClientError>(),
+        Some(&HttpClientError::Cancelled)
+    );
+    let w2_snap = waiter2.join().unwrap().unwrap();
+    assert_eq!(w2_snap.http.as_ref().unwrap().port, 8080);
+}
+
+#[test]
+fn os_proxy_probe_timeout_falls_back_with_backoff_and_respects_caller_deadline() {
+    use super::os_probe::OsProbeOutcome;
+
+    let state = ProxyState::new();
+    let calls = AtomicUsize::new(0);
+    // Probe timeout before caller deadline: falls back to direct and caches short backoff.
+    let fallback = state
+        .cached_os_proxy_with(
+            &HttpCancel::default(),
+            Some(Instant::now() + Duration::from_secs(5)),
+            |_, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                OsProbeOutcome::TimedOut
+            },
+        )
+        .unwrap();
+    assert!(fallback.http.is_none() && fallback.https.is_none() && fallback.socks.is_none());
+    let cached = state
+        .cached_os_proxy_with(&HttpCancel::default(), None, |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            OsProbeOutcome::TimedOut
+        })
+        .unwrap();
+    assert!(cached.http.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Caller's own deadline expiring returns Timeout without poisoning cache.
+    let state2 = ProxyState::new();
+    let tight = Instant::now() + Duration::from_millis(20);
+    let err = state2
+        .cached_os_proxy_with(&HttpCancel::default(), Some(tight), |_, _| {
+            std::thread::sleep(Duration::from_millis(40));
+            OsProbeOutcome::TimedOut
+        })
+        .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<HttpClientError>(),
+        Some(&HttpClientError::Timeout)
+    );
+    let recovered = state2
+        .cached_os_proxy_with(&HttpCancel::default(), None, |_, _| {
+            OsProbeOutcome::Ready(Arc::new(super::OsProxySnapshot {
+                http: parse_proxy_endpoint("http://proxy.corp:8888"),
+                ..Default::default()
+            }))
+        })
+        .unwrap();
+    assert_eq!(recovered.http.as_ref().unwrap().port, 8888);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_scutil_probe_aborts_on_cancel_and_timeout_and_parses_normal_output() {
+    use super::os_probe::{OsProbeOutcome, probe_macos_scutil_command};
+    use std::ffi::OsStr;
+
+    // 1. Cancel aborts a hanging subprocess promptly (well below timeout).
+    let cancel = HttpCancel::default();
+    let trigger = cancel.clone();
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        trigger.cancel();
+    });
+    let t0 = Instant::now();
+    let outcome = probe_macos_scutil_command(
+        OsStr::new("/bin/sleep"),
+        &["30"],
+        &cancel,
+        Duration::from_secs(10),
+    );
+    killer.join().unwrap();
+    assert_eq!(outcome, OsProbeOutcome::Cancelled);
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "cancel took too long: {:?}",
+        t0.elapsed()
+    );
+
+    // 2. Bounded timeout aborts a hanging subprocess without waiting indefinitely.
+    let t1 = Instant::now();
+    let outcome = probe_macos_scutil_command(
+        OsStr::new("/bin/sleep"),
+        &["30"],
+        &HttpCancel::default(),
+        Duration::from_millis(120),
+    );
+    assert_eq!(outcome, OsProbeOutcome::TimedOut);
+    assert!(
+        t1.elapsed() < Duration::from_secs(1),
+        "timeout took too long: {:?}",
+        t1.elapsed()
+    );
+
+    // 3. Normal control parses scutil-formatted proxy dictionary output cleanly.
+    let outcome = probe_macos_scutil_command(
+        OsStr::new("/bin/sh"),
+        &[
+            "-c",
+            "printf '<dictionary> {\\n  HTTPEnable : 1\\n  HTTPProxy : 127.0.0.1\\n  HTTPPort : 7890\\n}\\n'",
+        ],
+        &HttpCancel::default(),
+        Duration::from_secs(2),
+    );
+    match outcome {
+        OsProbeOutcome::Ready(snap) => {
+            let http = snap.http.as_ref().expect("expected parsed HTTP proxy");
+            assert_eq!((http.host.as_str(), http.port), ("127.0.0.1", 7890));
+        }
+        other => panic!("expected Ready snapshot, got {other:?}"),
+    }
 }

@@ -26,6 +26,7 @@ enum Pending {
 struct WindowState {
     view: GuidesView,
     read_done: bool,
+    read_tries: u8,
     changed: bool,
     ops: PendingOps<Pending>,
     desired: Option<PendingWrite>,
@@ -79,13 +80,25 @@ impl Guides {
     }
 }
 impl WindowState {
-    fn queue_initial_read(&mut self, host: &mut impl Host) {
-        if !self.read_done && !self.changed && self.ops.is_empty() {
-            let _ = self.ops.submit(
-                host,
-                &Task::StateRead { key: "mode".into() },
-                Pending::Read { tries: 0 },
-            );
+    fn submit_initial_read(&mut self, host: &mut impl Host, commands: &mut Vec<HostCommand>) {
+        if self.read_done || self.changed || !self.ops.is_empty() {
+            return;
+        }
+        match self.ops.submit(
+            host,
+            &Task::StateRead { key: "mode".into() },
+            Pending::Read {
+                tries: self.read_tries,
+            },
+        ) {
+            Ok(_) => {}
+            Err(ErrorCode::Backpressure) if self.read_tries < 3 => {
+                self.read_tries += 1;
+            }
+            Err(_) => {
+                self.read_done = true;
+                commands.push(toast("辅助线配置未读取，当前使用关闭状态"));
+            }
         }
     }
 
@@ -97,12 +110,8 @@ impl WindowState {
         let mut commands = Vec::new();
         match event {
             HostEvent::WindowOpened { .. } => {
-                let _ = self.ops.submit(
-                    host,
-                    &Task::StateRead { key: "mode".into() },
-                    Pending::Read { tries: 0 },
-                );
                 commands = self.view.sync_ui(false);
+                self.submit_initial_read(host, &mut commands);
             }
             HostEvent::Command { id, .. } | HostEvent::Action { id, .. } if id == "settings" => {
                 commands = self.view.sync_ui(false);
@@ -135,7 +144,7 @@ impl WindowState {
                 ..
             } => {
                 let Some(pending) = self.ops.take(operation_id) else {
-                    self.queue_initial_read(host);
+                    self.submit_initial_read(host, &mut commands);
                     return Ok(commands);
                 };
                 match pending {
@@ -151,11 +160,8 @@ impl WindowState {
                         }
                         Ok(_) => self.read_done = true,
                         Err(ErrorCode::Backpressure) if tries < 3 => {
-                            let _ = self.ops.submit(
-                                host,
-                                &Task::StateRead { key: "mode".into() },
-                                Pending::Read { tries: tries + 1 },
-                            );
+                            self.read_tries = tries + 1;
+                            self.submit_initial_read(host, &mut commands);
                         }
                         Err(_) => {
                             self.read_done = true;
@@ -179,7 +185,7 @@ impl WindowState {
                     }
                 }
             }
-            _ => self.queue_initial_read(host),
+            _ => self.submit_initial_read(host, &mut commands),
         }
         if self.ops.is_empty()
             && let Some(desired) = self.desired.take()

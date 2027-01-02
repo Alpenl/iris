@@ -1,22 +1,65 @@
 //! Best-effort OS desktop proxy configuration discovery (macOS `scutil`, Windows
 //! `Internet Settings` registry, Linux KDE `kioslaverc`) cached with a 15s TTL.
 
-use super::{OsProxySnapshot, parse_proxy_endpoint};
+use super::{HttpCancel, OsProxySnapshot, parse_proxy_endpoint};
+use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::time::Duration;
+use std::time::Instant;
 
-pub(super) fn probe_os_system_proxy() -> OsProxySnapshot {
+#[cfg(target_os = "macos")]
+const MACOS_SCUTIL_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "macos")]
+const MAX_SCUTIL_OUTPUT_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "macos")]
+const SCUTIL_POLL_SLICE: Duration = Duration::from_millis(25);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum OsProbeOutcome {
+    Ready(Arc<OsProxySnapshot>),
+    Cancelled,
+    TimedOut,
+}
+
+pub(super) fn probe_os_system_proxy(
+    cancel: &HttpCancel,
+    deadline: Option<Instant>,
+) -> OsProbeOutcome {
+    if cancel.is_cancelled() {
+        return OsProbeOutcome::Cancelled;
+    }
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        return OsProbeOutcome::TimedOut;
+    }
     #[cfg(target_os = "macos")]
-    if let Some(s) = probe_macos_scutil() {
-        return s;
+    {
+        let timeout = deadline.map_or(MACOS_SCUTIL_TIMEOUT, |limit| {
+            limit
+                .saturating_duration_since(Instant::now())
+                .min(MACOS_SCUTIL_TIMEOUT)
+        });
+        if timeout.is_zero() {
+            return OsProbeOutcome::TimedOut;
+        }
+        probe_macos_scutil_command(
+            std::ffi::OsStr::new("/usr/sbin/scutil"),
+            &["--proxy"],
+            cancel,
+            timeout,
+        )
     }
     #[cfg(target_os = "windows")]
-    if let Some(s) = probe_windows_registry() {
-        return s;
+    {
+        OsProbeOutcome::Ready(Arc::new(probe_windows_registry().unwrap_or_default()))
     }
     #[cfg(target_os = "linux")]
-    if let Some(s) = probe_linux_kioslaverc() {
-        return s;
+    {
+        OsProbeOutcome::Ready(Arc::new(probe_linux_kioslaverc().unwrap_or_default()))
     }
-    OsProxySnapshot::default()
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        OsProbeOutcome::Ready(Arc::new(OsProxySnapshot::default()))
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
@@ -62,16 +105,157 @@ pub(super) fn parse_macos_scutil_output(text: &str) -> OsProxySnapshot {
 }
 
 #[cfg(target_os = "macos")]
-fn probe_macos_scutil() -> Option<OsProxySnapshot> {
-    let out = std::process::Command::new("/usr/sbin/scutil")
-        .arg("--proxy")
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8(out.stdout).ok())
-        .flatten()
-        .map(|t| parse_macos_scutil_output(&t))
+struct ChildGuard {
+    child: std::process::Child,
+    reaped: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl ChildGuard {
+    fn kill_and_reap(&mut self) {
+        if !self.reaped {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn probe_macos_scutil_command(
+    program: &std::ffi::OsStr,
+    args: &[&str],
+    cancel: &HttpCancel,
+    timeout: Duration,
+) -> OsProbeOutcome {
+    use std::io::{self, Read};
+    use std::os::fd::AsRawFd;
+    use std::process::{Command, Stdio};
+
+    if cancel.is_cancelled() {
+        return OsProbeOutcome::Cancelled;
+    }
+    if timeout.is_zero() {
+        return OsProbeOutcome::TimedOut;
+    }
+    let Ok(mut child) = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return OsProbeOutcome::Ready(Arc::new(OsProxySnapshot::default()));
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return OsProbeOutcome::Ready(Arc::new(OsProxySnapshot::default()));
+    };
+    let mut guard = ChildGuard {
+        child,
+        reaped: false,
+    };
+    let fd = stdout.as_raw_fd();
+    // SAFETY: `fd` is owned exclusively by `stdout` for the duration of this function.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        guard.kill_and_reap();
+        return OsProbeOutcome::Ready(Arc::new(OsProxySnapshot::default()));
+    }
+
+    let probe_end = Instant::now() + timeout;
+    let mut output = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut stdout_eof = false;
+
+    let drain_stdout = |stdout: &mut std::process::ChildStdout,
+                        output: &mut Vec<u8>,
+                        chunk: &mut [u8; 4096],
+                        stdout_eof: &mut bool|
+     -> Result<(), ()> {
+        while !*stdout_eof {
+            match stdout.read(chunk) {
+                Ok(0) => *stdout_eof = true,
+                Ok(n) => {
+                    if output.len().saturating_add(n) > MAX_SCUTIL_OUTPUT_BYTES {
+                        return Err(());
+                    }
+                    output.extend_from_slice(&chunk[..n]);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    *stdout_eof = true;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    loop {
+        if cancel.is_cancelled() {
+            guard.kill_and_reap();
+            return OsProbeOutcome::Cancelled;
+        }
+        if drain_stdout(&mut stdout, &mut output, &mut chunk, &mut stdout_eof).is_err() {
+            guard.kill_and_reap();
+            return OsProbeOutcome::Ready(Arc::new(OsProxySnapshot::default()));
+        }
+        match guard.child.try_wait() {
+            Ok(Some(status)) => {
+                guard.reaped = true;
+                if drain_stdout(&mut stdout, &mut output, &mut chunk, &mut stdout_eof).is_err() {
+                    return OsProbeOutcome::Ready(Arc::new(OsProxySnapshot::default()));
+                }
+                let snap = status
+                    .success()
+                    .then(|| String::from_utf8(output).ok())
+                    .flatten()
+                    .map(|t| parse_macos_scutil_output(&t))
+                    .unwrap_or_default();
+                return OsProbeOutcome::Ready(Arc::new(snap));
+            }
+            Ok(None) => {}
+            Err(_) => {
+                guard.kill_and_reap();
+                return OsProbeOutcome::Ready(Arc::new(OsProxySnapshot::default()));
+            }
+        }
+        let left = probe_end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            guard.kill_and_reap();
+            return OsProbeOutcome::TimedOut;
+        }
+        let slice = left.min(SCUTIL_POLL_SLICE);
+        if !stdout_eof {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let timeout_ms = slice.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            // SAFETY: `pfd` points to a valid stack `pollfd` for the open fd owned by `stdout`.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    guard.kill_and_reap();
+                    return OsProbeOutcome::Ready(Arc::new(OsProxySnapshot::default()));
+                }
+            }
+        } else {
+            std::thread::sleep(slice);
+        }
+    }
 }
 
 #[cfg(any(target_os = "windows", test))]

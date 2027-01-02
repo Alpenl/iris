@@ -7,7 +7,7 @@ use os_probe::probe_os_system_proxy;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -44,6 +44,8 @@ pub(super) fn basic_proxy_auth_header(auth: &ProxyAuth) -> String {
 
 const MAX_CONNECT_HEADER_BYTES: usize = 16 * 1024;
 const OS_PROXY_CACHE_TTL: Duration = Duration::from_secs(15);
+const OS_PROXY_TIMEOUT_BACKOFF: Duration = Duration::from_secs(5);
+const SINGLEFLIGHT_WAIT_SLICE: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ProxyProto {
@@ -120,7 +122,7 @@ impl ProxyEndpoint {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct OsProxySnapshot {
     https: Option<ProxyEndpoint>,
     http: Option<ProxyEndpoint>,
@@ -131,11 +133,12 @@ struct OsProxySnapshot {
 struct ProxyInner {
     os_cache: Option<(Instant, Arc<OsProxySnapshot>)>,
     override_endpoint: Option<Option<ProxyEndpoint>>,
+    probing: bool,
 }
 
 struct ProxyState {
     inner: Mutex<ProxyInner>,
-    probe_lock: Mutex<()>,
+    probe_done: Condvar,
 }
 
 impl ProxyState {
@@ -144,17 +147,35 @@ impl ProxyState {
             inner: Mutex::new(ProxyInner {
                 os_cache: None,
                 override_endpoint: None,
+                probing: false,
             }),
-            probe_lock: Mutex::new(()),
+            probe_done: Condvar::new(),
         }
     }
 
+    #[cfg(test)]
     fn resolve_for_url(&self, url: &Url) -> Option<ProxyEndpoint> {
-        let raw_host = url.host_str()?;
+        self.resolve_for_url_with_cancel(url, &HttpCancel::default(), None)
+            .ok()
+            .flatten()
+    }
+
+    fn resolve_for_url_with_cancel(
+        &self,
+        url: &Url,
+        cancel: &HttpCancel,
+        deadline: Option<Instant>,
+    ) -> Result<Option<ProxyEndpoint>> {
+        if cancel.is_cancelled() {
+            return Err(super::HttpClientError::Cancelled.into());
+        }
+        let Some(raw_host) = url.host_str() else {
+            return Ok(None);
+        };
         let host = raw_host.trim_start_matches('[').trim_end_matches(']');
         let port = url.port_or_known_default().unwrap_or(80);
         if is_always_direct_target(host) {
-            return None;
+            return Ok(None);
         }
         let explicit = self
             .inner
@@ -163,16 +184,23 @@ impl ProxyState {
             .override_endpoint
             .clone();
         if let Some(ovr) = explicit {
-            return ovr;
+            return Ok(ovr);
         }
-        self.resolve_system_proxy(url.scheme(), host, port)
+        self.resolve_system_proxy(url.scheme(), host, port, cancel, deadline)
     }
 
-    fn resolve_system_proxy(&self, scheme: &str, host: &str, port: u16) -> Option<ProxyEndpoint> {
+    fn resolve_system_proxy(
+        &self,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        cancel: &HttpCancel,
+        deadline: Option<Instant>,
+    ) -> Result<Option<ProxyEndpoint>> {
         if let Some(env_no_proxy) = read_env_ci("NO_PROXY")
             && matches_no_proxy_rules(host, port, &env_no_proxy)
         {
-            return None;
+            return Ok(None);
         }
         let is_secure = matches!(scheme, "https" | "wss");
         let env_keys: &[&str] = if is_secure {
@@ -182,14 +210,14 @@ impl ProxyState {
         };
         for &key in env_keys {
             if let Some(ep) = read_env_ci(key).and_then(|val| parse_proxy_endpoint(&val)) {
-                return Some(ep);
+                return Ok(Some(ep));
             }
         }
-        let os_snap = self.cached_os_proxy_with(probe_os_system_proxy);
+        let os_snap = self.cached_os_proxy_with(cancel, deadline, probe_os_system_proxy)?;
         if matches_no_proxy_rules(host, port, &os_snap.no_proxy) {
-            return None;
+            return Ok(None);
         }
-        if is_secure {
+        Ok(if is_secure {
             os_snap
                 .https
                 .clone()
@@ -197,43 +225,110 @@ impl ProxyState {
                 .or_else(|| os_snap.http.clone())
         } else {
             os_snap.http.clone().or_else(|| os_snap.socks.clone())
-        }
+        })
     }
 
     fn cached_os_proxy_with(
         &self,
-        probe: impl FnOnce() -> OsProxySnapshot,
-    ) -> Arc<OsProxySnapshot> {
-        let check_cache = || {
-            let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-            guard
-                .os_cache
-                .as_ref()
-                .filter(|(expires, _)| Instant::now() < *expires)
-                .map(|(_, snap)| Arc::clone(snap))
+        cancel: &HttpCancel,
+        deadline: Option<Instant>,
+        probe: impl FnOnce(&HttpCancel, Option<Instant>) -> os_probe::OsProbeOutcome,
+    ) -> Result<Arc<OsProxySnapshot>> {
+        loop {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((expires, snap)) = guard.os_cache.as_ref()
+                && Instant::now() < *expires
+            {
+                return Ok(Arc::clone(snap));
+            }
+            if cancel.is_cancelled() {
+                return Err(super::HttpClientError::Cancelled.into());
+            }
+            if let Some(limit) = deadline
+                && Instant::now() >= limit
+            {
+                return Err(super::HttpClientError::Timeout.into());
+            }
+            if !guard.probing {
+                // Singleflight: release mutex before executing OS probe so concurrent
+                // callers remain cancellable and bounded by their own deadlines.
+                guard.probing = true;
+                drop(guard);
+                break;
+            }
+            let slice = deadline.map_or(SINGLEFLIGHT_WAIT_SLICE, |limit| {
+                limit
+                    .saturating_duration_since(Instant::now())
+                    .min(SINGLEFLIGHT_WAIT_SLICE)
+            });
+            if slice.is_zero() {
+                return Err(super::HttpClientError::Timeout.into());
+            }
+            let (next_guard, _) = self
+                .probe_done
+                .wait_timeout(guard, slice)
+                .unwrap_or_else(PoisonError::into_inner);
+            drop(next_guard);
+        }
+
+        struct ProbeGuard<'a> {
+            state: &'a ProxyState,
+            completed: bool,
+        }
+        impl Drop for ProbeGuard<'_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let mut guard = self
+                        .state
+                        .inner
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard.probing = false;
+                    self.state.probe_done.notify_all();
+                }
+            }
+        }
+        let mut probe_guard = ProbeGuard {
+            state: self,
+            completed: false,
         };
-        if let Some(snap) = check_cache() {
-            return snap;
-        }
-        // Singleflight: serialize OS proxy probes so cache expiry never stampedes OS queries.
-        let _probe_guard = self
-            .probe_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(snap) = check_cache() {
-            return snap;
-        }
-        let fresh = Arc::new(probe());
+
+        let outcome = probe(cancel, deadline);
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.os_cache = Some((Instant::now() + OS_PROXY_CACHE_TTL, Arc::clone(&fresh)));
-        fresh
+        guard.probing = false;
+        probe_guard.completed = true;
+        let result = match outcome {
+            os_probe::OsProbeOutcome::Ready(fresh) => {
+                guard.os_cache = Some((Instant::now() + OS_PROXY_CACHE_TTL, Arc::clone(&fresh)));
+                Ok(fresh)
+            }
+            os_probe::OsProbeOutcome::TimedOut => {
+                if deadline.is_some_and(|limit| Instant::now() >= limit) {
+                    Err(super::HttpClientError::Timeout.into())
+                } else {
+                    let fallback = Arc::new(OsProxySnapshot::default());
+                    guard.os_cache = Some((
+                        Instant::now() + OS_PROXY_TIMEOUT_BACKOFF,
+                        Arc::clone(&fallback),
+                    ));
+                    Ok(fallback)
+                }
+            }
+            os_probe::OsProbeOutcome::Cancelled => Err(super::HttpClientError::Cancelled.into()),
+        };
+        self.probe_done.notify_all();
+        result
     }
 }
 
 static DEFAULT_PROXY: ProxyState = ProxyState::new();
 
-pub(crate) fn resolve_for_url(url: &Url) -> Option<ProxyEndpoint> {
-    DEFAULT_PROXY.resolve_for_url(url)
+pub(crate) fn resolve_for_url_with_cancel(
+    url: &Url,
+    cancel: &HttpCancel,
+    deadline: Option<Instant>,
+) -> Result<Option<ProxyEndpoint>> {
+    DEFAULT_PROXY.resolve_for_url_with_cancel(url, cancel, deadline)
 }
 
 /// Resolves the comparable proxy routing key for `url`, respecting caller bypass.
@@ -241,7 +336,12 @@ pub fn route_key_for_url(url: &Url, bypass_proxy: bool) -> ProxyRouteKey {
     if bypass_proxy {
         ProxyRouteKey::direct()
     } else {
-        ProxyRouteKey(DEFAULT_PROXY.resolve_for_url(url))
+        ProxyRouteKey(
+            DEFAULT_PROXY
+                .resolve_for_url_with_cancel(url, &HttpCancel::default(), None)
+                .ok()
+                .flatten(),
+        )
     }
 }
 
@@ -555,7 +655,13 @@ fn connect_proxy_with(
     let end =
         Instant::now() + remaining_timeout(opts.cancel, opts.connect_deadline, CONNECT_TIMEOUT)?;
     let timeout = remaining_timeout(opts.cancel, Some(end), opts.idle_timeout)?;
-    let mut timed = TimedSocket::from_connected(tcp, Some(end), opts.idle_timeout, timeout)?;
+    let mut timed = TimedSocket::from_connected(
+        tcp,
+        Some(end),
+        opts.idle_timeout,
+        timeout,
+        Some(opts.cancel.clone()),
+    )?;
     handshake(&mut timed)?;
     timed.restore_deadline(opts.cancel, opts.body_deadline)?;
     Ok(Some((timed, reg)))
