@@ -890,8 +890,8 @@ fn a_negative_lookup_cannot_outlive_registration() {
         let request = player.open(path.clone()).unwrap();
         let crate::library::Position {
             media: loose,
+            stamp,
             standalone: revision,
-            ..
         } = crate::library::resolve_position(&client, path.clone(), CancelToken::new())
             .await
             .unwrap()
@@ -903,9 +903,10 @@ fn a_negative_lookup_cannot_outlive_registration() {
         let delayed = history
             .begin(&player, old, &request, revision, true, |_| None)
             .unwrap();
-        let indexed = crate::library::add(&client, path.clone(), CancelToken::new())
-            .await
-            .unwrap();
+        let indexed =
+            crate::library::add(&client, path.clone(), stamp.unwrap(), CancelToken::new())
+                .await
+                .unwrap();
         assert!(matches!(delayed.await, Err(DbError::Stale)));
         assert_eq!(db_revision(&worker).await, Ok(1));
         let (mut b, tb, mut second) = open_media(&mut history, &path, indexed).await;
@@ -929,21 +930,21 @@ fn a_delayed_lookup_cannot_reclaim_the_last_closed_window_after_indexing() {
             let mut history = History::new(client.clone());
             let mut slow = Player::default();
             let request = slow.open(path.clone()).unwrap();
-            let (loose, _) = crate::library::loose(&client, &path).unwrap();
+            let (loose, stamp) = crate::library::loose(&client, &path).unwrap();
             let (mut a, ta, mut first) = open_media(&mut history, &path, loose).await;
             if closed_first {
                 assert_eq!(seek(&mut first, &mut a, ta, 12).await, Ok(true));
                 drop(first);
                 a.close();
             } else {
-                crate::library::add(&client, path.clone(), CancelToken::new())
+                crate::library::add(&client, path.clone(), stamp, CancelToken::new())
                     .await
                     .unwrap();
                 assert_eq!(seek(&mut first, &mut a, ta, 12).await, Ok(true));
                 drop(first);
                 a.close();
             }
-            let indexed = crate::library::add(&client, path, CancelToken::new())
+            let indexed = crate::library::add(&client, path, stamp, CancelToken::new())
                 .await
                 .unwrap();
             let old = history

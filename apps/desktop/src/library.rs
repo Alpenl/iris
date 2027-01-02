@@ -125,6 +125,14 @@ pub(crate) fn matches_file(path: &std::path::Path, stamp: FileStamp) -> bool {
     startup::recheck_media(path) && FileStamp::verify(path, Some(&stamp)).is_ok()
 }
 
+/// Capture the file stamp of an authorized local media file at open time.
+pub(crate) fn open_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    if !path.is_absolute() || !startup::recheck_media(path) {
+        return None;
+    }
+    FileStamp::read(path).ok().flatten()
+}
+
 /// A recent item or a time link grants one specific file. Do not run
 /// directory expansion if its path is later occupied by a directory.
 pub(crate) fn verified_batch(path: PathBuf, stamp: FileStamp) -> Option<LocalBatch> {
@@ -132,19 +140,22 @@ pub(crate) fn verified_batch(path: PathBuf, stamp: FileStamp) -> Option<LocalBat
 }
 
 /// Add the one file the user opened, because something of theirs now points at
-/// it. Run on a background executor: the whole file is read.
+/// it. Run on a background executor: the whole file is read only if it still
+/// matches the `FileStamp` captured when playback opened.
 pub(crate) async fn add(
     client: &ProfileClient,
     path: PathBuf,
+    expected: FileStamp,
     cancel: CancelToken,
 ) -> Result<MediaKey, ReadError> {
-    if !path.is_absolute() || !startup::recheck_media(&path) {
+    if !path.is_absolute() || !matches_file(&path, expected) {
         return Err(ReadError::Changed);
     }
-    let file = VerifiedFile::read(path, &cancel).map_err(|error| match error {
-        IndexError::File(ErrorKind::Interrupted) => ReadError::Interrupted,
-        _ => ReadError::Changed,
-    })?;
+    let file =
+        VerifiedFile::read_stamped(path, expected, &cancel).map_err(|error| match error {
+            IndexError::File(ErrorKind::Interrupted) => ReadError::Interrupted,
+            _ => ReadError::Changed,
+        })?;
     client
         .submit(move |db| {
             let mut index = LibraryIndex::open(db).map_err(|_| ReadError::Busy)?;
@@ -420,7 +431,7 @@ mod tests {
                 .await
                 .unwrap();
             let client = worker.client();
-            let (before, _) = loose(&client, &clip).unwrap();
+            let (before, open) = loose(&client, &clip).unwrap();
             let store = |key: MediaKey, seconds: u8| {
                 let mut bytes = [0_u8; 153];
                 bytes[0] = 1;
@@ -443,7 +454,7 @@ mod tests {
                     .unwrap()
             };
             store(before, 12).recv().await.unwrap().unwrap();
-            let key = add(&client, clip.clone(), CancelToken::new())
+            let key = add(&client, clip.clone(), open, CancelToken::new())
                 .await
                 .unwrap();
             assert!(!key.is_loose());
@@ -475,7 +486,7 @@ mod tests {
             );
             store(before, 55).recv().await.unwrap().unwrap();
             assert_eq!(
-                add(&client, clip.clone(), CancelToken::new())
+                add(&client, clip.clone(), open, CancelToken::new())
                     .await
                     .unwrap(),
                 key
@@ -637,6 +648,88 @@ mod tests {
             assert_eq!(read.0.revision, saved);
             assert_eq!(read.0.value, b"original record");
             assert!(read.1.is_none());
+            worker.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn replacing_unlisted_file_during_playback_blocks_library_enrollment() {
+        use crate::profile::ProfileWorker;
+        use futures::executor::block_on;
+        use iris_data::ProfileMode;
+        use std::fs::{self, File, FileTimes};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let clip = root.join("show.mp4");
+        let other = root.join("other.mp4");
+        fs::write(&clip, b"takeA").unwrap();
+        fs::write(&other, b"takeB").unwrap();
+        let mtime = fs::metadata(&clip).unwrap().modified().unwrap();
+        File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(mtime))
+            .unwrap();
+        block_on(async {
+            let worker = ProfileWorker::start(root.clone(), ProfileMode::Normal)
+                .await
+                .unwrap();
+            let client = worker.client();
+            let (_loose_a, stamp_a) = loose(&client, &clip).unwrap();
+            assert_eq!(open_stamp(&clip), Some(stamp_a));
+            // Externally replace the unlisted file during playback with same size & mtime.
+            fs::rename(&clip, root.join("original.mp4")).unwrap();
+            fs::rename(&other, &clip).unwrap();
+            assert_eq!(fs::metadata(&clip).unwrap().modified().unwrap(), mtime);
+            // Counterexample: enrolling the playback session must NOT bind to replacement B.
+            assert_eq!(
+                add(&client, clip.clone(), stamp_a, CancelToken::new()).await,
+                Err(ReadError::Changed)
+            );
+            // In-place overwrite must also be rejected for the captured open stamp.
+            let stamp_b = open_stamp(&clip).unwrap();
+            fs::write(&clip, b"takeC_modified_in_place").unwrap();
+            assert_eq!(
+                add(&client, clip.clone(), stamp_b, CancelToken::new()).await,
+                Err(ReadError::Changed)
+            );
+            // Symlink swap at the same path must also be rejected.
+            #[cfg(unix)]
+            {
+                let stamp_before_link = open_stamp(&clip).unwrap();
+                let target = root.join("symlink_target.mp4");
+                fs::write(&target, b"takeD").unwrap();
+                fs::remove_file(&clip).unwrap();
+                std::os::unix::fs::symlink(&target, &clip).unwrap();
+                assert_eq!(
+                    add(&client, clip.clone(), stamp_before_link, CancelToken::new()).await,
+                    Err(ReadError::Changed)
+                );
+                fs::remove_file(&clip).unwrap();
+                fs::write(&clip, b"takeE_restored_regular").unwrap();
+            }
+            let entries = client
+                .submit(|db| LibraryIndex::open(db).unwrap().view().entries().count())
+                .unwrap()
+                .recv()
+                .await
+                .unwrap();
+            assert_eq!(entries, 0);
+            // Normal control: unchanged file with matching open-time stamp enrolls cleanly.
+            let stamp_c = open_stamp(&clip).unwrap();
+            let enrolled = add(&client, clip.clone(), stamp_c, CancelToken::new())
+                .await
+                .unwrap();
+            assert!(!enrolled.is_loose());
+            let entries = client
+                .submit(|db| LibraryIndex::open(db).unwrap().view().entries().count())
+                .unwrap()
+                .recv()
+                .await
+                .unwrap();
+            assert_eq!(entries, 1);
             worker.shutdown().unwrap();
         });
     }

@@ -41,6 +41,7 @@ pub(in crate::ui) struct Capture {
     look: Option<Appearance>,
     jump: jump::Jump,
     flash: Option<((f32, f32), Task<()>)>,
+    opened: Option<enroll::Opened>,
     enrolling: Vec<enroll::Enrolling>,
 }
 

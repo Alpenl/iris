@@ -6,6 +6,7 @@ use crate::{
 };
 use gpui::Context;
 use iris_app::{LoadId, resume::MediaKey};
+use iris_base::fs_util::FileStamp;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -14,9 +15,29 @@ use std::{
 const PATIENCE: Duration = Duration::from_millis(600);
 type Make = Box<dyn FnOnce(MediaKey) -> Piece>;
 
+/// Local file identity observed when playback opened. Enrollment must verify
+/// this exact stamp instead of binding a running load to an externally
+/// replaced file at the same path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Opened {
+    load: LoadId,
+    path: PathBuf,
+    stamp: FileStamp,
+}
+
+impl Opened {
+    pub(super) fn new(load: LoadId, path: PathBuf, stamp: FileStamp) -> Self {
+        Self { load, path, stamp }
+    }
+
+    pub(super) fn stamp_for(&self, load: LoadId, path: &Path) -> Option<FileStamp> {
+        (self.load == load && self.path == path && path.is_absolute()).then_some(self.stamp)
+    }
+}
+
 pub(super) enum File {
     Known(MediaKey),
-    Unlisted(PathBuf),
+    Unlisted(PathBuf, FileStamp),
 }
 
 pub(super) struct Enrolling {
@@ -27,13 +48,30 @@ pub(super) struct Enrolling {
 }
 
 impl Desktop {
-    pub(super) fn unlisted_file(&self) -> Option<&Path> {
+    pub(in crate::ui) fn remember_open_file(
+        &mut self,
+        load: LoadId,
+        path: PathBuf,
+        stamp: FileStamp,
+    ) {
+        self.notes.opened = Some(Opened::new(load, path, stamp));
+    }
+
+    pub(in crate::ui) fn clear_open_file(&mut self) {
+        self.notes.opened = None;
+    }
+
+    pub(super) fn unlisted_file(&self) -> Option<(&Path, FileStamp)> {
         if self.source_playback.is_some() || !self.notes_showing() {
             return None;
         }
-        self.inputs
+        let load = self.command_owner()?;
+        let path = self
+            .inputs
             .current_path(&self.player)
-            .filter(|p| p.is_absolute())
+            .filter(|p| p.is_absolute())?;
+        let stamp = self.notes.opened.as_ref()?.stamp_for(load, path)?;
+        Some((path, stamp))
     }
 
     pub(super) fn note_file(&self, load: LoadId) -> Option<File> {
@@ -42,7 +80,10 @@ impl Desktop {
         }
         self.current_media()
             .map(|t| File::Known(t.media))
-            .or_else(|| self.unlisted_file().map(|p| File::Unlisted(p.to_owned())))
+            .or_else(|| {
+                self.unlisted_file()
+                    .map(|(path, stamp)| File::Unlisted(path.to_owned(), stamp))
+            })
     }
 
     pub(super) fn attach_to_notes(
@@ -75,12 +116,12 @@ impl Desktop {
         if let Some(target) = self.current_media().filter(|t| t.load == load) {
             return self.hand_to_notes(piece(target.media), cx);
         }
-        let path = match file {
+        let (path, stamp) = match file {
             Some(File::Known(key)) if key.profile.0 == owner.0 => {
                 return self.hand_to_notes(piece(key), cx);
             }
             Some(File::Known(_)) => return,
-            Some(File::Unlisted(path)) => path,
+            Some(File::Unlisted(path, stamp)) => (path, stamp),
             None => return self.tell_local_only(cx),
         };
         let Some(client) = self.profile.clone() else {
@@ -96,7 +137,7 @@ impl Desktop {
         });
         let work = cx
             .background_executor()
-            .spawn(async move { library::add(&client, path, token).await });
+            .spawn(async move { library::add(&client, path, stamp, token).await });
         cx.spawn(async move |view, cx| {
             let found = work.await;
             let _ = view.update(cx, |v, cx| v.enrolled(load, found, cx));
@@ -148,5 +189,35 @@ impl Desktop {
             }
             Err(error) => self.notify_notes(error.message(self.appearance.english()), true, cx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iris_app::Player;
+
+    #[test]
+    fn opened_stamp_matches_only_the_exact_load_and_absolute_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("clip.mp4");
+        let other = root.join("other.mp4");
+        std::fs::write(&file, b"take A").unwrap();
+        std::fs::write(&other, b"take B").unwrap();
+        let stamp = FileStamp::read(&file).unwrap().unwrap();
+
+        let mut player = Player::default();
+        let first = player.open(file.clone()).unwrap().id();
+        let second = player.open(other.clone()).unwrap().id();
+
+        let opened = Opened::new(first, file.clone(), stamp);
+        assert_eq!(opened.stamp_for(first, &file), Some(stamp));
+        assert_eq!(opened.stamp_for(second, &file), None);
+        assert_eq!(opened.stamp_for(first, &other), None);
+        assert_eq!(
+            opened.stamp_for(first, Path::new("relative/clip.mp4")),
+            None
+        );
     }
 }

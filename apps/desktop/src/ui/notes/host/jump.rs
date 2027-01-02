@@ -298,7 +298,14 @@ mod tests {
         target.path = Some(path.clone());
         let worker = block_on(ProfileWorker::start(root.clone(), ProfileMode::Normal)).unwrap();
         let client = worker.client();
-        let key = block_on(library::add(&client, path.clone(), CancelToken::new())).unwrap();
+        let open = library::open_stamp(&path).unwrap();
+        let key = block_on(library::add(
+            &client,
+            path.clone(),
+            open,
+            CancelToken::new(),
+        ))
+        .unwrap();
         assert!(!key.is_loose());
         target.key = key;
         let (ticket, token) = jump.start(target, Spot::Time(AT), false, 4, None);
