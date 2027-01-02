@@ -24,6 +24,8 @@ use std::{
 
 pub(crate) const SCRIPT_ENTRY: &str = "plugin.js";
 pub(crate) const WASM_ENTRY: &str = "plugin.wasm";
+/// Allow bounded leading/trailing whitespace around a 16 KiB SVG before `validate_safe_svg` trims it.
+const MAX_SVG_READ_BYTES: usize = MAX_SVG_BYTES + 1024;
 
 fn contract(field: &str, reason: &'static str) -> Diagnostic {
     Diagnostic::new(
@@ -250,7 +252,7 @@ impl<'a> Project<'a> {
     }
 
     fn svg(&mut self, path: &str, field: &str) -> Result<(), Diagnostic> {
-        let bytes = self.read(path, field, MAX_SVG_BYTES)?;
+        let bytes = self.read(path, field, MAX_SVG_READ_BYTES)?;
         validate_safe_svg(&bytes).map_err(|r| {
             Diagnostic::new(
                 path,
@@ -411,15 +413,6 @@ pub(super) fn inspect_archive(
     inspect_source(Root::Archive(files), manifest, Mode::Check, display).map(|(_, wire)| wire)
 }
 
-fn omitted_field<'a>(data: &[u8], wire: &'a Value) -> Option<&'a str> {
-    let manifest: Manifest = serde_json::from_slice(data).ok()?;
-    let normalized = serde_json::to_value(manifest).ok()?;
-    wire.as_object()?
-        .keys()
-        .find(|key| normalized.get(key.as_str()).is_none())
-        .map(String::as_str)
-}
-
 fn inspect_source(
     root: Root<'_>,
     data: &[u8],
@@ -432,32 +425,14 @@ fn inspect_source(
     {
         return Ok((samples::workspace(data, &wire)?, wire));
     }
-    let draft = (mode == Mode::Lint).then(|| {
-        let mut draft = wire.clone();
-        if let Some(root) = draft.as_object_mut() {
-            root.retain(|_, v| {
-                !v.as_array().is_some_and(Vec::is_empty)
-                    && !v.as_object().is_some_and(serde_json::Map::is_empty)
-            });
+    let manifest: Manifest = json::typed(MANIFEST, "$", data, &wire).map_err(|mut issue| {
+        if let Some(spec) = wire.get("viewer")
+            && (!spec.is_object() || serde_json::from_value::<ViewerSpec>(spec.clone()).is_err())
+        {
+            issue.field = "viewer".into();
         }
-        draft
-    });
-    let manifest: Manifest = json::typed(MANIFEST, "$", data, draft.as_ref().unwrap_or(&wire))
-        .map_err(|mut issue| {
-            if let Some(spec) = wire.get("viewer")
-                && (!spec.is_object()
-                    || serde_json::from_value::<ViewerSpec>(spec.clone()).is_err())
-            {
-                issue.field = "viewer".into();
-            } else if mode == Mode::Check
-                && let Some(key) = omitted_field(data, &wire)
-            {
-                issue.field = key.into();
-                issue.reason = "empty declaration omitted by the SDK";
-                issue.hint = "Remove this optional key when it has no entries, then check again.";
-            }
-            issue
-        })?;
+        issue
+    })?;
     validate(&manifest)?;
     if display.is_some() && manifest.entry.as_deref() == Some(WASM_ENTRY) {
         return Err(preview_entry());
@@ -545,4 +520,114 @@ fn inspect_source(
         }
     };
     Ok((scope, wire))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Files, MAX_SVG_BYTES, Mode, inspect_archive, inspect_source};
+    use serde_json::json;
+
+    #[test]
+    fn accepts_16kib_svg_with_trailing_newline_and_rejects_oversized_trimmed_svg() {
+        let manifest = serde_json::to_vec(&json!({
+            "id": "demo.svg",
+            "name": "SVG",
+            "version": "0.0.1",
+            "api_version": "0.0.10",
+            "protocol": 2,
+            "abi": 2,
+            "entry": null,
+            "workbench": {
+                "view": "assets/main.json",
+                "icons": { "play": "assets/play.svg" }
+            }
+        }))
+        .unwrap();
+        let view = serde_json::to_vec(&json!({
+            "kind": "flow",
+            "id": "main",
+            "direction": "row",
+            "children": []
+        }))
+        .unwrap();
+        let prefix = r#"<svg viewBox="0 0 24 24"><path d=""#;
+        let suffix = r#""/></svg>"#;
+        let fill_len = MAX_SVG_BYTES - prefix.len() - suffix.len();
+
+        // Exact 16,384 bytes trimmed + trailing newline (16,385 raw bytes) matches iris-api/host.
+        let exact_with_nl = format!("{prefix}{}{suffix}\n", "M".repeat(fill_len));
+        assert_eq!(exact_with_nl.len(), MAX_SVG_BYTES + 1);
+        let files = Files::from([
+            ("plugin.json".into(), manifest.clone()),
+            ("assets/main.json".into(), view.clone()),
+            ("assets/play.svg".into(), exact_with_nl.into_bytes()),
+        ]);
+        inspect_archive(&files, None).expect("16 KiB SVG + trailing newline must pass");
+
+        // Counterexample 1: 16,385 trimmed bytes must fail.
+        let over_trimmed = format!("{prefix}{}{suffix}", "M".repeat(fill_len + 1));
+        let bad_trimmed = Files::from([
+            ("plugin.json".into(), manifest.clone()),
+            ("assets/main.json".into(), view.clone()),
+            ("assets/play.svg".into(), over_trimmed.into_bytes()),
+        ]);
+        let err = inspect_archive(&bad_trimmed, None).unwrap_err();
+        assert_eq!(err.code, "IRIS-PLUGIN-004");
+
+        // Counterexample 2: 20 KiB SVG fails bounded read.
+        let huge = format!("{prefix}{}{suffix}", "M".repeat(20 * 1024));
+        let bad_huge = Files::from([
+            ("plugin.json".into(), manifest),
+            ("assets/main.json".into(), view),
+            ("assets/play.svg".into(), huge.into_bytes()),
+        ]);
+        let err = inspect_archive(&bad_huge, None).unwrap_err();
+        assert_eq!(err.code, "IRIS-PLUGIN-004");
+    }
+
+    #[test]
+    fn accepts_explicit_skip_serializing_if_defaults_in_both_lint_and_check() {
+        let manifest = serde_json::to_vec(&json!({
+            "id": "demo.defaults",
+            "name": "Defaults",
+            "version": "0.0.1",
+            "api_version": "0.0.10",
+            "protocol": 2,
+            "abi": 2,
+            "entry": "plugin.wasm",
+            "permissions": ["ui_dock_panel"],
+            "subscribe_events": ["dock_panel"],
+            "dock_panels": [{"id": "notes", "title": "Notes", "speech": null}],
+            "dependencies": [],
+            "delivery_contracts": [],
+            "viewport_gestures": {}
+        }))
+        .unwrap();
+        let files = Files::from([
+            ("plugin.json".into(), manifest.clone()),
+            ("plugin.wasm".into(), crate::wasm::minimal_v2_module()),
+        ]);
+        inspect_source(super::Root::Archive(&files), &manifest, Mode::Lint, None)
+            .expect("lint accepts explicit skip_serializing_if defaults");
+        inspect_archive(&files, None).expect("check accepts explicit skip_serializing_if defaults");
+
+        // Explicit null viewer remains rejected with field == "viewer".
+        let bad_viewer = serde_json::to_vec(&json!({
+            "id": "demo.defaults",
+            "name": "Defaults",
+            "version": "0.0.1",
+            "api_version": "0.0.10",
+            "protocol": 2,
+            "abi": 2,
+            "entry": "plugin.wasm",
+            "viewer": null
+        }))
+        .unwrap();
+        let bad_files = Files::from([
+            ("plugin.json".into(), bad_viewer),
+            ("plugin.wasm".into(), crate::wasm::minimal_v2_module()),
+        ]);
+        let err = inspect_archive(&bad_files, None).unwrap_err();
+        assert_eq!(err.field, "viewer");
+    }
 }

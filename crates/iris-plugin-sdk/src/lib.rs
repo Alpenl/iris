@@ -17,6 +17,36 @@ pub mod viewer;
 pub mod window;
 pub mod workbench_view;
 
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) mod host_abi {
+    use iris_api::v2::ErrorCode;
+
+    pub(crate) fn decode_result(value: i64) -> Result<u64, ErrorCode> {
+        if value < 0 {
+            Err(i32::try_from(value)
+                .ok()
+                .and_then(ErrorCode::from_i32)
+                .unwrap_or(ErrorCode::Internal))
+        } else {
+            Ok(value as u64)
+        }
+    }
+
+    pub(crate) fn try_len<T: TryFrom<u64>>(
+        value: u64,
+        overflow: ErrorCode,
+    ) -> Result<T, ErrorCode> {
+        T::try_from(value).map_err(|_| overflow)
+    }
+
+    pub(crate) fn decode_len<T: TryFrom<u64>>(
+        value: i64,
+        overflow: ErrorCode,
+    ) -> Result<T, ErrorCode> {
+        try_len(decode_result(value)?, overflow)
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 pub mod guest;
 
@@ -144,6 +174,49 @@ mod tests {
         let wrapped = br#"{"event":"window","window":"1","generation":{"media":"0","seek":"0","context":"0"},"body":{"event":"future_v3_event"}}"#;
         let wrapped_unknown: HostEvent<Value> = decode(wrapped, MESSAGE_LIMIT).unwrap();
         assert!(super::is_unknown_event(&wrapped_unknown));
+    }
+
+    #[test]
+    fn host_abi_checked_len_rejects_u32_overflow_instead_of_truncating() {
+        use super::host_abi::{decode_len, try_len};
+
+        // Counterexamples: values > u32::MAX must fail instead of silently truncating on wasm32.
+        for overflow in [1i64 << 32, (1i64 << 32) | 42, i64::MAX] {
+            assert_eq!(
+                decode_len::<u32>(overflow, ErrorCode::QuotaExceeded),
+                Err(ErrorCode::QuotaExceeded)
+            );
+            assert_eq!(
+                decode_len::<u32>(overflow, ErrorCode::Internal),
+                Err(ErrorCode::Internal)
+            );
+            assert_eq!(
+                try_len::<u32>(overflow as u64, ErrorCode::Internal),
+                Err(ErrorCode::Internal)
+            );
+        }
+
+        // Negative host error codes propagate cleanly.
+        assert_eq!(
+            decode_len::<u32>(ErrorCode::QuotaExceeded as i64, ErrorCode::Internal),
+            Err(ErrorCode::QuotaExceeded)
+        );
+        assert_eq!(
+            decode_len::<u32>(i64::MIN, ErrorCode::QuotaExceeded),
+            Err(ErrorCode::Internal)
+        );
+
+        // Normal controls fit cleanly.
+        for ok in [0i64, 1, 1024, i64::from(u32::MAX)] {
+            assert_eq!(
+                decode_len::<u32>(ok, ErrorCode::QuotaExceeded),
+                Ok(ok as u32)
+            );
+            assert_eq!(
+                decode_len::<usize>(ok, ErrorCode::QuotaExceeded),
+                Ok(ok as usize)
+            );
+        }
     }
 }
 

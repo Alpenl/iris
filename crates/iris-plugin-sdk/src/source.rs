@@ -706,7 +706,11 @@ pub fn audience_activity<'a>(
             let prefix = &text[..text.floor_char_boundary(48.min(text.len()))];
             sample.preview = prefix
                 .chars()
-                .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+                .filter(|c| {
+                    !c.is_control()
+                        && !iris_api::is_bidi_control(*c)
+                        && !matches!(c, '\u{2028}' | '\u{2029}')
+                })
                 .collect::<String>()
                 .trim()
                 .to_owned();
@@ -739,6 +743,35 @@ mod tests {
         );
         assert_eq!(full.len(), 128);
         assert!(full.iter().all(|v| v.preview.len() <= 48));
+    }
+
+    #[test]
+    fn audience_activity_strips_bidi_and_line_separator_controls() {
+        let forbidden = [
+            '\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}',
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{FEFF}', '\u{2028}',
+            '\u{2029}', '\n', '\r', '\x07',
+        ];
+        for ch in forbidden {
+            let text = format!("剧透{ch}OK");
+            let samples = super::audience_activity(128., [(100, 5, text.as_str())]);
+            assert_eq!(samples.len(), 1);
+            assert_eq!(
+                samples[0].preview, "剧透OK",
+                "expected U+{:04X} to be stripped",
+                ch as u32
+            );
+            assert!(iris_api::validate_single_line(&samples[0].preview, 96).is_ok());
+        }
+
+        // Bidi-only comment strips to empty so a clean comment in the same bin can populate preview.
+        let fallback = super::audience_activity(
+            128.,
+            [(100, 10, " \u{202E}\u{FEFF} "), (200, 1, "干净弹幕")],
+        );
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].preview, "干净弹幕");
+        assert!(iris_api::validate_single_line(&fallback[0].preview, 96).is_ok());
     }
 
     #[test]

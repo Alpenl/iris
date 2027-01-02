@@ -12,6 +12,7 @@ const MAX_PARAMS: usize = 256;
 const MAX_RESULTS: usize = 16;
 const MAX_MEMORY_PAGES: u32 = 2_048;
 const MAX_SPEC_MEMORY_PAGES: u32 = 65_536;
+const MAX_TABLE_ELEMENTS: u32 = 16_384;
 const I32: u8 = 0x7f;
 const I64: u8 = 0x7e;
 
@@ -139,8 +140,13 @@ pub(crate) fn validate(bytes: &[u8]) -> Result<(), &'static str> {
         return Err("invalid Wasm module header");
     }
     let (mut cursor, total) = (MAGIC.len(), bytes.len());
-    let (mut last_order, mut required_sections, mut defined_funcs, mut has_memory_export) =
-        (0u8, 0u8, 0usize, false);
+    let (
+        mut last_order,
+        mut required_sections,
+        mut defined_funcs,
+        mut table_count,
+        mut has_memory_export,
+    ) = (0u8, 0u8, 0usize, 0u32, false);
     let mut types: Vec<(&[u8], &[u8])> = Vec::new();
     let mut func_types: Vec<u32> = Vec::new();
     let mut seen_exports: HashSet<&str> = HashSet::new();
@@ -260,6 +266,37 @@ pub(crate) fn validate(bytes: &[u8]) -> Result<(), &'static str> {
                     func_types.push(type_idx);
                 }
             }
+            4 => {
+                let count = read_u32(bytes, &mut cursor, end).ok_or("invalid Wasm table count")?;
+                if count > 1 {
+                    return Err("expected at most one Wasm table");
+                }
+                table_count = count;
+                for _ in 0..count {
+                    let elem_type = read_u8(bytes, &mut cursor, end)
+                        .ok_or("invalid Wasm table element type")?;
+                    if !matches!(elem_type, 0x70 | 0x6f) {
+                        return Err("unsupported Wasm table element type");
+                    }
+                    let flags =
+                        read_u8(bytes, &mut cursor, end).ok_or("invalid Wasm table flags")?;
+                    if flags > 1 {
+                        return Err("unsupported Wasm table flags");
+                    }
+                    let min =
+                        read_u32(bytes, &mut cursor, end).ok_or("invalid Wasm table minimum")?;
+                    if min > MAX_TABLE_ELEMENTS {
+                        return Err("Wasm table exceeds host limit");
+                    }
+                    if flags == 1 {
+                        let max = read_u32(bytes, &mut cursor, end)
+                            .ok_or("invalid Wasm table maximum")?;
+                        if max < min {
+                            return Err("invalid Wasm table limits");
+                        }
+                    }
+                }
+            }
             5 => {
                 required_sections |= 1 << 2;
                 if read_u32(bytes, &mut cursor, end).ok_or("invalid Wasm memory count")? != 1 {
@@ -304,6 +341,7 @@ pub(crate) fn validate(bytes: &[u8]) -> Result<(), &'static str> {
                     let index =
                         read_u32(bytes, &mut cursor, end).ok_or("invalid Wasm export index")?;
                     if (kind == 0x00 && (index as usize) >= func_types.len())
+                        || (kind == 0x01 && index >= table_count)
                         || (kind == 0x02 && index != 0)
                     {
                         return Err("invalid Wasm export index");
@@ -605,5 +643,122 @@ mod tests {
         encode_section(&mut bad_start, 5, &[1, 0, 1]);
         encode_section(&mut bad_start, 8, &[0]);
         assert_eq!(validate(&bad_start), Err("invalid Wasm start function"));
+    }
+
+    fn build_module_with_table(table_sec: Option<&[u8]>, export_table: bool) -> Vec<u8> {
+        let mut out = MAGIC.to_vec();
+        let mut sec_type = vec![4];
+        for (p, r) in [
+            (&[][..], &[I32][..]),
+            (&[I32][..], &[I32][..]),
+            (&[I32, I32][..], &[][..]),
+            (&[I32, I32][..], &[I64][..]),
+        ] {
+            sec_type.push(0x60);
+            encode_u32(&mut sec_type, p.len() as u32);
+            sec_type.extend_from_slice(p);
+            encode_u32(&mut sec_type, r.len() as u32);
+            sec_type.extend_from_slice(r);
+        }
+        encode_section(&mut out, 1, &sec_type);
+        encode_section(&mut out, 3, &[4, 0, 1, 2, 3]);
+        if let Some(body) = table_sec {
+            encode_section(&mut out, 4, body);
+        }
+        encode_section(&mut out, 5, &[1, 0, 1]);
+        let mut sec_exp = Vec::new();
+        encode_u32(
+            &mut sec_exp,
+            DEFAULT_EXPORTS.len() as u32 + u32::from(export_table),
+        );
+        for &name in &DEFAULT_EXPORTS {
+            encode_name(&mut sec_exp, name);
+            let (kind, idx) = match name {
+                "memory" => (0x02, 0),
+                "iris_alloc" => (0x00, 1),
+                "iris_dealloc" => (0x00, 2),
+                "iris_on_event" => (0x00, 3),
+                _ => (0x00, 0),
+            };
+            sec_exp.push(kind);
+            encode_u32(&mut sec_exp, idx);
+        }
+        if export_table {
+            encode_name(&mut sec_exp, "__indirect_function_table");
+            sec_exp.push(0x01);
+            encode_u32(&mut sec_exp, 0);
+        }
+        encode_section(&mut out, 7, &sec_exp);
+        let mut sec_code = vec![4];
+        for body in [
+            &[0, 0x41, 0x02, 0x0b][..],
+            &[0, 0x41, 0x00, 0x0b],
+            &[0, 0x0b],
+            &[0, 0x42, 0x00, 0x0b],
+        ] {
+            encode_u32(&mut sec_code, body.len() as u32);
+            sec_code.extend_from_slice(body);
+        }
+        encode_section(&mut out, 10, &sec_code);
+        out
+    }
+
+    #[test]
+    fn rejects_excess_tables_and_oversized_initial_table_while_accepting_host_bounds() {
+        // Normal controls: 0 tables, 1 funcref table at exact TABLE_LIMIT (16_384),
+        // and 1 bounded externref table exported as table 0.
+        validate(&build_module_with_table(Some(&[0]), false)).unwrap();
+
+        let mut at_limit = vec![1, 0x70, 0x00];
+        encode_u32(&mut at_limit, MAX_TABLE_ELEMENTS);
+        validate(&build_module_with_table(Some(&at_limit), true)).unwrap();
+
+        let mut bounded_ok = vec![1, 0x6f, 0x01];
+        encode_u32(&mut bounded_ok, 16);
+        encode_u32(&mut bounded_ok, MAX_TABLE_ELEMENTS + 100);
+        validate(&build_module_with_table(Some(&bounded_ok), true)).unwrap();
+
+        // Counterexample 1: >1 table rejected matching host num_tables <= 1.
+        let two_tables = [2, 0x70, 0x00, 1, 0x70, 0x00, 1];
+        assert_eq!(
+            validate(&build_module_with_table(Some(&two_tables), false)),
+            Err("expected at most one Wasm table")
+        );
+
+        // Counterexample 2: initial size 16_385 > TABLE_LIMIT rejected (both flags=0 and flags=1).
+        let mut over_limit = vec![1, 0x70, 0x00];
+        encode_u32(&mut over_limit, MAX_TABLE_ELEMENTS + 1);
+        assert_eq!(
+            validate(&build_module_with_table(Some(&over_limit), false)),
+            Err("Wasm table exceeds host limit")
+        );
+        let mut over_limit_bounded = vec![1, 0x70, 0x01];
+        encode_u32(&mut over_limit_bounded, MAX_TABLE_ELEMENTS + 1);
+        encode_u32(&mut over_limit_bounded, MAX_TABLE_ELEMENTS + 1);
+        assert_eq!(
+            validate(&build_module_with_table(Some(&over_limit_bounded), false)),
+            Err("Wasm table exceeds host limit")
+        );
+
+        // Counterexample 3: invalid element type, flags, inverted limits, and dangling table export.
+        assert_eq!(
+            validate(&build_module_with_table(Some(&[1, I32, 0x00, 1]), false)),
+            Err("unsupported Wasm table element type")
+        );
+        assert_eq!(
+            validate(&build_module_with_table(Some(&[1, 0x70, 0x02, 1]), false)),
+            Err("unsupported Wasm table flags")
+        );
+        assert_eq!(
+            validate(&build_module_with_table(
+                Some(&[1, 0x70, 0x01, 10, 5]),
+                false
+            )),
+            Err("invalid Wasm table limits")
+        );
+        assert_eq!(
+            validate(&build_module_with_table(None, true)),
+            Err("invalid Wasm export index")
+        );
     }
 }

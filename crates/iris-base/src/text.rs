@@ -56,9 +56,7 @@ pub fn valid_font_name(name: &str, allow_empty: bool) -> bool {
     }
     name.chars().count() <= MAX_FONT_NAME_CHARS
         && name.trim() == name
-        && !name
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        && !has_unsafe_line_char(name)
         && !name
             .get(..4)
             .is_some_and(|p| p.eq_ignore_ascii_case("irf-"))
@@ -327,9 +325,9 @@ pub(crate) fn find_ascii_ignore_case_raw(haystack: &[u8], needle_lower: &[u8]) -
 #[cfg(test)]
 mod tests {
     use super::{
-        CaseInsensitiveNeedle, contains_lowercased_needle, has_control_or_bidi,
-        has_disallowed_multiline_char, hex_encode, is_bidi_format, is_control_or_bidi,
-        is_disallowed_multiline_char,
+        CaseInsensitiveNeedle, MAX_FONT_NAME_CHARS, contains_lowercased_needle,
+        has_control_or_bidi, has_disallowed_multiline_char, hex_encode, is_bidi_format,
+        is_control_or_bidi, is_disallowed_multiline_char, valid_font_name,
     };
 
     const BIDI_CODEPOINTS: [char; 13] = [
@@ -394,6 +392,49 @@ mod tests {
         assert!(!has_disallowed_multiline_char("line1\nline2\r\n\tindented"));
         assert_eq!(hex_encode(&[]), "");
         assert_eq!(hex_encode(&[0x00, 0x0f, 0xa5, 0xff]), "000fa5ff");
+    }
+
+    #[test]
+    fn valid_font_name_rejects_bidi_bom_and_line_separators_including_irf_bypass() {
+        // Counterexamples: all 13 Bidi/BOM codepoints, BOM-prefixed `irf-` bypass,
+        // Unicode line/paragraph separators, ASCII controls, reserved prefix, and outer whitespace.
+        for ch in BIDI_CODEPOINTS {
+            assert!(
+                !valid_font_name(&format!("Inter{ch}Mono"), false),
+                "expected valid_font_name to reject U+{:04X}",
+                ch as u32
+            );
+            assert!(
+                !valid_font_name(&format!("{ch}irf-u-012345"), false),
+                "expected valid_font_name to reject leading U+{:04X} before irf-",
+                ch as u32
+            );
+        }
+        for bad in [
+            "irf-u-012345",
+            "IRF-custom",
+            "Font\u{2028}Name",
+            "Font\u{2029}Name",
+            "Font\nName",
+            "Font\x7fName",
+            " Inter",
+            "Inter ",
+            &"字".repeat(MAX_FONT_NAME_CHARS + 1),
+        ] {
+            assert!(!valid_font_name(bad, false), "expected rejection: {bad:?}");
+        }
+        assert!(!valid_font_name("", false));
+
+        // Normal controls.
+        assert!(valid_font_name("", true));
+        for ok in [
+            "IBM Plex Mono",
+            "思源黑体 CN",
+            "Noto Sans Arabic",
+            &"字".repeat(MAX_FONT_NAME_CHARS),
+        ] {
+            assert!(valid_font_name(ok, false), "expected acceptance: {ok:?}");
+        }
     }
 
     #[test]

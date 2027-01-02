@@ -205,12 +205,16 @@ fn check_root_case_collisions(root: &Path, report: &mut Report) {
             continue;
         };
         let lower = name.to_ascii_lowercase();
-        if matches!(lower.as_str(), "plugin.json" | "plugin.wasm" | "assets") && name != lower {
+        if matches!(
+            lower.as_str(),
+            "plugin.json" | "plugin.wasm" | "plugin.js" | "assets"
+        ) && name != lower
+        {
             report.push_file(
                 &name,
                 "duplicate_asset_path",
                 format!("package entry `{name}` collides case-insensitively with `{lower}`"),
-                "use exact lowercase names (`plugin.json`, `plugin.wasm`, `assets`)",
+                "use exact lowercase names (`plugin.json`, `plugin.wasm`, `plugin.js`, `assets`)",
             );
         }
     }

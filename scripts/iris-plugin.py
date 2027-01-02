@@ -305,7 +305,13 @@ def _reject_json_constant(token: str):
 def _has_disallowed_single_line_char(text: str) -> bool:
     for ch in text:
         code = ord(ch)
-        if code < 0x20 or code in (0x7F, 0x061C, 0x200E, 0x200F, 0xFEFF) or (0x80 <= code <= 0x9F) or (0x202A <= code <= 0x202E) or (0x2066 <= code <= 0x2069):
+        if (
+            code < 0x20
+            or code in (0x7F, 0x061C, 0x200E, 0x200F, 0x2028, 0x2029, 0xFEFF)
+            or (0x80 <= code <= 0x9F)
+            or (0x202A <= code <= 0x202E)
+            or (0x2066 <= code <= 0x2069)
+        ):
             return True
     return False
 
@@ -1892,6 +1898,31 @@ def preview_environment(profile: Path, *, base_env: dict[str, str] | None = None
     return env
 
 
+def _stop_preview_process(proc: subprocess.Popen, *, terminate_timeout: float = 5.0) -> None:
+    """Ensure a launched preview child process is terminated and reaped without leaking orphans."""
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=terminate_timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=terminate_timeout)
+            except subprocess.TimeoutExpired:
+                pass
+    else:
+        try:
+            proc.wait(timeout=0)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
 def cmd_preview(args: argparse.Namespace) -> dict:
     plugin_dir = Path(args.dir)
     manifest, parts = collect_package_parts(plugin_dir, release=not args.debug, no_build=args.no_build)
@@ -1899,80 +1930,86 @@ def cmd_preview(args: argparse.Namespace) -> dict:
     _enforce_validation(validation, args, str(plugin_dir))
 
     profile = _prepare_preview_profile(args.profile_dir)
-    settings = ["plugin_developer_mode = true"]
-    if not args.online:
-        settings.append("auto_update = off")
-    (profile / "settings.conf").write_text("\n".join(settings) + "\n", encoding="utf-8", newline="\n")
-    (profile / "plugins-v2").mkdir(exist_ok=True)
-    dev_dir = profile / "dev" / manifest["id"]
-    _stage_dev_dir(dev_dir, parts)
+    cleanup_profile = args.profile_dir is None and not args.keep_profile
+    proc: subprocess.Popen | None = None
+    try:
+        settings = ["plugin_developer_mode = true"]
+        if not args.online:
+            settings.append("auto_update = off")
+        (profile / "settings.conf").write_text("\n".join(settings) + "\n", encoding="utf-8", newline="\n")
+        (profile / "plugins-v2").mkdir(exist_ok=True)
+        dev_dir = profile / "dev" / manifest["id"]
+        _stage_dev_dir(dev_dir, parts)
 
-    env = preview_environment(profile)
-    iris_bin = _resolve_iris_bin(args.iris_bin)
-    watch_enabled = bool(getattr(args, "watch", False))
-    plan = {
-        "id": manifest["id"],
-        "profile": str(profile),
-        "dev_dir": str(dev_dir),
-        "offline": not args.online,
-        "watch": watch_enabled,
-        "env": {k: v for k, v in env.items() if k.startswith("IRIS_")},
-        "command": [str(iris_bin)] if iris_bin is not None else None,
-        "control_command": f"plugin_dev_open {dev_dir}",
-        "validation": validation.status,
-        "launched": False,
-    }
-    if args.dry_run:
+        env = preview_environment(profile)
+        iris_bin = _resolve_iris_bin(args.iris_bin)
+        watch_enabled = bool(getattr(args, "watch", False))
+        plan = {
+            "id": manifest["id"],
+            "profile": str(profile),
+            "dev_dir": str(dev_dir),
+            "offline": not args.online,
+            "watch": watch_enabled,
+            "env": {k: v for k, v in env.items() if k.startswith("IRIS_")},
+            "command": [str(iris_bin)] if iris_bin is not None else None,
+            "control_command": f"plugin_dev_open {dev_dir}",
+            "validation": validation.status,
+            "launched": False,
+        }
+        if args.dry_run:
+            cleanup_profile = False
+            return plan
+        if iris_bin is None or not iris_bin.is_file():
+            raise FileNotFoundError("Iris binary not found: pass --iris-bin or set IRIS_BIN "
+                                    "(a devtools build is required for IRIS_CONTROL)")
+        proc = subprocess.Popen([str(iris_bin)], env=env)
+        deadline = time.monotonic() + args.timeout
+        while True:
+            try:
+                _send_control_command(plan["control_command"], env["IRIS_CONTROL"], timeout=2.0)
+                break
+            except (OSError, RuntimeError, TimeoutError) as err:
+                if proc.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(f"Iris preview did not accept the dev plugin: {err}") from err
+                time.sleep(0.25)
+        plan["launched"] = True
+        if watch_enabled:
+            interval = float(getattr(args, "interval", DEFAULT_WATCH_INTERVAL))
+            debounce = float(getattr(args, "debounce", DEFAULT_WATCH_DEBOUNCE))
+            watch_args = argparse.Namespace(
+                dir=plugin_dir,
+                plugin_id=manifest["id"],
+                out=None,
+                dev_dir=dev_dir,
+                debug=args.debug,
+                no_build=args.no_build,
+                no_reload=False,
+                control=env["IRIS_CONTROL"],
+                timeout=args.timeout,
+                interval=interval,
+                debounce=debounce,
+                once=False,
+                skip_initial=True,
+                validator=args.validator,
+                iris_bin=None,
+                no_verify=args.no_verify,
+                require_verified=args.require_verified,
+            )
+            plan["watch_reloads"] = _watch_loop(
+                plugin_dir,
+                watch_args,
+                control_endpoint=env["IRIS_CONTROL"],
+                should_stop=lambda: proc.poll() is not None,
+                allow_iris_bin=False,
+                write_archive=False,
+            )
+        plan["exit_code"] = proc.wait()
         return plan
-    if iris_bin is None or not iris_bin.is_file():
-        raise FileNotFoundError("Iris binary not found: pass --iris-bin or set IRIS_BIN "
-                                "(a devtools build is required for IRIS_CONTROL)")
-    proc = subprocess.Popen([str(iris_bin)], env=env)
-    deadline = time.monotonic() + args.timeout
-    while True:
-        try:
-            _send_control_command(plan["control_command"], env["IRIS_CONTROL"], timeout=2.0)
-            break
-        except (OSError, RuntimeError, TimeoutError) as err:
-            if proc.poll() is not None or time.monotonic() > deadline:
-                proc.terminate()
-                raise RuntimeError(f"Iris preview did not accept the dev plugin: {err}") from err
-            time.sleep(0.25)
-    plan["launched"] = True
-    if watch_enabled:
-        interval = float(getattr(args, "interval", DEFAULT_WATCH_INTERVAL))
-        debounce = float(getattr(args, "debounce", DEFAULT_WATCH_DEBOUNCE))
-        watch_args = argparse.Namespace(
-            dir=plugin_dir,
-            plugin_id=manifest["id"],
-            out=None,
-            dev_dir=dev_dir,
-            debug=args.debug,
-            no_build=args.no_build,
-            no_reload=False,
-            control=env["IRIS_CONTROL"],
-            timeout=args.timeout,
-            interval=interval,
-            debounce=debounce,
-            once=False,
-            skip_initial=True,
-            validator=args.validator,
-            iris_bin=None,
-            no_verify=args.no_verify,
-            require_verified=args.require_verified,
-        )
-        plan["watch_reloads"] = _watch_loop(
-            plugin_dir,
-            watch_args,
-            control_endpoint=env["IRIS_CONTROL"],
-            should_stop=lambda: proc.poll() is not None,
-            allow_iris_bin=False,
-            write_archive=False,
-        )
-    plan["exit_code"] = proc.wait()
-    if args.profile_dir is None and not args.keep_profile:
-        shutil.rmtree(profile, ignore_errors=True)
-    return plan
+    finally:
+        if proc is not None:
+            _stop_preview_process(proc)
+        if cleanup_profile:
+            shutil.rmtree(profile, ignore_errors=True)
 
 
 DEFAULT_WATCH_INTERVAL = 0.25

@@ -40,21 +40,23 @@ pub(crate) fn has_disallowed_single_line_char(s: &str) -> bool {
     if s.is_ascii() {
         return s.bytes().any(|b| b < 0x20 || b == 0x7f);
     }
-    s.chars().any(|c| c.is_control() || is_bidi_control(c))
+    s.chars()
+        .any(|c| c.is_control() || is_bidi_control(c) || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
 pub(crate) fn has_disallowed_text_char(s: &str) -> bool {
     if s.is_ascii() {
         return s
             .bytes()
-            .any(|b| (b < 0x20 && b != b'\n' && b != b'\t') || b == 0x7f);
+            .any(|b| (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7f);
     }
     s.chars()
-        .any(|c| (c.is_control() && c != '\n' && c != '\t') || is_bidi_control(c))
+        .any(|c| (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || is_bidi_control(c))
 }
 
 /// Validates multi-line text (`<= limit` UTF-8 bytes, rejecting control chars other than
-/// `\n` and `\t`, DEL, and Unicode bidi override/isolate controls) matching host validation.
+/// `\n`, `\r`, and `\t`, DEL, and Unicode bidi override/isolate controls) matching host
+/// `iris-base::text::is_disallowed_multiline_char`.
 pub fn validate_text(value: &str, limit: usize) -> Result<(), &'static str> {
     if value.len() > limit {
         return Err("text exceeds byte limit");
@@ -66,7 +68,8 @@ pub fn validate_text(value: &str, limit: usize) -> Result<(), &'static str> {
 }
 
 /// Validates single-line text (`<= limit` UTF-8 bytes, rejecting all control chars, DEL,
-/// and Unicode bidi override/isolate controls) matching host validation.
+/// Unicode line/paragraph separators `U+2028`/`U+2029`, and Unicode bidi override/isolate
+/// controls) matching host `iris-base::text::is_unsafe_line_char`.
 pub fn validate_single_line(value: &str, limit: usize) -> Result<(), &'static str> {
     if value.len() > limit {
         return Err("single-line text exceeds byte limit");
@@ -203,6 +206,49 @@ mod tests {
                 ok as u32
             );
         }
+    }
+
+    #[test]
+    fn single_line_rejects_line_separators_and_multiline_accepts_crlf() {
+        // Counterexamples for IR-071: single-line rejects U+2028/U+2029 matching iris-base::text.
+        for sep in ['\u{2028}', '\u{2029}'] {
+            let sample = format!("line1{sep}line2");
+            assert!(
+                validate_single_line(&sample, 64).is_err(),
+                "expected validate_single_line to reject U+{:04X}",
+                sep as u32
+            );
+        }
+
+        // Multiline accepts Windows CRLF (\r\n) and standalone \r/\n/\t matching iris-base::text.
+        for ok in ["line1\r\nline2\tindented", "第一行\r\n第二行", "plain text"] {
+            assert!(
+                validate_text(ok, 64).is_ok(),
+                "expected validate_text to accept {ok:?}"
+            );
+        }
+
+        // Disallowed controls remain rejected in both ASCII and non-ASCII multiline text.
+        for bad in [
+            "a\x00b",
+            "a\x0bb",
+            "a\x1bb",
+            "a\x7fb",
+            "中\x00文",
+            "中\x0b文",
+            "中\u{0085}文",
+            "中\u{202E}文",
+        ] {
+            assert!(
+                validate_text(bad, 64).is_err(),
+                "expected validate_text to reject {bad:?}"
+            );
+        }
+
+        // Normal single-line controls pass; ASCII \r/\n remain rejected in single-line fields.
+        assert!(validate_single_line("Normal 标题 123", 64).is_ok());
+        assert!(validate_single_line("a\rb", 64).is_err());
+        assert!(validate_single_line("a\nb", 64).is_err());
     }
 
     #[test]

@@ -162,7 +162,9 @@ pub(crate) fn manifest_field(message: &str) -> &'static str {
         "invalid plugin version" => "version",
         "invalid plugin author" => "author",
         "invalid plugin description" => "description",
-        "entry must be plugin.wasm" => "entry",
+        "entry must be plugin.wasm" | "entry must be plugin.wasm or plugin.js" => "entry",
+        "script entry plugin.js requires API 0.0.10" => "api_version",
+        "script plugin version must use 0.0.x" => "version",
         "duplicate permission" => "permissions",
         "invalid subscribe event" => "subscribe_events",
         "invalid sensitive key" => "sensitive_keys",
@@ -199,7 +201,7 @@ pub(crate) fn manifest_hint(field: &str) -> &'static str {
             "`source_provider.add_command_id` must name a declared command and use valid single-line labels"
         }
         "entry" => {
-            "use `\"entry\": \"plugin.wasm\"`, or declare a theme, preset, workbench, or component slot"
+            "use `\"entry\": \"plugin.wasm\"` or `\"plugin.js\"`, or declare a theme, preset, workbench, or component slot"
         }
         "theme" => {
             "use valid #RRGGBB[AA] colors, finite metrics in range, <= 128 icons, safe static SVGs, and valid TTF/OTF font assets (API >= 0.1.5 for fonts/direction)"
