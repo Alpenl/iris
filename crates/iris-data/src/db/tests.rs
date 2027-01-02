@@ -591,6 +591,286 @@ fn prune_missing_and_favorites_are_exact_transactional_and_fail_closed() {
     );
 }
 
+#[test]
+fn prune_missing_includes_windows_drive_and_verbatim_progress_paths() {
+    let (_dir, profile) = setup();
+    let s = profile.session_id();
+    let mut db = Database::open(&profile).unwrap();
+    let seed = [
+        put(Collection::Progress, "progress/1/1/1", b"\x01binary-resume"),
+        put(Collection::Progress, "progress/1/2/1", br"C:\missing\a.mkv"),
+        put(
+            Collection::Progress,
+            "progress/1/3/1",
+            br"\\?\C:\missing\b.mkv",
+        ),
+        put(Collection::Progress, "progress/1/4/1", b"C:/missing/c.mkv"),
+        put(
+            Collection::Progress,
+            "progress/1/5/1",
+            b"file:///C:/missing/d.mkv",
+        ),
+        put(
+            Collection::Progress,
+            "progress/1/6/1",
+            br"\\server\share\missing\e.mkv",
+        ),
+        put(
+            Collection::Progress,
+            "folder-skip/v1/win",
+            br"C:\missing\skip.mkv",
+        ),
+    ];
+    db.commit(s, &seed).unwrap();
+    assert_eq!(db.prune_missing(s, |t| t.contains("missing")), Ok(4));
+    assert_eq!(db.count_prefix(Collection::Progress, "progress/"), Ok(2));
+    assert!(
+        db.get(Collection::Progress, "progress/1/1/1")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db.get(Collection::Progress, "progress/1/6/1")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db.get(Collection::Progress, "folder-skip/v1/win")
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn local_uri_missing_parses_windows_and_unix_paths_and_fails_closed_on_io_errors() {
+    // Windows local disk paths and file:// URIs (platform-independent).
+    for (raw, want) in [
+        (r"C:\missing\a.mkv", r"C:\missing\a.mkv"),
+        ("C:/missing/a.mkv", "C:/missing/a.mkv"),
+        (r"\\?\C:\missing\a.mkv", r"\\?\C:\missing\a.mkv"),
+        ("file:///C:/missing/a%20b.mkv", r"C:\missing\a b.mkv"),
+        (
+            "FILE://LOCALHOST/c:/missing/%E7%8C%AB.mkv",
+            r"c:\missing\猫.mkv",
+        ),
+        ("file:///C%3A/missing/a.mkv", r"C:\missing\a.mkv"),
+    ] {
+        assert_eq!(
+            parse_local_path_for(raw, true).as_deref(),
+            Some(want),
+            "{raw}"
+        );
+        assert!(
+            local_uri_missing_with(raw, true, |p| {
+                assert_eq!(p, Path::new(want));
+                Ok(false)
+            }),
+            "{raw} should prune on NotFound"
+        );
+        assert!(
+            !local_uri_missing_with(raw, true, |_| Ok(true)),
+            "{raw} should keep when present"
+        );
+        assert!(
+            !local_uri_missing_with(raw, true, |_| Err(io::Error::from(
+                io::ErrorKind::PermissionDenied
+            ))),
+            "{raw} must preserve on PermissionDenied"
+        );
+        assert!(
+            !local_uri_missing_with(raw, true, |_| Err(io::Error::other("volume unavailable"))),
+            "{raw} must preserve on transient I/O error"
+        );
+    }
+
+    // Windows non-local / malformed inputs must never be pruned.
+    for raw in [
+        "",
+        "relative\\a.mkv",
+        r"C:relative.mkv",
+        r"\root-relative\a.mkv",
+        "/unix/missing.mkv",
+        r"\\server\share\a.mkv",
+        r"\\?\UNC\server\share\a.mkv",
+        r"\\.\PhysicalDrive0",
+        r"\\?\C:/mixed/slash.mkv",
+        "file:///missing/no-drive.mkv",
+        "file:///C:",
+        "file:///C|/missing/a.mkv",
+        "file://remote/C:/missing/a.mkv",
+        "file://user@localhost/C:/missing/a.mkv",
+        "file:///C:/missing/a.mkv?query=1",
+        "file:///C:/missing/a.mkv#frag",
+        "file:///C:/missing/%2e%2e/a.mkv",
+        "file:///C:/missing/bad%+3.mkv",
+        r"C:\missing\..\a.mkv",
+        "https://example.invalid/stream.mp4",
+    ] {
+        assert_eq!(parse_local_path_for(raw, true), None, "{raw}");
+        assert!(!local_uri_missing_with(raw, true, |_| Ok(false)), "{raw}");
+    }
+
+    // Unix local paths and file:// URIs (platform-independent).
+    for (raw, want) in [
+        ("/missing/a.mkv", "/missing/a.mkv"),
+        ("file:///missing/a%20%231.mkv", "/missing/a #1.mkv"),
+        ("FILE://LOCALHOST/missing/%E7%8C%AB.mkv", "/missing/猫.mkv"),
+    ] {
+        assert_eq!(
+            parse_local_path_for(raw, false).as_deref(),
+            Some(want),
+            "{raw}"
+        );
+        assert!(local_uri_missing_with(raw, false, |_| Ok(false)), "{raw}");
+        assert!(!local_uri_missing_with(raw, false, |_| Ok(true)), "{raw}");
+        assert!(
+            !local_uri_missing_with(raw, false, |_| Err(io::Error::from(
+                io::ErrorKind::PermissionDenied
+            ))),
+            "{raw}"
+        );
+    }
+
+    // Unix non-local / malformed / Windows-only inputs must never be pruned.
+    for raw in [
+        "",
+        "relative/a.mkv",
+        r"C:\missing\a.mkv",
+        "//server/share/a.mkv",
+        "file:////server/share/a.mkv",
+        "file:///%2Fserver/share/a.mkv",
+        "file://remote/missing/a.mkv",
+        "file:///missing/bad%00.mkv",
+        "file:///missing/bad%+3.mkv",
+        "file:///missing/a.mkv?x=1",
+        "file:///missing/a.mkv#t=10",
+        "/missing/../a.mkv",
+        "https://example.invalid/stream.mp4",
+    ] {
+        assert_eq!(parse_local_path_for(raw, false), None, "{raw}");
+        assert!(!local_uri_missing_with(raw, false, |_| Ok(false)), "{raw}");
+    }
+}
+
+#[test]
+fn prune_missing_with_real_filesystem_preserves_existing_and_inaccessible_records() {
+    let (dir, profile) = setup();
+    let root = dir.path().canonicalize().unwrap();
+    let live = root.join("live.mkv");
+    let missing = root.join("absent.mkv");
+    fs::write(&live, b"ok").unwrap();
+
+    let s = profile.session_id();
+    let mut db = Database::open(&profile).unwrap();
+    let mut seed = vec![
+        (
+            Collection::Queue,
+            "recent/live",
+            live.to_str().unwrap().as_bytes().to_vec(),
+        ),
+        (
+            Collection::Queue,
+            "recent/missing",
+            missing.to_str().unwrap().as_bytes().to_vec(),
+        ),
+        (
+            Collection::Queue,
+            "recent/remote",
+            b"https://example.invalid/stream.mp4".to_vec(),
+        ),
+        (
+            Collection::Progress,
+            "progress/1/1/1",
+            b"\x01binary-resume".to_vec(),
+        ),
+        (
+            Collection::Progress,
+            "progress/1/2/1",
+            missing.to_str().unwrap().as_bytes().to_vec(),
+        ),
+    ];
+
+    #[cfg(unix)]
+    struct RestoreMode(std::path::PathBuf);
+    #[cfg(unix)]
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    #[cfg(unix)]
+    let (_restore, locked_checked) = {
+        use std::os::unix::fs::PermissionsExt;
+        let locked_dir = root.join("locked");
+        fs::create_dir(&locked_dir).unwrap();
+        let protected = locked_dir.join("secret.mkv");
+        fs::write(&protected, b"valid").unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let restore = RestoreMode(locked_dir);
+        let denied = matches!(
+            protected.try_exists(),
+            Err(ref e) if e.kind() == io::ErrorKind::PermissionDenied
+        );
+        if denied {
+            let raw = protected.to_str().unwrap();
+            assert!(!local_uri_missing(raw));
+            assert!(!local_uri_missing(&format!("file://{raw}")));
+            seed.push((Collection::Queue, "recent/locked", raw.as_bytes().to_vec()));
+            seed.push((
+                Collection::Progress,
+                "progress/1/3/1",
+                format!("file://{raw}").into_bytes(),
+            ));
+        }
+        (restore, denied)
+    };
+    #[cfg(not(unix))]
+    let locked_checked = false;
+
+    let changes: Vec<_> = seed
+        .iter()
+        .map(|(col, key, value)| put(*col, key, value))
+        .collect();
+    db.commit(s, &changes).unwrap();
+
+    assert_eq!(db.prune_missing(s, local_uri_missing), Ok(2));
+    assert!(db.get(Collection::Queue, "recent/live").unwrap().is_some());
+    assert!(
+        db.get(Collection::Queue, "recent/missing")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.get(Collection::Queue, "recent/remote")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db.get(Collection::Progress, "progress/1/1/1")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db.get(Collection::Progress, "progress/1/2/1")
+            .unwrap()
+            .is_none()
+    );
+    if locked_checked {
+        assert!(
+            db.get(Collection::Queue, "recent/locked")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.get(Collection::Progress, "progress/1/3/1")
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
 fn recent_file(path: &str, time: u64) -> RecentFile<'_> {
     RecentFile {
         path,

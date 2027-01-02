@@ -549,9 +549,10 @@ impl<'p> Database<'p> {
         Ok(items)
     }
 
-    /// Delete `recent/` entries (and any UTF-8 path/URI-valued `progress/`
-    /// entries starting with `file://` or `/`) for which `should_prune`
-    /// returns true. Binary `Resume` checkpoints are never guessed or dropped.
+    /// Delete `recent/` entries (and any UTF-8 local path or `file://` URI
+    /// `progress/` entries, including Unix `/` and Windows drive / `\\?\`
+    /// paths) for which `should_prune` returns true. Binary `Resume`
+    /// checkpoints are never guessed or dropped.
     pub fn prune_missing(
         &mut self,
         session: u64,
@@ -565,9 +566,7 @@ impl<'p> Database<'p> {
         ] {
             self.for_each_prefix(col, prefix, |key, _, value| {
                 if let Ok(t) = std::str::from_utf8(value).map(str::trim)
-                    && ((!uri_only && !t.is_empty())
-                        || t.starts_with("file://")
-                        || t.starts_with('/'))
+                    && ((!uri_only && !t.is_empty()) || is_local_progress_target(t))
                     && should_prune(t)
                 {
                     targets.push((col as i64, key.to_owned()));
@@ -645,6 +644,134 @@ pub(crate) fn favorite_key(uri: &str) -> Result<String, DbError> {
     }
     let key = format!("{FAVORITE_PREFIX}{uri}");
     check_key(&key).map(|()| key)
+}
+
+fn strip_ascii_prefix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    input
+        .get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &input[prefix.len()..])
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let (bytes, mut out, mut i) = (input.as_bytes(), Vec::with_capacity(input.len()), 0);
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn is_windows_drive_prefix(path: &str, allow_slash: bool) -> bool {
+    match path.as_bytes() {
+        [drive, b':', b'\\', ..] => drive.is_ascii_alphabetic(),
+        [drive, b':', b'/', ..] if allow_slash => drive.is_ascii_alphabetic(),
+        _ => false,
+    }
+}
+
+/// Parse a local absolute path or `file://` URI for the selected OS path syntax
+/// (`windows = true` for drive / `\\?\` verbatim disk paths, `false` for POSIX
+/// `/` paths). Non-local URIs, UNC shares, relative paths, and malformed inputs
+/// return `None`.
+fn parse_local_path_for(raw: &str, windows: bool) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(rest) = strip_ascii_prefix(raw, "file://") {
+        if rest.contains(['?', '#', '\\']) {
+            return None;
+        }
+        let path_part = match strip_ascii_prefix(rest, "localhost") {
+            Some(after) => after.starts_with('/').then_some(after)?,
+            None => rest,
+        };
+        if !path_part.starts_with('/') || path_part.starts_with("//") {
+            return None;
+        }
+        let decoded = percent_decode(path_part)?;
+        if decoded.chars().any(char::is_control) {
+            return None;
+        }
+        return if windows {
+            let win = decoded.strip_prefix('/')?;
+            if win.contains('\\')
+                || !is_windows_drive_prefix(win, true)
+                || win[3..].split('/').any(|s| s == "..")
+            {
+                return None;
+            }
+            Some(win.replace('/', "\\"))
+        } else {
+            if !decoded.starts_with('/')
+                || decoded.starts_with("//")
+                || decoded.split('/').any(|s| s == "..")
+            {
+                return None;
+            }
+            Some(decoded)
+        };
+    }
+    if raw.contains("://") {
+        return None;
+    }
+    if windows {
+        if let Some(tail) = raw.strip_prefix(r"\\?\") {
+            if !is_windows_drive_prefix(tail, false)
+                || tail.contains('/')
+                || tail[3..].split('\\').any(|s| s == "..")
+            {
+                return None;
+            }
+            return Some(raw.to_owned());
+        }
+        if is_windows_drive_prefix(raw, true) && !raw[3..].split(['\\', '/']).any(|s| s == "..") {
+            return Some(raw.to_owned());
+        }
+        None
+    } else {
+        if !raw.starts_with('/') || raw.starts_with("//") || raw.split('/').any(|s| s == "..") {
+            return None;
+        }
+        Some(raw.to_owned())
+    }
+}
+
+fn is_local_progress_target(raw: &str) -> bool {
+    parse_local_path_for(raw, false).is_some() || parse_local_path_for(raw, true).is_some()
+}
+
+fn local_uri_missing_with(
+    raw: &str,
+    windows: bool,
+    probe: impl FnOnce(&Path) -> io::Result<bool>,
+) -> bool {
+    let Some(parsed) = parse_local_path_for(raw, windows) else {
+        return false;
+    };
+    let path = Path::new(&parsed);
+    if windows == cfg!(windows) && !path.is_absolute() {
+        return false;
+    }
+    matches!(probe(path), Ok(false))
+}
+
+/// Returns `true` only when `raw` names a local absolute path or `file://` URI
+/// for the current OS whose target is definitively absent (`ErrorKind::NotFound`).
+/// Non-local URIs, UNC/relative paths, and any non-`NotFound` I/O error (such as
+/// `PermissionDenied` or a temporarily inaccessible volume) fail closed (`false`).
+pub fn local_uri_missing(raw: &str) -> bool {
+    local_uri_missing_with(raw, cfg!(windows), Path::try_exists)
 }
 
 pub(crate) fn sql_int(value: u64) -> Result<i64, DbError> {
