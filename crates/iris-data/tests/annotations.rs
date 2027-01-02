@@ -1385,3 +1385,82 @@ fn ir044_and_ir048_discard_checkpoint_and_retire_damaged_notes_preserve_healthy_
     assert_eq!(ro.retire_all_damaged_notes(), Err(DbError::ReadOnly));
     assert_eq!(editor_b.discard_checkpoint(&mut ro), Err(DbError::ReadOnly));
 }
+
+#[test]
+fn ir048_retire_fails_closed_when_works_dir_is_invalid_and_retires_only_when_truly_absent() {
+    let (_tmp, profile) = temp_profile();
+    let mut db = Database::open(&profile).unwrap();
+    let healthy = save_note(&mut db, NoteTarget::General, "must survive invalid works");
+    let works = profile.works_dir().unwrap();
+    let displaced = profile.root().unwrap().join("works-backup");
+
+    // 1. Replacing `works/` with a non-directory file must fail closed with Invalid
+    //    and preserve healthy notes.
+    fs::rename(&works, &displaced).unwrap();
+    fs::write(&works, b"not a directory").unwrap();
+    assert_eq!(db.retire_damaged_note(healthy.id()), Err(DbError::Invalid));
+    assert_eq!(db.retire_all_damaged_notes(), Err(DbError::Invalid));
+    fs::remove_file(&works).unwrap();
+    fs::rename(&displaced, &works).unwrap();
+    assert_eq!(
+        db.note(healthy.id()).unwrap().markdown(),
+        "must survive invalid works"
+    );
+
+    // 2. Normal control: when `works/` is truly absent on disk (NotFound), the
+    //    indexed note's original is definitively missing and may be retired.
+    fs::rename(&works, &displaced).unwrap();
+    assert_eq!(db.retire_all_damaged_notes(), Ok(1));
+    assert_eq!(db.note(healthy.id()).err(), Some(DbError::Invalid));
+}
+
+#[cfg(unix)]
+#[test]
+fn ir048_retire_fails_closed_on_symlink_or_bad_permissions_without_deleting_healthy_notes() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (_tmp, profile) = temp_profile();
+    let mut db = Database::open(&profile).unwrap();
+    let healthy = save_note(&mut db, NoteTarget::General, "unix protected note");
+    let works = profile.works_dir().unwrap();
+    let displaced = profile.root().unwrap().join("works-real");
+
+    // 1. Symlinked `works/` must fail closed (Invalid) for both retire entrypoints.
+    fs::rename(&works, &displaced).unwrap();
+    symlink(&displaced, &works).unwrap();
+    assert_eq!(db.retire_damaged_note(healthy.id()), Err(DbError::Invalid));
+    assert_eq!(db.retire_all_damaged_notes(), Err(DbError::Invalid));
+    fs::remove_file(&works).unwrap();
+    fs::rename(&displaced, &works).unwrap();
+    assert_eq!(
+        db.note(healthy.id()).unwrap().markdown(),
+        "unix protected note"
+    );
+
+    // 2. Wrong directory mode (`0o755` instead of `0o700`) must fail closed (ReadOnly)
+    //    for both retire entrypoints and leave healthy notes intact.
+    fs::set_permissions(&works, fs::Permissions::from_mode(0o755)).unwrap();
+    let single_res = db.retire_damaged_note(healthy.id());
+    let all_res = db.retire_all_damaged_notes();
+    fs::set_permissions(&works, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(single_res, Err(DbError::ReadOnly));
+    assert_eq!(all_res, Err(DbError::ReadOnly));
+    assert_eq!(
+        db.note(healthy.id()).unwrap().markdown(),
+        "unix protected note"
+    );
+
+    // 3. Unreadable healthy `.md` (`0o000`) inside a valid `0o700` `works/` must also
+    //    fail closed (ReadOnly) rather than being retired as corrupt.
+    let md = find_work(&profile, "md");
+    fs::set_permissions(&md, fs::Permissions::from_mode(0o000)).unwrap();
+    let file_single = db.retire_damaged_note(healthy.id());
+    let file_all = db.retire_all_damaged_notes();
+    fs::set_permissions(&md, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(file_single, Err(DbError::ReadOnly));
+    assert_eq!(file_all, Err(DbError::ReadOnly));
+    assert_eq!(
+        db.note(healthy.id()).unwrap().markdown(),
+        "unix protected note"
+    );
+}

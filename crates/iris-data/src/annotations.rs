@@ -1279,6 +1279,35 @@ pub struct DraftRecovery {
     pub damaged_rows: usize,
 }
 
+fn note_is_damaged(
+    profile: u64,
+    key: &str,
+    bytes: &[u8],
+    works_dir: Option<&Path>,
+) -> Result<bool> {
+    let Ok(doc) = Document::checked_bytes(profile, key, bytes) else {
+        return Ok(true);
+    };
+    let Some(dir) = works_dir else {
+        // `validated_works_dir()` returned `Ok(None)`, meaning `works/` is truly absent on disk.
+        return Ok(true);
+    };
+    let path = dir.join(doc.file_name());
+    match crate::profile::single_file(&path) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => return Ok(true),
+        Err(err) => return Err(err.into()),
+    }
+    let text = match fs_util::read_regular_utf8_bounded(&path, NOTE_BYTES) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => return Ok(true),
+        Err(err) => return Err(err.into()),
+    };
+    Ok(sha(text.as_bytes()) != doc.digest)
+}
+
 impl Database<'_> {
     pub fn note(&self, id: NoteId) -> Result<Note> {
         let key = id.key();
@@ -1294,57 +1323,51 @@ impl Database<'_> {
     }
 
     /// Retire one damaged `Collection::Notes` index entry whose original work
-    /// file or index record fails verification with `DbError::Corrupt`, leaving
-    /// all disk files intact. Healthy notes fail with `DbError::Invalid`.
+    /// file or index record is definitively corrupt/missing, leaving all disk
+    /// files intact. Fails closed on invalid/unreadable `works/` or healthy notes.
     pub fn retire_damaged_note(&mut self, id: NoteId) -> Result<bool> {
         if self.is_read_only() {
             return Err(DbError::ReadOnly);
         }
+        self.profile().root()?;
+        let works_dir = self.profile().validated_works_dir()?;
         let key = id.key();
-        if self.get(Collection::Notes, &key)?.is_none() {
+        let Some(record) = self.get(Collection::Notes, &key)? else {
             return Ok(false);
+        };
+        if !note_is_damaged(self.profile_id(), &key, &record.value, works_dir.as_deref())? {
+            return Err(DbError::Invalid);
         }
-        match self.note(id) {
-            Ok(_) => Err(DbError::Invalid),
-            Err(DbError::Corrupt) => {
-                Ok(self.delete_keys(self.session_id(), &[(Collection::Notes, key)])? > 0)
-            }
-            Err(err) => Err(err),
+        self.profile().root()?;
+        if self.profile().validated_works_dir()? != works_dir {
+            return Err(DbError::Stale);
         }
+        Ok(self.delete_keys(self.session_id(), &[(Collection::Notes, key)])? > 0)
     }
 
     /// Atomically retire every damaged `Collection::Notes` index entry (corrupt
     /// index rows or missing/corrupt `.md` originals), preserving healthy notes
-    /// and leaving all disk files intact.
+    /// and leaving all disk files intact. Fails closed on invalid/unreadable `works/`.
     pub fn retire_all_damaged_notes(&mut self) -> Result<usize> {
         if self.is_read_only() {
             return Err(DbError::ReadOnly);
         }
+        self.profile().root()?;
+        let works_dir = self.profile().validated_works_dir()?;
         let profile = self.profile_id();
         let mut damaged = Vec::new();
-        let mut works_root: Option<Result<PathBuf>> = None;
         self.for_each_prefix(Collection::Notes, "", |key, _, bytes| {
-            let Ok(doc) = Document::checked_bytes(profile, key, bytes) else {
+            if note_is_damaged(profile, key, bytes, works_dir.as_deref())? {
                 damaged.push((Collection::Notes, key.to_owned()));
-                return Ok(());
-            };
-            let text = works_root
-                .get_or_insert_with(|| existing_works_for_read(self))
-                .as_ref()
-                .map_err(|e| *e)
-                .and_then(|dir| doc.contents_in(dir));
-            match text {
-                Ok(_) => {}
-                Err(DbError::Corrupt) => damaged.push((Collection::Notes, key.to_owned())),
-                Err(err) => return Err(err),
             }
             Ok(())
         })?;
-        if matches!(works_root, Some(Ok(_))) {
-            self.profile().root()?;
-        }
         if damaged.is_empty() {
             return Ok(0);
+        }
+        self.profile().root()?;
+        if self.profile().validated_works_dir()? != works_dir {
+            return Err(DbError::Stale);
         }
         self.delete_keys(self.session_id(), &damaged)
     }
