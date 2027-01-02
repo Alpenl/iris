@@ -226,6 +226,65 @@ fn lines_move_copy_and_go() {
 }
 
 #[test]
+fn ir041_counterexample_move_lines_preserves_full_line_selection_ending_at_next_line_col_zero() {
+    // 3-line doc: select_lines() on line 1 produces anchor=4, head=7 (col 0 of line 2).
+    let mut m = model("aaa\n|bb\ncccc");
+    m.select_lines();
+    assert_eq!(m.primary(), Selection::new(4, 7));
+
+    // Move UP: must cover only "bb\n" (0..3), never expand to swallow "aaa".
+    assert!(m.move_lines(false));
+    assert_eq!(m.text, "bb\naaa\ncccc");
+    assert_eq!(m.primary(), Selection::new(0, 3));
+
+    // Move DOWN: must cover only "bb\n" (4..7), never reverse onto "aaa".
+    assert!(m.move_lines(true));
+    assert_eq!(m.text, "aaa\nbb\ncccc");
+    assert_eq!(m.primary(), Selection::new(4, 7));
+
+    // Move DOWN to final line (no trailing newline): must clamp cleanly to 9..11 ("bb").
+    assert!(m.move_lines(true));
+    assert_eq!(m.text, "aaa\ncccc\nbb");
+    assert_eq!(m.primary(), Selection::new(9, 11));
+
+    // Reversed full-line selection (anchor at next line col 0, head at line start) keeps direction.
+    let mut rev = model("aaa\nbb\ncccc\ndd");
+    rev.select_one(Selection::new(7, 4));
+    assert!(rev.move_lines(false));
+    assert_eq!(rev.text, "bb\naaa\ncccc\ndd");
+    assert_eq!(rev.primary(), Selection::new(3, 0));
+    assert!(rev.move_lines(true));
+    assert_eq!(rev.text, "aaa\nbb\ncccc\ndd");
+    assert_eq!(rev.primary(), Selection::new(7, 4));
+    assert!(rev.move_lines(true));
+    assert_eq!(rev.text, "aaa\ncccc\nbb\ndd");
+    assert_eq!(rev.primary(), Selection::new(12, 9));
+
+    // Multi-line selection ending at col 0 of next line + multi-cursor + partial control.
+    let mut multi = model("a\nb\nc\nd");
+    multi.select(vec![Selection::new(0, 2), Selection::new(4, 6)], 0);
+    assert!(multi.move_lines(true));
+    assert_eq!(multi.text, "b\na\nd\nc");
+    assert_eq!(
+        multi.selections,
+        vec![Selection::new(2, 4), Selection::new(6, 7)]
+    );
+
+    let mut span = model("aaa\nbb\ncccc");
+    span.select_one(Selection::new(0, 7)); // lines 0..2 ("aaa\nbb\n")
+    assert!(span.move_lines(true));
+    assert_eq!(span.text, "cccc\naaa\nbb");
+    assert_eq!(span.primary(), Selection::new(5, 11));
+
+    // Normal control: partial selection strictly inside a line preserves exact substring.
+    let mut part = model("aaa\nbb\ncccc");
+    part.select_one(Selection::new(4, 6));
+    assert!(part.move_lines(false));
+    assert_eq!(part.text, "bb\naaa\ncccc");
+    assert_eq!(part.primary(), Selection::new(0, 2));
+}
+
+#[test]
 fn next_and_every_match_add_carets() {
     let mut m = model("|foo bar foo Foo foo");
     m.select_next();
