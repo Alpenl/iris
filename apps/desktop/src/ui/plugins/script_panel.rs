@@ -287,6 +287,11 @@ fn sanitize_panel_title(title: Option<&str>, fallback: &str) -> String {
     sanitize_label(title, MAX_TITLE_CHARS).unwrap_or_else(|| fallback.to_owned())
 }
 
+#[inline]
+fn script_phase_allowed(phase: Phase) -> bool {
+    !matches!(phase, Phase::Closed | Phase::Failed)
+}
+
 #[cfg(test)]
 pub(in crate::ui::plugins) fn build_script_control_set(
     window_id: u64,
@@ -397,7 +402,7 @@ impl Desktop {
 
     fn script_mount_allowed(&self, profile: (u64, u64), lease: &Lease, cx: &Context<Self>) -> bool {
         self.mode == crate::startup::Mode::Normal
-            && self.player.phase() != Phase::Closed
+            && script_phase_allowed(self.player.phase())
             && !self.choosing
             && Instant::now() < lease.expires
             && self
@@ -405,6 +410,19 @@ impl Desktop {
                 .as_ref()
                 .is_some_and(|c| (c.profile_id(), c.session_id()) == profile)
             && self.plugin_center.read(cx).lease_active(profile, lease)
+    }
+
+    /// Advance the window's script media load generation, clear prior-load
+    /// `MediaStateStore` entries, and reclaim mounted `ScriptPanel`s whose
+    /// generation or playback phase is no longer current.
+    pub(in crate::ui) fn advance_script_media_load(&mut self, cx: &mut Context<Self>) {
+        self.script_load_gen = self.script_load_gen.saturating_add(1).max(1);
+        let script_window = self.script_window_id;
+        let script_load = self.script_load_gen;
+        self.plugin_center.update(cx, |center, _| {
+            center.advance_media_load(script_window, script_load)
+        });
+        self.check_script_panels(cx);
     }
 
     fn reject_script_mount(
@@ -584,7 +602,7 @@ impl Desktop {
         control_id: &str,
         cx: &mut Context<Self>,
     ) {
-        if self.modal_open() || self.choosing || self.player.phase() == Phase::Closed {
+        if self.modal_open() || self.choosing || !script_phase_allowed(self.player.phase()) {
             return;
         }
         let Some(at) = self.panel_at(expected_gen) else {

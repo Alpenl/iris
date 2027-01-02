@@ -46,6 +46,7 @@ const MAX_STATE_SCOPES: usize = 256;
 const MAX_STATE_KEYS: usize = 64;
 const MAX_STATE_KEY_BYTES: usize = 128;
 const MAX_STATE_VALUE_BYTES: usize = 16 * 1024;
+const MAX_VIEWER_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_TOAST_BYTES: usize = 1024;
 const MAX_CONTROL_ID_CHARS: usize = 80;
 const MAX_CONTROL_LABEL_CHARS: usize = 120;
@@ -154,6 +155,17 @@ impl MediaStateStore {
         let mut map = self.write();
         if let Some(scopes) = map.get_mut(id.as_ref()) {
             scopes.retain(|k, _| k.window_id != window_id);
+            if scopes.is_empty() {
+                map.remove(id.as_ref());
+            }
+        }
+    }
+
+    pub fn clear_plugin_load(&self, plugin_id: &str, key: MediaStateKey) {
+        let id = lower_id(plugin_id);
+        let mut map = self.write();
+        if let Some(scopes) = map.get_mut(id.as_ref()) {
+            scopes.remove(&key);
             if scopes.is_empty() {
                 map.remove(id.as_ref());
             }
@@ -393,11 +405,15 @@ impl ScriptRuntimeError {
         )
     }
 
-    pub(crate) fn should_fault_instance(&self) -> bool {
+    /// Fatal execution errors that require tearing down the owning lane and
+    /// worker session. Local single-call cancellation is intentionally excluded
+    /// so dropping one `ScriptPending` or cancelling one `Call` never faults
+    /// sibling work or session grants.
+    pub(crate) fn should_fault_lane(&self) -> bool {
         matches!(
             self,
-            Self::Host(ErrorCode::Timeout | ErrorCode::Cancelled | ErrorCode::Internal)
-                | Self::Script(ScriptError::Cancelled | ScriptError::Closed)
+            Self::Host(ErrorCode::Timeout | ErrorCode::Internal)
+                | Self::Script(ScriptError::Closed)
         ) || (self.is_sandbox_trap()
             && !matches!(
                 self,
@@ -406,6 +422,16 @@ impl ScriptRuntimeError {
                         | ScriptError::CallbackLimitExceeded { .. }
                 )
             ))
+    }
+
+    /// Errors where an in-flight JS execution was interrupted without faulting
+    /// the lane: drop only the cached VM instance so torn module state cannot
+    /// leak into subsequent calls on the same live lane.
+    pub(crate) fn should_reset_cached_instance(&self) -> bool {
+        matches!(
+            self,
+            Self::Host(ErrorCode::Cancelled) | Self::Script(ScriptError::Cancelled)
+        )
     }
 }
 
@@ -1052,12 +1078,22 @@ fn validate_viewer_output(output: &ViewerOutput) -> Result<(), ScriptRuntimeErro
             .is_none_or(|t| is_valid_single_line(t, MAX_CONTROL_LABEL_CHARS)),
         "invalid viewer title",
     )?;
+    let mut total_block_bytes = 0usize;
     for block in &output.blocks {
         ensure_out(is_valid_token_str(&block.kind), "invalid viewer block kind")?;
         ensure_out(
             !has_disallowed_multiline_char(&block.text),
             "invalid viewer block text",
         )?;
+        total_block_bytes = total_block_bytes
+            .saturating_add(block.kind.len())
+            .saturating_add(block.text.len());
+        if total_block_bytes > MAX_VIEWER_OUTPUT_BYTES {
+            return Err(ScriptError::Host(HostError::LimitExceeded(format!(
+                "viewer output exceeded {MAX_VIEWER_OUTPUT_BYTES} byte limit"
+            )))
+            .into());
+        }
     }
     validate_controls(&output.controls)
 }
@@ -1248,8 +1284,10 @@ impl ScriptExecutor {
         res: Result<V, ScriptRuntimeError>,
     ) -> Result<V, ScriptRuntimeError> {
         res.inspect_err(|err| {
-            if err.should_fault_instance() {
+            if err.should_fault_lane() {
                 self.close();
+            } else if err.should_reset_cached_instance() {
+                self.close_cached_only();
             }
         })
     }

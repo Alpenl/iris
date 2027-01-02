@@ -17,9 +17,9 @@ use crate::{
     runner::ViewerRequest,
     runtime::{declares_script_command, declares_script_panel},
     script::{
-        CallbackId, EntryExport, Limits, MediaStateStore, PermissionGrant, ScriptEffects,
-        ScriptError, ScriptExecution, ScriptPanelRender, ScriptRuntimeError, ScriptSessionToken,
-        ScriptViewerReader, ScriptViewerResult,
+        CallbackId, EntryExport, Limits, MediaStateKey, MediaStateStore, PermissionGrant,
+        ScriptEffects, ScriptError, ScriptExecution, ScriptPanelRender, ScriptRuntimeError,
+        ScriptSessionToken, ScriptViewerReader, ScriptViewerResult,
     },
     session::{Call, Session, SessionId},
     webdav::{SourceInput, SourceOutput, declares_provider},
@@ -237,7 +237,6 @@ impl<T> ScriptReady<T> {
                     return Err(ErrorCode::StaleHandle.into());
                 }
             }
-            self.check()?;
             if index.get(&self.owner).is_none() {
                 if session.is_enabled(&self.owner) {
                     session.disable();
@@ -251,6 +250,7 @@ impl<T> ScriptReady<T> {
             {
                 return Err(ErrorCode::Denied.into());
             }
+            self.check()?;
             Ok(())
         })();
         if let Err(err) = valid {
@@ -432,9 +432,10 @@ impl Runner {
         if require_existing && existing.is_none() {
             return Err(ScriptError::Closed.into());
         }
-        let call = session.begin(
+        let call = session.begin_with_grants(
             index,
             args.primary.1,
+            args.extra_grants,
             args.scope,
             args.primary.0,
             Deadline::at(args.deadline).min_duration(MAX_TIME).instant(),
@@ -661,10 +662,15 @@ impl Runner {
         self.reap_lanes();
     }
 
-    /// Immediately close a live script panel/session, cancelling in-flight execution
-    /// and calling `ScriptInstance::close()` on its lane.
+    /// Immediately close a live script panel/session, cancelling in-flight execution,
+    /// calling `ScriptInstance::close()` on its lane, and clearing that session's
+    /// `(plugin_id, window_id, load_gen)` temporary media state.
     pub fn close_script_session(&mut self, token: &ScriptSessionToken) {
         token.close_now();
+        self.media_state.clear_plugin_load(
+            token.release_id(),
+            MediaStateKey::new(token.window_id(), token.load_gen()),
+        );
         self.stop_lanes(|lane| lane.matches_worker(token.worker()));
     }
 

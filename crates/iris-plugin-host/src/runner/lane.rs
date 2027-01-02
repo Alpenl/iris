@@ -458,10 +458,9 @@ impl Clock {
         })
     }
 
-    fn finish_script_err(&self, ticket: &Ticket, err: ScriptRuntimeError) -> bool {
+    fn finish_script_err(&self, ticket: &Ticket, err: ScriptRuntimeError, fault: bool) -> bool {
         self.finish_active(false);
         ticket.returned.store(true, Ordering::Release);
-        let fault = err.should_fault_instance();
         ticket.fail(err, fault);
         fault
     }
@@ -475,33 +474,39 @@ impl Clock {
         keep_alive_on_ok: bool,
         respond: impl FnOnce(ReplySlot, Result<ScriptReady<T>, ScriptRuntimeError>),
     ) -> bool {
-        let ready = res.and_then(|execution| {
-            let (store, selected, trust) = &job.installation;
-            verify_post_execution(&job.ticket, package, store, selected, trust)?;
-            Ok(ScriptReady {
-                identity: job.identity.clone(),
-                owner: job.owner.clone(),
-                selected: selected.clone(),
-                trust: trust.clone(),
-                call: job.call.clone(),
-                primary_access: job.primary_access,
-                extra_grants: job.extra_grants.clone(),
-                ticket: job.ticket.clone(),
-                callback_token: tokens.0,
-                viewer_input: tokens.1,
-                media_state: job.media_state.clone(),
-                execution: Some(execution),
-            })
-        });
-        match ready {
-            Ok(ready) => {
-                self.finish_active(keep_alive_on_ok);
-                job.ticket.returned.store(true, Ordering::Release);
-                job.ticket.send_with(|slot| respond(slot, Ok(ready)));
-                false
+        let execution = match res {
+            Ok(execution) => execution,
+            Err(err) => {
+                let fault = err.should_fault_lane() || job.ticket.worker.is_cancelled();
+                return self.finish_script_err(&job.ticket, err, fault);
             }
-            Err(err) => self.finish_script_err(&job.ticket, err),
+        };
+        let (store, selected, trust) = &job.installation;
+        if let Err(err) = verify_post_execution(&job.ticket, package, store, selected, trust) {
+            return self.finish_script_err(
+                &job.ticket,
+                err.into(),
+                job.ticket.worker.is_cancelled(),
+            );
         }
+        let ready = ScriptReady {
+            identity: job.identity.clone(),
+            owner: job.owner.clone(),
+            selected: selected.clone(),
+            trust: trust.clone(),
+            call: job.call.clone(),
+            primary_access: job.primary_access,
+            extra_grants: job.extra_grants.clone(),
+            ticket: job.ticket.clone(),
+            callback_token: tokens.0,
+            viewer_input: tokens.1,
+            media_state: job.media_state.clone(),
+            execution: Some(execution),
+        };
+        self.finish_active(keep_alive_on_ok);
+        job.ticket.returned.store(true, Ordering::Release);
+        job.ticket.send_with(|slot| respond(slot, Ok(ready)));
+        false
     }
 
     /// Returns `true` if the lane must fault and shut down after responding.
@@ -512,18 +517,22 @@ impl Clock {
         cached_package: &mut Option<InstalledPackage>,
     ) -> bool {
         let ticket = job.ticket.clone();
-        self.lock().active = Some((ticket.clone(), None));
         let package = match precheck_script_job(&ticket, &job, cached_package) {
             Ok(pkg) => pkg,
-            Err(err) => return self.finish_script_err(&ticket, err),
+            Err(err) => return self.finish_script_err(&ticket, err, ticket.worker.is_cancelled()),
         };
+        self.lock().active = Some((ticket.clone(), None));
         job.dispatched = true;
-        let initial_media = MediaStateKey::from_scope(job.scope)
-            .map(|key| {
-                job.media_state
-                    .snapshot(package.manifest().id.as_str(), key)
-            })
-            .unwrap_or_default();
+        let initial_media = if job.grants.allows_media_state() {
+            MediaStateKey::from_scope(job.scope)
+                .map(|key| {
+                    job.media_state
+                        .snapshot(package.manifest().id.as_str(), key)
+                })
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
         let (store, selected, trust) = job.installation.clone();
         let ctx = ScriptCallContext {
             identity: &job.identity,
