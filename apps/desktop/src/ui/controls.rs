@@ -983,6 +983,8 @@ impl Desktop {
             self.more_key(key, window, cx);
         } else if self.stage_menu.is_some() {
             self.context_menu_key(key, window, cx);
+        } else if self.preset_menu_open {
+            self.preset_menu_key(key, window, cx);
         } else if self.gallery_menu_open() {
             self.gallery_menu_key(key, window, cx);
         } else if self.tools_menu_open() {

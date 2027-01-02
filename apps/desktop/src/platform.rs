@@ -281,17 +281,25 @@ pub(crate) fn capture_window_png(
 // thread becomes active before the window is foreground, UIA can miss its
 // only focus transition. Show without activating, then ask Windows once
 // after the adapter has been installed. Respect foreground restrictions.
-#[cfg(windows)]
+// Cross-platform entry point so UI/startup callers never scatter `#[cfg(windows)]`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn request_foreground(window: &gpui::Window) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
-
-    if let Ok(handle) = HasWindowHandle::window_handle(window)
-        && let RawWindowHandle::Win32(native) = handle.as_raw()
+    #[cfg(target_os = "windows")]
     {
-        // SAFETY: This call uses the live GPUI window's borrowed HWND on
-        // its owner thread. No handle escapes and no input is synthesized.
-        unsafe { SetForegroundWindow(native.hwnd.get() as _) };
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(native) = handle.as_raw()
+        {
+            // SAFETY: This call uses the live GPUI window's borrowed HWND on
+            // its owner thread. No handle escapes and no input is synthesized.
+            unsafe { SetForegroundWindow(native.hwnd.get() as _) };
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        window.activate_window();
     }
 }
 

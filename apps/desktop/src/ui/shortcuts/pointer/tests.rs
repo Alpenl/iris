@@ -300,3 +300,34 @@ fn default_ctrl_and_cmd_wheel_map_to_video_zoom_and_respect_host_and_content() {
     };
     assert_eq!(pointer.wheel(video, &cleared, &ctrl_up), None);
 }
+
+#[test]
+fn clearing_all_gestures_keeps_stage_right_click_menu_available_for_every_media_kind() {
+    let mut map = Keymap::default();
+    assert_eq!(
+        stage_pointer_mode(&map, Content::Video),
+        StagePointerMode::GesturesAndContextMenu
+    );
+
+    // Unbind every configurable gesture across Video, Audio, and Image.
+    for content in [Content::Video, Content::Audio, Content::Image] {
+        for &slot in Gesture::ALL {
+            if map.gesture(content, slot).is_some() {
+                map.confirm(map.edit_gesture(content, slot, None).unwrap())
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            stage_pointer_mode(&map, content),
+            StagePointerMode::ContextMenuOnly
+        );
+    }
+
+    let (_, right_up) = click(MouseButton::Right, 1);
+    assert!(opens_stage_menu(&right_up));
+    let mut modified_right = right_up.clone();
+    modified_right.modifiers.control = true;
+    assert!(!opens_stage_menu(&modified_right));
+    let (_, left_up) = click(MouseButton::Left, 1);
+    assert!(!opens_stage_menu(&left_up));
+}

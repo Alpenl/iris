@@ -550,6 +550,111 @@ mod tests {
         );
         assert_eq!(fallback.logout(&mut account), Ok(Some(true)));
         assert_eq!(fallback.logout(&mut account), Ok(None));
+
+        // 4. Expired session (both System and SessionOnly) blocks direct relogin
+        //    until explicit logout clears the old vault slot / in-memory secret.
+        let space_b = Space {
+            service: id(5),
+            account: id(20),
+            space: id(6),
+        };
+        let login_space = |adapter: &mut VaultAdapter,
+                           acc: &mut Account,
+                           target_space: Space,
+                           cred: u64,
+                           secret: &[u8],
+                           at: Instant| {
+            let req = acc.begin(
+                Action::Login(Provider::Google),
+                at,
+                at + Duration::from_secs(60),
+            )?;
+            acc.accept_callback(&req, Provider::Google, at)?;
+            let resp = acc.exchange(&req, at, |_| {
+                Ok(Reply {
+                    device: loc.device,
+                    expires_at: at + Duration::from_secs(300),
+                    grant: Granted::Iris(Identity {
+                        space: target_space,
+                        methods: Methods::Only(Provider::Google),
+                    }),
+                    credential: id(cred),
+                })
+            })?;
+            adapter.finish_response(acc, &req, resp, secret, at)
+        };
+
+        let shared_vault = TestVault::default();
+        let mut sys_adapter = VaultAdapter::new(Box::new(shared_vault.clone()));
+        assert_eq!(
+            login_space(&mut sys_adapter, &mut account, space, 10, b"acct-a", now),
+            Ok(Retention::System)
+        );
+        let expired = now + Duration::from_secs(301);
+        assert!(account.identity(expired).is_none());
+        assert_eq!(
+            login_space(
+                &mut sys_adapter,
+                &mut account,
+                space_b,
+                11,
+                b"acct-b",
+                expired
+            ),
+            Err(AccountError::SignOutRequired)
+        );
+        assert_eq!(sys_adapter.logout(&mut account), Ok(Some(true)));
+        assert!(
+            shared_vault
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+        assert_eq!(
+            login_space(
+                &mut sys_adapter,
+                &mut account,
+                space_b,
+                11,
+                b"acct-b",
+                expired
+            ),
+            Ok(Retention::System)
+        );
+        assert_eq!(sys_adapter.logout(&mut account), Ok(Some(true)));
+
+        let mut mem_adapter = VaultAdapter::new(Box::new(TooLongVault));
+        assert_eq!(
+            login_space(&mut mem_adapter, &mut account, space, 12, b"sess-a", now),
+            Ok(Retention::SessionOnly)
+        );
+        assert_eq!(mem_adapter.session.len(), 1);
+        assert_eq!(
+            login_space(
+                &mut mem_adapter,
+                &mut account,
+                space_b,
+                13,
+                b"sess-b",
+                expired
+            ),
+            Err(AccountError::SignOutRequired)
+        );
+        assert_eq!(mem_adapter.logout(&mut account), Ok(Some(true)));
+        assert!(mem_adapter.session.is_empty());
+        assert_eq!(
+            login_space(
+                &mut mem_adapter,
+                &mut account,
+                space_b,
+                13,
+                b"sess-b",
+                expired
+            ),
+            Ok(Retention::SessionOnly)
+        );
+        assert_eq!(mem_adapter.session.len(), 1);
     }
 
     #[test]

@@ -285,7 +285,7 @@ impl Account {
         let (service, origin, deadline) = match action {
             Action::Authorize(_) => (None, None, deadline),
             Action::Login(_) => {
-                if identity.is_some() {
+                if self.signed_in.is_some() {
                     return Err(Error::SignOutRequired);
                 }
                 (Some(self.service.ok_or(Error::Disabled)?), None, deadline)
@@ -439,6 +439,9 @@ impl Account {
                 if req.service == Some(identity.space.service)
                     && identity.methods != Methods::Only(provider.other()) =>
             {
+                if self.signed_in.is_some() {
+                    return Err(Error::SignOutRequired);
+                }
                 Authority::Iris(identity.space)
             }
             (Action::Bind(_) | Action::Unbind(_), Granted::Iris(identity)) => {

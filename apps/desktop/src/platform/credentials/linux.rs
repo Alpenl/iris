@@ -4,7 +4,10 @@
 //! connection setup, session open, item operation, and close; performs
 //! compare-and-delete in a single D-Bus session.
 
-use super::{MAX_ENVELOPE_BYTES, block_on_bounded, decode_envelope};
+use super::{
+    LinuxRemovePlan, MAX_ENVELOPE_BYTES, ZeroizingBytes, block_on_bounded,
+    decode_envelope_credential, plan_linux_remove, select_unique_linux_item,
+};
 use futures::{FutureExt, pin_mut, select_biased};
 use iris_app::account::{Id, VaultError};
 use iris_base::rt::CancelToken;
@@ -235,12 +238,8 @@ pub(super) fn write_raw_cancellable(
             ("org.freedesktop.Secret.Item.Label", Value::from(ITEM_LABEL)),
             ("org.freedesktop.Secret.Item.Attributes", Value::Dict(attrs)),
         ]);
-        let secret: SecretTuple = (
-            session_path,
-            Vec::new(),
-            payload.to_vec(),
-            "application/octet-stream".to_owned(),
-        );
+        let secret: (&OwnedObjectPath, &[u8], &[u8], &str) =
+            (&session_path, &[], payload, "application/octet-stream");
         let (item_path, prompt_path): (OwnedObjectPath, OwnedObjectPath) =
             drive(&conn, collection.call("CreateItem", &(props, secret, true)))
                 .await
@@ -259,10 +258,7 @@ pub(super) fn write_raw(namespace: &str, key: &str, payload: &[u8]) -> Result<()
 
 pub(super) fn read_raw(namespace: &str, key: &str) -> Result<Option<Vec<u8>>, VaultError> {
     with_session(None, |conn, session_path| async move {
-        let Some(item_path) = search_items(&conn, namespace, key)
-            .await?
-            .into_iter()
-            .next()
+        let Some(item_path) = select_unique_linux_item(search_items(&conn, namespace, key).await?)?
         else {
             return Ok(None);
         };
@@ -276,10 +272,11 @@ pub(super) fn read_raw(namespace: &str, key: &str) -> Result<Option<Vec<u8>>, Va
         let (_, _, value, _): SecretTuple = drive(&conn, item.call("GetSecret", &(&session_path,)))
             .await
             .map_err(|_| VaultError::Unavailable)?;
+        let value = ZeroizingBytes::new(value);
         if value.is_empty() || value.len() > MAX_ENVELOPE_BYTES {
             return Err(VaultError::ChangedOrUnreadable);
         }
-        Ok(Some(value))
+        Ok(Some(value.into_inner()))
     })
 }
 
@@ -293,9 +290,10 @@ pub(super) fn remove_if_matches(
         if items.is_empty() {
             return Ok(false);
         }
-        // Verify every matching item inside this single bounded D-Bus session
-        // before deleting so a stale revocation cannot erase a newer or corrupt entry.
-        let mut verified = Vec::with_capacity(items.len());
+        // Inspect every matching item's envelope header inside this single
+        // bounded D-Bus session without copying plaintext secret bytes, then
+        // delete ONLY exact item handles matching `expected`.
+        let mut inspected = Vec::with_capacity(items.len());
         for item_path in items {
             let item = item_proxy(&conn, item_path.as_str()).await?;
             let locked: bool = drive(&conn, item.get_property("Locked"))
@@ -304,19 +302,20 @@ pub(super) fn remove_if_matches(
             if locked {
                 return Err(VaultError::Unavailable);
             }
-            let (_, _, mut value, _): SecretTuple =
+            let (_, _, value, _): SecretTuple =
                 drive(&conn, item.call("GetSecret", &(&session_path,)))
                     .await
                     .map_err(|_| VaultError::Unavailable)?;
-            let decoded = decode_envelope(&value);
-            iris_base::text::zeroize_bytes(&mut value);
-            let (stored_credential, mut secret) = decoded?;
-            iris_base::text::zeroize_bytes(&mut secret);
-            if stored_credential != expected {
-                return Err(VaultError::ChangedOrUnreadable);
-            }
-            verified.push(item_path);
+            let value = ZeroizingBytes::new(value);
+            let cred = decode_envelope_credential(&value);
+            drop(value);
+            inspected.push((item_path, cred));
         }
+        let verified = match plan_linux_remove(inspected, expected)? {
+            LinuxRemovePlan::Absent => return Ok(false),
+            LinuxRemovePlan::Mismatch => return Err(VaultError::ChangedOrUnreadable),
+            LinuxRemovePlan::Delete(paths) => paths,
+        };
         for item_path in verified {
             let item = item_proxy(&conn, item_path.as_str()).await?;
             let prompt: OwnedObjectPath = drive(&conn, item.call("Delete", &()))

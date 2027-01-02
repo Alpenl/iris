@@ -26,6 +26,74 @@ fn active_scope(mode: Mode, phase: Phase, profile: Option<Scope>, examples: bool
     profile.filter(|&(id, session)| id != 0 && session != 0)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveKind {
+    None,
+    Host {
+        slot: Slot,
+        editing: bool,
+        transferring: bool,
+    },
+    Installed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresetGate {
+    Allow,
+    BlockedEditing,
+    BlockedUnavailable,
+}
+
+fn preset_mutation_gate(
+    scope: Option<Scope>,
+    modal_open: bool,
+    choosing: bool,
+    active: ActiveKind,
+) -> PresetGate {
+    if scope.is_none() || modal_open || choosing {
+        return PresetGate::BlockedUnavailable;
+    }
+    if matches!(active, ActiveKind::Host { editing: true, .. }) {
+        return PresetGate::BlockedEditing;
+    }
+    PresetGate::Allow
+}
+
+fn should_restore_on_personal_delete(active: ActiveKind) -> bool {
+    matches!(
+        active,
+        ActiveKind::Host {
+            slot: Slot::Personal,
+            ..
+        }
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransferGate {
+    Allow,
+    BlockedInstalledWorkbench,
+    BlockedUnavailable,
+}
+
+fn preset_transfer_gate(
+    scope: Option<Scope>,
+    modal_open: bool,
+    choosing: bool,
+    active: ActiveKind,
+) -> TransferGate {
+    if scope.is_none() || modal_open || choosing {
+        return TransferGate::BlockedUnavailable;
+    }
+    match active {
+        ActiveKind::Installed => TransferGate::BlockedInstalledWorkbench,
+        ActiveKind::Host {
+            transferring: true, ..
+        } => TransferGate::BlockedUnavailable,
+        ActiveKind::None | ActiveKind::Host { .. } => TransferGate::Allow,
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Saved {
     profile: Scope,
@@ -302,13 +370,50 @@ impl Desktop {
         }
     }
 
+    fn active_kind(&self) -> ActiveKind {
+        match &self.workspace.active {
+            None => ActiveKind::None,
+            Some(Active {
+                origin: Origin::Installed(_),
+                ..
+            }) => ActiveKind::Installed,
+            Some(Active {
+                origin: Origin::Host(host),
+                ..
+            }) => ActiveKind::Host {
+                slot: host.slot,
+                editing: host.editing(),
+                transferring: host
+                    .editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.transfer.is_some()),
+            },
+        }
+    }
+
     pub(in crate::ui) fn select_preset_id(
         &mut self,
         id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(profile) = self.preset_profile() else {
+        if self.workspace.window != cx.entity_id() {
+            return false;
+        }
+        let scope = self.preset_profile();
+        match preset_mutation_gate(scope, self.modal_open(), self.choosing, self.active_kind()) {
+            PresetGate::Allow => {}
+            PresetGate::BlockedEditing => {
+                self.message = Some(self.appearance.label(
+                    "请先应用或取消正在编辑的预设。",
+                    "Apply or cancel the edit before switching.",
+                ));
+                cx.notify();
+                return false;
+            }
+            PresetGate::BlockedUnavailable => return false,
+        }
+        let Some(profile) = scope else {
             return false;
         };
         let slot = match id {
@@ -339,7 +444,23 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(profile) = self.preset_profile() else {
+        if self.workspace.window != cx.entity_id() {
+            return false;
+        }
+        let scope = self.preset_profile();
+        match preset_mutation_gate(scope, self.modal_open(), self.choosing, self.active_kind()) {
+            PresetGate::Allow => {}
+            PresetGate::BlockedEditing => {
+                self.message = Some(self.appearance.label(
+                    "请先应用或取消正在编辑的预设。",
+                    "Apply or cancel the edit before switching.",
+                ));
+                cx.notify();
+                return false;
+            }
+            PresetGate::BlockedUnavailable => return false,
+        }
+        let Some(profile) = scope else {
             return false;
         };
         let layout = match &self.workspace.active {
@@ -366,11 +487,36 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if id != "personal" {
+        if id != "personal"
+            || self.workspace.window != cx.entity_id()
+            || self.workspace.personal.is_none()
+        {
             return false;
         }
+        let active = self.active_kind();
+        match preset_mutation_gate(
+            self.preset_profile(),
+            self.modal_open(),
+            self.choosing,
+            active,
+        ) {
+            PresetGate::Allow => {}
+            PresetGate::BlockedEditing => {
+                self.message = Some(self.appearance.label(
+                    "请先应用或取消正在编辑的预设。",
+                    "Apply or cancel the edit before switching.",
+                ));
+                cx.notify();
+                return false;
+            }
+            PresetGate::BlockedUnavailable => return false,
+        }
         self.workspace.personal = None;
-        self.restore_workspace(window, cx);
+        if should_restore_on_personal_delete(active) {
+            self.restore_workspace(window, cx);
+        } else {
+            cx.notify();
+        }
         true
     }
 
@@ -380,8 +526,28 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.workspace.active.is_none() {
-            let _ = self.select_preset_id("browse", window, cx);
+        if self.workspace.window != cx.entity_id() {
+            return;
+        }
+        match preset_transfer_gate(
+            self.preset_profile(),
+            self.modal_open(),
+            self.choosing,
+            self.active_kind(),
+        ) {
+            TransferGate::Allow => {}
+            TransferGate::BlockedInstalledWorkbench => {
+                self.message = Some(self.appearance.label(
+                    "当前正在使用插件工作台，请先切换回宿主预设后再导入或导出。",
+                    "An installed plugin workbench is active. Switch to a host preset before importing or exporting.",
+                ));
+                cx.notify();
+                return;
+            }
+            TransferGate::BlockedUnavailable => return,
+        }
+        if self.workspace.active.is_none() && !self.select_preset_id("browse", window, cx) {
+            return;
         }
         if let Some(Active {
             origin: Origin::Host(host),
