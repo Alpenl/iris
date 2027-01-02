@@ -84,28 +84,80 @@ pub(super) struct Host {
     _events: Subscription,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LeaveTarget {
+    Window(WindowId),
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaveStart {
+    Started,
+    AlreadyWaiting,
+}
+
+struct PendingLeave<A> {
+    target: LeaveTarget,
+    action: A,
+}
+
 /// Quitting waits for the text. When storing fails the first attempt is
 /// refused with a reason, and a second one gives the same unstored state up on purpose.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Leaving {
-    waiting: bool,
+/// A global quit arriving while a single window is flushing upgrades the pending leave.
+struct Leaving<A = Box<dyn FnOnce(&mut App)>> {
+    pending: Option<PendingLeave<A>>,
     refused: Option<u64>,
 }
 
-impl Leaving {
-    fn begin(&mut self) -> bool {
-        !std::mem::replace(&mut self.waiting, true)
+impl<A> Default for Leaving<A> {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            refused: None,
+        }
+    }
+}
+
+impl<A> Leaving<A> {
+    fn request(&mut self, target: LeaveTarget, action: A) -> LeaveStart {
+        match &mut self.pending {
+            None => {
+                self.pending = Some(PendingLeave { target, action });
+                LeaveStart::Started
+            }
+            Some(existing) => {
+                if target == LeaveTarget::Quit && existing.target != LeaveTarget::Quit {
+                    *existing = PendingLeave { target, action };
+                }
+                LeaveStart::AlreadyWaiting
+            }
+        }
     }
 
     fn clear_refusal(&mut self) {
         self.refused = None;
     }
 
-    fn may_leave(&mut self, stored: bool, version: u64) -> bool {
-        self.waiting = false;
+    fn quitting(&self) -> bool {
+        matches!(
+            self.pending.as_ref().map(|p| p.target),
+            Some(LeaveTarget::Quit)
+        )
+    }
+
+    fn blocks_window(&self, id: WindowId) -> bool {
+        match self.pending.as_ref().map(|p| p.target) {
+            Some(LeaveTarget::Quit) => true,
+            Some(LeaveTarget::Window(window)) => window == id,
+            None => false,
+        }
+    }
+
+    fn finish(&mut self, stored: bool, version: u64) -> Option<A> {
+        let pending = self.pending.take()?;
         let leave = stored || self.refused == Some(version);
         self.refused = (!leave).then_some(version);
-        leave
+        leave.then_some(pending.action)
     }
 }
 
@@ -747,14 +799,28 @@ impl Windows {
         });
     }
 
+    pub(super) fn notes_quitting(&self) -> bool {
+        self.notes.as_ref().is_some_and(|h| h.leaving.quitting())
+    }
+
+    pub(super) fn notes_closing_window(&self, id: WindowId) -> bool {
+        self.notes
+            .as_ref()
+            .is_some_and(|h| h.leaving.blocks_window(id))
+    }
+
     /// Run `leave` once the text is stored. `false` when there is nothing to
     /// wait for and the caller may go on at once.
-    pub(super) fn leave_notes(cx: &mut App, leave: impl FnOnce(&mut App) + 'static) -> bool {
+    pub(super) fn leave_notes(
+        target: LeaveTarget,
+        cx: &mut App,
+        leave: impl FnOnce(&mut App) + 'static,
+    ) -> bool {
         let w = cx.global_mut::<Self>();
         let Some(host) = (!w.quitting).then_some(w.notes.as_mut()).flatten() else {
             return false;
         };
-        if !host.leaving.begin() {
+        if host.leaving.request(target, Box::new(leave)) == LeaveStart::AlreadyWaiting {
             return true;
         }
         Self::after_store(cx, move |stored, cx| {
@@ -764,15 +830,21 @@ impl Windows {
                 .as_ref()
                 .map(|host| host.view.read(cx).content_version())
             else {
-                return leave(cx);
+                return;
             };
-            let Some(host) = &mut cx.global_mut::<Self>().notes else {
-                return leave(cx);
+            let action = {
+                let Some(host) = &mut cx.global_mut::<Self>().notes else {
+                    return;
+                };
+                host.leaving.finish(stored, version)
             };
-            if host.leaving.may_leave(stored, version) {
+            if let Some(leave) = action {
                 return leave(cx);
             }
-            match host.seat {
+            let Some(seat) = cx.global::<Self>().notes.as_ref().map(|h| h.seat) else {
+                return;
+            };
+            match seat {
                 Seat::Away => Self::open_notes_window(cx),
                 Seat::Alone(handle) => Self::raise_notes(handle, cx),
                 Seat::Beside(player) => {
@@ -1040,12 +1112,16 @@ impl Desktop {
         else {
             return false;
         };
-        let waits = Windows::leave_notes(cx, move |cx| {
-            if Windows::notes_seat(cx) == Seat::Beside(handle) {
-                Windows::vacate_notes(cx);
-            }
-            _ = handle.update(cx, Self::request_close);
-        });
+        let waits = Windows::leave_notes(
+            super::notes::LeaveTarget::Window(handle.window_id()),
+            cx,
+            move |cx| {
+                if Windows::notes_seat(cx) == Seat::Beside(handle) {
+                    Windows::vacate_notes(cx);
+                }
+                _ = handle.update(cx, Self::request_close);
+            },
+        );
         if !waits {
             self.unseat_notes(window, cx);
         }
@@ -1080,55 +1156,141 @@ mod tests {
 
     #[test]
     fn quitting_waits_for_text_and_gives_it_up_only_when_asked_twice() {
-        let mut leaving = Leaving::default();
-        assert!(leaving.begin());
-        assert!(!leaving.begin());
-        assert!(leaving.may_leave(true, 1));
+        let mut leaving = Leaving::<&'static str>::default();
+        assert_eq!(
+            leaving.request(LeaveTarget::Quit, "quit-1"),
+            LeaveStart::Started
+        );
+        assert_eq!(
+            leaving.request(LeaveTarget::Quit, "quit-dup"),
+            LeaveStart::AlreadyWaiting
+        );
+        assert!(leaving.quitting());
+        assert_eq!(leaving.finish(true, 1), Some("quit-1"));
+        assert!(!leaving.quitting());
 
-        assert!(leaving.begin());
-        assert!(!leaving.may_leave(false, 1));
+        assert_eq!(
+            leaving.request(LeaveTarget::Quit, "quit-2"),
+            LeaveStart::Started
+        );
+        assert_eq!(leaving.finish(false, 1), None);
         // Stored after all: a later failure has to warn again.
-        assert!(leaving.begin());
-        assert!(leaving.may_leave(true, 1));
-        assert!(leaving.begin());
-        assert!(!leaving.may_leave(false, 1));
+        assert_eq!(
+            leaving.request(LeaveTarget::Quit, "quit-3"),
+            LeaveStart::Started
+        );
+        assert_eq!(leaving.finish(true, 1), Some("quit-3"));
+        assert_eq!(
+            leaving.request(LeaveTarget::Quit, "quit-4"),
+            LeaveStart::Started
+        );
+        assert_eq!(leaving.finish(false, 1), None);
         // Immediate retry on the exact same unstored state discards on purpose.
-        assert!(leaving.begin());
-        assert!(leaving.may_leave(false, 1));
+        assert_eq!(
+            leaving.request(LeaveTarget::Quit, "quit-5"),
+            LeaveStart::Started
+        );
+        assert_eq!(leaving.finish(false, 1), Some("quit-5"));
         // Normal control: after leaving, a subsequent failure warns again.
-        assert!(leaving.begin());
-        assert!(!leaving.may_leave(false, 1));
+        assert_eq!(
+            leaving.request(LeaveTarget::Quit, "quit-6"),
+            LeaveStart::Started
+        );
+        assert_eq!(leaving.finish(false, 1), None);
     }
 
     #[test]
     fn further_edits_or_closing_notes_invalidate_a_prior_leave_refusal() {
         // Path 1: refuse at content version 1, user edits further (version 2),
         // next close fails -> MUST refuse again and never reuse stale discard decision.
-        let mut leaving = Leaving::default();
-        assert!(leaving.begin());
-        assert!(
-            !leaving.may_leave(false, 1),
+        let mut leaving = Leaving::<&'static str>::default();
+        assert_eq!(
+            leaving.request(LeaveTarget::Quit, "quit-1"),
+            LeaveStart::Started
+        );
+        assert_eq!(
+            leaving.finish(false, 1),
+            None,
             "first failed close is refused"
         );
-        assert!(leaving.begin());
-        assert!(
-            !leaving.may_leave(false, 2),
+        assert_eq!(
+            leaving.request(LeaveTarget::Quit, "quit-2"),
+            LeaveStart::Started
+        );
+        assert_eq!(
+            leaving.finish(false, 2),
+            None,
             "further edits invalidate the prior refusal"
         );
         // Closing again without further edits at version 2 discards on purpose.
-        assert!(leaving.begin());
-        assert!(leaving.may_leave(false, 2));
+        assert_eq!(
+            leaving.request(LeaveTarget::Quit, "quit-3"),
+            LeaveStart::Started
+        );
+        assert_eq!(leaving.finish(false, 2), Some("quit-3"));
 
         // Path 2: refuse at version 3, user resolves and closes notes (vacate_notes
         // clears refusal), later failure in the same session MUST warn again.
-        assert!(leaving.begin());
-        assert!(!leaving.may_leave(false, 3));
+        assert_eq!(
+            leaving.request(LeaveTarget::Quit, "quit-4"),
+            LeaveStart::Started
+        );
+        assert_eq!(leaving.finish(false, 3), None);
         leaving.clear_refusal();
-        assert!(leaving.begin());
-        assert!(
-            !leaving.may_leave(false, 3),
+        assert_eq!(
+            leaving.request(LeaveTarget::Quit, "quit-5"),
+            LeaveStart::Started
+        );
+        assert_eq!(
+            leaving.finish(false, 3),
+            None,
             "clearing refusal on vacate_notes/close_notes prevents stale discard"
         );
+    }
+
+    #[test]
+    fn global_quit_upgrades_pending_window_close_and_refusal_restores_window_eligibility() {
+        let w1 = WindowId::from(10u64);
+        let w2 = WindowId::from(20u64);
+        let mut leaving = Leaving::<&'static str>::default();
+
+        // Closing W1 blocks only W1, not W2 or global forwarding.
+        assert_eq!(
+            leaving.request(LeaveTarget::Window(w1), "close-w1"),
+            LeaveStart::Started
+        );
+        assert!(!leaving.quitting());
+        assert!(leaving.blocks_window(w1));
+        assert!(!leaving.blocks_window(w2));
+
+        // IR-097: Cmd+Q arriving while W1 is flushing upgrades the pending callback to Quit
+        // and immediately blocks forwarding/opens across all windows.
+        assert_eq!(
+            leaving.request(LeaveTarget::Quit, "quit-all"),
+            LeaveStart::AlreadyWaiting
+        );
+        assert!(leaving.quitting());
+        assert!(leaving.blocks_window(w1));
+        assert!(leaving.blocks_window(w2));
+
+        // A later single-window close never downgrades a pending Quit.
+        assert_eq!(
+            leaving.request(LeaveTarget::Window(w1), "close-w1-late"),
+            LeaveStart::AlreadyWaiting
+        );
+        assert!(leaving.quitting());
+        assert_eq!(leaving.finish(true, 1), Some("quit-all"));
+        assert!(!leaving.quitting() && !leaving.blocks_window(w1));
+
+        // IR-003 refusal control: when close/quit is refused, blocking clears immediately
+        // so subsequent forwards resume normally.
+        assert_eq!(
+            leaving.request(LeaveTarget::Window(w1), "close-w1-2"),
+            LeaveStart::Started
+        );
+        assert!(leaving.blocks_window(w1));
+        assert_eq!(leaving.finish(false, 2), None);
+        assert!(!leaving.quitting() && !leaving.blocks_window(w1));
     }
 
     #[test]

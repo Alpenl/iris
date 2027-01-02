@@ -281,6 +281,10 @@ impl Session {
         std::mem::take(&mut self.settings.plugin_trust)
     }
 
+    pub(super) fn forward_stop(&self) -> Option<iris_base::rt::CancelToken> {
+        self.forwarding.as_ref().map(forward::Service::stop_token)
+    }
+
     pub(super) fn finish(self) -> Result<(), &'static str> {
         let stopped = self.forwarding.is_none_or(forward::Service::shutdown);
         let released = self.worker.is_none_or(|w| w.shutdown().is_ok());

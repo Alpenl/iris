@@ -6,7 +6,11 @@ use crate::profile::ProfileClient;
 use async_channel::Receiver;
 use iris_app::LocalBatch;
 use iris_base::rt::CancelToken;
-use std::{sync::mpsc, thread::JoinHandle, time::Instant};
+use std::{
+    sync::{Arc, Condvar, Mutex},
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 mod files;
@@ -22,11 +26,11 @@ mod windows;
 use windows as transport;
 
 /// Poll nonblocking I/O without extending the operation's original deadline.
-/// Cancelling the owner wakes the wait even if the pipe stays silent.
-#[cfg(any(windows, test))]
+/// Cancelling the owner wakes the wait even if the peer stays silent.
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 fn wait_for_io(stop: &CancelToken, until: Instant) -> std::io::Result<()> {
     use iris_base::rt::Deadline;
-    use std::{io::ErrorKind, time::Duration};
+    use std::io::ErrorKind;
     let end = Deadline::at(until);
     stop.sleep_until(end.min_duration(Duration::from_millis(5)))
         .map_err(|_| ErrorKind::Interrupted)?;
@@ -36,17 +40,61 @@ fn wait_for_io(stop: &CancelToken, until: Instant) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
-#[test]
-fn io_poll_stops_on_cancellation_or_an_expired_deadline() {
-    let stop = CancelToken::new();
-    let expired = wait_for_io(&stop, Instant::now()).unwrap_err();
-    assert_eq!(expired.kind(), std::io::ErrorKind::TimedOut);
-    let pending = stop.child().unwrap();
-    stop.cancel();
-    let until = Instant::now() + std::time::Duration::from_secs(5);
-    let cancelled = wait_for_io(&pending, until).unwrap_err();
-    assert_eq!(cancelled.kind(), std::io::ErrorKind::Interrupted);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Handoff {
+    Pending,
+    Checking,
+    Accepted,
+    Revoked,
+}
+
+struct Gate {
+    state: Mutex<Handoff>,
+    changed: Condvar,
+}
+
+impl Gate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(Handoff::Pending),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+fn wait_for_handoff(gate: &Gate, stop: &CancelToken, mut is_live: impl FnMut() -> bool) -> bool {
+    let Ok(mut state) = gate.state.lock() else {
+        return false;
+    };
+    loop {
+        match *state {
+            Handoff::Pending => {
+                if stop.is_cancelled() || !is_live() {
+                    *state = Handoff::Revoked;
+                    gate.changed.notify_all();
+                    return false;
+                }
+                let Ok((next, _)) = gate.changed.wait_timeout(state, Duration::from_millis(15))
+                else {
+                    return false;
+                };
+                state = next;
+            }
+            Handoff::Checking => {
+                let ok = !stop.is_cancelled() && is_live();
+                *state = if ok {
+                    Handoff::Accepted
+                } else {
+                    Handoff::Revoked
+                };
+                gate.changed.notify_all();
+                return ok;
+            }
+            Handoff::Accepted => return !stop.is_cancelled() && is_live(),
+            Handoff::Revoked => return false,
+        }
+    }
 }
 
 fn eligible(scope: &Scope) -> bool {
@@ -96,16 +144,66 @@ pub(crate) fn send(scope: &Scope, batch: &LocalBatch) -> Option<Result<(), &'sta
 }
 
 pub(crate) struct Open {
-    batch: LocalBatch,
+    batch: Option<LocalBatch>,
     owner: ProfileClient,
     until: Instant,
-    revoked: CancelToken,
-    done: mpsc::SyncSender<()>,
+    stop: CancelToken,
+    gate: Arc<Gate>,
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.gate.state.lock()
+            && *state == Handoff::Pending
+        {
+            *state = Handoff::Revoked;
+            self.gate.changed.notify_all();
+        }
+    }
 }
 
 impl Open {
     fn live(&self) -> bool {
-        Instant::now() < self.until && !self.revoked.is_cancelled()
+        Instant::now() < self.until
+            && !self.stop.is_cancelled()
+            && self
+                .gate
+                .state
+                .lock()
+                .is_ok_and(|state| *state == Handoff::Pending)
+    }
+
+    fn commit(&mut self) -> Option<LocalBatch> {
+        if Instant::now() >= self.until || self.stop.is_cancelled() {
+            return None;
+        }
+        let Ok(mut state) = self.gate.state.lock() else {
+            return None;
+        };
+        if *state != Handoff::Pending {
+            return None;
+        }
+        *state = Handoff::Checking;
+        self.gate.changed.notify_all();
+        // `serve` is parked exclusively on this handoff and only performs
+        // nonblocking liveness checks before transitioning out of `Checking`.
+        let deadline = self.until.min(Instant::now() + Duration::from_millis(200));
+        while *state == Handoff::Checking {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                *state = Handoff::Revoked;
+                self.gate.changed.notify_all();
+                return None;
+            };
+            let Ok((next, _)) = self.gate.changed.wait_timeout(state, remaining) else {
+                return None;
+            };
+            state = next;
+        }
+        if *state == Handoff::Accepted && !self.stop.is_cancelled() {
+            self.batch.take()
+        } else {
+            None
+        }
     }
 
     /// The profile writer still owns the original lock and identity. A
@@ -128,21 +226,21 @@ impl Open {
     /// Acknowledgement means the matching window accepted this gesture,
     /// not that the decoder has already produced its first frame.
     pub(crate) fn deliver(
-        self,
+        mut self,
         current: Option<ProfileClient>,
         apply: impl FnOnce(LocalBatch),
     ) -> bool {
-        if self.live()
-            && current.is_some_and(|client| {
-                client.profile_id() == self.owner.profile_id()
-                    && client.session_id() == self.owner.session_id()
-            })
-        {
-            apply(self.batch);
-            let _ = self.done.try_send(());
-            return true;
+        if !current.is_some_and(|client| {
+            client.profile_id() == self.owner.profile_id()
+                && client.session_id() == self.owner.session_id()
+        }) {
+            return false;
         }
-        false
+        let Some(batch) = self.commit() else {
+            return false;
+        };
+        apply(batch);
+        true
     }
 }
 
@@ -152,6 +250,10 @@ pub(crate) struct Service {
 }
 
 impl Service {
+    pub(crate) fn stop_token(&self) -> CancelToken {
+        self.stop.clone()
+    }
+
     fn join(&mut self) -> bool {
         self.stop.cancel();
         self.thread
@@ -230,41 +332,164 @@ fn serve(
     stop: CancelToken,
 ) {
     use iris_base::rt::Deadline;
-    use std::time::Duration;
     while !stop.is_cancelled() && !sender.is_closed() {
-        #[cfg(windows)]
-        let incoming = socket.receive(&stop);
-        #[cfg(not(windows))]
-        let incoming = socket.receive();
-        let Ok((payload, mut reply)) = incoming else {
+        let Ok((payload, mut reply)) = socket.receive(&stop) else {
             let _ = stop.sleep_until(Deadline::after(Duration::from_millis(80)));
             continue;
         };
         let Some(batch) = files::decode(&payload) else {
             continue;
         };
-        let Ok(revoked) = stop.child() else { break };
-        let (done, pending) = mpsc::sync_channel(1);
+        let gate = Arc::new(Gate::new());
         let open = Open {
-            batch,
+            batch: Some(batch),
             owner: owner.clone(),
             until: reply.expires(),
-            revoked: revoked.clone(),
-            done,
+            stop: stop.clone(),
+            gate: Arc::clone(&gate),
         };
         if !reply.live() || sender.try_send(open).is_err() {
             continue;
         }
-        while !stop.is_cancelled() && reply.live() {
-            match pending.recv_timeout(Duration::from_millis(15)) {
-                Ok(()) => {
-                    let _ = reply.acknowledge();
-                    break;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
+        if wait_for_handoff(&gate, &stop, || reply.live()) {
+            let _ = reply.acknowledge();
         }
-        revoked.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::ProfileWorker;
+    use futures::executor::block_on;
+    use iris_app::LocalInput;
+    use iris_data::ProfileMode;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn io_poll_stops_on_cancellation_or_an_expired_deadline() {
+        let stop = CancelToken::new();
+        let expired = wait_for_io(&stop, Instant::now()).unwrap_err();
+        assert_eq!(expired.kind(), std::io::ErrorKind::TimedOut);
+        let pending = stop.child().unwrap();
+        stop.cancel();
+        let until = Instant::now() + Duration::from_secs(5);
+        let cancelled = wait_for_io(&pending, until).unwrap_err();
+        assert_eq!(cancelled.kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn deliver_commits_atomically_and_rejects_disconnected_or_cancelled_handoffs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let worker = block_on(ProfileWorker::start(
+            dir.path().to_owned(),
+            ProfileMode::Normal,
+        ))
+        .unwrap();
+        let client = worker.client();
+        let make_open = |stop: CancelToken, gate: Arc<Gate>, until: Instant| Open {
+            batch: Some(LocalBatch::route([LocalInput::File(
+                dir.path().join("clip.mp4"),
+            )])),
+            owner: client.clone(),
+            until,
+            stop,
+            gate,
+        };
+
+        // 1a. Peer disconnects / EOF BEFORE deliver runs (server already exited):
+        //     deliver must NOT call `apply` (prevents ghost window).
+        let stop = CancelToken::new();
+        let gate = Arc::new(Gate::new());
+        let open = make_open(
+            stop.clone(),
+            Arc::clone(&gate),
+            Instant::now() + Duration::from_secs(2),
+        );
+        assert!(!wait_for_handoff(&gate, &stop, || false));
+        let mut applied = false;
+        let delivered = open.deliver(Some(client.clone()), |_| applied = true);
+        assert!(!delivered && !applied);
+
+        // 1b. Peer disconnects / EOF concurrently right before deliver commits:
+        //     serve observes `!is_live()`, revokes the handoff, and deliver never calls `apply`.
+        let stop = CancelToken::new();
+        let gate = Arc::new(Gate::new());
+        let peer_alive = Arc::new(AtomicBool::new(true));
+        let open = make_open(
+            stop.clone(),
+            Arc::clone(&gate),
+            Instant::now() + Duration::from_secs(2),
+        );
+        let mut applied = false;
+        let (delivered, acked) = std::thread::scope(|s| {
+            let gate_s = Arc::clone(&gate);
+            let stop_s = stop.clone();
+            let alive_s = Arc::clone(&peer_alive);
+            let server = s.spawn(move || {
+                wait_for_handoff(&gate_s, &stop_s, || alive_s.load(Ordering::SeqCst))
+            });
+            peer_alive.store(false, Ordering::SeqCst);
+            let delivered = open.deliver(Some(client.clone()), |_| applied = true);
+            (delivered, server.join().unwrap())
+        });
+        assert!(!delivered && !applied && !acked);
+
+        // 2. Shutdown cancels `stop` before deliver runs: neither apply nor ack happens.
+        let stop = CancelToken::new();
+        let gate = Arc::new(Gate::new());
+        let open = make_open(
+            stop.clone(),
+            Arc::clone(&gate),
+            Instant::now() + Duration::from_secs(2),
+        );
+        let mut applied = false;
+        let (delivered, acked) = std::thread::scope(|s| {
+            let gate_s = Arc::clone(&gate);
+            let stop_s = stop.clone();
+            let server = s.spawn(move || wait_for_handoff(&gate_s, &stop_s, || true));
+            stop.cancel();
+            let delivered = open.deliver(Some(client.clone()), |_| applied = true);
+            (delivered, server.join().unwrap())
+        });
+        assert!(!delivered && !applied && !acked);
+
+        // 3. Open dropped (e.g. rejected during leave_notes flush): server wakes promptly with no ack.
+        let stop = CancelToken::new();
+        let gate = Arc::new(Gate::new());
+        let open = make_open(
+            stop.clone(),
+            Arc::clone(&gate),
+            Instant::now() + Duration::from_secs(2),
+        );
+        let started = Instant::now();
+        let acked = std::thread::scope(|s| {
+            let gate_s = Arc::clone(&gate);
+            let stop_s = stop.clone();
+            let server = s.spawn(move || wait_for_handoff(&gate_s, &stop_s, || true));
+            drop(open);
+            server.join().unwrap()
+        });
+        assert!(!acked && started.elapsed() < Duration::from_millis(200));
+
+        // 4. Normal control: live peer + live owner commits once and acknowledges.
+        let stop = CancelToken::new();
+        let gate = Arc::new(Gate::new());
+        let open = make_open(
+            stop.clone(),
+            Arc::clone(&gate),
+            Instant::now() + Duration::from_secs(2),
+        );
+        let mut applied = false;
+        let (delivered, acked) = std::thread::scope(|s| {
+            let gate_s = Arc::clone(&gate);
+            let stop_s = stop.clone();
+            let server = s.spawn(move || wait_for_handoff(&gate_s, &stop_s, || true));
+            let delivered = open.deliver(Some(client.clone()), |_| applied = true);
+            (delivered, server.join().unwrap())
+        });
+        assert!(delivered && applied && acked);
+
+        worker.shutdown().unwrap();
     }
 }

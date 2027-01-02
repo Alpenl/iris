@@ -61,6 +61,8 @@ struct Windows {
     edits: Option<preferences::Writes>,
     last_active_normal: Option<WindowId>,
     quitting: bool,
+    forward_stop: Option<iris_base::rt::CancelToken>,
+    accepting_urls: Option<Rc<Cell<bool>>>,
     cleanup_failed: bool,
     startup: Option<startup::safe::Attempt>,
     profile: Option<ProfileClient>,
@@ -336,6 +338,7 @@ pub fn launch(
             };
             let startup = session.startup.take();
             let forwarded = session.forwarded.take();
+            let forward_stop = session.forward_stop();
             if let Err(error) = Slot::install(&install_session, session) {
                 launched.set(Err(error));
                 cx.quit();
@@ -358,6 +361,8 @@ pub fn launch(
             });
             cx.set_global(Windows {
                 startup,
+                forward_stop,
+                accepting_urls: Some(Rc::clone(&accepting)),
                 preferences,
                 playback,
                 edits,
@@ -404,7 +409,7 @@ pub fn launch(
                 cx.global_mut::<super::feed::MediaTargets>().quit();
                 cx.set_global(platform::pdf::PdfEngine::default());
                 let windows = cx.global_mut::<Windows>();
-                windows.quitting = true;
+                windows.begin_quit();
                 let settings = windows.settings.take();
                 let failed = windows.cleanup_failed;
                 let history = windows.history.take();
@@ -594,11 +599,122 @@ pub(super) fn remember_active_normal(id: WindowId, cx: &mut App) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ForwardTarget {
+    Reject,
+    Existing(WindowId),
+    NewWindow,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ForwardCandidate {
+    id: WindowId,
+    normal: bool,
+    accepts_associations: bool,
+    reference: bool,
+    open: bool,
+    closing_for_notes: bool,
+    ready: bool,
+}
+
+fn select_forwarded_target(
+    quitting: bool,
+    notes_quitting: bool,
+    single_window: bool,
+    candidates: &[ForwardCandidate],
+) -> ForwardTarget {
+    if quitting || notes_quitting {
+        return ForwardTarget::Reject;
+    }
+    let has_normal = candidates
+        .iter()
+        .any(|c| c.normal && c.open && !c.closing_for_notes);
+    if !has_normal {
+        return ForwardTarget::Reject;
+    }
+    if single_window {
+        if let Some(target) = candidates
+            .iter()
+            .find(|c| c.normal && !c.reference && c.open && !c.closing_for_notes && c.ready)
+        {
+            return ForwardTarget::Existing(target.id);
+        }
+        // In single-window mode, if a regular window exists but is blocked by a
+        // modal or file picker, refuse rather than opening a surprise second window.
+        let has_regular = candidates
+            .iter()
+            .any(|c| c.normal && !c.reference && c.open && !c.closing_for_notes);
+        if has_regular {
+            return ForwardTarget::Reject;
+        }
+    }
+    ForwardTarget::NewWindow
+}
+
+fn select_url_target(
+    quitting: bool,
+    notes_quitting: bool,
+    candidates: &[ForwardCandidate],
+) -> Option<WindowId> {
+    if quitting || notes_quitting {
+        return None;
+    }
+    candidates
+        .iter()
+        .find(|c| {
+            c.accepts_associations && !c.reference && c.open && !c.closing_for_notes && c.ready
+        })
+        .map(|c| c.id)
+}
+
 impl Windows {
+    fn begin_quit(&mut self) {
+        self.quitting = true;
+        if let Some(stop) = &self.forward_stop {
+            stop.cancel();
+        }
+        if let Some(accepting) = &self.accepting_urls {
+            accepting.set(false);
+        }
+    }
+
     // Window mode belongs to the destination. A private peer opened by a
     // normal process cannot inherit any of that process's profile services.
     fn normal(&self, mode: startup::Mode) -> Option<&Self> {
         (mode == startup::Mode::Normal && !self.quitting).then_some(self)
+    }
+
+    fn desktop_candidates(cx: &App) -> (Vec<WindowHandle<Desktop>>, Vec<ForwardCandidate>) {
+        let windows = cx.global::<Self>();
+        let mut handles = Vec::new();
+        let mut candidates = Vec::new();
+        for handle in cx
+            .active_window()
+            .into_iter()
+            .chain(cx.windows())
+            .filter_map(|handle| handle.downcast::<Desktop>())
+        {
+            let id = handle.window_id();
+            if handles
+                .iter()
+                .any(|existing: &WindowHandle<Desktop>| existing.window_id() == id)
+            {
+                continue;
+            }
+            if let Ok(view) = handle.read(cx) {
+                handles.push(handle);
+                candidates.push(ForwardCandidate {
+                    id,
+                    normal: view.mode == startup::Mode::Normal,
+                    accepts_associations: view.mode.accepts_associations(),
+                    reference: view.reference.is_some(),
+                    open: view.player.phase() != Phase::Closed,
+                    closing_for_notes: windows.notes_closing_window(id),
+                    ready: !view.modal_open() && !view.choosing,
+                });
+            }
+        }
+        (handles, candidates)
     }
 
     pub(super) fn preferred_desktop(
@@ -626,82 +742,64 @@ impl Windows {
     }
 
     fn open_forwarded(cx: &mut App, open: startup::forward::Open) {
-        let (quitting, single_window, has_normal) = {
+        let (handles, candidates) = Self::desktop_candidates(cx);
+        let decision = {
             let windows = cx.global::<Self>();
-            let has_normal = windows.owners.values().any(|owner| {
-                let view = owner.read(cx);
-                view.mode == startup::Mode::Normal && view.player.phase() != Phase::Closed
-            });
-            (
+            select_forwarded_target(
                 windows.quitting,
+                windows.notes_quitting(),
                 windows.preferences.single_window,
-                has_normal,
+                &candidates,
             )
         };
-        if quitting || !has_normal {
-            return;
-        }
-        if single_window {
-            let target = cx
-                .active_window()
-                .into_iter()
-                .chain(cx.windows())
-                .filter_map(|handle| handle.downcast::<Desktop>())
-                .find(|handle| {
-                    handle.read(cx).is_ok_and(|view| {
-                        view.mode == startup::Mode::Normal
-                            && view.reference.is_none()
-                            && view.player.phase() != Phase::Closed
-                    })
+        match decision {
+            ForwardTarget::Reject => {}
+            ForwardTarget::Existing(id) => {
+                if let Some(target) = handles.into_iter().find(|h| h.window_id() == id) {
+                    let _ = target.update(cx, |view, window, cx| {
+                        if open.deliver(view.profile.clone(), |batch| {
+                            view.accept_inputs(batch, window, cx)
+                        }) {
+                            #[cfg(windows)]
+                            platform::request_foreground(window);
+                            #[cfg(not(windows))]
+                            window.activate_window();
+                        }
+                    });
+                }
+            }
+            ForwardTarget::NewWindow => {
+                // Do not replace a playing queue or guess a destination from focus.
+                // The new regular window receives one pre-checked local batch.
+                let mode = startup::Mode::Normal;
+                let options = window_placement::initial(mode, cx);
+                Self::open(cx, options, mode, None, move |root, window, cx| {
+                    root.update(cx, |view, cx| {
+                        if !open.deliver(view.profile.clone(), |batch| {
+                            view.accept_inputs(batch, window, cx)
+                        }) {
+                            view.request_close(window, cx);
+                        }
+                    });
                 });
-            if let Some(target) = target {
-                let _ = target.update(cx, |view, window, cx| {
-                    if open.deliver(view.profile.clone(), |batch| {
-                        view.accept_inputs(batch, window, cx)
-                    }) {
-                        #[cfg(windows)]
-                        platform::request_foreground(window);
-                        #[cfg(not(windows))]
-                        window.activate_window();
-                    }
-                });
-                return;
             }
         }
-        // Do not replace a playing queue or guess a destination from focus.
-        // The new regular window receives one pre-checked local batch.
-        let mode = startup::Mode::Normal;
-        let options = window_placement::initial(mode, cx);
-        Self::open(cx, options, mode, None, move |root, window, cx| {
-            root.update(cx, |view, cx| {
-                if !open.deliver(view.profile.clone(), |batch| {
-                    view.accept_inputs(batch, window, cx)
-                }) {
-                    view.request_close(window, cx);
-                }
-            });
-        });
     }
 
     fn open_urls(cx: &mut App, urls: Vec<String>) {
-        if cx.global::<Self>().quitting || urls.is_empty() {
+        if urls.is_empty() {
             return;
         }
+        let (handles, candidates) = Self::desktop_candidates(cx);
+        let target_id = {
+            let windows = cx.global::<Self>();
+            select_url_target(windows.quitting, windows.notes_quitting(), &candidates)
+        };
         // Only an untargeted OS open may select a window here. As soon as
         // preparation begins the window and its input revision own the work.
-        let target = cx
-            .active_window()
-            .into_iter()
-            .chain(cx.windows())
-            .filter_map(|handle| handle.downcast::<Desktop>())
-            .find(|handle| {
-                handle.read(cx).is_ok_and(|view| {
-                    view.mode.accepts_associations()
-                        && view.reference.is_none()
-                        && view.player.phase() != Phase::Closed
-                })
-            });
-        if let Some(target) = target {
+        if let Some(target) =
+            target_id.and_then(|id| handles.into_iter().find(|h| h.window_id() == id))
+        {
             let _ = target.update(cx, |view, window, cx| {
                 view.prepare_inputs(startup::Selection::Urls(urls), window, cx);
             });
@@ -716,10 +814,12 @@ impl Windows {
         initialize: impl FnOnce(&Entity<Desktop>, &mut Window, &mut App) + 'static,
     ) {
         let windows = cx.global_mut::<Self>();
-        if windows.quitting {
+        if windows.quitting || windows.notes_quitting() {
             return;
         }
         windows.opening += 1;
+        let initialized = Rc::new(Cell::new(false));
+        let ran_init = Rc::clone(&initialized);
         let task = cx.open_window(options, move |window, cx| {
             let (profile, history, plugin_center, preferences) = {
                 let windows = cx.global_mut::<Self>();
@@ -763,7 +863,8 @@ impl Windows {
             if mode == startup::Mode::Normal && windows.last_active_normal.is_none() {
                 windows.last_active_normal = Some(win_id);
             }
-            if !windows.quitting {
+            if !windows.quitting && !windows.notes_quitting() {
+                ran_init.set(true);
                 initialize(&root, window, cx);
                 Self::refresh_settings_metadata(mode, cx);
             }
@@ -774,12 +875,17 @@ impl Windows {
             cx.update(|cx| {
                 cx.global_mut::<Self>().opening -= 1;
                 if origin.is_none()
+                    && initialized.get()
                     && let Ok(handle) = &result
                 {
                     Self::window_ready(*handle, cx);
                 }
                 match result {
-                    Ok(handle) if cx.global::<Self>().quitting => {
+                    Ok(handle)
+                        if !initialized.get()
+                            || cx.global::<Self>().quitting
+                            || cx.global::<Self>().notes_quitting() =>
+                    {
                         let _ = handle.update(cx, Desktop::request_close);
                     }
                     Ok(handle) => {
@@ -1035,14 +1141,27 @@ impl Windows {
     }
 
     fn quit_if_idle(cx: &mut App) {
-        if cx.global::<Self>().idle() && !Self::leave_notes(cx, Self::finish_if_idle) {
+        if cx.global::<Self>().idle()
+            && !Self::leave_notes(notes::LeaveTarget::Quit, cx, Self::finish_if_idle)
+        {
             Self::finish_if_idle(cx);
+        }
+    }
+
+    fn quit_now(handle: Option<WindowHandle<Desktop>>, cx: &mut App) {
+        let target = handle
+            .filter(|h| h.read(cx).is_ok())
+            .or_else(|| Self::preferred_desktop(cx, |_| true));
+        match target {
+            Some(player) => _ = player.update(cx, Desktop::quit),
+            None => Self::finish_if_idle(cx),
         }
     }
 
     fn finish_if_idle(cx: &mut App) {
         // A window may have opened while the notes were being stored.
         if cx.global::<Self>().idle() {
+            cx.global_mut::<Self>().begin_quit();
             if let Some(settings) = cx.global_mut::<Self>().settings.take() {
                 Self::close_settings_handle(settings.handle, cx);
             }
@@ -1099,6 +1218,7 @@ impl Desktop {
         let id = window.window_handle().window_id();
         let windows = cx.global::<Windows>();
         if windows.quitting
+            || windows.notes_quitting()
             || windows
                 .owners
                 .get(&id)
@@ -1122,11 +1242,8 @@ impl Desktop {
 
     pub(super) fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = window.window_handle().downcast::<Self>();
-        let waits = Windows::leave_notes(cx, move |cx| {
-            let gone = handle.is_none_or(|handle| handle.update(cx, Self::quit).is_err());
-            if gone {
-                Windows::quit_any(cx);
-            }
+        let waits = Windows::leave_notes(notes::LeaveTarget::Quit, cx, move |cx| {
+            Windows::quit_now(handle, cx);
         });
         if !waits {
             self.quit(window, cx);
@@ -1138,7 +1255,7 @@ impl Desktop {
         if windows.quitting {
             return;
         }
-        windows.quitting = true;
+        windows.begin_quit();
         self.capture_placement(window, cx);
         cx.global_mut::<LayoutState>().freeze();
         cx.global_mut::<super::feed::MediaTargets>().quit();
@@ -1793,5 +1910,105 @@ mod tests {
         let startup_engine = platform::pdf::PdfEngine::default();
         assert!(!startup_engine.available());
         assert!(startup_engine.window_token().is_none());
+    }
+
+    #[test]
+    fn forwarded_and_url_routing_rejects_quitting_or_notes_closing_windows_and_resumes_after_refusal()
+     {
+        let w1 = WindowId::from(1u64);
+        let w2 = WindowId::from(2u64);
+        let make = |id: WindowId, closing_for_notes: bool, ready: bool| ForwardCandidate {
+            id,
+            normal: true,
+            accepts_associations: true,
+            reference: false,
+            open: true,
+            closing_for_notes,
+            ready,
+        };
+
+        let healthy = [make(w1, false, true)];
+        // Normal controls: live normal window accepts both forwarded opens and OS URLs.
+        assert_eq!(
+            select_forwarded_target(false, false, true, &healthy),
+            ForwardTarget::Existing(w1)
+        );
+        assert_eq!(
+            select_forwarded_target(false, false, false, &healthy),
+            ForwardTarget::NewWindow
+        );
+        assert_eq!(select_url_target(false, false, &healthy), Some(w1));
+
+        // IR-003 Path A: global quit or notes-flush quit rejects all forwards and URLs.
+        for (quitting, notes_quitting) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                select_forwarded_target(quitting, notes_quitting, true, &healthy),
+                ForwardTarget::Reject
+            );
+            assert_eq!(
+                select_forwarded_target(quitting, notes_quitting, false, &healthy),
+                ForwardTarget::Reject
+            );
+            assert_eq!(select_url_target(quitting, notes_quitting, &healthy), None);
+        }
+
+        // IR-003 Path B: sole normal window waiting on docked-notes flush rejects
+        // forwarded opens (single- and multi-window) and OS URLs instead of ACKing then closing.
+        let sole_closing = [make(w1, true, true)];
+        assert_eq!(
+            select_forwarded_target(false, false, true, &sole_closing),
+            ForwardTarget::Reject
+        );
+        assert_eq!(
+            select_forwarded_target(false, false, false, &sole_closing),
+            ForwardTarget::Reject
+        );
+        assert_eq!(select_url_target(false, false, &sole_closing), None);
+
+        // Refusal recovery: once close/quit refusal clears `closing_for_notes`, forwarding resumes.
+        let recovered = [make(w1, false, true)];
+        assert_eq!(
+            select_forwarded_target(false, false, true, &recovered),
+            ForwardTarget::Existing(w1)
+        );
+        assert_eq!(select_url_target(false, false, &recovered), Some(w1));
+
+        // Multi-window with W1 closing for notes and W2 still open routes to W2 / NewWindow.
+        let sibling_open = [make(w1, true, true), make(w2, false, true)];
+        assert_eq!(
+            select_forwarded_target(false, false, true, &sibling_open),
+            ForwardTarget::Existing(w2)
+        );
+        assert_eq!(
+            select_forwarded_target(false, false, false, &sibling_open),
+            ForwardTarget::NewWindow
+        );
+        assert_eq!(select_url_target(false, false, &sibling_open), Some(w2));
+
+        // Modal / file-picker busy regular window is skipped; in single-window mode
+        // with no other regular window, refuse instead of clobbering modal or opening a second window.
+        let busy_only = [make(w1, false, false)];
+        assert_eq!(
+            select_forwarded_target(false, false, true, &busy_only),
+            ForwardTarget::Reject
+        );
+        assert_eq!(select_url_target(false, false, &busy_only), None);
+        let busy_plus_ready = [make(w1, false, false), make(w2, false, true)];
+        assert_eq!(
+            select_forwarded_target(false, false, true, &busy_plus_ready),
+            ForwardTarget::Existing(w2)
+        );
+        assert_eq!(select_url_target(false, false, &busy_plus_ready), Some(w2));
+
+        // Reference-only normal window still allows opening a new regular window.
+        let reference_only = [ForwardCandidate {
+            reference: true,
+            ..make(w1, false, true)
+        }];
+        assert_eq!(
+            select_forwarded_target(false, false, true, &reference_only),
+            ForwardTarget::NewWindow
+        );
+        assert_eq!(select_url_target(false, false, &reference_only), None);
     }
 }
