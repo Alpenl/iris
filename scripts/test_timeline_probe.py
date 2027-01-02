@@ -1,10 +1,13 @@
 """Offline M0-6h checks for the synthetic two-track timeline."""
+from array import array
 from contextlib import contextmanager
 from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
 import json
+import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -84,23 +87,148 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"existing work")
         self.assertEqual(sorted(p.name for p in home.iterdir()), ["other.srt", "result.srt"])
 
-    def test_missing_media_tools_fail_closed_even_when_imported(self):
+    def test_missing_media_tools_policy_fails_closed_when_required_and_skips_only_unflagged_import(self):
         for available in ({}, {"ffmpeg": "/bin/ffmpeg"}, {"ffprobe": "/bin/ffprobe"}):
             with self.subTest(available=sorted(available)):
                 with patch.object(shutil, "which", side_effect=available.get):
-                    with self.assertRaisesRegex(AssertionError, "decoded fixture requires"):
-                        require_media_tools()
+                    for env in ({"IRIS_REQUIRE_MEDIA_TOOLS": "1"}, {"IRIS_REQUIRE_LOCAL_TOOLS": "1"}):
+                        with patch.dict(os.environ, env, clear=True):
+                            with self.assertRaisesRegex(AssertionError, "decoded fixture requires"):
+                                require_media_tools(self)
+                    with patch.dict(os.environ, {}, clear=True):
+                        with self.assertRaisesRegex(AssertionError, "decoded fixture requires"):
+                            require_media_tools(self, strict=True)
+                        with self.assertRaisesRegex(unittest.SkipTest, "decoded fixture requires"):
+                            require_media_tools(self, strict=False)
 
 
-def require_media_tools():
+def _synthetic_pcm(track: int) -> bytes:
+    pts = [*range(0, 2000, 50), *range(3000, 6000, 50)]
+    pcm = array("h", [0]) * (len(pts) * 800)
+    for index, start in enumerate(pts):
+        second, offset = divmod(start, 1000)
+        if second in (0, 1, 3, 4, 5) and 250 <= offset < 750:
+            pulse = track * 1000 + second
+            pcm[index * 800] = pulse
+            pcm[index * 800 + 1] = -pulse
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    return pcm.tobytes()
+
+
+def _synthetic_probe_info() -> dict:
+    origin = 1500
+    video_pts = [*range(0, 1000, 50), *range(1000, 2000, 100), *range(3000, 4000, 50),
+                 *range(4000, 5000, 100), *range(5000, 6000, 50)]
+    audio_pts = [*range(0, 2000, 50), *range(3000, 6000, 50)]
+    frames = [{"stream_index": 0, "best_effort_timestamp": origin + t} for t in video_pts]
+    for stream_index in (1, 2):
+        frames.extend(
+            {"stream_index": stream_index, "best_effort_timestamp": origin + t, "nb_samples": 800}
+            for t in audio_pts
+        )
+    return {
+        "format": {"start_time": "1.500000"},
+        "streams": [
+            {"codec_type": "video", "time_base": "1/1000"},
+            {"codec_type": "audio", "time_base": "1/1000", "sample_rate": "16000",
+             "channels": 1, "tags": {"title": "same"}},
+            {"codec_type": "audio", "time_base": "1/1000", "sample_rate": "16000",
+             "channels": 1, "tags": {"title": "same"}},
+            {"codec_type": "subtitle", "time_base": "1/1000"},
+        ],
+        "frames": frames,
+    }
+
+
+class VerifyPipelineTests(unittest.TestCase):
+    """Pure-Python timeline.verify() contract checks that run on every host without ffmpeg."""
+
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.clip = self.home / "synthetic.mkv"
+        self.clip.write_bytes(b"synthetic-matroska-v1")
+
+    def _run_stub(self, *, info=None, tracks=(1, 2), subtitle=EXPECTED, on_probe=None):
+        info = _synthetic_probe_info() if info is None else info
+        pcms = {1: _synthetic_pcm(tracks[0]), 2: _synthetic_pcm(tracks[1])}
+        seen_sources = []
+
+        def fake_run(*args, source=None):
+            seen_sources.append(source)
+            if args[0] == "ffprobe":
+                if on_probe is not None:
+                    on_probe()
+                return json.dumps(info).encode("ascii")
+            mapping = args[args.index("-map") + 1]
+            if mapping == "0:s:0":
+                return subtitle
+            if mapping == "0:1":
+                return pcms[1]
+            if mapping == "0:2":
+                return pcms[2]
+            raise AssertionError(f"unexpected map {mapping!r}")
+
+        return fake_run, seen_sources
+
+    def test_verify_accepts_normal_and_swapped_tracks_and_pins_source_bytes(self):
+        original = self.clip.read_bytes()
+        for order in ((1, 2), (2, 1)):
+            with self.subTest(order=order):
+                self.clip.write_bytes(original)
+                fake_run, seen = self._run_stub(
+                    tracks=order,
+                    on_probe=lambda: self.clip.write_bytes(b"mutated-mid-verify"),
+                )
+                with patch.object(timeline, "run", fake_run):
+                    result = timeline.verify(self.clip)
+                self.assertEqual(tuple(result), order)
+                self.assertEqual(seen, [original] * 4)
+                for key, item in result.items():
+                    self.assertEqual(item.track, key)
+                    self.assertEqual(item.revision, sha256(original).hexdigest())
+                    self.assertEqual(timeline.srt(item), EXPECTED)
+
+    def test_verify_rejects_bad_timebase_frame_partition_duplicate_track_and_shifted_subtitle(self):
+        bad_timebase = _synthetic_probe_info()
+        bad_timebase["streams"][2]["time_base"] = "1/90000"
+        bad_frames = _synthetic_probe_info()
+        audio_frames = [f for f in bad_frames["frames"] if f["stream_index"] == 1]
+        audio_frames[0]["nb_samples"], audio_frames[1]["nb_samples"] = 799, 801
+        shifted = EXPECTED.replace(b"00:00:00,250 --> 00:00:00,750", b"00:00:00,300 --> 00:00:00,800", 1)
+
+        cases = (
+            ("time_base", dict(info=bad_timebase), "units"),
+            ("frame_lengths", dict(info=bad_frames), "50 ms audio"),
+            ("duplicate_track", dict(tracks=(2, 2)), "duplicate audio track"),
+            ("shifted_subtitle", dict(subtitle=shifted), "subtitle"),
+        )
+        for name, kwargs, pattern in cases:
+            with self.subTest(case=name):
+                fake_run, _ = self._run_stub(**kwargs)
+                with patch.object(timeline, "run", fake_run), self.assertRaisesRegex(ValueError, pattern):
+                    timeline.verify(self.clip)
+
+
+def require_media_tools(case: unittest.TestCase, *, strict: bool | None = None):
     missing = [tool for tool in ("ffprobe", "ffmpeg") if not shutil.which(tool)]
-    if missing:
-        raise AssertionError(f"the decoded fixture requires {' and '.join(missing)}")
+    if not missing:
+        return
+    message = f"the decoded fixture requires {' and '.join(missing)}"
+    if strict is None:
+        strict = (
+            __name__ == "__main__"
+            or os.environ.get("IRIS_REQUIRE_MEDIA_TOOLS") == "1"
+            or os.environ.get("IRIS_REQUIRE_LOCAL_TOOLS") == "1"
+        )
+    if strict:
+        case.fail(message)
+    case.skipTest(message)
 
 
 class DecodedTimelineTests(unittest.TestCase):
     def setUp(self):
-        require_media_tools()
+        require_media_tools(self)
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def test_same_sample_count_cannot_hide_an_invalid_clock_or_frame_partition(self):
