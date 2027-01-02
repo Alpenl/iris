@@ -60,6 +60,19 @@ def reply(session, command):
     return session.wait_for(prefix)[1][len(prefix):]
 
 
+def require_frozen_checkout(tool, *, replacement="dev.py test photo or dev.py test playback --session ..."):
+    """Fail closed when a frozen 0.0.67 harness script runs on an Iris Next tree."""
+    root = SCRIPTS.parent
+    if not (root / "crates/iris/Cargo.toml").is_file():
+        baseline = json.loads((SCRIPTS / "fixtures/iris-next-baseline.json").read_text(encoding="utf-8"))
+        source = baseline["source"]
+        hint = f" On Iris Next, use {replacement}." if replacement else ""
+        raise ValueError(
+            f"{tool} targets the frozen 0.0.67 checkout ({source}); "
+            f"Iris Next removed IRIS_CONTROL/IRIS_SETTINGS/--version and crates/iris/Cargo.toml.{hint}"
+        )
+
+
 def close_last_window(session, case, *, timeout=12, shortcut=None):
     if shortcut:
         key(session, shortcut)
@@ -70,6 +83,50 @@ def close_last_window(session, case, *, timeout=12, shortcut=None):
     except subprocess.TimeoutExpired:
         raise AssertionError(f"{case} shutdown timed out after {timeout}s") from None
     check(code == 0, f"{case} shutdown failed: exit code {code} (0x{code & 0xffffffff:08X})")
+    if getattr(session, "reader", None) is not None:
+        session.reader.join(timeout=5)
+
+
+def close_all_windows(session, case, *, timeout=12, shortcut=None):
+    windows = json.loads(reply(session, "windows"))
+    check(bool(windows), f"{case} expected at least one open window before shutdown")
+    while len(windows) > 1:
+        close_player(session, windows[-1]["id"])
+        windows = json.loads(reply(session, "windows"))
+    focus_window(session, windows[0]["id"])
+    close_last_window(session, case, timeout=timeout, shortcut=shortcut)
+
+
+def assert_no_subtitle_plaintext_leaked(private_dir, log_path, secret_line, *, exclude_dirs=()):
+    root = Path(private_dir).resolve()
+    excluded = {Path(d).resolve() for d in exclude_dirs}
+    logs_dir = root / "logs"
+    log_files = sorted(
+        p for p in logs_dir.rglob("*") if not p.is_symlink() and p.is_file()
+    ) if logs_dir.is_dir() else []
+    check(bool(log_files), f"expected structured log files under {logs_dir}")
+    scanned = []
+    seen = set()
+    if log_path is not None:
+        lp = Path(log_path)
+        if not lp.is_symlink() and lp.is_file():
+            resolved = lp.resolve()
+            scanned.append(resolved)
+            seen.add(resolved)
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        resolved = path.resolve()
+        if resolved in seen or any(resolved == ex or ex in resolved.parents for ex in excluded):
+            continue
+        seen.add(resolved)
+        scanned.append(path)
+    for path in scanned:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        resolved = path.resolve()
+        label = resolved.relative_to(root) if root in resolved.parents else path.name
+        check(secret_line not in text, f"subtitle plaintext leaked to {label}")
+    return scanned
 
 
 def interaction(session):
@@ -1852,12 +1909,14 @@ def check_plugin_lifecycle(binary, package):
                         if member != "plugin.json":
                             archive.writestr(member, source.read(member))
                 session.install_dev_plugin(path, settle_s=0)
+            close_last_window(session, "plugin-lifecycle/install")
         with IrisHarnessSession(binary, profile=profile) as session:
             wait(lambda: plugin_counters(session), lambda c: c["discovered"] == report["empty"]["discovered"] + 50,
                  "50 discovered plugins")
             observe(session, "unrelated")
             check(reply(session, "plugin-photo-trigger sample.auto02") == "true", "photo opt-in rejected")
             observe(session, "one_match", triggered=True)
+            close_last_window(session, "plugin-lifecycle/trigger")
         with IrisHarnessSession(binary, profile=profile, safe_mode=True) as session:
             observe(session, "safe", safe=True)
             check(reply(session, "safe-disable-plugin sample.auto02") == "true",
@@ -1866,6 +1925,7 @@ def check_plugin_lifecycle(binary, package):
             check(reply(session, "new-window") == "ok", "new window failed")
             wait(lambda: interaction(session), lambda r: r["window_id"] != primary, "safe second window")
             observe(session, "safe_second", safe=True)
+            close_all_windows(session, "plugin-lifecycle/safe")
         with IrisHarnessSession(binary, profile=profile) as session:
             observe(session, "reopened")
             check(report["reopened"]["discovered"] == report["unrelated"]["discovered"], report)
@@ -1874,6 +1934,7 @@ def check_plugin_lifecycle(binary, package):
             check(reply(session, "plugin-photo-trigger sample.auto03") == "true",
                   "recovery disabled an unrelated plugin")
             report["disabled_after_restart"] = "sample.auto02"
+            close_last_window(session, "plugin-lifecycle/reopen")
     return report
 
 
@@ -2830,12 +2891,6 @@ def check_workbench_subtitle(session, examples, movie):
         return (counters["instances"] == 0 and counters["calls"] == 0
                 and counters["active"] == 0 and counters["standby"] == 0)
 
-    def assert_no_plaintext_leaked():
-        for path in [session.log_path, *(session.private_dir / "logs").glob("*")]:
-            if path.is_file():
-                text = path.read_text(encoding="utf-8", errors="replace")
-                check(secret_line not in text, f"subtitle plaintext leaked to {path.name}")
-
     # Capture built-in "graphite" theme hex before switching the window to "daylight"
     # so fixed-theme modal isolation is checked against the live host theme palette.
     show_test_window(session)
@@ -3115,10 +3170,16 @@ def check_workbench_subtitle(session, examples, movie):
     check(len(new_tracks) == 1, f"expected 1 translated track, got {new_tracks}")
     check(any(t["id"] == source_track["id"] for t in attached["subtitle_tracks"]),
           "original source subtitle track was replaced instead of preserved")
-    assert_no_plaintext_leaked()
 
     reply(session, "workbench exit")
     wait(state, lambda s: s["active_workbench"] is None, "clean exit from deep-cinema")
+    close_last_window(session, "workbench/subtitle")
+    assert_no_subtitle_plaintext_leaked(
+        session.private_dir,
+        session.log_path,
+        secret_line,
+        exclude_dirs=(sub_dir,),
+    )
     return {
         "fixed_graphite_modal": True,
         "component_slot_mounted": True,
@@ -3539,10 +3600,12 @@ def check_playback_desk(binary, examples):
             wait(lambda: reply(session, "workbench"), lambda v: v.startswith("- false"), "native controls")
             check(session.get_prop("pause") == "yes" and abs(number(session, "time-pos") - before) < 0.3,
                   "leaving playback layout replaced the current stream")
-            return dict(source_size=initial["size"], sample=sample["sample"], seek_count=1,
-                        version=switched["variant"], paused_after_switch=True, analysis=analysis,
-                        order=[initial["source"], "queue", resumed["source"]],
-                        queue_size=cut["queued"], auxiliary=True, retained=True)
+            result = dict(source_size=initial["size"], sample=sample["sample"], seek_count=1,
+                          version=switched["variant"], paused_after_switch=True, analysis=analysis,
+                          order=[initial["source"], "queue", resumed["source"]],
+                          queue_size=cut["queued"], auxiliary=True, retained=True)
+            close_last_window(session, "workbench/playback-desk")
+            return result
 
 
 def unobserved_pairs(rows, left, right):
@@ -3624,6 +3687,7 @@ def check_preference_outcomes(binary, movie):
                     check(rect[size] > 1 and dock[axis] - 1 <= rect[axis]
                           and rect[axis] + rect[size] <= dock[axis] + dock[size] + 1,
                           "timeline is outside the rendered dock")
+            close_last_window(session, "preference-outcomes")
             return opening, rect is not None
 
     # Seed the record through the real player. Each writer receives exactly
@@ -3676,7 +3740,9 @@ def check_workbench_suite(binary, examples, movie, output=None):
                 with IrisHarnessSession(binary) as session:
                     focus_test_window(session)
                     if case == "components":
-                        return check_workbench_components(session, examples, clip)
+                        result = check_workbench_components(session, examples, clip)
+                        close_last_window(session, "workbench/components")
+                        return result
                     elif case == "windows":
                         return check_workbench_windows(session, examples, clip)
                     elif case == "subtitle":
@@ -3688,12 +3754,15 @@ def check_workbench_suite(binary, examples, movie, output=None):
                         check(session.pause_playback(), "pause failed")
                         wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "initial pause")
                         if case == "playlist-drop":
-                            return check_playlist_drop(session, local)
-                        fixture = examples / f"example.{case}.irisplugin"
-                        if case == "deep-cinema":
-                            return check_workbench_video(session, fixture, local)
+                            result = check_playlist_drop(session, local)
                         else:
-                            return check_workbench_dial(session, fixture, local)
+                            fixture = examples / f"example.{case}.irisplugin"
+                            if case == "deep-cinema":
+                                result = check_workbench_video(session, fixture, local)
+                            else:
+                                result = check_workbench_dial(session, fixture, local)
+                        close_last_window(session, f"workbench/{case}")
+                        return result
 
         failures = []
         cases = ("recovery", "lifecycle", "components", "amber-dial", "amber-dial-marks",
@@ -3753,6 +3822,10 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
+    try:
+        require_frozen_checkout("test-window-interactions.py")
+    except ValueError as error:
+        sys.exit(str(error))
     log = args.output_report.with_suffix(".log") if args.output_report else None
     if args.catalog_navigation:
         return write_report(check_catalog_navigation(
@@ -3794,7 +3867,6 @@ def main():
             clip = workbench_clip(folder, args.movie)
             with IrisHarnessSession(args.bin.resolve(), log_path=log) as session:
                 report = check_workbench_subtitle(session, args.workbench_subtitle.resolve(), clip)
-                close_last_window(session, "workbench/subtitle")
         return write_report(report, args.output_report)
     if args.plugin_lifecycle:
         return write_report(check_plugin_lifecycle(args.bin.resolve(), args.plugin_lifecycle), args.output_report)
@@ -3831,26 +3903,28 @@ def main():
         check(session.pause_playback(), "pause failed")
         wait(lambda: session.get_prop("pause"), lambda value: value == "yes", "initial pause")
         if args.playlist_drop:
-            return write_report(check_playlist_drop(session, movie), args.output_report)
-        if args.workbench_video:
-            return write_report(check_workbench_video(session, args.workbench_video, movie), args.output_report)
-        if args.workbench_dial:
-            return write_report(check_workbench_dial(session, args.workbench_dial, movie), args.output_report)
-        show_test_window(session)
-        session.resize(1200, 660)
-        if args.sweep:
-            report = {"timeline": sweep(session, args.sweep)}
-        elif args.covers:
-            report = {"directory": sweep_covers(session, movie, args.covers)}
+            report = check_playlist_drop(session, movie)
+        elif args.workbench_video:
+            report = check_workbench_video(session, args.workbench_video, movie)
+        elif args.workbench_dial:
+            report = check_workbench_dial(session, args.workbench_dial, movie)
         else:
-            report = {
-                "focus": check_focus(session),
-                "search_focus": check_search_focus(session),
-                "frameless_during_load": pending_fit,
-                "frameless": check_frameless(session),
-                "toolbar": check_toolbar(session),
-                "privacy": check_privacy(session, movie, args.close_first),
-            }
+            show_test_window(session)
+            session.resize(1200, 660)
+            if args.sweep:
+                report = {"timeline": sweep(session, args.sweep)}
+            elif args.covers:
+                report = {"directory": sweep_covers(session, movie, args.covers)}
+            else:
+                report = {
+                    "focus": check_focus(session),
+                    "search_focus": check_search_focus(session),
+                    "frameless_during_load": pending_fit,
+                    "frameless": check_frameless(session),
+                    "toolbar": check_toolbar(session),
+                    "privacy": check_privacy(session, movie, args.close_first),
+                }
+        close_all_windows(session, "window-interactions")
     write_report(report, args.output_report)
 
 

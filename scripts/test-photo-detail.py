@@ -169,6 +169,7 @@ def exercise(binary, path):
         UI["key"](s, "alt-i")
         row["ack_ms"] = elapsed(start)
         row["actual"] = observe(s, path, row, start)
+        UI["close_last_window"](s, "photo-detail")
         return row
 
 
@@ -178,6 +179,10 @@ def main():
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--allow-desktop-capture", action="store_true")
     args = parser.parse_args()
+    try:
+        UI["require_frozen_checkout"]("test-photo-detail.py")
+    except ValueError as error:
+        parser.error(str(error))
     if os.name == "nt" and not args.allow_desktop_capture:
         parser.error("Windows requires --allow-desktop-capture on a dedicated unobstructed desktop.")
     result = ROOT / "target/v2-contracts/photo-detail.json"

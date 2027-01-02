@@ -1,6 +1,9 @@
 """Offline evidence and ownership checks for the Windows account exercise."""
+import contextlib
+import io
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +15,52 @@ else:
 
 def transcript(stage, pid=42):
     return "".join(f"{pid} {row}\n" for row in probe.expected(stage))
+
+
+PRIVATE_ORACLE = [
+    "transport ControlType.Button 暂停 focus=True",
+    "transport ControlType.Button 播放 focus=True",
+    "launch-mode ControlType.StatusBar 隐私窗口（实验） observed",
+    "open-palette ControlType.Button 命令面板 focus=True",
+    "dialog ControlType.Window 命令面板 background=hidden",
+    "palette-search ControlType.Edit 搜索命令和设置 focus=True",
+    "text guest sync",
+    "palette-account ControlType.Button 账号与同步 focus=True",
+    "dialog ControlType.Window 账号与同步 background=hidden",
+    "local private",
+    "trial unavailable",
+    "palette-search ControlType.Edit 搜索命令和设置 focus=True",
+    "dialog ControlType.Window 命令面板 background=hidden",
+    "palette-account ControlType.Button 账号与同步 focus=True",
+    "open-palette ControlType.Button 命令面板 focus=True",
+    "transport ControlType.Button 播放 focus=True",
+    "nodes removed",
+]
+
+REOPEN_ORACLE = [
+    "transport ControlType.Button 暂停 focus=True",
+    "transport ControlType.Button 播放 focus=True",
+    "open-palette ControlType.Button 命令面板 focus=True",
+    "dialog ControlType.Window 命令面板 background=hidden",
+    "palette-search ControlType.Edit 搜索命令和设置 focus=True",
+    "text guest sync",
+    "palette-account ControlType.Button 账号与同步 focus=True",
+    "dialog ControlType.Window 账号与同步 background=hidden",
+    "local recording",
+    "palette-search ControlType.Edit 搜索命令和设置 focus=True",
+    "text 离线账号演练",
+    "palette-account-trial ControlType.Button 离线账号演练 focus=True",
+    "dialog ControlType.Window 离线账号演练 background=hidden",
+    "trial 访客 · 模拟请求 0 私库未授权 · 来源未授权 设备 1",
+    "palette-search ControlType.Edit 搜索命令和设置 focus=True",
+    "dialog ControlType.Window 账号与同步 background=hidden",
+    "palette-account-trial ControlType.Button 离线账号演练 focus=True",
+    "dialog ControlType.Window 命令面板 background=hidden",
+    "palette-account ControlType.Button 账号与同步 focus=True",
+    "open-palette ControlType.Button 命令面板 focus=True",
+    "transport ControlType.Button 播放 focus=True",
+    "nodes removed",
+]
 
 
 class AccountUIATests(unittest.TestCase):
@@ -150,6 +199,142 @@ class AccountUIATests(unittest.TestCase):
                 self.assertEqual(command.call_args.args[2], dict(env, IRIS_UIA_PID="42", IRIS_UIA_M2="1"))
                 self.assertNotIn("IRIS_UIA_PID", env)
                 player.kill.assert_called_once_with()
+
+    def test_independent_oracles_match_expected_private_and_reopen_transcripts(self):
+        self.assertEqual(probe.expected("private"), PRIVATE_ORACLE)
+        self.assertEqual(probe.expected("reopen"), REOPEN_ORACLE)
+        probe.profile.base._compare(42, "".join(f"42 {r}\n" for r in PRIVATE_ORACLE), probe.expected("private"))
+        probe.profile.base._compare(42, "".join(f"42 {r}\n" for r in REOPEN_ORACLE), probe.expected("reopen"))
+
+    def test_window_handles_clean_exit_nonzero_timeout_and_temp_profile_residue(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            fixture = root / "fixture"
+            binary = root / "iris.exe"
+            env = {"SYSTEMROOT": "windows"}
+
+            # Clean exit across all 3 stages never kills the exited player.
+            for stage in ("exercise", "private", "reopen"):
+                with self.subTest(ok_stage=stage), patch.object(probe.subprocess, "Popen") as launch, \
+                        patch.object(probe.profile, "_command", return_value=transcript(stage, 42)):
+                    player = launch.return_value
+                    player.pid = 42
+                    player.wait.return_value = 0
+                    player.poll.return_value = 0
+                    probe.window(binary, root, env, fixture, stage)
+                    player.kill.assert_not_called()
+
+            # Non-zero player exit code is rejected even with valid transcript.
+            with patch.object(probe.subprocess, "Popen") as launch, \
+                    patch.object(probe.profile, "_command", return_value=transcript("reopen", 42)):
+                player = launch.return_value
+                player.pid = 42
+                player.wait.return_value = 1
+                player.poll.return_value = 1
+                with self.assertRaisesRegex(RuntimeError, "failed to exit"):
+                    probe.window(binary, root, env, fixture, "reopen")
+
+            # Player wait timeout raises staged timeout and kills still-running child.
+            with patch.object(probe.subprocess, "Popen") as launch, \
+                    patch.object(probe.profile, "_command", return_value=transcript("reopen", 42)):
+                player = launch.return_value
+                player.pid = 42
+                player.wait.side_effect = [subprocess.TimeoutExpired("iris.exe", 3), 0]
+                player.poll.return_value = None
+                with self.assertRaisesRegex(RuntimeError, "reopen account window timed out"):
+                    probe.window(binary, root, env, fixture, "reopen")
+                player.kill.assert_called_once_with()
+
+            # Unreleased iris-next-dev-* directory fails closed.
+            leak = root / "iris-next-dev-leftover"
+            leak.mkdir()
+            with patch.object(probe.subprocess, "Popen") as launch, \
+                    patch.object(probe.profile, "_command", return_value=transcript("private", 42)):
+                player = launch.return_value
+                player.pid = 42
+                player.wait.return_value = 0
+                player.poll.return_value = 0
+                with self.assertRaisesRegex(RuntimeError, "temporary profile not released"):
+                    probe.window(binary, root, env, fixture, "private")
+
+    def test_run_enforces_platform_binary_isolation_and_final_inspect(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            binary = root / "iris.exe"
+            binary.write_bytes(b"mz")
+            non_exe = root / "iris.bin"
+            non_exe.write_bytes(b"elf")
+
+            with patch.object(probe.sys, "platform", "darwin"):
+                with self.assertRaisesRegex(RuntimeError, "Windows desktop"):
+                    probe.run(binary)
+
+            with patch.object(probe.sys, "platform", "win32"):
+                with self.assertRaisesRegex(RuntimeError, "devtools executable"):
+                    probe.run(non_exe)
+                with patch.object(probe.restart, "environment", return_value={}):
+                    with self.assertRaisesRegex(RuntimeError, "system directory"):
+                        probe.run(binary)
+
+            # Dirty initial fixture is rejected before launching any window.
+            with patch.object(probe.sys, "platform", "win32"), \
+                    patch.object(probe.restart, "environment", return_value={"SYSTEMROOT": "C:\\Windows"}), \
+                    patch.object(probe.profile, "_write_media"), \
+                    patch.object(probe.profile, "_inspect", return_value={"revision": 0, "library": 1, "progress": 0, "layout": False}), \
+                    patch.object(probe, "window") as win:
+                with self.assertRaisesRegex(RuntimeError, "empty fixture"):
+                    probe.run(binary)
+                win.assert_not_called()
+
+            # Happy path runs exercise -> private -> reopen and checks snapshot + final inspect.
+            stages = []
+            inspects = [
+                {"revision": 0, "library": 0, "progress": 0, "layout": False},
+                {"revision": 1, "library": 0, "progress": 0, "layout": True},
+                {"revision": 1, "library": 0, "progress": 0, "layout": True},
+                {"revision": 1, "library": 0, "progress": 0, "layout": True},
+            ]
+            out = io.StringIO()
+            with patch.object(probe.sys, "platform", "win32"), \
+                    patch.object(probe.restart, "environment", return_value={"SYSTEMROOT": "C:\\Windows"}), \
+                    patch.object(probe.profile, "_write_media"), \
+                    patch.object(probe.profile, "_inspect", side_effect=inspects) as inspect_mock, \
+                    patch.object(probe.profile, "_snapshot", side_effect=[{"a": 1}, {"a": 1}]), \
+                    patch.object(probe, "window", side_effect=lambda _b, _r, _e, _f, st: stages.append(st)), \
+                    contextlib.redirect_stdout(out):
+                probe.run(binary)
+            self.assertEqual(stages, ["exercise", "private", "reopen"])
+            self.assertEqual([c.args[4] for c in inspect_mock.call_args_list],
+                             ["init", "inspect", "inspect", "inspect"])
+            self.assertIn("Verified guest mode", out.getvalue())
+
+            # Private window mutating snapshot on disk fails closed.
+            with patch.object(probe.sys, "platform", "win32"), \
+                    patch.object(probe.restart, "environment", return_value={"SYSTEMROOT": "C:\\Windows"}), \
+                    patch.object(probe.profile, "_write_media"), \
+                    patch.object(probe.profile, "_inspect", side_effect=[
+                        {"revision": 0, "library": 0, "progress": 0, "layout": False},
+                        {"revision": 1, "library": 0, "progress": 0, "layout": True},
+                    ]), \
+                    patch.object(probe.profile, "_snapshot", side_effect=[{"a": 1}, {"a": 2}]), \
+                    patch.object(probe, "window"):
+                with self.assertRaisesRegex(RuntimeError, "private window changed"):
+                    probe.run(binary)
+
+            # Final inspect detecting unexpected library write after reopen fails closed.
+            with patch.object(probe.sys, "platform", "win32"), \
+                    patch.object(probe.restart, "environment", return_value={"SYSTEMROOT": "C:\\Windows"}), \
+                    patch.object(probe.profile, "_write_media"), \
+                    patch.object(probe.profile, "_inspect", side_effect=[
+                        {"revision": 0, "library": 0, "progress": 0, "layout": False},
+                        {"revision": 1, "library": 0, "progress": 0, "layout": True},
+                        {"revision": 1, "library": 0, "progress": 0, "layout": True},
+                        {"revision": 1, "library": 2, "progress": 0, "layout": True},
+                    ]), \
+                    patch.object(probe.profile, "_snapshot", side_effect=[{"a": 1}, {"a": 1}]), \
+                    patch.object(probe, "window"):
+                with self.assertRaisesRegex(RuntimeError, "unexpected profile state"):
+                    probe.run(binary)
 
 
 if __name__ == "__main__":

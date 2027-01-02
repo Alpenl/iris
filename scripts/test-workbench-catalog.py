@@ -16,6 +16,14 @@ SERIES = {1: (398, 16), 2: (1000, 16), 3: (1, 16), 4: (30, 16), 5: (31, 16),
           6: (100, 16), 7: (101, 16), 17: (12, 1), 18: (12, 2), 20: (101, 0)}
 
 
+def verify_season_jump_did_not_autoplay(page, catalog_state, interaction_state, expected_jump, expected_generation):
+    check(
+        page == "series" and interaction_state["committed_generation"] == expected_generation,
+        "season jump autoplayed",
+    )
+    check(catalog_state["jump"] == expected_jump, "wrong target in season two")
+
+
 def exercise(binary, package, locale, width, output, advance, season=None):
     profile = tempfile.TemporaryDirectory(prefix="iris-series-")
     with profile as folder:
@@ -114,8 +122,10 @@ def exercise(binary, package, locale, width, output, advance, season=None):
                 wait(catalog, lambda c: c["playing"] == played and c["segments"] == segments,
                      f"sidebar episode {played} across {segments} segments")
                 capture("sidebar")
-                return {"locale": locale, "window": size, "season": season, "episodes": count,
-                        "played": played, "segments": segments}
+                result = {"locale": locale, "window": size, "season": season, "episodes": count,
+                          "played": played, "segments": segments}
+                ui["close_last_window"](session, f"workbench-catalog/{locale}-{width}-season-{season}")
+                return result
             if advance:
                 # Season 7 spans both the sidebar and workbench segment boundaries.
                 number = 30 if advance == "sidebar" else 100
@@ -143,7 +153,9 @@ def exercise(binary, package, locale, width, output, advance, season=None):
                     check(state()["page"] == "series", "auto-advance left the episode grid")
                 check(catalog()["playing"] == number + 1, "wrong successor")
                 capture("after-eof")
-                return {"locale": locale, "window": size, "auto_advance": [number, number + 1]}
+                result = {"locale": locale, "window": size, "auto_advance": [number, number + 1]}
+                ui["close_last_window"](session, f"workbench-catalog/{locale}-{width}-advance-{advance}")
+                return result
             type_field(left, top + 207, "57")
             check(state()["page"] == "series" and not interaction()["media_ready"], "missing episode")
             capture("missing")
@@ -171,8 +183,9 @@ def exercise(binary, package, locale, width, output, advance, season=None):
             check(current["media_ready"] and current["committed_generation"] == first["committed_generation"],
                   "browsing changed playback")
             type_field(left, back["y"] + 207, "1000")
-            check(state()["page"] == "series", "season jump autoplayed")
-            check(catalog()["jump"] == 1000, "wrong target in season two")
+            verify_season_jump_did_not_autoplay(
+                state()["page"], catalog(), interaction(), 1000, first["committed_generation"]
+            )
             capture("thousand")
             ui["key"](session, "enter")
             player_back = button("player", "back")
@@ -194,8 +207,10 @@ def exercise(binary, package, locale, width, output, advance, season=None):
             wait(interaction, lambda s: s["media_ready"] and
                  s["committed_generation"] > second["committed_generation"], "resume playback")
             capture("resumed")
-            return {"locale": locale, "window": size, "poster_width": home["w"],
-                    "playback": [398, 1000], "returned": "home", "resumed": True}
+            result = {"locale": locale, "window": size, "poster_width": home["w"],
+                      "playback": [398, 1000], "returned": "home", "resumed": True}
+            ui["close_last_window"](session, f"workbench-catalog/{locale}-{width}")
+            return result
 
 
 def main():
@@ -211,6 +226,10 @@ def main():
     parser.add_argument("--width", type=int, action="append")
     parser.add_argument("--locale", choices=["zh-hans", "en"], action="append")
     args = parser.parse_args()
+    try:
+        ui["require_frozen_checkout"]("test-workbench-catalog.py")
+    except ValueError as error:
+        parser.error(str(error))
     out = args.output.resolve()
     out.mkdir(exist_ok=True, parents=True)
     cases = []

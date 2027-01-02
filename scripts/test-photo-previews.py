@@ -180,6 +180,10 @@ def main():
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--allow-desktop-capture", action="store_true")
     args = parser.parse_args()
+    try:
+        UI["require_frozen_checkout"]("test-photo-previews.py")
+    except ValueError as error:
+        parser.error(str(error))
     if os.name == "nt" and not args.allow_desktop_capture:
         parser.error("Windows requires --allow-desktop-capture on an isolated desktop.")
     binary = args.bin.resolve()
@@ -195,6 +199,7 @@ def main():
         profile = tempfile.TemporaryDirectory(prefix="iris-preview-profile-")
         with profile, UI["IrisHarnessSession"](binary, timeout=30, profile=profile) as session:
             observations = exercise(session, album)
+            UI["close_last_window"](session, "photo-previews")
         verify_observations(observations)
         run.passed("photo-previews", dict(observations=observations, executable_sha256=executable, fixtures=digests),
                    executable, digests)

@@ -295,12 +295,19 @@ def run(binary):
         if initial["library"] or initial["progress"]:
             raise RuntimeError("expected an empty fixture")
         window(binary, root, env, fixture, "exercise")
+        after_exercise = profile._inspect(binary, root, env, fixture, "inspect")
+        if after_exercise["library"] != initial["library"]:
+            raise RuntimeError("account trial modified library")
         closed = profile._snapshot(fixture)
         window(binary, root, env, fixture, "private")
-        if profile._snapshot(fixture) != closed:
+        if (profile._snapshot(fixture) != closed
+                or profile._inspect(binary, root, env, fixture, "inspect") != after_exercise):
             raise RuntimeError("private window changed the devtools fixture")
         window(binary, root, env, fixture, "reopen")
-        profile._inspect(binary, root, env, fixture, "inspect")
+        reopened = profile._inspect(binary, root, env, fixture, "inspect")
+        if (reopened["library"] != initial["library"]
+                or reopened["revision"] < after_exercise["revision"]):
+            raise RuntimeError("unexpected profile state after reopen")
     print("Verified guest mode, account switching, stale replies, independent grants and reopening")
 
 

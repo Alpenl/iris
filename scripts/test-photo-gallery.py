@@ -116,6 +116,10 @@ def capture_sheet(s, grid, name):
     return dict(name=name, frames=shots, attempts=attempts, elapsed_ms=round((time.perf_counter() - start) * 1000, 2))
 
 
+def positive_number(value):
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value > 0
+
+
 def verify_sheets(data):
     views = data["views"]
     expected = (("first", views[0]), ("wheel", data["wheel"]), ("return", views[4]), ("end", views[5]),
@@ -124,11 +128,12 @@ def verify_sheets(data):
     for shot, (name, grid) in zip(data["sheets"], expected, strict=True):
         cards = list(cells(grid))
         check(shot["name"] == name and type(shot["attempts"]) is int and shot["attempts"] >= 2
-              and math.isfinite(shot["elapsed_ms"]) and shot["elapsed_ms"] > 0, "invalid gallery observation")
+              and positive_number(shot["elapsed_ms"]), "invalid gallery observation")
         check(len(shot["frames"]) == 2 and all(sheet_matches(pixels, cards) for pixels in shot["frames"]),
               f"missing or stale {name} thumbnail pixels")
-    check(math.isfinite(data["first_pixels_ms"]) and data["first_pixels_ms"] >= data["first_ms"]
-          + data["sheets"][0]["elapsed_ms"] - 0.02, "grid pixels predate loading")
+    check(positive_number(data["first_ms"]) and positive_number(data["first_pixels_ms"])
+          and data["first_pixels_ms"] >= data["first_ms"] + data["sheets"][0]["elapsed_ms"] - 0.02,
+          "grid pixels predate loading")
 
 
 def exercise(s, photos):
@@ -250,7 +255,7 @@ def verify_observations(data):
     check(len(views) == 14 and [g["count"] for g in views] == [COUNT] * 10 + [1, 0, COUNT, COUNT],
           "missing grid, filtered view or empty result")
     check(type(data["inflight"]) is int and 0 <= data["inflight"] <= 3, "thumbnail concurrency exceeded")
-    check(math.isfinite(data["first_ms"]) and data["first_ms"] > 0, "invalid time to first grid")
+    check(positive_number(data["first_ms"]), "invalid time to first grid")
     wheel = data["wheel"]
     for g in [*views, wheel]:
         check(g["open"] is True and g["filmstrip"] is False and g["needed"] == g["inflight"] == 0,
@@ -292,6 +297,10 @@ def main():
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--allow-desktop-capture", action="store_true")
     args = parser.parse_args()
+    try:
+        UI["require_frozen_checkout"]("test-photo-gallery.py")
+    except ValueError as error:
+        parser.error(str(error))
     if os.name == "nt" and not args.allow_desktop_capture:
         parser.error("Windows requires --allow-desktop-capture on an isolated desktop.")
     binary = args.bin.resolve()
@@ -314,6 +323,7 @@ def main():
             db.write_text(json.dumps(stars), encoding="utf-8")
             with UI["IrisHarnessSession"](binary, timeout=30, profile=profile) as s:
                 data = exercise(s, photos)
+                UI["close_last_window"](s, "photo-gallery")
             check(json.loads(db.read_text(encoding="utf-8")) == stars, "gallery moved a rating to a hidden photo")
         check(before == inventory(album), "gallery touched its source files")
         verify_observations(data)

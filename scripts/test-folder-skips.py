@@ -110,6 +110,10 @@ def main():
     parser.add_argument("--release", action="store_true", help="record a release devtools build")
     parser.add_argument("--ffmpeg", default="ffmpeg")
     args = parser.parse_args()
+    try:
+        UI["require_frozen_checkout"]("test-folder-skips.py")
+    except ValueError as error:
+        parser.error(str(error))
     for name in list(os.environ):
         if name.startswith("IRIS_"):
             os.environ.pop(name)
@@ -132,6 +136,7 @@ def main():
             shutil.copyfile(files[0], path)
         with UI["IrisHarnessSession"](binary, timeout=15) as session:
             observed = play(session, folder, files)
+            UI["close_last_window"](session, "folder-skips")
         check({f for f in folder.rglob("*") if f.is_file()} == set(files)
               and all(file_sha256(f) == digest for f in files), "media directory changed")
         fixtures = {"episode.mp4": digest, "ffmpeg": ffmpeg_sha}

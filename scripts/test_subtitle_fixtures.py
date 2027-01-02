@@ -1,11 +1,13 @@
 """Unit tests for pure-Python Contract 3 subtitle & component-slot fixtures and CLI wiring."""
 
+import ast
 import contextlib
 import hashlib
 import io
 import json
 from pathlib import Path
 import runpy
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -180,7 +182,7 @@ class SubtitleFixturesTests(unittest.TestCase):
             "check_startup_recovery", "check_plugin_lifecycle", "check_workbench_components",
             "check_workbench_dial", "check_workbench_video", "check_workbench_subtitle",
             "check_workbench_windows", "check_playback_desk", "focus_test_window",
-            "check_preference_outcomes",
+            "check_preference_outcomes", "close_last_window",
         )}
         with (tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()),
               patch.dict(suite.__globals__, others, IrisHarnessSession=fresh_session,
@@ -192,11 +194,16 @@ class SubtitleFixturesTests(unittest.TestCase):
             self.assertEqual(result["playlist-drop"], {"manual_eof": {"samples": 3}})
             self.assertIs(result["preference-outcomes"], others["check_preference_outcomes"].return_value)
             others["check_preference_outcomes"].assert_called_once()
+            closed_cases = [call.args[1] for call in others["close_last_window"].call_args_list]
+            self.assertCountEqual(closed_cases, (
+                "workbench/components", "workbench/amber-dial", "workbench/amber-dial-marks",
+                "workbench/deep-cinema", "workbench/playlist-drop",
+            ))
 
     def test_workbench_suite_keeps_independent_results_but_rejects_partial_run(self):
         suite = INTERACTIONS["check_workbench_suite"]
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             video = root / "input.mp4"
             video.write_bytes(b"clip")
             output = root / "out.json"
@@ -217,6 +224,84 @@ class SubtitleFixturesTests(unittest.TestCase):
                 "subtitle", "windows", "playback-desk", "playlist-drop", "preference-outcomes",
             ))
             self.assertNotIn("private marker", output.read_text(encoding="utf-8"))
+
+    def test_subtitle_plaintext_leak_check_scans_recursively_and_requires_logs(self):
+        scan = INTERACTIONS["assert_no_subtitle_plaintext_leaked"]
+        secret = "IRIS-E2E-SUBTITLE-PLAINTEXT-SENTINEL-90731"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            log_path = root / "stderr.log"
+            log_path.write_text("clean stderr\n", encoding="utf-8")
+            sub_dir = root / "subtitle-media"
+            sub_dir.mkdir()
+            (sub_dir / "clip-sub.srt").write_text(f"1\n00:00:00,000 --> 00:00:01,000\n{secret}\n", encoding="utf-8")
+
+            # Missing or empty logs/ fails closed.
+            with self.assertRaisesRegex(AssertionError, "structured log files"):
+                scan(root, log_path, secret, exclude_dirs=(sub_dir,))
+            (root / "logs" / "nested").mkdir(parents=True)
+            with self.assertRaisesRegex(AssertionError, "structured log files"):
+                scan(root, log_path, secret, exclude_dirs=(sub_dir,))
+
+            # Clean nested structured log passes while input SRT under excluded sub_dir is ignored.
+            nested_log = root / "logs" / "nested" / "events.jsonl"
+            nested_log.write_text('{"event":"ok"}\n', encoding="utf-8")
+            scanned = scan(root, log_path, secret, exclude_dirs=(sub_dir,))
+            self.assertIn(nested_log, scanned)
+
+            # Plaintext leak inside nested logs/ subdirectory is caught (rglob).
+            nested_log.write_text(f'{{"msg":"{secret}"}}\n', encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "subtitle plaintext leaked"):
+                scan(root, log_path, secret, exclude_dirs=(sub_dir,))
+            nested_log.write_text('{"event":"ok"}\n', encoding="utf-8")
+
+            # Plaintext leak flushed to plugins-v2 state directory is caught.
+            plugin_state = root / "plugins-v2" / "state.json"
+            plugin_state.parent.mkdir(parents=True)
+            plugin_state.write_text(secret, encoding="utf-8")
+            with self.assertRaisesRegex(AssertionError, "subtitle plaintext leaked"):
+                scan(root, log_path, secret, exclude_dirs=(sub_dir,))
+
+    def test_close_last_window_enforces_zero_exit_and_joins_reader(self):
+        close_last = INTERACTIONS["close_last_window"]
+        session = Mock()
+        session.proc.wait.return_value = 0
+        with patch.dict(close_last.__globals__, reply=Mock(return_value="ok")):
+            close_last(session, "clean")
+        session.reader.join.assert_called_once_with(timeout=5)
+
+        session_crash = Mock()
+        session_crash.proc.wait.return_value = 139
+        with patch.dict(close_last.__globals__, reply=Mock(return_value="ok")):
+            with self.assertRaisesRegex(AssertionError, "exit code 139"):
+                close_last(session_crash, "crash")
+
+        session_hang = Mock()
+        session_hang.proc.wait.side_effect = subprocess.TimeoutExpired("iris", 12)
+        with patch.dict(close_last.__globals__, reply=Mock(return_value="ok")):
+            with self.assertRaisesRegex(AssertionError, "timed out"):
+                close_last(session_hang, "hang")
+
+    def test_panel_windows_has_zero_bare_asserts_and_frozen_guard_rejects_next_tree(self):
+        tree = ast.parse((SCRIPTS / "test-panel-windows.py").read_text(encoding="utf-8"))
+        asserts = [node.lineno for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+        self.assertEqual(asserts, [])
+        with self.assertRaisesRegex(ValueError, "frozen 0.0.67 checkout"):
+            INTERACTIONS["require_frozen_checkout"]("test-window-interactions.py")
+
+    def test_workbench_catalog_season_jump_rejects_background_autoplay_without_page_switch(self):
+        catalog_script = runpy.run_path(str(SCRIPTS / "test-workbench-catalog.py"))
+        verify = catalog_script["verify_season_jump_did_not_autoplay"]
+        # Normal control: stayed on series page, jump=1000, committed_generation unchanged.
+        verify("series", {"jump": 1000}, {"committed_generation": 4}, 1000, 4)
+        # Regression (IR-141): stayed on series page but first Enter incremented committed_generation.
+        with self.assertRaisesRegex(AssertionError, "season jump autoplayed"):
+            verify("series", {"jump": 1000}, {"committed_generation": 5}, 1000, 4)
+        # Page switched away from series or wrong target also fail.
+        with self.assertRaisesRegex(AssertionError, "season jump autoplayed"):
+            verify("player", {"jump": 1000}, {"committed_generation": 4}, 1000, 4)
+        with self.assertRaisesRegex(AssertionError, "wrong target"):
+            verify("series", {"jump": 999}, {"committed_generation": 4}, 1000, 4)
 
 
 if __name__ == "__main__":

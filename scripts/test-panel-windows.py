@@ -11,7 +11,7 @@ import time
 
 driver = runpy.run_path(str(Path(__file__).with_name("test-window-interactions.py")))
 Session = driver["IrisHarnessSession"]
-reply, wait, mod = driver["reply"], driver["wait"], driver["MOD"]
+check, reply, wait, mod = driver["check"], driver["reply"], driver["wait"], driver["MOD"]
 
 
 def constrained_panels(binary, movie):
@@ -35,13 +35,14 @@ def constrained_panels(binary, movie):
             with Session(binary, profile=profile) as s:
                 driver["focus_test_window"](s)
                 s.open_and_wait(movie)
-                assert s.pause_playback()
+                paused = s.pause_playback()
+                check(paused, "pause_playback failed")
                 owner = driver["interaction"](s)["window_id"]
 
                 def resize(width):
                     s.resize(width, 640)
                     bounds = driver["interaction"](s)["window_bounds"]
-                    assert bounds and bounds["w"] > 0 and bounds["h"] > 0, bounds
+                    check(bounds and bounds["w"] > 0 and bounds["h"] > 0, f"invalid window bounds: {bounds}")
                     return bounds
 
                 def widths(expected):
@@ -55,8 +56,9 @@ def constrained_panels(binary, movie):
                         abs(actual - want) < 0.6 for actual, want in zip(got, expected)
                     ), f"painted left / center / right {expected}")
                     state = driver["interaction"](s)
-                    assert state["window_id"] == owner and state["viewport_focus"]
-                    assert state["window_bounds"] == outer, (outer, state["window_bounds"])
+                    check(state["window_id"] == owner and state["viewport_focus"],
+                          f"lost owner window or viewport focus: {state}")
+                    check(state["window_bounds"] == outer, f"window bounds changed: {(outer, state['window_bounds'])}")
                     return observed
 
                 outer = resize(900)
@@ -68,12 +70,13 @@ def constrained_panels(binary, movie):
                 grip = x + w - 2 if dx < 0 else x + 2
 
                 def drag(step, delta=0):
-                    assert reply(s, f"drag-{step} {grip+delta} {y+h+20}") == "ok"
+                    res = reply(s, f"drag-{step} {grip+delta} {y+h+20}")
+                    check(res == "ok", f"drag-{step} failed: {res}")
 
                 drag("start")
                 drag("move", dx)
                 preview = widths(during)
-                assert disk() == saved
+                check(disk() == saved, f"preview unexpectedly wrote disk: {disk()}")
                 other = driver["new_player"](s)
                 driver["close_player"](s, other)
                 driver["focus_window"](s, owner)
@@ -86,7 +89,7 @@ def constrained_panels(binary, movie):
                 drag("end", dx)
                 outer = resize(1200)
                 widths((342, 516, 342))
-                assert disk() == saved
+                check(disk() == saved, f"escape-cancelled drag wrote disk: {disk()}")
                 outer = resize(900)
                 widths(before)
                 # Release at the origin, both with and without a preview.
@@ -97,14 +100,14 @@ def constrained_panels(binary, movie):
                         widths(during)
                     drag("end")
                     widths(before)
-                    assert disk() == saved
+                    check(disk() == saved, f"zero-delta drag wrote disk: {disk()}")
                 drag("start")
                 drag("move", dx)
                 widths(during)
                 outer = resize(1200)
                 drag("end", dx)
                 wide = widths((342, 516, 342))
-                assert disk() == saved
+                check(disk() == saved, f"resize-cancelled drag wrote disk: {disk()}")
                 outer = resize(900)
                 widths(before)
                 # Returning to the original window size cannot revive a stale drag.
@@ -117,7 +120,7 @@ def constrained_panels(binary, movie):
                 widths(before)
                 drag("end", dx)
                 widths(before)
-                assert disk() == saved
+                check(disk() == saved, f"stale drag wrote disk: {disk()}")
                 drag("start")
                 drag("move", dx)
                 widths(during)
@@ -125,9 +128,10 @@ def constrained_panels(binary, movie):
                 widths(during)
                 outer = resize(1200)
                 actual = widths(committed)
-                assert s.get_prop("pause") == "yes" and s.media_is_ready(movie)
+                check(s.get_prop("pause") == "yes" and s.media_is_ready(movie),
+                      "splitter drag disturbed playback")
                 expected = {**saved, side: saved[side].replace(b"342", b"257")}
-                assert disk() == expected, disk()
+                check(disk() == expected, f"unexpected committed layout on disk: {disk()}")
                 if side == "files":
                     # Fullscreen hides the panels without reassigning the
                     # space reserved for each edge in the normal window.
@@ -145,17 +149,19 @@ def constrained_panels(binary, movie):
                             return full
 
                     full = wait(filled, bool, "fullscreen without docked panels")
-                    assert not json.loads(reply(s, "panel-state"))["native"]
-                    assert disk() == expected
+                    check(not json.loads(reply(s, "panel-state"))["native"],
+                          "native panels remained visible in fullscreen")
+                    check(disk() == expected, f"fullscreen altered saved layout: {disk()}")
                     driver["key"](s, "f")
                     wait(lambda: reply(s, "state"), lambda r: " fullscreen=false " in r, "exit fullscreen")
                     wait(s.query_ui_json, lambda u: u["window"] == normal, "restored window size")
                     widths(committed)
-                    assert s.get_prop("pause") == "yes" and s.media_is_ready(movie)
-                    assert disk() == expected
+                    check(s.get_prop("pause") == "yes" and s.media_is_ready(movie),
+                          "fullscreen transition disturbed playback")
+                    check(disk() == expected, f"exiting fullscreen altered saved layout: {disk()}")
                     print(f"PASS: fullscreen {full} returned to {normal} and {actual}")
                 driver["close_last_window"](s, "splitter release")
-            assert disk() == expected
+            check(disk() == expected, f"layout changed on shutdown: {disk()}")
             print(f"PASS: {side} start={initial} drag={preview} cancel={cancelled} wide={wide} committed={actual}"
                   f" outer={start_bounds} expanded={outer}")
 
@@ -180,16 +186,20 @@ def native_panels(s, movie):
         x, y, _, h = grip(name, mode)
         tx, ty = target
         for step, a, b in (("start", x + 25, y + h / 2), ("move", tx, ty), ("end", tx, ty)):
-            assert reply(s, f"drag-{step} {a} {b}") == "ok"
+            res = reply(s, f"drag-{step} {a} {b}")
+            check(res == "ok", f"drag-{step} failed: {res}")
             time.sleep(0.16)
 
     def open_tab(name):
-        assert reply(s, "sidebar " + ("browse" if name == "files" else "playlist"))
+        target = "browse" if name == "files" else "playlist"
+        res = reply(s, f"sidebar {target}")
+        check(res == target, f"sidebar {target} failed: {res}")
         time.sleep(0.25)
         frame(name)
 
     def click(x, y):
-        assert "failed" not in reply(s, f"click {x} {y}")
+        res = reply(s, f"click {x} {y}")
+        check(bool(res) and "failed" not in res and "error" not in res, f"click failed: {res}")
         time.sleep(0.20)
 
     def detach(name):
@@ -203,12 +213,14 @@ def native_panels(s, movie):
         click(dx + dw / 2, dy + dh / 2)
         wait(panels, lambda ps: ps[name]["mode"] == "window" and ps[name]["header"][1] < 8,
              name + " child window")
-        assert reply(s, f"panel-window {name} key down").endswith("true")
+        res = reply(s, f"panel-window {name} key down")
+        check(res.endswith("true"), f"panel-window {name} key down failed: {res}")
         time.sleep(0.15)
 
     def reattach(name):
         x, y, w, h = frame(name, "window")
-        assert reply(s, f"panel-window {name} click {x + w - 60} {y + h / 2}").endswith("true")
+        res = reply(s, f"panel-window {name} click {x + w - 60} {y + h / 2}")
+        check(res.endswith("true"), f"panel-window {name} reattach click failed: {res}")
         time.sleep(0.3)
         frame(name)
 
@@ -219,7 +231,7 @@ def native_panels(s, movie):
     time.sleep(0.4)
     open_tab("files")
     start = panels()
-    assert not start["playlist"]["active"], start
+    check(not start["playlist"]["active"], f"playlist unexpectedly active: {start}")
     for name in ("files", "playlist"):
         open_tab(name)
         for edge, pt in (("top", (570, 10)), ("left", (10, 345)),
@@ -231,22 +243,27 @@ def native_panels(s, movie):
         s.resize(480, 320)
         time.sleep(0.35)
         x, y, w, h = frame(name, edge="bottom")
-        assert 0 <= x < x + w <= 481 and w > 470 and 96 <= y < y + h <= 321, panels()
-        assert sum(p["active"] for p in panels().values()) == 1, panels()
+        check(0 <= x < x + w <= 481 and w > 470 and 96 <= y < y + h <= 321,
+              f"narrow layout bounds out of range: {panels()}")
+        check(sum(p["active"] for p in panels().values()) == 1,
+              f"expected one active narrow panel: {panels()}")
         # Select the other tab and return, without changing wide placements.
         other = "playlist" if name == "files" else "files"
         tabs = {k: p["tab"] for k, p in panels().items()}
-        assert tabs["files"][0] < tabs["playlist"][0], tabs
+        check(tabs["files"][0] < tabs["playlist"][0], f"unexpected tab order: {tabs}")
         for selected in (other, name):
             tx, ty, tw, th = tabs[selected]
             click(tx + tw / 2, ty + th / 2)
             frame(selected, edge="bottom")
-            assert {k: p["tab"] for k, p in panels().items()} == tabs, panels()
+            check({k: p["tab"] for k, p in panels().items()} == tabs,
+                  f"tab geometry changed: {panels()}")
         s.resize(1200, 760)
         time.sleep(0.25)
         drag(name, (10, 320) if name == "files" else (1192, 320), "float")
         frame(name, edge="left" if name == "files" else "right")
-    assert all(p["active"] for p in panels().values())
+    ps = panels()
+    check(set(ps) == {"files", "playlist"} and all(p["active"] for p in ps.values()),
+          f"expected both native panels active: {ps}")
     # Local auto-continue rows start collapsed. Expose both fixture videos
     # before using End in the detached window with an empty manual queue.
     x, y, w, h = frame("playlist")
@@ -258,17 +275,20 @@ def native_panels(s, movie):
     driver["key"](s, "tab")
     wait(panels, lambda ps: list(ps) == ["files"] and ps["files"]["mode"] == "window",
          "detached Files survives hiding the player group")
-    assert reply(s, "panel-window files key down").endswith("true")
+    res = reply(s, "panel-window files key down")
+    check(res.endswith("true"), f"detached files key down failed: {res}")
     driver["focus_test_window"](s)
     before = s.query_ui_json()["renders"]
     driver["key"](s, "tab")
     wait(s.query_ui_json, lambda u: u["directory_open"] and u["renders"] > before,
          "player group painted again")
     detach("playlist")
-    assert all(p["mode"] == "window" for p in panels().values())
+    ps = panels()
+    check(set(ps) == {"files", "playlist"} and all(p["mode"] == "window" for p in ps.values()),
+          f"expected both native panels detached: {ps}")
     # A navigation key alone must not change playback. Enter in the child
     # should load the selected sibling in the existing player.
-    assert s.get_prop("pause") == "yes"
+    check(s.get_prop("pause") == "yes", "detaching panels unpaused playback")
     # The file list can start with a parent-directory row. Select both
     # test videos relative to the end of the list.
     for name, keys, expected in (
@@ -276,19 +296,23 @@ def native_panels(s, movie):
         ("files", ("end", "up", "enter"), movie),
     ):
         for k in keys:
-            assert reply(s, f"panel-window {name} key {k}").endswith("true")
+            res = reply(s, f"panel-window {name} key {k}")
+            check(res.endswith("true"), f"panel-window {name} key {k} failed: {res}")
         wait(lambda: s.media_is_ready(expected), bool, f"detached {name} switched the player")
         s.send("mpv set pause yes")
         wait(lambda: s.get_prop("pause"), lambda value: value == "yes", "pause selected video")
     reattach("playlist")
     reattach("files")
-    assert frame("files")[0] < 10 and frame("playlist")[0] > 600
-    assert s.get_prop("pause") == "yes", "list navigation changed playback"
+    check(frame("files")[0] < 10 and frame("playlist")[0] > 600,
+          "reattached native panels returned to unexpected sides")
+    check(s.get_prop("pause") == "yes", "list navigation changed playback")
     x, y, w, h = frame("files")
     click(x + w - 17, y + h / 2)
     wait(panels, lambda ps: list(ps) == ["playlist"], "independent close")
     open_tab("files")
-    assert panels()["files"]["edge"] == "left" and panels()["playlist"]["edge"] == "right"
+    ps = panels()
+    check(ps["files"]["edge"] == "left" and ps["playlist"]["edge"] == "right",
+          f"reopened panel edges changed: {ps}")
     print("PASS: native files and playlist, four edges each, floating, narrow layout, "
           "two detached windows, keyboard and media switch, reattachment, group hide/show and independent close/reopen")
 
@@ -301,13 +325,15 @@ def exercise(s, examples, movie):
         return next((d for d in state()["docs"] if d["mount"] == mount), None)
 
     def click(x, y):
-        assert "failed" not in reply(s, f"click {x} {y}")
+        res = reply(s, f"click {x} {y}")
+        check(bool(res) and "failed" not in res and "error" not in res, f"click failed: {res}")
         time.sleep(0.16)
 
     def drag(x, y, tx, ty):
         for step, a, b in (("start", x, y), ("move", (x + tx) / 2, (y + ty) / 2),
                            ("move", tx, ty), ("end", tx, ty)):
-            assert reply(s, f"drag-{step} {a} {b}") == "ok"
+            res = reply(s, f"drag-{step} {a} {b}")
+            check(res == "ok", f"drag-{step} failed: {res}")
             time.sleep(0.10)
 
     def key(k):
@@ -339,7 +365,7 @@ def exercise(s, examples, movie):
     for k in ["a", "space", "b", "enter", "c", f"{mod}-z", f"{mod}-shift-z", f"{mod}-enter"]:
         key(k)
     wait(note, lambda d: d["bytes"] == 5 and d["accepted"] == d["revision"], "stored submission")
-    assert s.get_prop("pause") == "yes", "editor leaked a playback shortcut"
+    check(s.get_prop("pause") == "yes", "editor leaked a playback shortcut")
     click(x + 42, y + h + 23)
     wait(note, lambda d: d["bytes"] == 22, "gesture-bound divider insertion")
 
@@ -354,10 +380,12 @@ def exercise(s, examples, movie):
         return wait(note, lambda d: d["bounds"][0] < 40, "detached editor painted")
 
     child = detach_notes()
-    assert child["session"] == session and child["bytes"] == 22
+    check(child["session"] == session and child["bytes"] == 22,
+          f"detached notes lost session or bytes: {child}")
+
     def child_event(command):
         result = reply(s, f"panel-window {mount} {command}")
-        assert result.endswith("true"), (command, result)
+        check(result.endswith("true"), f"panel-window {mount} {command} failed: {result}")
         time.sleep(0.18)
     child_event("click 55 103")
     child_event("key d")
@@ -376,7 +404,7 @@ def exercise(s, examples, movie):
         x, y, w, h = note()["bounds"]
         drag(x + 28, y - 63, tx, ty)
         wait(state, lambda a: a["panels"][0]["edge"] == edge, edge)
-        assert note()["session"] == session
+        check(note()["session"] == session, f"session changed after docking to {edge}")
     x, y, w, h = note()["bounds"]
     drag(x - 18, y + 25, x - 90, y + 25)
     wait(note, lambda d: d["bounds"][2] > w + 40, "resize splitter")
@@ -392,52 +420,59 @@ def exercise(s, examples, movie):
     s.send("mpv seek 2 absolute+exact")
     s.send("panel-open example.text-preview text-preview")
     s.wait_for("[iris/control] panel-state ")
+
     def output():
         return next((d for d in state()["docs"] if d["mount"] not in (mount, 0)), None)
     other = wait(output, lambda d: d and d["revision"] == 1 and d["bounds"][2] > 0, "output")
-    assert any(d["mount"] == 0 for d in state()["docs"]), "missing sidebar session"
+    check(any(d["mount"] == 0 for d in state()["docs"]), "missing sidebar session")
     ox, oy, _, _ = other["bounds"]
     click(ox + 15, oy - 58)
     wait(output, lambda d: d["revision"] == 2 and d["bytes"] > other["bytes"], "append")
     click(ox + 75, oy - 58)
     wait(output, lambda d: d["revision"] == 3, "splice")
-    assert note()["session"] == session and note()["bytes"] == 23
+    check(note()["session"] == session and note()["bytes"] == 23,
+          "output panel edits disturbed notes session")
     x, y, w, h = note()["bounds"]
+    expected_ids = {mount, other["mount"]}
     # The same mount must survive collapse and becoming an inactive tab.
     click(x + w - 32, y - 63)
     wait(state, lambda a: any(p["id"] == mount and p["collapsed"] for p in a["panels"]), "collapse")
     s.send("panel-open example.notes notes")
-    wait(state, lambda a: not any(p["collapsed"] for p in a["panels"]), "expand")
+    wait(state, lambda a: {p["id"] for p in a["panels"]} == expected_ids
+         and not any(p["collapsed"] for p in a["panels"]), "expand")
     # The model may have expanded before the next native frame is painted.
     time.sleep(0.25)
     drag(x + 30, y - 63, 500, height - 8)
-    wait(state, lambda a: all(p["edge"] == "bottom" for p in a["panels"]), "tab group")
+    wait(state, lambda a: {p["id"] for p in a["panels"]} == expected_ids
+         and all(p["edge"] == "bottom" for p in a["panels"]), "tab group")
     tabbed = wait(note, lambda d: d["bounds"][1] > height / 2, "tab contents")
     tx, ty, _, _ = tabbed["bounds"]
     # Tabs replace the title and keep mount order: the notes tab, then the output tab.
     click(tx + 85, ty - 63)
     wait(state, lambda a: a["panels"][-1]["id"] == other["mount"], "switch tab")
-    assert output()["revision"] == 3
+    check(output()["revision"] == 3, "output panel revision changed on tab switch")
     click(tx + 18, ty - 63)
     wait(state, lambda a: a["panels"][-1]["id"] == mount, "return to editor")
     time.sleep(0.18)
     drag(tx + 18, ty - 63, width - 8, 300)
     wait(note, lambda d: d["bounds"][0] > 650, "leave group")
-    assert note()["session"] == session and note()["bytes"] == 23
+    check(note()["session"] == session and note()["bytes"] == 23,
+          "leaving tab group altered notes session")
     x, y, w, h = note()["bounds"]
     click(x + w + 1, y - 63)
     wait(state, lambda a: len(a["panels"]) == 1, "close editor")
     mount = open_notes()
     restored = wait(note, lambda d: d and d["bytes"] == 23 and d["bounds"][2] > 0, "reload saved note")
-    assert restored["session"] != session and restored["bounds"][2] == w
+    check(restored["session"] != session and restored["bounds"][2] == w,
+          f"reopened notes had wrong session or width: {restored}")
     # The output is still visible in the player. Tab in the one-field child
     # must keep its own input mounted in the child's dispatch tree.
     detach_notes()
     child_event("click 55 103")
     child_event("key tab")
-    assert note()["focused"], "Tab left the detached editor for the player"
+    check(note()["focused"], "Tab left the detached editor for the player")
     child_event("key shift-tab")
-    assert note()["focused"], "Shift-Tab left the detached editor for the player"
+    check(note()["focused"], "Shift-Tab left the detached editor for the player")
     child_event("key e")
     wait(note, lambda d: d["bytes"] == 24, "detached input after Tab and Shift-Tab")
     x, y, w, h = reattach_notes()["bounds"]
@@ -446,13 +481,13 @@ def exercise(s, examples, movie):
     wait(note, lambda d: d["bytes"] == 25, "input after reattachment")
     click(x + w + 1, y - 63)
     wait(state, lambda a: a["confirm"], "dirty close guard")
-    assert note()["bytes"] == 25
+    check(note()["bytes"] == 25, "dirty close guard dropped draft bytes")
     key("escape")
     wait(state, lambda a: not a["confirm"], "cancel dirty close")
     wait(note, lambda d: d and d["focused"] and d["bytes"] == 25, "editor focus after cancellation")
     key("space")
     wait(note, lambda d: d["bytes"] == 26, "first key edits the retained draft")
-    assert s.get_prop("pause") == "yes", "Space escaped the close confirmation"
+    check(s.get_prop("pause") == "yes", "Space escaped the close confirmation")
     key(f"{mod}-enter")
     wait(note, lambda d: d["accepted"] == d["revision"], "save after cancellation")
     click(x + w + 1, y - 63)
@@ -469,6 +504,10 @@ def main():
     parser.add_argument("--examples", type=Path, default=Path("target/plugin-v2/examples"))
     parser.add_argument("--constrained", action="store_true", help="Only check constrained splitters")
     args = parser.parse_args()
+    try:
+        driver["require_frozen_checkout"]("test-panel-windows.py")
+    except ValueError as error:
+        parser.error(str(error))
     with tempfile.TemporaryDirectory() as tmp:
         movie = Path(tmp) / "sample.mp4"
         subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
@@ -480,8 +519,10 @@ def main():
             return
         with Session(args.bin.resolve()) as session:
             native_panels(session, movie)
+            driver["close_last_window"](session, "native-panels")
         with Session(args.bin.resolve()) as session:
             exercise(session, args.examples, movie)
+            driver["close_last_window"](session, "wasm-panels")
 
 
 if __name__ == "__main__":

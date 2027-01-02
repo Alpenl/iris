@@ -307,6 +307,7 @@ def exercise(binary, root):
             results["dates"] = sort_by_date(s, paths)
             results["long"] = long_image(s, root / "detail/tall.png")
             results["alpha"] = backgrounds(s, alpha)
+            UI["close_last_window"](s, "photo-reading")
         db = Path(directory) / "annotations.json"
         check(not db.exists() or json.loads(db.read_text(encoding="utf-8")) == {},
               "rating an unreadable file marked the retained picture")
@@ -319,6 +320,10 @@ def main():
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--allow-desktop-capture", action="store_true")
     args = parser.parse_args()
+    try:
+        UI["require_frozen_checkout"]("test-photo-reading.py")
+    except ValueError as error:
+        parser.error(str(error))
     if os.name == "nt" and not args.allow_desktop_capture:
         parser.error("Windows requires --allow-desktop-capture on an isolated desktop.")
     binary = args.bin.resolve()

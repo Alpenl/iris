@@ -1,4 +1,7 @@
 """Offline counterexamples for the ordinary Windows recovery probe."""
+import contextlib
+import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -42,6 +45,40 @@ def transcript(stage, pid=42):
     return "".join(f"{pid} {row}\n" for row in STAGES[stage].splitlines())
 
 
+def repair_transcript(goal, pid=42):
+    row_id, label = {
+        "suspend": ("repair-1", "停用 demo.viewer 0.0.1"),
+        "settings": ("repair-0", "隔离损坏的 settings.toml"),
+        "layout": ("repair-0", "隔离损坏的 window-layout.json"),
+    }[goal]
+    rows = [
+        *PROMPT.splitlines(),
+        "invoked startup-safe",
+        "retired prompt rejected",
+        SAFE.strip(),
+        PLAYING.strip(),
+        PAUSED.strip(),
+        "position ControlType.Slider 播放进度 0/1.5/10",
+        "open-palette ControlType.Button 命令面板 focus=True",
+        "dialog ControlType.Window 命令面板 background=hidden",
+        "palette-search ControlType.Edit 搜索命令和设置 focus=True",
+        "text 修复启动",
+        "palette-repairs ControlType.Button 检查并修复启动问题 focus=True",
+        "dialog ControlType.Window 检查并修复启动问题 background=hidden",
+        "palette-search ControlType.Edit 搜索命令和设置 focus=True",
+        f"text {label}",
+        f"{row_id} ControlType.Button {label} focus=True",
+        "dialog ControlType.Window 核对修复 background=hidden",
+        "palette-cancel ControlType.Button 取消 focus=True",
+        "palette-apply ControlType.Button 确认修复 focus=True",
+        "media-status ControlType.StatusBar 已修复。请退出后正常启动。 observed",
+        SAFE.strip(),
+        PAUSED.strip(),
+        "nodes removed",
+    ]
+    return "".join(f"{pid} {row}\n" for row in rows)
+
+
 class RecoveryReceipts(unittest.TestCase):
     def test_repair_checks_the_owned_list_and_the_confirmation_document(self):
         script = probe.repair_helper()
@@ -52,6 +89,33 @@ class RecoveryReceipts(unittest.TestCase):
         self.assertIn("Test-IrisStatus 'media-status' '已修复。请退出后正常启动。'", script)
         self.assertIn("Test-IrisRange 'position' 1.5 $true", script)
         self.assertNotIn("Start-Sleep -Seconds", script)
+        for forbidden in ("RootElement", "FromPoint", "SendKeys", "SetForegroundWindow",
+                          "Start-Process", "Get-Process", "IRIS_UIA_LIVE =", "Invoke-ProfileButton"):
+            self.assertNotIn(forbidden, script)
+        for check in ("GetProcessById([int]$env:IRIS_UIA_PID)", "$player.MainWindowHandle -ne $handle",
+                      "$node.Current.ProcessId -ne $player.Id", "$window.Current.ProcessId -ne $player.Id",
+                      "Active($handle, $player.Id)", "$id -cnotin 'transport','startup-safe'"):
+            self.assertIn(check, script)
+        self.assertLess(len(subprocess.list2cmdline([script]).encode("utf-16-le")) // 2, 31000)
+        with patch.object(probe.profile, "helper", return_value="changed helper"):
+            with self.assertRaises(RuntimeError):
+                probe.repair_helper()
+
+    def test_validate_repair_requires_complete_ordered_steps_and_never_raises_index_error(self):
+        for goal, (row_id, label) in (
+            ("suspend", ("repair-1", "停用 demo.viewer 0.0.1")),
+            ("settings", ("repair-0", "隔离损坏的 settings.toml")),
+            ("layout", ("repair-0", "隔离损坏的 window-layout.json")),
+        ):
+            report = repair_transcript(goal, pid=42)
+            probe.validate_repair(42, goal, report)
+            self.assertIn(f"42 {row_id} ControlType.Button {label} focus=True\n", report)
+            for bad in ("", "42 nodes removed\n", report.replace("42 ", "7 ", 1),
+                        report.replace("已修复。请退出后正常启动。", "未修复", 1)):
+                with self.subTest(goal=goal, bad=bad[:32]), self.assertRaises(RuntimeError):
+                    probe.validate_repair(42, goal, bad)
+        with self.assertRaises(RuntimeError):
+            probe.validate_repair(42, "unknown", repair_transcript("suspend", pid=42))
 
     def test_ordered_observations_belong_to_one_player(self):
         for stage in STAGES:
@@ -332,6 +396,159 @@ class RecoveryProfile(unittest.TestCase):
         self.player.wait.return_value = 1
         with self.assertRaisesRegex(RuntimeError, "abnormal player exit"):
             self.driver.window("cancel")
+
+    def _simulate_repair_goal(self, goal, *, mutate=None):
+        selected = self.driver.selected
+        if goal == "suspend":
+            selection = selected / "plugins" / "demo.viewer.json"
+            data = json.loads(selection.read_text(encoding="ascii"))
+            data["suspended"] = True
+            selection.write_text(json.dumps(data), encoding="ascii")
+        elif goal == "settings":
+            quarantine = selected / "recovery-1"
+            quarantine.mkdir(exist_ok=True)
+            (selected / "settings.toml").rename(quarantine / "settings.toml")
+        elif goal == "layout":
+            quarantine = selected / "recovery-2"
+            quarantine.mkdir(exist_ok=True)
+            (selected / "window-layout.json").rename(quarantine / "window-layout.json")
+        if mutate:
+            mutate(goal, selected)
+
+    def test_repair_suspends_plugin_preserves_originals_and_verifies_profile(self):
+        self.prepare_window()
+        goals = []
+
+        def fake_command(args, root, env, timeout):
+            goal = env["IRIS_UIA_REPAIR"]
+            goals.append(goal)
+            self._simulate_repair_goal(goal)
+            self.player.poll.return_value = 0
+            return repair_transcript(goal, pid=42)
+
+        self.command.side_effect = fake_command
+        self.verify.side_effect = [
+            b"iris-next-dev: selected profile preferences or layout cannot be read\n",
+            b"iris-next: profile verified\n",
+        ]
+        self.driver.repair()
+        self.assertEqual(goals, ["suspend", "settings", "layout"])
+        self.assertEqual((self.driver.selected / "work.txt").read_bytes(), b"keep")
+        saved, = self.driver.selected.glob("recovery-*/settings.toml")
+        self.assertEqual(saved.read_bytes(), b"[broken")
+        self.assertFalse((self.driver.selected / "settings.toml").exists())
+        saved_layout, = self.driver.selected.glob("recovery-*/window-layout.json")
+        self.assertEqual(saved_layout.read_bytes(), b"{")
+        self.assertFalse((self.driver.selected / "window-layout.json").exists())
+        self.player.kill.assert_not_called()
+
+    def test_repair_rejects_empty_truncated_timeout_nonzero_residue_and_tampered_files(self):
+        # Empty output, last-line-only output, non-zero exit, and wait timeout all fail with RuntimeError.
+        for label, cmd_result, wait_result, pattern in (
+            ("empty", "", 0, "missing or duplicated Windows UIA observations"),
+            ("truncated", "42 nodes removed\n", 0, "missing or duplicated Windows UIA observations"),
+            ("nonzero", repair_transcript("suspend", pid=42), 1, "repair window failed to close"),
+            ("timeout", repair_transcript("suspend", pid=42),
+             subprocess.TimeoutExpired("player.exe", 3), "repair suspend player timed out"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temp:
+                self.root = Path(temp).resolve()
+                env = probe.profile.base.environment("windows", self.root, dict(SYSTEMROOT="Windows"))
+                self.driver = probe.Recovery(self.root / "player.exe", self.root, env)
+                self.marker = self.driver.selected / "startup-attempts"
+                self.settings = self.driver.selected / "settings.toml"
+                self.prepare_window()
+                self.command.return_value = cmd_result
+                if isinstance(wait_result, Exception):
+                    self.player.wait.side_effect = [wait_result, 0]
+                else:
+                    self.player.wait.return_value = wait_result
+                with self.assertRaisesRegex(RuntimeError, pattern):
+                    self.driver.repair()
+                self.player.kill.assert_called_once_with()
+
+        # Leftover iris-next-dev-* directory fails closed after repair closes.
+        with tempfile.TemporaryDirectory() as temp:
+            self.root = Path(temp).resolve()
+            env = probe.profile.base.environment("windows", self.root, dict(SYSTEMROOT="Windows"))
+            self.driver = probe.Recovery(self.root / "player.exe", self.root, env)
+            self.marker = self.driver.selected / "startup-attempts"
+            self.settings = self.driver.selected / "settings.toml"
+            self.prepare_window()
+
+            def leak_dir(_args, _root, env, _timeout):
+                self._simulate_repair_goal(env["IRIS_UIA_REPAIR"])
+                (self.root / "iris-next-dev-leak").mkdir()
+                self.player.poll.return_value = 0
+                return repair_transcript(env["IRIS_UIA_REPAIR"], pid=42)
+
+            self.command.side_effect = leak_dir
+            with self.assertRaisesRegex(RuntimeError, "unreleased temporary profile"):
+                self.driver.repair()
+
+        # Touching work.txt or settings.toml during suspend fails closed.
+        for tamper_kind, pattern in (("work", "work changed"), ("settings", "suspension touched settings")):
+            with self.subTest(tamper=tamper_kind), tempfile.TemporaryDirectory() as temp:
+                self.root = Path(temp).resolve()
+                env = probe.profile.base.environment("windows", self.root, dict(SYSTEMROOT="Windows"))
+                self.driver = probe.Recovery(self.root / "player.exe", self.root, env)
+                self.marker = self.driver.selected / "startup-attempts"
+                self.settings = self.driver.selected / "settings.toml"
+                self.prepare_window()
+
+                def mutate(goal, selected):
+                    if goal == "suspend" and tamper_kind == "work":
+                        (selected / "work.txt").write_bytes(b"corrupted")
+                    elif goal == "suspend" and tamper_kind == "settings":
+                        (selected / "settings.toml").write_bytes(b"rewritten")
+
+                def fake_cmd(_args, _root, env, _timeout):
+                    self._simulate_repair_goal(env["IRIS_UIA_REPAIR"], mutate=mutate)
+                    self.player.poll.return_value = 0
+                    return repair_transcript(env["IRIS_UIA_REPAIR"], pid=42)
+
+                self.command.side_effect = fake_cmd
+                with self.assertRaisesRegex(RuntimeError, pattern):
+                    self.driver.repair()
+
+    def test_exercise_and_run_cover_full_sequence_identity_guard_and_platform_check(self):
+        self.simulate_start()
+        identity = (self.driver.selected / "profile.id").read_bytes()
+        events = []
+        with patch.object(self.driver, "fail_twice", return_value=identity), \
+                patch.object(probe.profile.base, "write_clip") as clip, \
+                patch.object(self.driver, "repair", side_effect=lambda: events.append("repair")), \
+                patch.object(self.driver, "window", side_effect=lambda st: events.append(st)):
+            self.driver.exercise()
+        clip.assert_called_once_with(self.root / "clip.y4m")
+        self.assertEqual(events, ["cancel", "safe", "cli", "repair", "retry", "reopen"])
+
+        # Changing profile.id mid-recovery fails closed.
+        def tamper_identity(stage):
+            if stage == "safe":
+                (self.driver.selected / "profile.id").write_bytes(b"different-id\n")
+
+        with patch.object(self.driver, "fail_twice", return_value=identity), \
+                patch.object(probe.profile.base, "write_clip"), \
+                patch.object(self.driver, "repair"), \
+                patch.object(self.driver, "window", side_effect=tamper_identity):
+            with self.assertRaisesRegex(RuntimeError, "changed the selected identity"):
+                self.driver.exercise()
+
+        # probe.run() rejects non-Windows and invokes Recovery.exercise() on win32.
+        binary = self.root / "player.exe"
+        binary.write_bytes(b"mz")
+        with patch.object(probe.sys, "platform", "darwin"):
+            with self.assertRaisesRegex(RuntimeError, "Windows desktop"):
+                probe.run(binary)
+        out = io.StringIO()
+        with patch.object(probe.sys, "platform", "win32"), \
+                patch.object(probe.profile.base, "environment", return_value={"SYSTEMROOT": "Windows"}), \
+                patch.object(probe.Recovery, "exercise") as exercise_mock, \
+                contextlib.redirect_stdout(out):
+            probe.run(binary)
+        exercise_mock.assert_called_once_with()
+        self.assertIn("Verified two failed starts", out.getvalue())
 
 
 if __name__ == "__main__":
