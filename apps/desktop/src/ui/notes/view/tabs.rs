@@ -13,7 +13,7 @@ use gpui::{Context, Entity, Subscription, Task, prelude::*};
 use iris_data::db::DbError;
 use iris_editor::{Editor, EditorEvent, Selection};
 use iris_plugin_host::highlights::NoteTarget;
-use std::{collections::VecDeque, rc::Rc, sync::Arc, time::Duration};
+use std::{collections::VecDeque, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 pub(super) const LIMIT: usize = 256 * 1024;
 const PAUSE: Duration = Duration::from_millis(800);
@@ -21,6 +21,19 @@ const PAUSE: Duration = Duration::from_millis(800);
 pub(super) struct FlushWaiter {
     reply: oneshot::Sender<bool>,
     failed: bool,
+}
+
+impl FlushWaiter {
+    pub(super) fn channel() -> (Self, oneshot::Receiver<bool>) {
+        let (reply, answer) = oneshot::channel();
+        (
+            Self {
+                reply,
+                failed: false,
+            },
+            answer,
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,12 +56,41 @@ impl FlushState {
         let waiting = self.waiting?;
         Some(waiting && !failed && !self.any_exposed)
     }
+
+    pub(super) fn answer(self, flushes: &mut Vec<FlushWaiter>) {
+        if self.verdict(false).is_some() {
+            for waiter in flushes.drain(..) {
+                let stored = self.verdict(waiter.failed).unwrap_or(false);
+                _ = waiter.reply.send(stored);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
 pub(super) struct Frame {
     pub jpeg: Arc<Vec<u8>>,
     pub sha: String,
+    pub revision: u64,
+    pub inserted: Range<usize>,
+}
+
+impl Frame {
+    /// A digest identifies the file, not one occurrence in the editor. Only
+    /// the exact fragment we inserted is ours to remove, never a later edit.
+    pub(super) fn retraction(
+        &self,
+        doc: &str,
+        revision: u64,
+        composing: bool,
+    ) -> Option<Range<usize>> {
+        if composing || revision != self.revision {
+            return None;
+        }
+        let fragment = doc.get(self.inserted.clone())?;
+        let range = text::reference(fragment, &self.sha)?;
+        Some(self.inserted.start + range.start..self.inserted.start + range.end)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,12 +144,25 @@ pub(super) fn finish_frame(
     frames: &mut VecDeque<Frame>,
     attaching: Option<&str>,
     ok: bool,
-) -> Option<String> {
+    flushes: &mut [FlushWaiter],
+) -> Option<Frame> {
     let sha = attaching?;
-    if let Some(at) = frames.iter().position(|f| f.sha == sha) {
-        frames.remove(at);
+    let frame = frames
+        .iter()
+        .position(|f| f.sha == sha)
+        .and_then(|at| frames.remove(at));
+    if ok {
+        return None;
     }
-    (!ok).then(|| sha.to_owned())
+    // A successful checkpoint of the remaining text cannot recover the picture.
+    fail_flushes(flushes);
+    frame
+}
+
+fn fail_flushes(flushes: &mut [FlushWaiter]) {
+    for waiter in flushes {
+        waiter.failed = true;
+    }
 }
 
 pub(super) fn step(at: usize, count: usize, back: bool) -> usize {
@@ -489,7 +544,14 @@ impl NotesView {
         done: JobOutcome,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tab_mut(id) else { return };
+        let Some(at) = self.tab_pos(id) else { return };
+        let tab = &mut self.tabs[at];
+        let failed_frame = finish_frame(
+            &mut tab.frames,
+            attaching.as_deref(),
+            done.is_ok(),
+            &mut self.flushes,
+        );
         match &done {
             Ok(_) => tab.progress.done(true),
             Err(store::SaveError { kept: Some(_), .. }) => tab.progress.done_with_checkpoint(),
@@ -498,7 +560,6 @@ impl NotesView {
         match done {
             Ok(SavedDone::Kept(key)) => {
                 tab.key = key;
-                finish_frame(&mut tab.frames, attaching.as_deref(), true);
                 if let Some(sha) = attaching.filter(|_| self.active == Some(id)) {
                     self.pictures.forget(&sha, cx);
                     self.sync_pictures(cx);
@@ -531,9 +592,9 @@ impl NotesView {
                 if let Some(kept_key) = kept {
                     tab.key = kept_key;
                 }
-                if let Some(sha) = finish_frame(&mut tab.frames, attaching.as_deref(), false) {
+                if let Some(frame) = failed_frame {
                     tab.closing = false;
-                    self.retract(id, sha, cx);
+                    self.retract(id, &frame, cx);
                 } else if job == Job::Save && matches!(error, DbError::Corrupt) {
                     tab.damaged = true;
                     self.select(id, cx);
@@ -569,36 +630,42 @@ impl NotesView {
         }
     }
 
-    fn retract(&mut self, id: u64, sha: String, cx: &mut Context<Self>) {
-        if let Some(editor) = self.tab(id).map(|tab| tab.editor.clone()) {
-            let changed = editor.update(cx, |e, cx| {
-                if let Some(range) = text::reference(e.text(), &sha) {
-                    let before = e.revision();
-                    e.replace(range, "", cx);
-                    e.revision() != before
-                } else {
-                    false
-                }
-            });
-            if changed {
-                let (rev, committed) = {
-                    let e = editor.read(cx);
-                    (e.revision(), e.committed_text().into_owned())
-                };
-                let edited = if let Some(tab) = self.tab_mut(id) {
-                    let edited = tab.progress.edited(rev);
-                    tab.reading = Reading::of(&committed);
-                    // Immediately queue a checkpoint for the retracted text so
-                    // `drive()` scrubs any previously stored broken link now.
-                    tab.progress.want(Job::Keep);
-                    edited
-                } else {
-                    false
-                };
-                if edited {
-                    self.bump_content();
-                }
+    fn retract(&mut self, id: u64, frame: &Frame, cx: &mut Context<Self>) {
+        let Some(editor) = self.tab(id).map(|tab| tab.editor.clone()) else {
+            return;
+        };
+        let changed = editor.update(cx, |e, cx| {
+            if let Some(range) = frame.retraction(e.text(), e.revision(), e.is_composing()) {
+                let before = e.revision();
+                e.replace(range, "", cx);
+                e.revision() != before
+            } else {
+                false
             }
+        });
+        if !changed {
+            return self.warn_l(
+                "画面没能存下来，已保留笔记原文。请检查图片链接。",
+                "The picture could not be stored. Your text was kept. Check the image link.",
+                cx,
+            );
+        }
+        let (rev, committed) = {
+            let e = editor.read(cx);
+            (e.revision(), e.committed_text().into_owned())
+        };
+        let edited = if let Some(tab) = self.tab_mut(id) {
+            let edited = tab.progress.edited(rev);
+            tab.reading = Reading::of(&committed);
+            // Immediately queue a checkpoint for the retracted text so
+            // `drive()` scrubs any previously stored broken link now.
+            tab.progress.want(Job::Keep);
+            edited
+        } else {
+            false
+        };
+        if edited {
+            self.bump_content();
         }
         self.warn_l(
             "画面没能存下来，只留下了时间。",
@@ -624,9 +691,7 @@ impl NotesView {
     }
 
     pub(super) fn mark_flush_failed(&mut self) {
-        for waiter in &mut self.flushes {
-            waiter.failed = true;
-        }
+        fail_flushes(&mut self.flushes);
     }
 
     pub(super) fn flush_state(&self) -> FlushState {
@@ -648,11 +713,8 @@ impl NotesView {
             tab.progress.clear_failure();
         }
         self.waiting.ask_again();
-        let (reply, answer) = oneshot::channel();
-        self.flushes.push(FlushWaiter {
-            reply,
-            failed: false,
-        });
+        let (waiter, answer) = FlushWaiter::channel();
+        self.flushes.push(waiter);
         self.answer_flushes(cx);
         cx.spawn(async move |_, _| answer.await.unwrap_or(false))
     }
@@ -671,13 +733,7 @@ impl NotesView {
         exposed
             .into_iter()
             .for_each(|id| self.want(id, Job::Keep, cx));
-        let state = self.flush_state();
-        if state.verdict(false).is_some() {
-            for waiter in self.flushes.drain(..) {
-                let stored = state.verdict(waiter.failed).unwrap_or(false);
-                _ = waiter.reply.send(stored);
-            }
-        }
+        self.flush_state().answer(&mut self.flushes);
     }
 }
 

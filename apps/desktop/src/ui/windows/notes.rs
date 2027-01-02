@@ -786,8 +786,8 @@ impl Windows {
                     });
                 }
                 Self::report_notes(
-                    "有文字没能保存，笔记先不关",
-                    "Some text could not be saved, so notes stay open",
+                    "部分笔记内容未能保存，笔记先不关",
+                    "Some note content could not be saved. Notes will stay open",
                     cx,
                 );
             } else {
@@ -855,8 +855,8 @@ impl Windows {
                 }
             }
             Self::report_notes(
-                "有文字没能保存。再关一次会放弃这些文字",
-                "Some text could not be saved. Closing again discards it",
+                "部分笔记内容未能保存。再次关闭将放弃未保存的内容",
+                "Some note content could not be saved. Closing again discards unsaved changes",
                 cx,
             );
         });

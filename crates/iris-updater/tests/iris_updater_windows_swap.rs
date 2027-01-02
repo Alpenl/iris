@@ -603,6 +603,26 @@ fn windows_spawn_helper_fails_closed_when_helper_exe_missing_or_corrupt() {
 }
 
 #[test]
+fn windows_immediate_startup_error_rolls_back_even_when_shell_launch_succeeds() {
+    let _serial = lock_windows_swap_tests();
+    let fixture = WindowsSwapFixture::new(false);
+    let old_files = [("iris.exe", "old-exe"), ("unins000.exe", "uninstaller")];
+    let new_files = [("iris.exe", "new-exe"), ("new.dll", "new-dll")];
+    write_tree(&fixture.app, &old_files);
+    write_tree(&fixture.staged.payload_path, &new_files);
+    // The desktop main returns ExitCode::FAILURE on a startup error.
+    fs::write(&fixture.relaunch, "@echo off\r\nexit 1\r\n").unwrap();
+
+    let out = fixture.run_expect("dir_delta", 999_999_999, 1);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("0x00000001"), "{stderr}");
+    assert_tree(&fixture.app, &old_files);
+    assert!(!fixture.app.join("new.dll").exists());
+    assert_tree(&fixture.staged.payload_path, &new_files);
+    assert!(fixture.staged.staging_dir.join("ready.json").is_file());
+}
+
+#[test]
 fn windows_portable_relaunch_failure_rolls_back_to_previous_version_and_restores_staging() {
     let _serial = lock_windows_swap_tests();
     let mut fixture = WindowsSwapFixture::new(false);

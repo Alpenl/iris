@@ -54,35 +54,40 @@ struct PendingReply {
     action: Action,
 }
 
-/// Pause changes fence subsequent commands until both the command reply
-/// and the corresponding `PropertyChange("pause")` observation arrive, so
-/// queued motions/line seeks never dispatch against a stale paused state.
+/// A timed-out write may still execute. Wait for its reply before
+/// subscribing again so the initial observation samples the completed write.
+enum PauseWait {
+    Target(bool),
+    LateReply,
+    FreshSample,
+}
+
 struct PauseChange {
-    action: Action,
-    target: bool,
-    observed: bool,
+    wait: PauseWait,
     deadline: Instant,
 }
 
 impl PauseChange {
-    fn new(action: Action, target: bool, observed: bool, now: Instant) -> Self {
+    fn new(target: bool) -> Self {
         Self {
-            action,
-            target,
-            observed,
-            deadline: now + Duration::from_secs(3),
+            wait: PauseWait::Target(target),
+            deadline: Instant::now() + Duration::from_secs(3),
         }
     }
 
-    fn observe(&mut self, event: &Event) {
-        if let Event::PropertyChange {
-            name,
-            value: Value::Flag(paused),
-            ..
-        } = event
-            && name == "pause"
-        {
-            self.observed = *paused == self.target;
+    fn confirmed(&self, current: &Observed, event: &Event) -> bool {
+        let sample = match event {
+            Event::PropertyChange {
+                name,
+                value: Value::Flag(paused),
+                ..
+            } if name == "pause" => Some(*paused),
+            _ => None,
+        };
+        match self.wait {
+            PauseWait::Target(target) => sample.unwrap_or(current.state.paused) == target,
+            PauseWait::LateReply => false,
+            PauseWait::FreshSample => sample.is_some(),
         }
     }
 }
@@ -346,9 +351,6 @@ impl Receipts {
         if let Some(line) = &mut self.line {
             line.observe(current, event, now);
         }
-        if let Some(pause) = &mut self.pause {
-            pause.observe(event);
-        }
         self.chapter_event(event);
         self.output.observe(event, now);
         self.audio_event(event, current, now);
@@ -371,14 +373,14 @@ impl Receipts {
             match self.reply(id, error) {
                 Reply::Retire => return Err(Error::Decoder),
                 Reply::Rejected(action) => return Ok(Some(action)),
-                Reply::Resume => return Ok(self.set_paused(client, false, current)),
+                Reply::Resume => return Ok(self.set_paused(client, false)),
                 Reply::Done | Reply::Stale => {}
             }
         }
-        if self
-            .pause
-            .as_ref()
-            .is_some_and(|pause| self.pending.is_none() && pause.observed && now < pause.deadline)
+        if self.pending.is_none()
+            && let Some(pause) = &self.pause
+            && now < pause.deadline
+            && pause.confirmed(current, event)
         {
             self.pause = None;
         }
@@ -443,7 +445,7 @@ impl Receipts {
         if self.line.is_some() {
             return self.poll_line(client, current, Instant::now());
         }
-        if let Some(failed) = self.poll_pause(current, Instant::now()) {
+        if let Some(failed) = self.poll_pause(client, current, Instant::now())? {
             return Ok(Some(failed));
         }
         let serial = self.next_id();
@@ -504,9 +506,7 @@ impl Receipts {
             if failed == Action::FrameForward {
                 // The user still receives the original rejected action if
                 // the backend cannot enqueue the recovery command.
-                self.set_paused(client, true, current);
-            } else if failed == Action::Replay {
-                self.pause = None;
+                self.set_paused(client, true);
             }
             return Ok(Some(failed));
         }
@@ -533,24 +533,40 @@ impl Receipts {
         Ok(None)
     }
 
-    fn poll_pause(&mut self, current: &Observed, now: Instant) -> Option<Action> {
-        let pause = self.pause.as_ref()?;
-        if now >= pause.deadline {
-            let action = self.pause.take().unwrap().action;
-            self.pending = None;
-            if self
-                .motion
-                .as_ref()
-                .is_some_and(|motion| motion.action == Action::Replay)
-            {
-                self.motion = None;
+    fn poll_pause(
+        &mut self,
+        client: &Mpv,
+        current: &mut Observed,
+        now: Instant,
+    ) -> Result<Option<Action>, Error> {
+        let serial = self.next_id();
+        let Some(pause) = &mut self.pause else {
+            return Ok(None);
+        };
+        let timed_out = now >= pause.deadline;
+        if timed_out {
+            if !matches!(pause.wait, PauseWait::Target(_)) {
+                // No trustworthy state within the recovery budget. As for
+                // subtitle writes, retire this load rather than guess.
+                return Err(Error::Decoder);
             }
-            return Some(action);
+            self.motion = None;
+            pause.wait = PauseWait::LateReply;
+            pause.deadline = now + Duration::from_secs(3);
         }
-        if self.pending.is_none() && (pause.observed || current.state.paused == pause.target) {
-            self.pause = None;
+        if matches!(pause.wait, PauseWait::LateReply) && self.pending.is_none() {
+            // mpv coalesces changes, but sends every new subscription an
+            // initial value. Keep its id distinct from line and color ids.
+            let observer = (1 << 62) | serial;
+            client
+                .unobserve_property(current.pause_observer)
+                .and_then(|()| client.observe_property(observer, "pause", Format::Flag))
+                .map_err(|_| Error::Decoder)?;
+            current.pause_observer = observer;
+            self.last = serial;
+            pause.wait = PauseWait::FreshSample;
         }
-        None
+        Ok(timed_out.then_some(Action::Toggle))
     }
 
     fn poll_subtitle(
@@ -730,7 +746,11 @@ impl Receipts {
         // Recheck the deadline even if both the reply and the restart
         // arrived in this poll. A late receipt cannot confirm a new mark.
         if now >= motion.deadline || matches!(motion.waiting, Waiting::Rejected) {
-            self.pending = None;
+            // Replay may have already queued its resume. The pause fence
+            // still owns that write even if the seek itself timed out.
+            if self.pause.is_none() {
+                self.pending = None;
+            }
             return Ok(self.motion.take().map(|motion| motion.action));
         }
         if self.pending.is_none() && motion.settled(current) {
@@ -870,7 +890,7 @@ impl Receipts {
         }
     }
 
-    fn set_paused(&mut self, client: &Mpv, paused: bool, current: &Observed) -> Option<Action> {
+    fn set_paused(&mut self, client: &Mpv, paused: bool) -> Option<Action> {
         // Replay resumes after the seek reply. Keep later input fenced until
         // the restart event, pause observation, and this reply have arrived.
         debug_assert!(self.pending.is_none() && self.switching.is_none());
@@ -889,12 +909,7 @@ impl Receipts {
             id,
             action: Action::Toggle,
         });
-        self.pause = Some(PauseChange::new(
-            Action::Toggle,
-            paused,
-            current.state.paused == paused,
-            Instant::now(),
-        ));
+        self.pause = Some(PauseChange::new(paused));
         None
     }
 
@@ -921,15 +936,7 @@ impl Receipts {
             action
         };
         let queued = match seek_at_dispatch(resolved, observed) {
-            Action::Toggle => {
-                let target = !observed.state.paused;
-                let value = if target { "yes" } else { "no" };
-                let queued = client.command_with_reply(id, &["set", "pause", value]);
-                if queued.is_ok() {
-                    self.pause = Some(PauseChange::new(action, target, false, Instant::now()));
-                }
-                queued
-            }
+            Action::Toggle => return self.set_paused(client, !observed.state.paused),
             Action::Replay => client.command_with_reply(id, &["seek", "0", "absolute+exact"]),
             Action::Seek(at) => client.command_with_reply(
                 id,
@@ -2523,6 +2530,152 @@ mod tests {
     }
 
     #[test]
+    fn timed_out_toggle_resamples_pause_before_dispatching_the_next_toggle() {
+        let client = super::super::open(0.into()).unwrap();
+        let mut c = Observed::default();
+        let session = session_for(c.state);
+        let first = session.command(Action::Toggle).unwrap();
+        let second = session.command(Action::Toggle).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        tx.send(first).unwrap();
+        tx.send(second).unwrap();
+        let mut r = Receipts::default();
+        assert_eq!(r.dispatch(&client, &mut c, &rx), Ok(None));
+        let first_id = r.last;
+        let old = c.pause_observer;
+        let pause = |id, paused| Event::PropertyChange {
+            id,
+            name: "pause".into(),
+            value: Value::Flag(paused),
+        };
+        // Deliver mpv's actual reply but suppress the old subscription.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while r.pending.is_some() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero());
+            let event = client.wait_event(rem.as_secs_f64()).unwrap();
+            if matches!(event, Event::CommandReply { id, .. } if id == first_id) {
+                c.pump_event(&client, &mut r, event).unwrap();
+            }
+        }
+        // mpv accepted the pause but the original notification did not arrive.
+        r.pause.as_mut().unwrap().deadline = Instant::now();
+        let failure = r.dispatch(&client, &mut c, &rx).unwrap();
+        assert_eq!(failure, Some(Action::Toggle));
+        r.settle(failure);
+        assert_eq!(r.finished, [Receipt::Rejected(first)]);
+        assert_eq!(r.dispatch(&client, &mut c, &rx), Ok(None));
+        assert!(
+            r.active.is_none(),
+            "second toggle used the pre-timeout state"
+        );
+        let fresh = c.pause_observer;
+        assert_ne!(fresh, old);
+        c.pump_event(&client, &mut r, pause(old, true)).unwrap();
+        assert!(!r.ready() && !c.state.paused);
+        // The replacement subscription must produce a real initial sample
+        // even though the player has not changed state again.
+        while !r.ready() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero());
+            let event = client.wait_event(rem.as_secs_f64()).unwrap();
+            c.pump_event(&client, &mut r, event).unwrap();
+        }
+        assert!(c.state.paused);
+        assert_eq!(r.dispatch(&client, &mut c, &rx), Ok(None));
+        assert_eq!(r.active, Some(second));
+        assert!(matches!(
+            r.pause.as_ref().unwrap().wait,
+            PauseWait::Target(false)
+        ));
+        let reply = Event::CommandReply {
+            id: r.last,
+            error: 0,
+        };
+        c.pump_event(&client, &mut r, reply).unwrap();
+        c.pump_event(&client, &mut r, pause(old, false)).unwrap();
+        assert!(!r.ready() && c.state.paused);
+        c.pump_event(&client, &mut r, pause(fresh, false)).unwrap();
+        c.pump_event(&client, &mut r, pause(old, true)).unwrap();
+        assert!(r.ready() && !c.state.paused);
+        assert_eq!(
+            r.finished,
+            [Receipt::Rejected(first), Receipt::Applied(second)]
+        );
+    }
+
+    #[test]
+    fn timed_out_pause_waits_for_a_late_reply_and_bounds_recovery() {
+        for deliver_reply in [false, true] {
+            let client = super::super::open(0.into()).unwrap();
+            let (mut c, mut r) = (Observed::default(), Receipts::default());
+            let cmd = session_for(c.state).command(Action::Toggle).unwrap();
+            r.active = Some(cmd);
+            assert_eq!(r.submit(&client, cmd, &mut c), None);
+            let id = r.last;
+            let old = c.pause_observer;
+            let deadline = r.pause.as_ref().unwrap().deadline;
+            let failed = r.poll_pause(&client, &mut c, deadline).unwrap();
+            assert_eq!(failed, Some(Action::Toggle));
+            r.settle(failed);
+            assert!(!r.ready());
+            assert_eq!(c.pause_observer, old);
+            if deliver_reply {
+                c.pump_event(&client, &mut r, Event::CommandReply { id, error: 0 })
+                    .unwrap();
+                assert_eq!(r.poll_pause(&client, &mut c, deadline), Ok(None));
+                assert_ne!(c.pause_observer, old);
+                assert!(!r.ready());
+            }
+            let recovery = r.pause.as_ref().unwrap().deadline;
+            assert_eq!(r.poll_pause(&client, &mut c, recovery), Err(Error::Decoder));
+            assert_eq!(r.finished, [Receipt::Rejected(cmd)]);
+        }
+    }
+
+    #[test]
+    fn a_replay_seek_timeout_preserves_the_pending_resume() {
+        let client = super::super::open(0.into()).unwrap();
+        let mut c = Observed::default();
+        c.state.paused = true;
+        c.state.duration = Some(Duration::from_secs(30));
+        let replay = session_for(c.state).command(Action::Replay).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        tx.send(replay).unwrap();
+        let mut r = Receipts::default();
+        assert_eq!(r.dispatch(&client, &mut c, &rx), Ok(None));
+        let seek = Event::CommandReply {
+            id: r.last,
+            error: 0,
+        };
+        c.pump_event(&client, &mut r, seek).unwrap();
+        let resume = r.last;
+        r.motion.as_mut().unwrap().deadline = Instant::now();
+        let failure = r.dispatch(&client, &mut c, &rx).unwrap();
+        assert_eq!(failure, Some(Action::Replay));
+        r.settle(failure);
+        assert_eq!(r.pending.as_ref().unwrap().id, resume);
+        c.pump_event(
+            &client,
+            &mut r,
+            Event::CommandReply {
+                id: resume,
+                error: 0,
+            },
+        )
+        .unwrap();
+        assert!(!r.ready());
+        let playing = Event::PropertyChange {
+            id: c.pause_observer,
+            name: "pause".into(),
+            value: Value::Flag(false),
+        };
+        c.pump_event(&client, &mut r, playing).unwrap();
+        assert!(r.ready() && !c.state.paused);
+        assert_eq!(r.finished, [Receipt::Rejected(replay)]);
+    }
+
+    #[test]
     fn ir052_toggle_controls_replay_pause_confirmation_and_timeouts() {
         let now = Instant::now();
         let client = super::super::open(0.into()).unwrap();
@@ -2630,8 +2783,11 @@ mod tests {
             Ok(None)
         );
         assert!(!r.ready());
-        assert_eq!(r.poll_pause(&c, deadline), Some(Action::Toggle));
-        assert!(r.ready());
+        assert_eq!(
+            r.poll_pause(&client, &mut c, deadline),
+            Ok(Some(Action::Toggle))
+        );
+        assert!(!r.ready());
 
         // 4. Replay from paused waits for PropertyChange("pause", false);
         //    normal control: Replay while already playing confirms on CommandReply without hanging.

@@ -245,14 +245,6 @@ pub(crate) fn rebase_swap_ops_for_stage(
     }
 }
 
-/// Returns true when a freshly relaunched Windows executable terminated immediately
-/// with a fatal NTSTATUS error (e.g. `0xC0000135` `STATUS_DLL_NOT_FOUND`,
-/// `0xC000007B` `STATUS_INVALID_IMAGE_FORMAT`, `0xC0000005` `STATUS_ACCESS_VIOLATION`).
-#[cfg(any(target_os = "windows", test))]
-pub(crate) const fn is_fatal_ntstatus_exit(exit_code: u32) -> bool {
-    exit_code >= 0xC000_0000
-}
-
 #[cfg(any(target_os = "windows", test))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct AppliedDirSwap {
@@ -278,7 +270,9 @@ pub(crate) trait SwapTxOps {
     fn apply_dir_swap(&mut self) -> Result<AppliedDirSwap, String>;
     fn hide_stage_for_relaunch(&mut self) -> Option<PathBuf>;
     fn restore_hidden_stage(&mut self, cleanup_stage: &Path) -> bool;
-    fn relaunch_updated_app(&mut self) -> Result<(), String>;
+    /// `None` means the process was still running when the launch check timed out.
+    /// A signaled process must supply its exit code. Unobservable launches fail.
+    fn relaunch_updated_app(&mut self) -> Result<Option<u32>, String>;
     fn rollback_dir_swap(&mut self, applied: AppliedDirSwap);
     fn update_inno_uninstall_registry(&mut self, dst_full_with_sep: &str);
     fn cleanup_committed(&mut self, backup_dir: Option<&Path>, cleanup_stage: Option<&Path>);
@@ -336,7 +330,14 @@ pub(crate) fn execute_swap_transaction(ctx: &SwapTxContext<'_>, ops: &mut impl S
 
     let cleanup_stage = ops.hide_stage_for_relaunch();
 
-    if let Err(err) = ops.relaunch_updated_app() {
+    let launch_error = match ops.relaunch_updated_app() {
+        Ok(None | Some(0)) => None,
+        Ok(Some(code)) => Some(format!(
+            "relaunched process terminated immediately with status 0x{code:08X}"
+        )),
+        Err(err) => Some(err),
+    };
+    if let Some(err) = launch_error {
         eprintln!("Update relaunch failed: {err}");
         let active_stage = match cleanup_stage.as_deref() {
             Some(hidden) if hidden != ctx.stage => {
@@ -409,8 +410,8 @@ mod win {
     use ring::digest::{SHA256, digest};
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_SAME_DEVICE,
-        ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH,
-        WAIT_OBJECT_0,
+        ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH, WAIT_FAILED,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -437,9 +438,8 @@ mod win {
 
     use super::{
         AppliedDirSwap, SwapMode, SwapOp, SwapTxContext, SwapTxOps, execute_swap_transaction,
-        format_inno_arguments, inno_install_location_matches, is_fatal_ntstatus_exit,
-        is_unsafe_cache_root, path_within_dir_ci, random_nonce_hex, strip_windows_verbatim_prefix,
-        windows_volume_root,
+        format_inno_arguments, inno_install_location_matches, is_unsafe_cache_root,
+        path_within_dir_ci, random_nonce_hex, strip_windows_verbatim_prefix, windows_volume_root,
     };
     use crate::delta::{ensure_no_symlink_ancestors, hex_encode, sanitize_delete_rel_path};
     use crate::{is_protected_inno_uninstaller_name, open_regular_nofollow};
@@ -1145,49 +1145,37 @@ mod win {
                 io::Error::last_os_error()
             ));
         }
-        match wait_mode {
-            ShellWaitMode::Full => {
-                if sei.hProcess.is_null() {
-                    return Err("no process handle returned".into());
-                }
-                let guard = OwnedHandle(sei.hProcess);
-                // SAFETY: Valid process handle owned by `guard`.
-                unsafe {
-                    WaitForSingleObject(guard.0, INFINITE);
-                }
-                let mut exit_code: u32 = 1;
-                // SAFETY: Valid process handle owned by `guard`.
-                let got_code = unsafe { GetExitCodeProcess(guard.0, &mut exit_code) };
-                if got_code == 0 {
-                    return Err(format!(
-                        "GetExitCodeProcess failed: {}",
-                        io::Error::last_os_error()
-                    ));
-                }
-                Ok(Some(exit_code))
-            }
-            ShellWaitMode::BriefLaunchCheck => {
-                if sei.hProcess.is_null() {
-                    return Ok(None);
-                }
-                let guard = OwnedHandle(sei.hProcess);
-                // Catch immediate loader/crash termination (e.g. STATUS_DLL_NOT_FOUND)
-                // before committing registry metadata or deleting the rollback backup.
-                // SAFETY: Valid process handle owned by `guard`.
-                let wait_res = unsafe { WaitForSingleObject(guard.0, 250) };
-                if wait_res == WAIT_OBJECT_0 {
-                    let mut exit_code: u32 = 0;
-                    // SAFETY: Valid process handle owned by `guard`.
-                    let got_code = unsafe { GetExitCodeProcess(guard.0, &mut exit_code) };
-                    if got_code != 0 && is_fatal_ntstatus_exit(exit_code) {
-                        return Err(format!(
-                            "relaunched process terminated immediately with status 0x{exit_code:08X}"
-                        ));
-                    }
-                }
-                Ok(None)
-            }
+        if sei.hProcess.is_null() || sei.hProcess == INVALID_HANDLE_VALUE {
+            return Err("no process handle returned".into());
         }
+        let guard = OwnedHandle(sei.hProcess);
+        let timeout = match wait_mode {
+            ShellWaitMode::Full => INFINITE,
+            ShellWaitMode::BriefLaunchCheck => 250,
+        };
+        // SAFETY: Valid process handle owned by `guard`.
+        match unsafe { WaitForSingleObject(guard.0, timeout) } {
+            WAIT_TIMEOUT if matches!(wait_mode, ShellWaitMode::BriefLaunchCheck) => {
+                return Ok(None);
+            }
+            WAIT_OBJECT_0 => {}
+            WAIT_FAILED => {
+                return Err(format!(
+                    "WaitForSingleObject failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            other => return Err(format!("unexpected process wait result 0x{other:08X}")),
+        }
+        let mut exit_code = 0;
+        // SAFETY: The process is signaled and `guard` still owns its handle.
+        if unsafe { GetExitCodeProcess(guard.0, &mut exit_code) } == 0 {
+            return Err(format!(
+                "GetExitCodeProcess failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(Some(exit_code))
     }
 
     fn clear_update_cache(cache_root: &Path) {
@@ -1586,7 +1574,7 @@ mod win {
                 && move_dir_with_retry(cleanup_stage, &self.env.stage).is_ok()
         }
 
-        fn relaunch_updated_app(&mut self) -> Result<(), String> {
+        fn relaunch_updated_app(&mut self) -> Result<Option<u32>, String> {
             println!(
                 "Relaunching updated application: {} ({} ms)",
                 self.env.exe.display(),
@@ -1600,7 +1588,6 @@ mod win {
                 SW_SHOWNORMAL,
                 ShellWaitMode::BriefLaunchCheck,
             )
-            .map(|_| ())
         }
 
         fn rollback_dir_swap(&mut self, applied: AppliedDirSwap) {
@@ -1927,7 +1914,7 @@ mod tests {
         apply_res: Result<AppliedDirSwap, String>,
         hidden_stage: Option<PathBuf>,
         restore_stage_ok: bool,
-        relaunch_res: Result<(), String>,
+        relaunch_res: Result<Option<u32>, String>,
         events: Vec<String>,
         rolled_back: Option<AppliedDirSwap>,
     }
@@ -1959,7 +1946,7 @@ mod tests {
                 }),
                 hidden_stage: Some(PathBuf::from(r"C:\Updates\.iris-stage-1-abc")),
                 restore_stage_ok: true,
-                relaunch_res: Ok(()),
+                relaunch_res: Ok(None),
                 events: Vec::new(),
                 rolled_back: None,
             }
@@ -1992,7 +1979,7 @@ mod tests {
             self.restore_stage_ok
         }
 
-        fn relaunch_updated_app(&mut self) -> Result<(), String> {
+        fn relaunch_updated_app(&mut self) -> Result<Option<u32>, String> {
             self.events.push("relaunch".into());
             self.relaunch_res.clone()
         }
@@ -2016,6 +2003,50 @@ mod tests {
 
         fn refresh_shell_icons(&mut self) {
             self.events.push("icons".into());
+        }
+    }
+
+    #[test]
+    fn ir024_failed_or_unverifiable_launch_aborts_before_commit() {
+        let stage = Path::new(r"C:\Updates\v1.0.0");
+        for mode in [SwapMode::DirDelta, SwapMode::Portable] {
+            let ctx = SwapTxContext {
+                mode,
+                target_pid: 42,
+                wait_ticks: 10,
+                stage,
+            };
+            // 259 is also a possible exit code once the process has signaled.
+            for launch in [
+                Ok(Some(1)),
+                Ok(Some(2)),
+                Ok(Some(259)),
+                Ok(Some(0xC000_0135)),
+                Ok(Some(0xC000_007B)),
+                Ok(Some(0xC000_0005)),
+                Ok(Some(0xC000_0142)),
+                Err("no process handle returned".into()),
+                Err("WaitForSingleObject failed".into()),
+                Err("GetExitCodeProcess failed".into()),
+            ] {
+                let mut ops = MockSwapOps::new_dir_swap(stage);
+                ops.relaunch_res = launch;
+                assert_eq!(execute_swap_transaction(&ctx, &mut ops), 1);
+                assert_eq!(
+                    ops.events,
+                    [
+                        "wait",
+                        "apply",
+                        "hide_stage",
+                        "relaunch",
+                        "restore_stage",
+                        "rollback"
+                    ],
+                    "{mode:?} {:?}",
+                    ops.relaunch_res
+                );
+                assert!(ops.rolled_back.is_some());
+            }
         }
     }
 
@@ -2137,6 +2168,7 @@ mod tests {
 
         // Portable success: never updates Inno uninstall registry.
         let mut port_ok = MockSwapOps::new_dir_swap(&stage);
+        port_ok.relaunch_res = Ok(Some(0));
         let port_ctx = SwapTxContext {
             mode: SwapMode::Portable,
             target_pid: 7,
@@ -2191,13 +2223,6 @@ mod tests {
         assert_eq!(execute_swap_transaction(&port_ctx, &mut live_pid), 2);
         assert_eq!(live_pid.events, vec!["wait"]);
 
-        // NTSTATUS fatal loader/crash exit codes are detected without false positives on normal exits.
-        for fatal in [0xC000_0135u32, 0xC000_007B, 0xC000_0005, 0xC000_0142] {
-            assert!(is_fatal_ntstatus_exit(fatal), "0x{fatal:08X}");
-        }
-        for normal in [0u32, 1, 2, 259] {
-            assert!(!is_fatal_ntstatus_exit(normal), "{normal}");
-        }
         assert_eq!(SwapMode::parse("inno"), Ok(SwapMode::Inno));
         assert_eq!(SwapMode::parse("portable"), Ok(SwapMode::Portable));
         assert_eq!(SwapMode::parse("dir_delta"), Ok(SwapMode::DirDelta));

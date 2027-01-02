@@ -4,7 +4,7 @@ use super::{
     follow::destination,
     keep::{Waiting, pieces},
     progress::{Job, Progress},
-    tabs::{FlushState, Frame, Leave, finish_frame, leave, neighbor, step},
+    tabs::{FlushState, FlushWaiter, Frame, Leave, finish_frame, leave, neighbor, step},
 };
 use crate::{
     profile::{ProfileClient, ProfileWorker},
@@ -165,15 +165,16 @@ fn a_failed_save_never_retracts_a_frame_queued_meanwhile() {
     let mk = |b: u8, s: &str| Frame {
         jpeg: Arc::new(vec![b]),
         sha: s.to_owned(),
+        revision: u64::from(b),
+        inserted: 0..0,
     };
     let mut frames = VecDeque::from([mk(1, &sha_a), mk(2, &sha_b)]);
-    assert_eq!(
-        (finish_frame(&mut frames, None, false), frames.len()),
-        (None, 2)
-    );
-    assert_eq!(finish_frame(&mut frames, Some(&sha_a), false), Some(sha_a));
+    assert!(finish_frame(&mut frames, None, false, &mut []).is_none());
+    assert_eq!(frames.len(), 2);
+    let failed = finish_frame(&mut frames, Some(&sha_a), false, &mut []).unwrap();
+    assert_eq!(failed.sha, sha_a);
     assert_eq!((frames.len(), frames[0].sha.as_str()), (1, sha_b.as_str()));
-    assert_eq!(finish_frame(&mut frames, Some(&sha_b), true), None);
+    assert!(finish_frame(&mut frames, Some(&sha_b), true, &mut []).is_none());
     assert!(frames.is_empty());
 }
 
@@ -596,8 +597,32 @@ fn flush_waits_for_pending_insertions_creations_tabs_and_reports_failures() {
 }
 
 #[test]
+fn a_failed_frame_never_erases_user_edits_or_other_copies_of_the_same_image() {
+    let sha = "a".repeat(64);
+    let fragment = format!("[00:10](#t=10000)\n![视频帧](attachment:{sha})\n");
+    let other = format!("![历史图](attachment:{sha})\n");
+    let frame = Frame {
+        jpeg: Arc::new(vec![]),
+        sha: sha.clone(),
+        revision: 7,
+        inserted: other.len()..other.len() + fragment.len(),
+    };
+    let doc = format!("{other}{fragment}{other}");
+    let mut cleaned = doc.clone();
+    cleaned.replace_range(frame.retraction(&doc, 7, false).unwrap(), "");
+    assert_eq!(cleaned, format!("{other}[00:10](#t=10000)\n{other}"));
+
+    let edited = doc.replace("视频帧", "我的批注");
+    let duplicated = format!("{doc}![我的副本](attachment:{sha})");
+    let removed = format!("{other}{other}");
+    for changed in [edited, duplicated, removed] {
+        assert_eq!(frame.retraction(&changed, 8, false), None);
+    }
+    assert_eq!(frame.retraction(&doc, 7, true), None);
+}
+
+#[test]
 fn attach_failure_retracts_broken_frame_reference_before_drive_or_flush() {
-    use super::text;
     use iris_data::{Profile, db::Database};
     use iris_plugin_host::highlights::NoteTarget;
     use std::collections::VecDeque;
@@ -616,7 +641,12 @@ fn attach_failure_retracts_broken_frame_reference_before_drive_or_flush() {
     let mut frames = VecDeque::from([Frame {
         jpeg: Arc::new(oversized.clone()),
         sha: sha.clone(),
+        revision: 2,
+        inserted: 0..doc.len(),
     }]);
+    let (waiter, answer) = FlushWaiter::channel();
+    let (second, second_answer) = FlushWaiter::channel();
+    let mut flushes = vec![waiter, second];
     let mut progress = Progress::opened(1, false, false);
     progress.edited(2);
     progress.start(Job::Keep);
@@ -630,8 +660,10 @@ fn attach_failure_retracts_broken_frame_reference_before_drive_or_flush() {
         Err(DbError::Limit)
     );
     progress.done(false);
-    let failed_sha = finish_frame(&mut frames, Some(&sha), false).unwrap();
-    let range = text::reference(&doc, &failed_sha).expect("broken attachment reference present");
+    let frame = finish_frame(&mut frames, Some(&sha), false, &mut flushes).unwrap();
+    let range = frame
+        .retraction(&doc, 2, false)
+        .expect("broken attachment reference present");
     doc.replace_range(range, "");
     assert!(!doc.contains(&format!("attachment:{sha}")));
     assert!(doc.contains("[00:10](#t=10000)"));
@@ -646,6 +678,24 @@ fn attach_failure_retracts_broken_frame_reference_before_drive_or_flush() {
     let persisted = db.note(saved.id).unwrap();
     assert!(!persisted.markdown().contains("attachment:"));
     assert!(persisted.markdown().contains("[00:10](#t=10000)"));
+
+    // All concurrent exits must see the attachment failure even though the
+    // retracted text was saved successfully. A new request can retry.
+    let state = FlushState {
+        pending_insertions: 0,
+        pending_creates: 0,
+        tabs_settled: progress.settled() && frames.is_empty(),
+        any_exposed: progress.exposed(),
+        waiting: Some(true),
+    };
+    state.answer(&mut flushes);
+    assert!(flushes.is_empty());
+    assert!(!block_on(answer).unwrap());
+    assert!(!block_on(second_answer).unwrap());
+    let (retry, retried) = FlushWaiter::channel();
+    flushes.push(retry);
+    state.answer(&mut flushes);
+    assert!(block_on(retried).unwrap());
 }
 
 #[test]

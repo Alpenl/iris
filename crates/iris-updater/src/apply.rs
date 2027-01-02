@@ -1233,6 +1233,7 @@ pub(super) fn is_valid_macos_signing_requirement(req: &str) -> bool {
 /// Parses an explicit, certificate-backed designated requirement from `codesign -dr-`
 /// stdout (e.g. Developer ID or Keychain-continuity self-signed certificate).
 /// Commented ad-hoc `# designated => cdhash ...` lines return `None`.
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn parse_macos_designated_requirement(codesign_dr_stdout: &str) -> Option<String> {
     for line in codesign_dr_stdout.lines() {
         let trimmed = line.trim();

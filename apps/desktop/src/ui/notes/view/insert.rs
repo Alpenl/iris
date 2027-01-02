@@ -134,16 +134,17 @@ impl NotesView {
             self.mark_flush_failed();
             return self.warn_l("这段内容插不进来。", "This could not be inserted.", cx);
         };
-        let fits = editor.update(cx, |e, cx| {
+        let inserted = editor.update(cx, |e, cx| {
             e.select(Selection::caret(e.caret()), cx);
+            let start = e.caret();
             let before = e.revision();
             e.insert(&text, cx);
-            e.revision() != before
+            (e.revision() != before).then(|| start..e.caret())
         });
-        if !fits {
+        let Some(inserted) = inserted else {
             self.mark_flush_failed();
             return;
-        }
+        };
         let (rev, committed) = {
             let e = editor.read(cx);
             (e.revision(), e.committed_text().into_owned())
@@ -156,6 +157,8 @@ impl NotesView {
                 tab.frames.push_back(Frame {
                     jpeg: Arc::new(jpeg),
                     sha,
+                    revision: rev,
+                    inserted,
                 });
                 true
             } else {

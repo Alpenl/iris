@@ -100,8 +100,9 @@ fn open_with_sink<const TIMED_NULL: bool>(
         client.install_live(stream.clone())?;
     }
     client.bind_event_thread()?;
+    // Observed starts with subscription zero and replaces it on a pause timeout.
+    client.observe_property(0, "pause", Format::Flag)?;
     for (i, (name, format)) in [
-        ("pause", Format::Flag),
         ("time-pos", Format::Double),
         ("current-tracks/video/image", Format::Flag),
         ("current-tracks/video/albumart", Format::Flag),
@@ -145,6 +146,7 @@ fn open_with_sink<const TIMED_NULL: bool>(
 #[derive(Default)]
 struct Observed {
     state: State,
+    pause_observer: u64,
     decoder: decoder::Settings,
     color: color::Observation,
     adjustments: color::adjustment::Controls,
@@ -562,6 +564,26 @@ impl Observed {
         ))
     }
 
+    fn pump_event(
+        &mut self,
+        client: &Mpv,
+        receipts: &mut Receipts,
+        event: Event,
+    ) -> Result<(), Error> {
+        // A retired observer must neither confirm a command nor replace the
+        // snapshot used by the next one.
+        if matches!(&event, Event::PropertyChange { id, name, .. }
+            if name == "pause" && *id != self.pause_observer)
+        {
+            return Ok(());
+        }
+        let failure = receipts.observe(client, self, &event)?;
+        receipts.settle(failure);
+        self.color.observe(client, &event);
+        self.adjustments.observe(&event);
+        self.event(event)
+    }
+
     fn event(&mut self, event: Event) -> Result<(), Error> {
         #[cfg(test)]
         self.probe.observe(&event);
@@ -728,11 +750,7 @@ fn pump(
             if shared.stop.is_cancelled() {
                 break 'pump;
             }
-            let failure = receipts.observe(&client, &mut current, &event)?;
-            receipts.settle(failure);
-            current.color.observe(&client, &event);
-            current.adjustments.observe(&event);
-            current.event(event)?;
+            current.pump_event(&client, &mut receipts, event)?;
         }
         let active = current.subtitles.native_active();
         if let Some(normal) = normal_readahead
