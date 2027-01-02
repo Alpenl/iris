@@ -93,10 +93,15 @@ def exercise(cli=None):
         if (not report["complete"] or stored != expected or len(report["entries"]) != len(ids)
                 or any(row["featured"] or row["reviewed"] for row in report["entries"])):
             sys.exit("Client cache lost identities or inherited review")
+        if report.get("snapshot_sha256") != snapshot.digest:
+            sys.exit(
+                f"Client cache snapshot digest mismatch: expected {snapshot.digest}, "
+                f"got {report.get('snapshot_sha256')!r}"
+            )
         return dict(scope="synthetic_topic_preview", signed_archives=len(assets), displayed_archives=len(expected),
                     executable_archives_checked=5 if cli else 0,
                     page_sizes=[len(entries) for entries in directories], revision=result.revision,
-                    offline_archives=len(stored), snapshot_verified=report["snapshot_sha256"] == snapshot.digest)
+                    offline_archives=len(stored), snapshot_verified=True)
 
 
 if __name__ == "__main__":

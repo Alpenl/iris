@@ -29,6 +29,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -37,9 +38,11 @@ import zipfile
 if __package__:
     from . import probe_batch3_plugins as b3
     from . import probe_batch4_webdav_v02 as b4_webdav
+    from . import rust_tests
 else:
     import probe_batch3_plugins as b3
     import probe_batch4_webdav_v02 as b4_webdav
+    import rust_tests
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -116,9 +119,25 @@ def _load_sdk_reference(repo_root: Path):
     return sdk
 
 
+def _make_owner_writable(path: Path) -> None:
+    """Ensure copied files and directories are owner-writable even from read-only source checkouts."""
+    if path.is_symlink():
+        return
+    if path.is_dir():
+        for current, subdirs, files in os.walk(path):
+            cur = Path(current)
+            cur.chmod(cur.stat().st_mode | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+            for name in files:
+                fpath = cur / name
+                if not fpath.is_symlink():
+                    fpath.chmod(fpath.stat().st_mode | stat.S_IRUSR | stat.S_IWUSR)
+    elif path.is_file():
+        path.chmod(path.stat().st_mode | stat.S_IRUSR | stat.S_IWUSR)
+
+
 def _run_normal_rust_test(binary: Path, test_name: str, env: dict[str, str], cwd: Path) -> str:
     result = subprocess.run(
-        [str(binary), "--exact", test_name, "--test-threads=1", "--color=never"],
+        [str(binary), "--exact", test_name, "--test-threads=1", *rust_tests.LIBTEST_FORMAT],
         cwd=cwd,
         env=env,
         capture_output=True,
@@ -127,17 +146,17 @@ def _run_normal_rust_test(binary: Path, test_name: str, env: dict[str, str], cwd
         encoding="utf-8",
         errors="replace",
     )
-    lines = result.stdout.splitlines()
-    if (
-        result.returncode != 0
-        or "running 1 test" not in lines
-        or f"test {test_name} ... ok" not in lines
-        or not any(line.startswith("test result: ok. 1 passed; 0 failed;") for line in lines)
-    ):
+    try:
+        if result.returncode != 0:
+            raise ValueError(f"non-zero exit {result.returncode}")
+        count, body = rust_tests.successful_run(test_name, result.stdout)
+        if count != 1 or body != [f"test {test_name} ... ok"]:
+            raise ValueError(f"expected exact single passing test `{test_name}`, got {body!r}")
+    except ValueError as err:
         raise RuntimeError(
-            f"exact test `{test_name}` failed (exit {result.returncode}):\n"
+            f"exact test `{test_name}` failed (exit {result.returncode}; {err}):\n"
             f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
-        )
+        ) from None
     return result.stdout
 
 
@@ -208,6 +227,8 @@ def inspect_package_contracts(packages_dir: Path, external_package: Path | None 
         spec = json.loads(scripts_json.read_text(encoding="utf-8"))
         for key in sorted(spec):
             entry = spec[key]
+            if not isinstance(entry, dict) or "release_dir" not in entry:
+                continue
             archive = b3.verify_signed_spec(packages_dir, entry)
             record(f"{entry['plugin_id']}@{entry['version']}", archive)
 
@@ -216,6 +237,8 @@ def inspect_package_contracts(packages_dir: Path, external_package: Path | None 
         spec = json.loads(pdf_json.read_text(encoding="utf-8"))
         for key in sorted(spec):
             entry = spec[key]
+            if not isinstance(entry, dict) or "release_dir" not in entry:
+                continue
             archive = b3.verify_signed_spec(packages_dir, entry)
             record(f"{entry['plugin_id']}@{entry['version']}", archive)
 
@@ -266,8 +289,10 @@ def verify_semantic_break_rejected(repo_root: Path, scratch_dir: Path) -> dict:
         dst = neg_root / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
+        _make_owner_writable(dst)
     snapshot = neg_root / sdk.FIXTURES
     shutil.copytree(repo_root / sdk.FIXTURES, snapshot)
+    _make_owner_writable(snapshot)
 
     # Baseline copy MUST pass before injecting any break.
     sdk.verify(neg_root, snapshot)
@@ -347,6 +372,7 @@ def stage_disposable_repo_copy(repo_root: Path, dest_dir: Path) -> None:
             )
         elif entry.is_file():
             shutil.copy2(entry, target)
+    _make_owner_writable(dest_dir)
 
 
 def rebuild_ordinary_desktop(
@@ -628,7 +654,11 @@ def run_v03(
         external_expect=external_expect,
     )
 
-    # 7. Confirm ALL package SHA-256 digests, api_version, min_iris_version, permissions unchanged
+    # 7. Confirm rebuilt binary actually changed and ALL package SHA-256 digests/contracts stayed identical
+    if before_run["iris_bin_sha256"] == after_run["iris_bin_sha256"]:
+        raise RuntimeError(
+            "rebuilt V03 binary SHA-256 is identical to BEFORE binary; single-control edit did not take effect"
+        )
     after_packages = inspect_package_contracts(packages_dir, external_package)
     if after_packages != before_packages:
         raise RuntimeError("signed package digests or contract metadata changed across V03 replay!")
@@ -644,7 +674,8 @@ def run_v03(
         "contracts_byte_identical": after_contracts == before_contracts,
         "sdk_reference_byte_identical": after_ref_hashes == before_ref_hashes,
         "packages_byte_identical": after_packages == before_packages,
-        "unchanged_permissions_not_reprompted": True,
+        "unchanged_permissions_contract_tests_passed": True,
+        "permission_non_reprompt_basis": "before_and_after_invariant_tests_with_byte_identical_package_manifests",
         "packages": {
             name: {
                 "sha256": meta["sha256"],
@@ -656,7 +687,7 @@ def run_v03(
         },
         "before": before_run,
         "after": after_run,
-        "binary_rebuilt_with_change": before_run["iris_bin_sha256"] != after_run["iris_bin_sha256"],
+        "binary_rebuilt_with_change": True,
         "negative_semantic_break_check": negative,
         "passed": True,
     }
@@ -681,7 +712,13 @@ def check_zero_webview_linkage(iris_bin: Path) -> dict:
             check=True,
             timeout=20,
         ).stdout
-        inspected = [line.strip().split()[0] for line in out.splitlines()[1:] if line.strip()]
+        inspected = [
+            line.strip().split(" (", 1)[0].strip()
+            for line in out.splitlines()[1:]
+            if line.strip()
+        ]
+        if not inspected:
+            raise RuntimeError(f"otool -L returned zero linked libraries for {iris_bin}")
         joined = "\n".join(inspected).lower()
     elif sys.platform.startswith("linux") and shutil.which("ldd"):
         method = "ldd"
@@ -695,6 +732,8 @@ def check_zero_webview_linkage(iris_bin: Path) -> dict:
             timeout=20,
         ).stdout
         inspected = [line.strip() for line in out.splitlines() if line.strip()]
+        if not inspected:
+            raise RuntimeError(f"ldd returned zero linked libraries for {iris_bin}")
         joined = out.lower()
     else:
         raw = iris_bin.read_bytes().lower()
@@ -827,21 +866,28 @@ Invoke-Btn $feedRow
 # Wait for native feed dialog to mount before exercising save/prepend/sort/reorder/restore
 $null = Wait-Id $win 'feed-panel'
 Invoke-Btn (Wait-Id $win 'feed-save')
-Start-Sleep -Milliseconds 120
+$null = Wait-Id $win 'feed-status'
 Invoke-Btn (Wait-Id $win 'feed-insert')
 $timer = [Diagnostics.Stopwatch]::StartNew()
+$inserted = $false
 do {
     if ($player.HasExited) { throw 'player exited waiting for feed-insert status' }
     $st = Find-Id $win 'feed-status'
-    if ($st -and ($st.Current.Name -cmatch '顶部已新增|Added a row')) { break }
+    if ($st -and ($st.Current.Name -cmatch '顶部已新增|Added a row')) {
+        $inserted = $true
+        break
+    }
     Start-Sleep -Milliseconds 50
 } while ($timer.ElapsedMilliseconds -lt 5000)
+if (-not $inserted) {
+    throw 'timed out waiting for feed-insert status'
+}
 Invoke-Btn (Wait-Id $win 'feed-sort')
-Start-Sleep -Milliseconds 120
+$null = Wait-Id $win 'feed-status'
 Invoke-Btn (Wait-Id $win 'feed-reorder')
-Start-Sleep -Milliseconds 120
+$null = Wait-Id $win 'feed-status'
 Invoke-Btn (Wait-Id $win 'feed-restore')
-Start-Sleep -Milliseconds 120
+$null = Wait-Id $win 'feed-status'
 
 # Play audio attachment, wait for return button to appear, return to post, and close feed cleanly
 Invoke-Btn (Wait-Id $win 'feed-play')
@@ -851,10 +897,13 @@ Invoke-Btn (Wait-Id $win 'feed-close')
 Wait-Absent $win 'feed-panel'
 $null = Wait-Id $win 'open-palette'
 
-# Ensure no WebView2 host process was spawned
-$webviewProcs = @(Get-Process -Name 'msedgewebview2' -ErrorAction SilentlyContinue |
-    Where-Object { $_.StartTime -ge $player.StartTime })
-if ($webviewProcs.Count -gt 0) {
+# Ensure no WebView2 host process was spawned by or after player startup
+$webviewProcs = @(Get-Process -Name 'msedgewebview2' -ErrorAction SilentlyContinue | Where-Object {
+    try { $_.StartTime -ge $player.StartTime } catch { $false }
+})
+$webviewChildren = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.ParentProcessId -eq $player.Id })
+if ($webviewProcs.Count -gt 0 -or $webviewChildren.Count -gt 0) {
     throw "unexpected msedgewebview2 process spawned during V10 native feed"
 }
 [Console]::WriteLine('v10-uia-ok')
@@ -872,36 +921,39 @@ def run_v10_windows_uia(iris_bin: Path, *, mpv_lib_dir: Path | None = None) -> d
         env = _runtime_env_with_mpv(root, mpv_lib_dir=mpv_lib_dir)
         shell = b4_webdav.find_windows_powershell(env)
         b4_webdav.initialize_isolated_profile(iris_bin, profile_dir, env=env, cwd=root)
-        proc = subprocess.Popen(
-            [str(iris_bin), "--profile-dir", str(profile_dir)],
-            cwd=profile_dir,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        try:
-            ps_env = dict(env, IRIS_UIA_PID=str(proc.pid))
-            check = subprocess.run(
-                [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command", WINDOWS_V10_UIA],
-                env=ps_env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=45,
+        stdout_log = root / "iris-v10.stdout.log"
+        stderr_log = root / "iris-v10.stderr.log"
+        with stdout_log.open("wb") as out_fh, stderr_log.open("wb") as err_fh:
+            proc = subprocess.Popen(
+                [str(iris_bin), "--profile-dir", str(profile_dir)],
+                cwd=profile_dir,
+                env=env,
+                stdout=out_fh,
+                stderr=err_fh,
             )
-            if check.returncode != 0 or "v10-uia-ok" not in check.stdout:
-                raise RuntimeError(
-                    f"Windows UIA V10 check failed (exit {check.returncode}):\n"
-                    f"STDOUT:\n{check.stdout}\nSTDERR:\n{check.stderr}"
-                )
-        finally:
-            proc.terminate()
             try:
-                proc.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
+                ps_env = dict(env, IRIS_UIA_PID=str(proc.pid))
+                check = subprocess.run(
+                    [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command", WINDOWS_V10_UIA],
+                    env=ps_env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=45,
+                )
+                if check.returncode != 0 or "v10-uia-ok" not in check.stdout:
+                    raise RuntimeError(
+                        f"Windows UIA V10 check failed (exit {check.returncode}):\n"
+                        f"STDOUT:\n{check.stdout}\nSTDERR:\n{check.stderr}"
+                    )
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
     return {"windows_uia_native_feed": True, "zero_webview2_spawned": True}
 
 
@@ -915,6 +967,8 @@ def run_v10(
     windows_uia: bool = False,
 ) -> dict:
     """Exercise V10 (M0-6h + M3-2e joint architecture scenario) against ordinary desktop."""
+    if (pdf_worker is None) != (packages_dir is None):
+        raise ValueError("--pdf-worker and --packages-dir must be provided together")
     iris_bin = iris_bin.resolve(strict=True)
     desktop_test = desktop_test.resolve(strict=True)
 

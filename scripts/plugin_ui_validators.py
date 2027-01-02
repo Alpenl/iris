@@ -897,6 +897,27 @@ def validate_reset_appearance_recovery(
     if before_snapshot is not None:
         before_plugins = before_snapshot.get("plugins")
         after_plugins = after_snapshot.get("plugins")
+        had_non_default_chrome = (
+            before_snapshot.get("theme_id") != "graphite"
+            or before_snapshot.get("window_frame") != "standard"
+            or before_snapshot.get("dock_style") != "standard"
+            or before_snapshot.get("active_plugin_theme_loaded") is True
+        )
+        had_active_overlays = isinstance(before_plugins, dict) and (
+            (
+                _is_non_negative_int(before_plugins.get("overlay_nodes"))
+                and before_plugins["overlay_nodes"] > 0
+            )
+            or (
+                _is_non_negative_int(before_plugins.get("timed_cues"))
+                and before_plugins["timed_cues"] > 0
+            )
+        )
+        if not had_non_default_chrome and not had_active_overlays:
+            errors.append(
+                "before_snapshot was already in default graphite/standard chrome with no active overlays; "
+                "ResetAppearance recovery was not exercised"
+            )
         if isinstance(before_plugins, dict) and isinstance(after_plugins, dict):
             if (
                 _is_non_negative_int(before_plugins.get("overlay_nodes"))

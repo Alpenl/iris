@@ -667,20 +667,30 @@ class IrisHarnessSession:
                 return
             time.sleep(0.15)
 
-    def close(self) -> None:
+    def close(self, *, require_clean_exit: bool = False) -> None:
+        exit_error: str | None = None
         try:
-            if self.proc is not None and self.proc.poll() is None:
-                try:
-                    if self.control is not None:
-                        self.send("quit")
-                        self.proc.wait(timeout=5)
-                    else:
+            if self.proc is not None:
+                if self.proc.poll() is None:
+                    try:
+                        if self.control is not None:
+                            self.send("quit")
+                            self.proc.wait(timeout=5)
+                        else:
+                            self.proc.kill()
+                            self.proc.wait(timeout=5)
+                            if require_clean_exit:
+                                exit_error = "iris process closed without an active control socket"
+                    except (OSError, subprocess.TimeoutExpired) as exc:
                         self.proc.kill()
                         self.proc.wait(timeout=5)
-                except (OSError, subprocess.TimeoutExpired):
-                    self.proc.kill()
-                    self.proc.wait(timeout=5)
+                        if require_clean_exit:
+                            exit_error = f"iris did not exit cleanly after quit: {exc}"
+                rc = self.proc.returncode
+                if require_clean_exit and exit_error is None and rc != 0:
+                    exit_error = f"iris exited with non-zero status {rc} (0x{rc & 0xffffffff:08X})"
         finally:
+            self.proc = None
             if self.control is not None:
                 self.control.close()
                 self.control = None
@@ -696,12 +706,14 @@ class IrisHarnessSession:
                 except FileNotFoundError:
                     pass
             self.private.cleanup()
+        if exit_error is not None:
+            raise RuntimeError(exit_error)
 
     def __enter__(self) -> IrisHarnessSession:
         return self
 
     def __exit__(self, exc_type: object, *_: object) -> None:
-        self.close()
+        self.close(require_clean_exit=(exc_type is None))
         # A surface initialization failure can quit GPUI with exit code zero
         # before the next control reply. Never copy arbitrary stderr to CI.
         if exc_type is not None:
@@ -971,9 +983,17 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 }
                 report["failures"].append(f"watch_stats_load: {exc}")
         else:
-            watch_stats_info["skipped_reason"] = (
-                "no built watch-stats wasm/archive found (pass --plugins-dir or run scripts/build-example-plugins.py)"
-            )
+            if plugins_dir is not None:
+                msg = (
+                    f"{WATCH_STATS_PLUGIN_ID} artifact missing under explicit --plugins-dir "
+                    f"({plugins_dir})"
+                )
+                watch_stats_info["error"] = msg
+                report["failures"].append(f"watch_stats_load: {msg}")
+            else:
+                watch_stats_info["skipped_reason"] = (
+                    "no built watch-stats wasm/archive found (pass --plugins-dir or run scripts/build-example-plugins.py)"
+                )
         report["stages"]["plugin_loading"] = {
             "example_themes": theme_load_results,
             "watch_stats": watch_stats_info,
@@ -1096,8 +1116,12 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             expect_plugin_theme=slate_loaded,
             expected_colors=frameless_expected_colors,
         )
-        iris.set_window_frame("frameless", settle_s=0.0)
-        iris.set_dock_style("standard", settle_s=settle_s)
+        ok_frame, reply_frame = iris.set_window_frame("frameless", settle_s=0.0)
+        ok_dock, reply_dock = iris.set_dock_style("standard", settle_s=settle_s)
+        if not ok_frame:
+            frameless_errors.append(f"set_window_frame 'frameless' rejected: {reply_frame}")
+        if not ok_dock:
+            frameless_errors.append(f"set_dock_style 'standard' rejected: {reply_dock}")
         frameless_contract = expected_shell_contract(frameless_theme, "frameless", "standard")
         if iris.query_ui_json()["directory_open"]:
             iris.send_key("tab")
@@ -1169,12 +1193,28 @@ def run_harness(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
         # Stage 5: ResetAppearance, overlay-clear & visual pixel recovery verification.
         iris.resize(1440, 900, settle_s=resize_settle_s)
-        _select_theme_with_retry(iris, "daylight", timeout=args.timeout, settle_s=settle_s)
-        iris.set_window_frame("frameless", settle_s=0.0)
-        iris.set_dock_style("floating", settle_s=settle_s)
-        pre_reset_snap = iris.query_ui_json()
         reset_errors: list[str] = []
         reset_metrics: dict[str, Any] = {}
+        _select_theme_with_retry(iris, "daylight", timeout=args.timeout, settle_s=settle_s)
+        ok_frame, reply_frame = iris.set_window_frame("frameless", settle_s=0.0)
+        ok_dock, reply_dock = iris.set_dock_style("floating", settle_s=settle_s)
+        if not ok_frame:
+            reset_errors.append(f"pre-reset set_window_frame 'frameless' rejected: {reply_frame}")
+        if not ok_dock:
+            reset_errors.append(f"pre-reset set_dock_style 'floating' rejected: {reply_dock}")
+        pre_reset_snap = iris.query_ui_json()
+        if pre_reset_snap.get("theme_id") != "daylight":
+            reset_errors.append(
+                f"pre-reset expected theme_id='daylight', got {pre_reset_snap.get('theme_id')!r}"
+            )
+        if pre_reset_snap.get("window_frame") != "frameless":
+            reset_errors.append(
+                f"pre-reset expected window_frame='frameless', got {pre_reset_snap.get('window_frame')!r}"
+            )
+        if pre_reset_snap.get("dock_style") != "floating":
+            reset_errors.append(
+                f"pre-reset expected dock_style='floating', got {pre_reset_snap.get('dock_style')!r}"
+            )
         handled_reset = iris.send_key("secondary-alt-shift-r")
         if resize_settle_s > 0:
             time.sleep(resize_settle_s)

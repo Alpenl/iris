@@ -1,5 +1,6 @@
 """Negative controls and offline samples for the M0-6a development probe."""
 from copy import deepcopy
+import os
 import shutil
 import unittest
 from unittest.mock import Mock, call, patch
@@ -58,12 +59,41 @@ class PluginUiTests(unittest.TestCase):
                 case["button"][field] = value
                 probe.validate_panel(case)
 
-    @unittest.skipUnless(shutil.which("deno"), "the explicit script probe requires Deno")
+    def test_sample_script_and_jsx_sources_stay_aligned_and_fail_closed_without_deno(self):
+        command_js = (probe.SAMPLES / "command.js").read_text(encoding="utf-8")
+        panel_jsx = (probe.SAMPLES / "panel.jsx").read_text(encoding="utf-8")
+        self.assertIn("probe.mark", command_js)
+        self.assertIn("bookmark.add", command_js)
+        self.assertIn("bookmark.add", panel_jsx)
+        self.assertIn("标记片段", panel_jsx)
+        with patch.object(probe.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "Deno"):
+                probe.sample(panel=False)
+            with self.assertRaisesRegex(RuntimeError, "Deno"):
+                probe.sample(panel=True)
+
     def test_explicit_activation_and_jsx_use_the_same_command(self):
+        if not shutil.which("deno"):
+            message = "the explicit script probe requires Deno"
+            if (
+                __name__ == "__main__"
+                or os.environ.get("IRIS_REQUIRE_DENO") == "1"
+                or os.environ.get("IRIS_REQUIRE_LOCAL_TOOLS") == "1"
+            ):
+                self.fail(message)
+            self.skipTest(message)
         self.assertEqual(probe.activate("probe.mark", allowed=True), "bookmark.add")
         self.assertEqual(probe.jsx(), EXPECTED)
         with self.assertRaisesRegex(ValueError, "accessible name"):
             probe.jsx(omit_label=True)
+
+    def test_missing_deno_fails_closed_under_strict_env(self):
+        with (
+            patch.object(shutil, "which", return_value=None),
+            patch.dict(os.environ, {"IRIS_REQUIRE_DENO": "1"}, clear=False),
+            self.assertRaises(AssertionError),
+        ):
+            self.test_explicit_activation_and_jsx_use_the_same_command()
 
     def test_script_runs_only_in_response_to_the_focused_button(self):
         expected = REQUEST + ["keyboard", ACTIVATE, "assistive", "denied", "restored",
