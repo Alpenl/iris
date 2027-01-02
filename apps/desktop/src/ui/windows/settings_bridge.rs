@@ -30,6 +30,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+struct TransferGuard(CancelToken);
+
+impl Drop for TransferGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Edits expire with their settings window, including when a different
 /// player opens settings for the same profile.
 pub(super) struct ShortcutEditor {
@@ -37,6 +45,7 @@ pub(super) struct ShortcutEditor {
     status: Option<SharedString>,
     generation: u64,
     pending_review: Option<(ShortcutReview, Preview)>,
+    transfer: Option<TransferGuard>,
 }
 
 impl Default for ShortcutEditor {
@@ -46,16 +55,24 @@ impl Default for ShortcutEditor {
             status: None,
             generation: 0,
             pending_review: None,
+            transfer: None,
         }
     }
 }
 
 impl ShortcutEditor {
     fn begin(&mut self) -> u64 {
+        self.transfer = None;
         self.generation += 1;
         self.pending_review = None;
         self.status = None;
         self.generation
+    }
+
+    fn begin_transfer(&mut self) -> CancelToken {
+        let token = CancelToken::new();
+        self.transfer = Some(TransferGuard(token.clone()));
+        token
     }
 
     fn stage(&mut self, text: SharedString, preview: Preview) {
@@ -1177,39 +1194,65 @@ impl Windows {
         let picked = prompt_single_path(cx, !export, export, prompt);
         cx.spawn(async move |cx| {
             let Some(path) = picked.await else { return };
-            cx.update(|cx| {
-                let Some(handle) = settings_target(settings, mode, &owner, cx).filter(|_| {
+            let prepared = cx.update(|cx| {
+                let handle = settings_target(settings, mode, &owner, cx).filter(|_| {
                     editor(cx)
                         .is_some_and(|state| state.scope == scope && state.generation == generation)
-                }) else {
+                })?;
+                let view = handle.read(cx).ok()?;
+                let (map, a) = (view.keymap.clone(), view.appearance);
+                let token = editor(cx)?.begin_transfer();
+                Some((map, a, token))
+            });
+            let Some((map, a, token)) = prepared else {
+                return;
+            };
+            let bg_token = token.clone();
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { transfer_shortcuts(&path, &map, scope, export, &bg_token, a) })
+                .await;
+            cx.update(|cx| {
+                if token.is_cancelled()
+                    || settings_target(settings, mode, &owner, cx).is_none()
+                    || !editor(cx)
+                        .is_some_and(|state| state.scope == scope && state.generation == generation)
+                {
                     return;
-                };
-                let Ok(view) = handle.read(cx) else { return };
-                let (a, token) = (view.appearance, CancelToken::new());
-                if export {
-                    let dest = path.join("iris-shortcuts.json");
-                    let message =
-                        Desktop::export_keymap_file(&dest, &view.keymap, Some(scope), &token, a)
-                            .err()
-                            .unwrap_or(a.label("已导出快捷键。", "Shortcuts exported."));
-                    keyboard::status(message, cx);
-                } else {
-                    match Desktop::import_keymap_file(&path, &view.keymap, Some(scope), &token, a) {
-                        Ok(preview) => keyboard::propose(
-                            settings,
-                            mode,
-                            &owner,
-                            preview,
-                            Some(Desktop::keymap_import_message(Some(scope), a)),
-                            cx,
-                        ),
-                        Err(err) => keyboard::status(err, cx),
+                }
+                match outcome {
+                    Ok(None) => {
+                        keyboard::status(a.label("已导出快捷键。", "Shortcuts exported."), cx)
                     }
+                    Ok(Some(preview)) => keyboard::propose(
+                        settings,
+                        mode,
+                        &owner,
+                        preview,
+                        Some(Desktop::keymap_import_message(Some(scope), a)),
+                        cx,
+                    ),
+                    Err(err) => keyboard::status(err, cx),
                 }
                 Self::sync_settings_for(mode, Some(owner), None, cx);
             });
         })
         .detach();
+    }
+}
+
+fn transfer_shortcuts(
+    path: &Path,
+    map: &iris_app::shortcuts::Keymap,
+    scope: Content,
+    export: bool,
+    token: &CancelToken,
+    a: kit::Appearance,
+) -> Result<Option<Preview>, &'static str> {
+    if export {
+        Desktop::export_keymap_file(path, map, Some(scope), token, a).map(|()| None)
+    } else {
+        Desktop::import_keymap_file(path, map, Some(scope), token, a).map(Some)
     }
 }
 
@@ -1370,5 +1413,80 @@ mod tests {
         assert!(!local_uri_missing(live.to_str().unwrap()));
         assert!(local_uri_missing(missing.to_str().unwrap()));
         assert!(!local_uri_missing("https://example.invalid/stream.mp4"));
+    }
+
+    #[test]
+    fn shortcut_export_writes_one_valid_file_in_selected_folder_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let mut map = iris_app::shortcuts::Keymap::default();
+        let edit = map
+            .edit(Command::TogglePause, Content::Video, Edit::Replace("f12"))
+            .unwrap();
+        map.confirm(edit).unwrap();
+        let token = CancelToken::new();
+        let a = kit::Appearance::default();
+
+        // Counterexample: passing a pre-joined file path fails and creates nothing.
+        assert!(
+            Desktop::export_keymap_file(
+                &folder.join("iris-shortcuts.json"),
+                &map,
+                Some(Content::Video),
+                &token,
+                a,
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+
+        // Normal control: passing the selected folder creates exactly one valid file.
+        assert_eq!(
+            transfer_shortcuts(&folder, &map, Content::Video, true, &token, a).map(|p| p.is_some()),
+            Ok(false)
+        );
+        let files: Vec<_> = std::fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(files, [std::ffi::OsString::from("iris-keymap-video.json")]);
+        let exported = folder.join("iris-keymap-video.json");
+        let original_bytes = std::fs::read(&exported).unwrap();
+
+        // Duplicate export into the same folder never overwrites the existing file.
+        assert!(transfer_shortcuts(&folder, &map, Content::Video, true, &token, a).is_err());
+        assert_eq!(std::fs::read(&exported).unwrap(), original_bytes);
+
+        // Round-trip import restores the exported Video shortcut.
+        let preview = transfer_shortcuts(
+            &exported,
+            &iris_app::shortcuts::Keymap::default(),
+            Content::Video,
+            false,
+            &token,
+            a,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            preview
+                .candidate()
+                .recorded(Command::TogglePause, Content::Video),
+            ["f12"]
+        );
+
+        // Closing or advancing the editor cancels an in-flight transfer token.
+        let mut editor = ShortcutEditor::default();
+        let first = editor.begin_transfer();
+        assert!(!first.is_cancelled());
+        editor.begin();
+        assert!(first.is_cancelled());
+        assert!(transfer_shortcuts(&folder, &map, Content::Audio, true, &first, a).is_err());
+        assert!(!folder.join("iris-keymap-audio.json").exists());
+
+        let second = editor.begin_transfer();
+        assert!(!second.is_cancelled());
+        drop(editor);
+        assert!(second.is_cancelled());
     }
 }

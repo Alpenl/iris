@@ -114,14 +114,15 @@ impl Desktop {
         files::import_message(scope, a)
     }
 
+    /// Export the keymap into a newly created file inside the selected `folder`.
     pub(in crate::ui) fn export_keymap_file(
-        path: &std::path::Path,
+        folder: &std::path::Path,
         map: &iris_app::shortcuts::Keymap,
         scope: Option<iris_app::shortcuts::Content>,
         token: &iris_base::rt::CancelToken,
         a: super::kit::Appearance,
     ) -> Result<(), &'static str> {
-        files::transfer_checked(path, map, scope, true, token, a).map(|_| ())
+        files::transfer_checked(folder, map, scope, true, token, a).map(|_| ())
     }
 
     pub(in crate::ui) fn import_keymap_file(
