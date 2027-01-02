@@ -28,9 +28,13 @@ class TaskTests(unittest.TestCase):
             return subprocess.run([sys.executable, "-B", str(ROOT / "scripts/dev.py"), "task", key],
                                   cwd=ROOT / "docs", capture_output=True, text=True, encoding="utf-8",
                                   env=dict(os.environ, PYTHONIOENCODING=encoding))
-        result = query("M3-2c")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        row, = json.loads(result.stdout)["tasks"]
+
+        def query_json(key, encoding="utf-8"):
+            result = query(key, encoding)
+            self.assertEqual(result.returncode, 0, f"dev.py task {key!r} failed: {result.stderr}")
+            return json.loads(result.stdout)
+
+        row, = query_json("M3-2c")["tasks"]
         self.assertEqual(row["features"], ["F22", "F28"])
         self.assertIn("V02", row["scenarios"])
         self.assertIn("WebDAV", row["scenarios"]["V02"]["action"])
@@ -38,19 +42,34 @@ class TaskTests(unittest.TestCase):
         self.assertNotIn("M3-2f", row["requires"])
         self.assertIn("PPTX", row["expected"])
         self.assertIn("linux-x11", row["required_checks"])
-        self.assertEqual(json.loads(query("M3-2c", "cp1252").stdout)["tasks"], [row])
-        self.assertEqual({r["id"] for r in json.loads(query("F40").stdout)["tasks"]},
+        self.assertEqual(query_json("M3-2c", "cp1252")["tasks"], [row])
+        self.assertEqual({r["id"] for r in query_json("F40")["tasks"]},
                          {"M3-1b", "M3-1g", "M3-2j"})
-        f23_rows = json.loads(query("F23").stdout)["tasks"]
+        f23_rows = query_json("F23")["tasks"]
         self.assertEqual({r["id"] for r in f23_rows}, {"M2-1g", "M2-1h", "M2-1i"})
         m2_1i = next(r for r in f23_rows if r["id"] == "M2-1i")
         self.assertTrue(m2_1i["independent"])
-        m5_2a, = json.loads(query("M5-2a").stdout)["tasks"]
+        m5_2a, = query_json("M5-2a")["tasks"]
         self.assertNotIn("M2-1i", m5_2a["requires"])
         self.assertNotEqual(query("M0-99z").returncode, 0)
-        ready = json.loads(query("ready").stdout)
-        self.assertTrue(ready["manual_review_required"])
+        ready = query_json("ready")
+        self.assertIs(ready["manual_review_required"], True)
+        self.assertNotIn("error", ready)
+        self.assertNotEqual(ready["evidence"], "invalid")
+        self.assertIsInstance(ready["tasks"], list)
+        self.assertTrue(ready["tasks"], "expected non-empty ready task list")
+        for item in ready["tasks"]:
+            self.assertTrue(item["id"] and item["summary"])
+            self.assertIsInstance(item["independent"], bool)
         self.assertIn("M3-2d", row["scenarios"]["V02"]["other_steps"])
+
+    def test_ready_degradation_sets_invalid_evidence_and_error(self):
+        with patch.object(tasks, "check_approvals", side_effect=ValueError("broken approvals")):
+            degraded = task_context(ROOT, "ready", ("a" * 40, False))
+        self.assertEqual(degraded["evidence"], "invalid")
+        self.assertEqual(degraded["error"], "broken approvals")
+        self.assertEqual(degraded["tasks"], [])
+        self.assertIs(degraded["manual_review_required"], True)
 
     def test_receipt_can_only_enter_manual_review(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -210,3 +229,7 @@ class TaskTests(unittest.TestCase):
                 with self.subTest(accepted=good):
                     tasks.validate_proposal(ROOT, head, snapshot, approved, {key: raw})
                     self.assertEqual(snapshot[key]["status"], "通过")
+
+
+if __name__ == "__main__":
+    unittest.main()

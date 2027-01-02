@@ -396,6 +396,12 @@ class Commands(unittest.TestCase):
             self.assertEqual(dev.main(common), 1)
             self.assertEqual(run.call_count, 3)
 
+    def test_photo_desktop_rejects_iris_next_checkout_without_frozen_crate(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err, patch.object(dev.subprocess, "run") as run:
+            self.assertEqual(dev.main(["test", "photo", "--desktop", "--dry-run"]), 1)
+        run.assert_not_called()
+        self.assertIn("frozen 0.0.67 checkout", err.getvalue())
+
     def test_bench_video_forwards_capture_and_offline_verification(self):
         for mode in ("capture", "verify"):
             with self.subTest(mode=mode), patch.object(dev.subprocess, "run") as run:

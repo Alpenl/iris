@@ -16,6 +16,7 @@ import time
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 
+from legacy_snapshot import require_frozen_checkout
 from media_receipts import build_media_test, measurement, record_receipt
 from run_evidence import evidence_path
 from rust_tests import LIBTEST_FORMAT, configure_mpv_env
@@ -71,6 +72,16 @@ def main():
     tools = {args.ffmpeg.resolve(), args.ffprobe.resolve()}
     if tools.intersection({args.output.resolve(), evidence_path(args.output).resolve()}):
         parser.error('--output must be separate from the media tools')
+    if (ROOT / "Cargo.toml").is_file() or (ROOT / "apps/desktop/Cargo.toml").is_file():
+        try:
+            require_frozen_checkout(
+                ROOT,
+                "test-plugin-v2-transport.py",
+                required=("crates/iris-app/tests/player_scoped_plugin.rs",),
+                replacement="dev.py test playback",
+            )
+        except ValueError as error:
+            parser.error(str(error))
     with record_receipt(ROOT, args.output, 'transport-receipt', release=args.release) as (result, evidence):
         run(args, result, evidence)
 

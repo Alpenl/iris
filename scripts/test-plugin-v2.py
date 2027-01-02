@@ -9,6 +9,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
+from legacy_snapshot import require_frozen_checkout
 from rust_tests import configure_mpv_env, run_plugin_suite
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +21,18 @@ def main():
     args = parser.parse_args()
     if not args.zig:
         parser.error("install Zig or pass --zig; both language fixtures are required")
+    try:
+        require_frozen_checkout(
+            ROOT,
+            "test-plugin-v2.py",
+            required=(
+                "crates/iris-plugin-host/tests/plugin_v2_contracts.rs",
+                "crates/iris-plugin-host/tests/plugin_v2_read_memory.rs",
+            ),
+            replacement="dev.py test plugins",
+        )
+    except ValueError as error:
+        parser.error(str(error))
     fixtures = ROOT / "crates/iris-plugin-sdk/tests/fixtures"
     target = ROOT / "target/v2-contracts"
     target.mkdir(parents=True, exist_ok=True)

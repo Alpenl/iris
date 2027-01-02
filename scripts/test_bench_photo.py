@@ -78,6 +78,17 @@ class Workload(unittest.TestCase):
             self.assertIn("--allow-desktop-capture", err.getvalue())
             capture.assert_not_called()
 
+    def test_bench_rejects_iris_next_head_checkout_without_frozen_crate(self):
+        out = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with (
+            patch.object(bench.sys, "platform", "darwin"),
+            patch.object(bench.os, "name", "posix"),
+            redirect_stderr(io.StringIO()) as err,
+            self.assertRaises(SystemExit),
+        ):
+            bench.main(["bench", "--smoke", "--results-dir", str(out)])
+        self.assertIn("frozen 0.0.67 checkout", err.getvalue())
+
     def test_native_snapshot_decoder_rejects_truncated_pixels(self):
         with patch.object(bench.subprocess, "check_output", return_value=b"P6\n2 1\n255\nABCDEF") as read:
             self.assertEqual(bench.decode_snapshot("frame.png").rgb, b"ABCDEF")
@@ -258,6 +269,7 @@ class Receipts(unittest.TestCase):
             return self.windows[-1]
 
         for mock in (
+                patch.object(bench, "require_frozen_source"),
                 patch.object(bench, "time", Clock()), patch.object(bench.sys, "platform", "darwin"),
                 patch.object(bench.shutil, "which", return_value=str(self.binary)),
                 patch.object(bench, "memory", return_value=123),

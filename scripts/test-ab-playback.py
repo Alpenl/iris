@@ -15,6 +15,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 
 from media_receipts import build_media_test, measurement, record_receipt
+from legacy_snapshot import require_frozen_checkout
 from run_evidence import DIGEST, evidence_path, file_sha256
 from rust_tests import LIBTEST_FORMAT, configure_mpv_env
 
@@ -136,6 +137,15 @@ def main():
     parser.add_argument("--ffmpeg", type=Path, required=True)
     parser.add_argument("--ffprobe", type=Path, required=True)
     args = parser.parse_args()
+    try:
+        require_frozen_checkout(
+            ROOT,
+            "test-ab-playback.py",
+            required=("crates/iris-app/tests/player_scoped_plugin.rs",),
+            replacement="cargo test --locked -p iris-media --lib -- worker::transport::ab_loop",
+        )
+    except ValueError as error:
+        parser.error(str(error))
     path = ROOT / "target/v2-contracts/ab-receipt.json"
     directory = path.parent / "ab-loop"
     if {args.ffmpeg.resolve(), args.ffprobe.resolve()} & {

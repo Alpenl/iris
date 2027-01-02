@@ -1297,3 +1297,170 @@ fn ir046_prepared_picture_and_staged_export_run_off_writer_and_honor_cancel_and_
     assert_eq!(staged_stale.publish(&db, || true), Err(DbError::Conflict));
     assert!(!stale_zip.exists());
 }
+
+#[test]
+fn ir044_and_ir048_discard_checkpoint_and_retire_damaged_notes_preserve_healthy_data_and_files() {
+    let (_tmp, profile) = temp_profile();
+    let mut db = Database::open(&profile).unwrap();
+
+    // 1. Draft::discard_checkpoint removes only this draft's exact open checkpoint.
+    let saved = save_note(&mut db, NoteTarget::General, "saved v1");
+    let mut editor_a = saved.edit().unwrap();
+    editor_a.markdown = "draft a".to_owned();
+    editor_a.checkpoint(&mut db).unwrap();
+    let mut editor_b = saved.edit().unwrap();
+    editor_b.markdown = "draft b".to_owned();
+    editor_b.checkpoint(&mut db).unwrap();
+    assert_eq!(db.drafts().unwrap().open.len(), 2);
+
+    editor_a.discard_checkpoint(&mut db).unwrap();
+    assert_eq!(editor_a.revision(), None);
+    let remaining = db.drafts().unwrap().open;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].checkpoint_id(), editor_b.checkpoint_id());
+    // Saved receipt is never removed by discard_checkpoint on a saved draft.
+    let mut saved_draft = new_draft(&db, NoteTarget::General, "saved v2");
+    let saved2 = saved_draft.save(&mut db).unwrap();
+    saved_draft.discard_checkpoint(&mut db).unwrap();
+    assert_eq!(saved_draft.revision(), None);
+    assert!(db.note(saved2.id()).is_ok());
+    assert!(
+        db.latest_checkpoint(saved2.id(), saved_draft.checkpoint_id())
+            .is_ok()
+    );
+
+    // 2. Database::retire_damaged_note refuses healthy notes, retires corrupt note, keeps disk file.
+    assert_eq!(db.retire_damaged_note(saved.id()), Err(DbError::Invalid));
+    let damaged_md = fs::read_dir(profile.works_dir().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| fs::read_to_string(p).ok().as_deref() == Some("saved v1"))
+        .unwrap();
+    fs::write(&damaged_md, b"corrupted on disk").unwrap();
+    assert_eq!(db.note(saved.id()).err(), Some(DbError::Corrupt));
+    assert_eq!(db.retire_damaged_note(saved.id()), Ok(true));
+    // Re-retiring absent note returns Ok(false); disk file stays untouched for recovery.
+    assert_eq!(db.retire_damaged_note(saved.id()), Ok(false));
+    assert_eq!(fs::read(&damaged_md).unwrap(), b"corrupted on disk");
+    assert_eq!(db.note(saved2.id()).unwrap().markdown(), "saved v2");
+
+    // 3. Database::retire_all_damaged_notes retires both corrupt index rows (even short prefix keys)
+    //    and corrupt work files atomically without touching healthy notes or disk files.
+    let healthy = save_note(&mut db, NoteTarget::General, "healthy survivor");
+    let broken = save_note(&mut db, NoteTarget::General, "will break");
+    let broken_md = fs::read_dir(profile.works_dir().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| fs::read_to_string(p).ok().as_deref() == Some("will break"))
+        .unwrap();
+    fs::remove_file(&broken_md).unwrap();
+    assert_eq!(db.note(broken.id()).err(), Some(DbError::Corrupt));
+    // Insert corrupt 1-char hex keys "0".."f" (guaranteed prefix of every healthy note's hex ID)
+    // to prove exact-key retirement never wipes healthy notes by prefix collision.
+    let session = db.session_id();
+    let hex_keys: Vec<String> = (0u8..16).map(|n| format!("{n:x}")).collect();
+    let corrupt_ops: Vec<_> = hex_keys
+        .iter()
+        .map(|k| ch(Collection::Notes, k, None, b"not-json"))
+        .collect();
+    db.commit(session, &corrupt_ops).unwrap();
+    // Retire all damaged notes: removes `broken` + all 16 corrupt index rows, keeps `saved2` & `healthy`.
+    assert_eq!(db.retire_all_damaged_notes(), Ok(17));
+    assert_eq!(db.note(broken.id()).err(), Some(DbError::Invalid));
+    assert_eq!(db.retire_all_damaged_notes(), Ok(0));
+    assert_eq!(db.note(saved2.id()).unwrap().markdown(), "saved v2");
+    assert_eq!(
+        db.note(healthy.id()).unwrap().markdown(),
+        "healthy survivor"
+    );
+    let search = db.search_notes("").unwrap();
+    assert!(search.unavailable.is_empty());
+    assert_eq!(search.damaged_index_rows, 0);
+    assert_eq!(search.matches.len(), 2);
+
+    // Read-only handle fails closed with ReadOnly.
+    drop(db);
+    let mut ro = Database::open_read_only(&profile).unwrap();
+    assert_eq!(ro.retire_damaged_note(healthy.id()), Err(DbError::ReadOnly));
+    assert_eq!(ro.retire_all_damaged_notes(), Err(DbError::ReadOnly));
+    assert_eq!(editor_b.discard_checkpoint(&mut ro), Err(DbError::ReadOnly));
+}
+
+#[test]
+fn ir048_retire_fails_closed_when_works_dir_is_invalid_and_retires_only_when_truly_absent() {
+    let (_tmp, profile) = temp_profile();
+    let mut db = Database::open(&profile).unwrap();
+    let healthy = save_note(&mut db, NoteTarget::General, "must survive invalid works");
+    let works = profile.works_dir().unwrap();
+    let displaced = profile.root().unwrap().join("works-backup");
+
+    // 1. Replacing `works/` with a non-directory file must fail closed with Invalid
+    //    and preserve healthy notes.
+    fs::rename(&works, &displaced).unwrap();
+    fs::write(&works, b"not a directory").unwrap();
+    assert_eq!(db.retire_damaged_note(healthy.id()), Err(DbError::Invalid));
+    assert_eq!(db.retire_all_damaged_notes(), Err(DbError::Invalid));
+    fs::remove_file(&works).unwrap();
+    fs::rename(&displaced, &works).unwrap();
+    assert_eq!(
+        db.note(healthy.id()).unwrap().markdown(),
+        "must survive invalid works"
+    );
+
+    // 2. Normal control: when `works/` is truly absent on disk (NotFound), the
+    //    indexed note's original is definitively missing and may be retired.
+    fs::rename(&works, &displaced).unwrap();
+    assert_eq!(db.retire_all_damaged_notes(), Ok(1));
+    assert_eq!(db.note(healthy.id()).err(), Some(DbError::Invalid));
+}
+
+#[cfg(unix)]
+#[test]
+fn ir048_retire_fails_closed_on_symlink_or_bad_permissions_without_deleting_healthy_notes() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let (_tmp, profile) = temp_profile();
+    let mut db = Database::open(&profile).unwrap();
+    let healthy = save_note(&mut db, NoteTarget::General, "unix protected note");
+    let works = profile.works_dir().unwrap();
+    let displaced = profile.root().unwrap().join("works-real");
+
+    // 1. Symlinked `works/` must fail closed (Invalid) for both retire entrypoints.
+    fs::rename(&works, &displaced).unwrap();
+    symlink(&displaced, &works).unwrap();
+    assert_eq!(db.retire_damaged_note(healthy.id()), Err(DbError::Invalid));
+    assert_eq!(db.retire_all_damaged_notes(), Err(DbError::Invalid));
+    fs::remove_file(&works).unwrap();
+    fs::rename(&displaced, &works).unwrap();
+    assert_eq!(
+        db.note(healthy.id()).unwrap().markdown(),
+        "unix protected note"
+    );
+
+    // 2. Wrong directory mode (`0o755` instead of `0o700`) must fail closed (ReadOnly)
+    //    for both retire entrypoints and leave healthy notes intact.
+    fs::set_permissions(&works, fs::Permissions::from_mode(0o755)).unwrap();
+    let single_res = db.retire_damaged_note(healthy.id());
+    let all_res = db.retire_all_damaged_notes();
+    fs::set_permissions(&works, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(single_res, Err(DbError::ReadOnly));
+    assert_eq!(all_res, Err(DbError::ReadOnly));
+    assert_eq!(
+        db.note(healthy.id()).unwrap().markdown(),
+        "unix protected note"
+    );
+
+    // 3. Unreadable healthy `.md` (`0o000`) inside a valid `0o700` `works/` must also
+    //    fail closed (ReadOnly) rather than being retired as corrupt.
+    let md = find_work(&profile, "md");
+    fs::set_permissions(&md, fs::Permissions::from_mode(0o000)).unwrap();
+    let file_single = db.retire_damaged_note(healthy.id());
+    let file_all = db.retire_all_damaged_notes();
+    fs::set_permissions(&md, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(file_single, Err(DbError::ReadOnly));
+    assert_eq!(file_all, Err(DbError::ReadOnly));
+    assert_eq!(
+        db.note(healthy.id()).unwrap().markdown(),
+        "unix protected note"
+    );
+}

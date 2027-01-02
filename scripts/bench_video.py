@@ -14,9 +14,11 @@ import time
 
 if __package__:
     from . import bench_photo as bench, video_frames as video
+    from .legacy_snapshot import require_frozen_source
 else:
     import bench_photo as bench
     import video_frames as video
+    from legacy_snapshot import require_frozen_source
 
 ui, perf, ms = bench.UI, bench.perf, bench.elapsed
 SCHEMA = "iris.video-bench/1"
@@ -389,6 +391,12 @@ def verify(data, fixtures):
 
 def capture(args):
     source = perf.commit(args.commit)
+    require_frozen_source(
+        perf.ROOT,
+        source,
+        "bench_video.py capture",
+        replacement="scripts/bench_video_interaction.py",
+    )
     binary = (args.bin or perf.ROOT / "target" / args.build / ("iris.exe" if os.name == "nt" else "iris")).resolve()
     identity = perf.binary_identity(binary, "devtools", args.build, source, perf.version_at(source))
     harness = {s: perf.digest(perf.SCRIPTS / s) for s in HARNESSES}

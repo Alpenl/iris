@@ -14,10 +14,15 @@ import platform
 import runpy
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 
 SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+from legacy_snapshot import require_frozen_checkout  # noqa: E402
+ROOT = SCRIPTS.parent
 BENCH = runpy.run_path(str(SCRIPTS / "bench_workbench.py"))
 UI = BENCH["ui"]
 check, reply, wait = (UI[name] for name in ("check", "reply", "wait"))
@@ -195,6 +200,14 @@ def main():
     parser.add_argument("--examples", type=Path, default=Path("target/plugin-v2/examples"))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    try:
+        require_frozen_checkout(
+            ROOT,
+            "bench_content.py",
+            replacement="scripts/bench_video_interaction.py or cargo test --locked -p iris --bin iris -- benchmark_100k",
+        )
+    except ValueError as error:
+        parser.error(str(error))
     report = run(args.bin.resolve(strict=True), args.examples)
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 

@@ -211,6 +211,69 @@ class VideoBenchmark(unittest.TestCase):
         launch.assert_not_called()
         self.assertIn("--allow-desktop-capture", log.getvalue())
 
+    def test_capture_rejects_iris_next_head_checkout_without_frozen_crate(self):
+        out = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with (
+            patch.object(b.sys, "platform", "darwin"),
+            patch.object(b.os, "name", "posix"),
+            redirect_stderr(io.StringIO()) as log,
+            self.assertRaises(SystemExit),
+        ):
+            b.main(["capture", "test", "--results-dir", str(out)])
+        self.assertIn("frozen 0.0.67 checkout", log.getvalue())
+
+    def test_bench_workbench_clears_stale_frame_disables_auto_update_and_rejects_next_checkout(self):
+        if __package__:
+            from . import bench_workbench as wb
+        else:
+            import bench_workbench as wb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stale = root / "frame.png"
+            stale.write_bytes(b"stale")
+            seen_exists = []
+
+            class FakeSession:
+                private_dir = root
+
+                def snap(self, path):
+                    seen_exists.append(path.exists())
+                    return False
+
+            with patch.object(wb.os, "name", "posix"):
+                with self.assertRaisesRegex(RuntimeError, "window snapshot failed"):
+                    wb.red(FakeSession())
+            self.assertEqual(seen_exists, [False])
+            self.assertFalse(stale.exists())
+
+            argv = [
+                "bench_workbench.py", "--baseline", "/bin/true", "--candidate", "/bin/true",
+                "--movie", "/bin/true", "--output", str(root / "out.json"),
+            ]
+            with (
+                patch.object(wb.sys, "platform", "darwin"),
+                patch.object(wb.os, "name", "posix"),
+                patch.object(wb.sys, "argv", argv),
+                redirect_stderr(io.StringIO()) as err,
+                self.assertRaises(SystemExit) as raised,
+            ):
+                wb.main()
+            self.assertNotEqual(raised.exception.code, 0)
+            self.assertIn("frozen 0.0.67 checkout", err.getvalue())
+
+        seen_settings = []
+
+        class StopHarness:
+            def __init__(self, _binary, *, profile, log_path):
+                seen_settings.append((Path(profile.name) / "settings.conf").read_text(encoding="utf-8"))
+                raise RuntimeError("stop-after-settings")
+
+        with patch.dict(wb.ui, {"IrisHarnessSession": StopHarness}):
+            with self.assertRaisesRegex(RuntimeError, "stop-after-settings"):
+                wb.measure(Path("/bin/true"), Path("/bin/true"), {})
+        self.assertEqual(seen_settings, ["auto_update = off\n"])
+
 
 if __name__ == "__main__":
     unittest.main()

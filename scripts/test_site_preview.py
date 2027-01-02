@@ -9,4 +9,5 @@ def load_tests(loader, _tests, _pattern):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    result = unittest.main(exit=False).result
+    raise SystemExit(0 if result.testsRun and result.wasSuccessful() and not result.skipped else 1)

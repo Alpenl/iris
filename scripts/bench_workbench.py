@@ -19,6 +19,10 @@ import tempfile
 import time
 
 SCRIPTS = Path(__file__).resolve().parent
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+from legacy_snapshot import require_frozen_checkout  # noqa: E402
+ROOT = SCRIPTS.parent
 ui = runpy.run_path(str(SCRIPTS / "test-window-interactions.py"))
 metrics = runpy.run_path(str(SCRIPTS / "benchmark-plugin-v2.py"))["sample_process_metrics"]
 
@@ -132,6 +136,7 @@ def red(session):
         r, g, b = windows_pixel(session.proc.pid)
     else:
         path = session.private_dir / "frame.png"
+        path.unlink(missing_ok=True)
         if not session.snap(path):
             raise RuntimeError("window snapshot failed")
         image = ui["ui"]["load_image_rgb"](path)
@@ -150,56 +155,58 @@ def measure(binary, movie, row):
         log = Path(folder) / "stderr.log"
         # Supplying a disposable profile selects the harness's 2 ms connection retry.
         profile = tempfile.TemporaryDirectory(dir=folder)
-        with profile, ui["IrisHarnessSession"](binary, profile=profile, log_path=log) as session:
-            row["connected_ms"] = elapsed(session.launch_started_ns)
-            session.query_ui_json()
-            row["first_ui_ms"] = elapsed(session.launch_started_ns)
-            time.sleep(1)
-            ui["show_test_window"](session)
-            session.resize(960, 640)
-            time.sleep(1.5)
-            with idle_counters(session.proc.pid) as read:
-                before = read()
-                rss, _, cpu = metrics(session.proc)
-                idle = time.perf_counter_ns()
-                time.sleep(5)
-                row["idle_ms"] = elapsed(idle)
-                after = read()
-                row.update({k: after[k] - v for k, v in before.items()})
-                row.update(idle_rss=rss, idle_cpu_ms=round((metrics(session.proc)[2] - cpu) * 1000, 3))
-            ui["check"](not red(session), "unexpected red before opening")
-            start = time.perf_counter_ns()
-            session.send(f"open {movie}")
-            wait(lambda: session.get_prop("video-out-params/dw"), lambda x: x == "1280",
-                 "video configuration", interval=0.002)
-            row["vo_ms"] = elapsed(start)
-            wait(lambda: ui["reply"](session, "window-visibility"), lambda v: v in ("visible", "shown"),
-                 "visibility after fit", interval=0.002)
-            row["last_nonred_ms"] = 0
-            while not red(session):
-                row["last_nonred_ms"] = elapsed(start)
-                if row["last_nonred_ms"] > 6000:
-                    raise TimeoutError(f"missing red frame, visibility={ui['reply'](session, 'window-visibility')}")
-                time.sleep(0.002)
-            row["red_ms"] = elapsed(start)
-            time.sleep(2)
-            row["play_rss"] = metrics(session.proc)[0]
-            for name in ("time-pos", "audio-pts", "audio-out-params/samplerate", "paused-for-cache",
-                         "frame-drop-count", "decoder-frame-drop-count"):
-                row[name] = session.get_prop(name)
-            ui["check"](float(row["time-pos"]) > 1 and float(row["audio-pts"]) > 1, "missing A/V")
-            for stage in ("first", "repeat", "pointer"):
-                if stage == "pointer":
-                    session.move_mouse(350, 290)
-                    time.sleep(0.2)
+        with profile:
+            (Path(profile.name) / "settings.conf").write_text("auto_update = off\n", encoding="utf-8")
+            with ui["IrisHarnessSession"](binary, profile=profile, log_path=log) as session:
+                row["connected_ms"] = elapsed(session.launch_started_ns)
+                session.query_ui_json()
+                row["first_ui_ms"] = elapsed(session.launch_started_ns)
+                time.sleep(1)
+                ui["show_test_window"](session)
+                session.resize(960, 640)
+                time.sleep(1.5)
+                with idle_counters(session.proc.pid) as read:
+                    before = read()
+                    rss, _, cpu = metrics(session.proc)
+                    idle = time.perf_counter_ns()
+                    time.sleep(5)
+                    row["idle_ms"] = elapsed(idle)
+                    after = read()
+                    row.update({k: after[k] - v for k, v in before.items()})
+                    row.update(idle_rss=rss, idle_cpu_ms=round((metrics(session.proc)[2] - cpu) * 1000, 3))
+                ui["check"](not red(session), "unexpected red before opening")
                 start = time.perf_counter_ns()
-                ui["key"](session, "space")
-                row[stage + "_dispatch_ms"] = elapsed(start)
-                wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "pause", interval=0.001)
-                row[stage + "_pause_ms"] = elapsed(start)
-                ui["key"](session, "space")
-                wait(lambda: session.get_prop("pause"), lambda p: p == "no", "resume")
-                time.sleep(0.35)
+                session.send(f"open {movie}")
+                wait(lambda: session.get_prop("video-out-params/dw"), lambda x: x == "1280",
+                     "video configuration", interval=0.002)
+                row["vo_ms"] = elapsed(start)
+                wait(lambda: ui["reply"](session, "window-visibility"), lambda v: v in ("visible", "shown"),
+                     "visibility after fit", interval=0.002)
+                row["last_nonred_ms"] = 0
+                while not red(session):
+                    row["last_nonred_ms"] = elapsed(start)
+                    if row["last_nonred_ms"] > 6000:
+                        raise TimeoutError(f"missing red frame, visibility={ui['reply'](session, 'window-visibility')}")
+                    time.sleep(0.002)
+                row["red_ms"] = elapsed(start)
+                time.sleep(2)
+                row["play_rss"] = metrics(session.proc)[0]
+                for name in ("time-pos", "audio-pts", "audio-out-params/samplerate", "paused-for-cache",
+                             "frame-drop-count", "decoder-frame-drop-count"):
+                    row[name] = session.get_prop(name)
+                ui["check"](float(row["time-pos"]) > 1 and float(row["audio-pts"]) > 1, "missing A/V")
+                for stage in ("first", "repeat", "pointer"):
+                    if stage == "pointer":
+                        session.move_mouse(350, 290)
+                        time.sleep(0.2)
+                    start = time.perf_counter_ns()
+                    ui["key"](session, "space")
+                    row[stage + "_dispatch_ms"] = elapsed(start)
+                    wait(lambda: session.get_prop("pause"), lambda p: p == "yes", "pause", interval=0.001)
+                    row[stage + "_pause_ms"] = elapsed(start)
+                    ui["key"](session, "space")
+                    wait(lambda: session.get_prop("pause"), lambda p: p == "no", "resume")
+                    time.sleep(0.35)
         row["underrun_warnings"] = sum("iris::mpv" in line and "underrun" in line.lower()
                                        for line in log.read_text(encoding="utf-8", errors="replace").splitlines())
 
@@ -215,6 +222,14 @@ def main():
         parser.error("requires macOS or Windows and at least one measured pair")
     if os.name == "nt" and not args.allow_desktop_capture:
         parser.error("use --allow-desktop-capture on an isolated Windows desktop")
+    try:
+        require_frozen_checkout(
+            ROOT,
+            "bench_workbench.py",
+            replacement="scripts/bench_video_interaction.py or cargo test --locked -p iris --bin iris -- benchmark_100k",
+        )
+    except ValueError as error:
+        parser.error(str(error))
     binaries = dict(baseline=args.baseline.resolve(), candidate=args.candidate.resolve())
     report = dict(system=sys.platform, arch=platform.machine(), movie_sha256=digest(args.movie),
                   binaries={k: dict(bytes=p.stat().st_size, sha256=digest(p)) for k, p in binaries.items()},

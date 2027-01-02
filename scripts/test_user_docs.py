@@ -1,10 +1,12 @@
 """Offline maintenance checks for the two release guides and PR evidence prompts."""
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import tomllib
 import unittest
+from unittest.mock import patch
 
 if __package__:
     from .docs_baseline import pin_author_links
@@ -204,19 +206,102 @@ def problems(name, text):
     return [label for label, pattern in checks if not re.search(pattern, text)] + privacy_problems(name, text)
 
 
+def check_author_reference(crate, expected_version, readme, cargo_toml):
+    """Reject author READMEs whose crate Cargo.toml version drifted from the published guide."""
+    actual = tomllib.loads(cargo_toml)["package"]["version"]
+    if actual != expected_version:
+        raise ValueError(f"{crate} version drift: expected {expected_version}, got {actual}")
+    if expected_version not in readme:
+        raise ValueError(f"{crate} README does not mention published version {expected_version}")
+
+
+def _clean_git_env():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    return env
+
+
+def _git_output(root, *args):
+    return subprocess.run(
+        ["git", "--no-replace-objects", *args],
+        cwd=root,
+        env=_clean_git_env(),
+        capture_output=True,
+        text=True,
+    )
+
+
+def _frozen_source_present_or_shallow(root, source):
+    """Return True when `source` exists locally, False only in a true shallow clone.
+
+    A missing or tampered source commit in a full-history checkout raises
+    AssertionError instead of silently skipping verification.
+    """
+    exists = _git_output(root, "cat-file", "-e", f"{source}^{{commit}}")
+    if exists.returncode == 0:
+        return True
+    shallow = _git_output(root, "rev-parse", "--is-shallow-repository")
+    if shallow.returncode == 0 and shallow.stdout.strip() == "true":
+        return False
+    raise AssertionError(
+        f"frozen source commit {source} is missing in non-shallow checkout "
+        f"(cat-file rc={exists.returncode}, shallow={shallow.stdout.strip()!r})"
+    )
+
+
 class UserDocumentationTests(unittest.TestCase):
     def test_guide_is_bound_to_its_source_not_a_future_candidate(self):
         source = BASELINE["source"]
         self.assertRegex(source, "^[0-9a-f]{40}$")
-        # Shallow CI clones still validate the guides against the frozen facts.
-        if subprocess.run(["git", "cat-file", "-e", source], cwd=ROOT, stderr=subprocess.DEVNULL).returncode == 0:
-            def original(path):
-                return subprocess.check_output(["git", "show", f"{source}:{path}"], cwd=ROOT).decode()
-            self.assertEqual(guide_facts(original), GUIDE)
-            for name in GUIDES:
-                with self.subTest(source=source, name=name):
-                    self.assertEqual(privacy_problems(name, original(name)), [])
         self.assertIn(f"## [v{GUIDE['player']}]", read("CHANGELOG.md"))
+
+    def test_frozen_source_commit_matches_guide_facts_and_privacy(self):
+        source = BASELINE["source"]
+        self.assertRegex(source, "^[0-9a-f]{40}$")
+        if not _frozen_source_present_or_shallow(ROOT, source):
+            self.skipTest(f"shallow checkout omits frozen commit {source}")
+
+        def original(path):
+            return subprocess.check_output(
+                ["git", "--no-replace-objects", "show", f"{source}:{path}"],
+                cwd=ROOT,
+                env=_clean_git_env(),
+            ).decode()
+
+        self.assertEqual(guide_facts(original), GUIDE)
+        for name in GUIDES:
+            with self.subTest(source=source, name=name):
+                self.assertEqual(privacy_problems(name, original(name)), [])
+
+    def test_missing_source_commit_fails_closed_on_non_shallow_checkout(self):
+        # Counterexample 1: forged commit hash on non-shallow repo must fail, never silently pass.
+        if (ROOT / ".git").exists() and _git_output(ROOT, "rev-parse", "--is-shallow-repository").stdout.strip() == "false":
+            with self.assertRaisesRegex(AssertionError, "non-shallow checkout"):
+                _frozen_source_present_or_shallow(ROOT, "0" * 40)
+            # Counterexample 2: external GIT_DIR pollution is stripped and cannot bypass verification.
+            with patch.dict(os.environ, {"GIT_DIR": "/nonexistent-git-dir"}):
+                self.assertTrue(_frozen_source_present_or_shallow(ROOT, BASELINE["source"]))
+        # Counterexample 3: simulated genuine shallow clone returns False (explicit skip path).
+        with patch.object(
+            subprocess,
+            "run",
+            side_effect=[
+                subprocess.CompletedProcess([], 128, "", "not found"),
+                subprocess.CompletedProcess([], 0, "true\n", ""),
+            ],
+        ):
+            self.assertFalse(_frozen_source_present_or_shallow(ROOT, "0" * 40))
+        # Simulated non-shallow missing object raises AssertionError regardless of local checkout type.
+        with patch.object(
+            subprocess,
+            "run",
+            side_effect=[
+                subprocess.CompletedProcess([], 128, "", "not found"),
+                subprocess.CompletedProcess([], 0, "false\n", ""),
+            ],
+        ):
+            with self.assertRaisesRegex(AssertionError, "non-shallow checkout"):
+                _frozen_source_present_or_shallow(ROOT, "0" * 40)
 
     def test_audience_version_and_language(self):
         page = read("docs/GOVERNANCE.md")
@@ -230,14 +315,35 @@ class UserDocumentationTests(unittest.TestCase):
 
     def test_export_author_references_from_fixed_sources(self):
         sha = BASELINE["source"]
-        for name in GUIDE["crates"]:
-            text = read(f"crates/{name}/README.md")
-            export = pin_author_links(text, sha)
+        if not _frozen_source_present_or_shallow(ROOT, sha):
+            self.skipTest(f"shallow checkout omits frozen commit {sha}")
+        for name, expected_version in GUIDE["crates"].items():
+            frozen_readme = subprocess.check_output(
+                ["git", "--no-replace-objects", "show", f"{sha}:crates/{name}/README.md"],
+                cwd=ROOT,
+                env=_clean_git_env(),
+            ).decode()
+            frozen_cargo = subprocess.check_output(
+                ["git", "--no-replace-objects", "show", f"{sha}:crates/{name}/Cargo.toml"],
+                cwd=ROOT,
+                env=_clean_git_env(),
+            ).decode()
+            check_author_reference(name, expected_version, frozen_readme, frozen_cargo)
+            export = pin_author_links(frozen_readme, sha)
             self.assertNotRegex(export, r"github\.com/Alpenl/iris/(blob|tree)/main/")
             self.assertIn(f"/blob/{sha}/", export)
             self.assertEqual(export, pin_author_links(export, sha))
             with self.assertRaisesRegex(ValueError, "revision"):
                 pin_author_links(export.replace(sha, "other-branch", 1), sha)
+            worktree_cargo = read(f"crates/{name}/Cargo.toml")
+            worktree_readme = read(f"crates/{name}/README.md")
+            worktree_version = tomllib.loads(worktree_cargo)["package"]["version"]
+            if worktree_version != expected_version:
+                with self.assertRaisesRegex(ValueError, "version drift"):
+                    check_author_reference(name, expected_version, worktree_readme, worktree_cargo)
+            drifted_cargo = frozen_cargo.replace(f'version = "{expected_version}"', 'version = "0.0.10"', 1)
+            with self.assertRaisesRegex(ValueError, "version drift"):
+                check_author_reference(name, expected_version, frozen_readme, drifted_cargo)
         with self.assertRaises(ValueError):
             pin_author_links("content", "main")
 
@@ -365,3 +471,7 @@ class UserDocumentationTests(unittest.TestCase):
         for prompt in ("变更类别", "读者", "适用版本", "验收", "被测提交", "证据", "回退"):
             with self.subTest(prompt=prompt):
                 self.assertIn(prompt, template)
+
+
+if __name__ == "__main__":
+    unittest.main()

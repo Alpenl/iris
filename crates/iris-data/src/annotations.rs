@@ -1079,6 +1079,31 @@ impl Draft {
         Ok(())
     }
 
+    /// Remove this editor's own open checkpoint if it is still at the exact
+    /// revision and card/base held by this draft, leaving `Saved` receipts and
+    /// other editors' checkpoints untouched.
+    pub fn discard_checkpoint(&mut self, db: &mut Database<'_>) -> Result<()> {
+        check_session(db, self.session)?;
+        if db.is_read_only() {
+            return Err(DbError::ReadOnly);
+        }
+        if let Some(expected) = self.checkpoint_revision {
+            let key = self.checkpoint.key();
+            if let Some(row) = db.get(Collection::NoteDrafts, &key)?
+                && row.revision == expected
+                && matches!(
+                    Checkpoint::checked_bytes(db.profile_id(), &key, &row.value),
+                    Ok(Checkpoint::Open { card, base, .. })
+                        if card == self.card && base == self.base
+                )
+            {
+                db.delete_keys(self.session, &[(Collection::NoteDrafts, key)])?;
+            }
+            self.checkpoint_revision = None;
+        }
+        Ok(())
+    }
+
     /// Explicit recovery even if the original has disappeared, changed
     /// outside the app, or uses a newer index format. No old row is replaced.
     pub fn save_as_copy(&mut self, db: &mut Database<'_>) -> Result<Note> {
@@ -1254,6 +1279,35 @@ pub struct DraftRecovery {
     pub damaged_rows: usize,
 }
 
+fn note_is_damaged(
+    profile: u64,
+    key: &str,
+    bytes: &[u8],
+    works_dir: Option<&Path>,
+) -> Result<bool> {
+    let Ok(doc) = Document::checked_bytes(profile, key, bytes) else {
+        return Ok(true);
+    };
+    let Some(dir) = works_dir else {
+        // `validated_works_dir()` returned `Ok(None)`, meaning `works/` is truly absent on disk.
+        return Ok(true);
+    };
+    let path = dir.join(doc.file_name());
+    match crate::profile::single_file(&path) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => return Ok(true),
+        Err(err) => return Err(err.into()),
+    }
+    let text = match fs_util::read_regular_utf8_bounded(&path, NOTE_BYTES) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => return Ok(true),
+        Err(err) => return Err(err.into()),
+    };
+    Ok(sha(text.as_bytes()) != doc.digest)
+}
+
 impl Database<'_> {
     pub fn note(&self, id: NoteId) -> Result<Note> {
         let key = id.key();
@@ -1266,6 +1320,56 @@ impl Database<'_> {
             doc,
             markdown,
         })
+    }
+
+    /// Retire one damaged `Collection::Notes` index entry whose original work
+    /// file or index record is definitively corrupt/missing, leaving all disk
+    /// files intact. Fails closed on invalid/unreadable `works/` or healthy notes.
+    pub fn retire_damaged_note(&mut self, id: NoteId) -> Result<bool> {
+        if self.is_read_only() {
+            return Err(DbError::ReadOnly);
+        }
+        self.profile().root()?;
+        let works_dir = self.profile().validated_works_dir()?;
+        let key = id.key();
+        let Some(record) = self.get(Collection::Notes, &key)? else {
+            return Ok(false);
+        };
+        if !note_is_damaged(self.profile_id(), &key, &record.value, works_dir.as_deref())? {
+            return Err(DbError::Invalid);
+        }
+        self.profile().root()?;
+        if self.profile().validated_works_dir()? != works_dir {
+            return Err(DbError::Stale);
+        }
+        Ok(self.delete_keys(self.session_id(), &[(Collection::Notes, key)])? > 0)
+    }
+
+    /// Atomically retire every damaged `Collection::Notes` index entry (corrupt
+    /// index rows or missing/corrupt `.md` originals), preserving healthy notes
+    /// and leaving all disk files intact. Fails closed on invalid/unreadable `works/`.
+    pub fn retire_all_damaged_notes(&mut self) -> Result<usize> {
+        if self.is_read_only() {
+            return Err(DbError::ReadOnly);
+        }
+        self.profile().root()?;
+        let works_dir = self.profile().validated_works_dir()?;
+        let profile = self.profile_id();
+        let mut damaged = Vec::new();
+        self.for_each_prefix(Collection::Notes, "", |key, _, bytes| {
+            if note_is_damaged(profile, key, bytes, works_dir.as_deref())? {
+                damaged.push((Collection::Notes, key.to_owned()));
+            }
+            Ok(())
+        })?;
+        if damaged.is_empty() {
+            return Ok(0);
+        }
+        self.profile().root()?;
+        if self.profile().validated_works_dir()? != works_dir {
+            return Err(DbError::Stale);
+        }
+        self.delete_keys(self.session_id(), &damaged)
     }
 
     /// Return identities only. A reader must obtain the current revision

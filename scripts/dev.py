@@ -356,6 +356,12 @@ def playback_desktop(args) -> int:
 
 def photo_desktop(args) -> int:
     """Run all requested suites independently so one failure cannot hide the next."""
+    from legacy_snapshot import require_frozen_checkout
+    require_frozen_checkout(
+        ROOT,
+        "dev.py test photo --desktop",
+        replacement="dev.py test photo or dev.py test playback --session ...",
+    )
     windows = host()[0] == "windows"
     if windows and not args.allow_desktop_capture and not args.dry_run:
         raise ValueError("Windows captures a desktop rectangle. Use --allow-desktop-capture on an isolated desktop.")
