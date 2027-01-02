@@ -52,6 +52,11 @@ impl Directory {
     }
 }
 
+enum PendingSource {
+    Directory(Rc<Directory>),
+    Detach,
+}
+
 #[derive(Default)]
 pub(super) struct Navigation {
     pub batch: LocalBatch,
@@ -60,6 +65,7 @@ pub(super) struct Navigation {
     // Browsing another directory must not replace the playing queue.
     directory: Option<Rc<Directory>>,
     active: Option<Rc<Directory>>,
+    pending: Option<PendingSource>,
 }
 
 impl Navigation {
@@ -77,6 +83,7 @@ impl Navigation {
         self.batch = batch;
         let request = player.open_batch(&self.batch, self.batch.start_row()?)?;
         self.active = None;
+        self.pending = None;
         self.album = None;
         Some(request)
     }
@@ -136,14 +143,7 @@ impl Navigation {
             return None;
         }
         let request = player.play_source(&directory.browser, &selected).ok()?;
-        if self
-            .active
-            .as_ref()
-            .is_none_or(|a| !Rc::ptr_eq(a, directory))
-        {
-            self.album = None;
-        }
-        self.active = Some(directory.clone());
+        self.pending = Some(PendingSource::Directory(directory.clone()));
         self.row = slot;
         Some(request)
     }
@@ -154,25 +154,52 @@ impl Navigation {
         request: &PlaylistRequest,
         session: u64,
     ) -> Option<PathBuf> {
-        let active = self.active.as_ref()?;
-        let index = player.source_target(&active.browser)?;
-        if session != active.session
-            || !player.awaiting_playlist(request)
-            || active.browser.row(index)?.media() != request.media()
-        {
+        if !player.awaiting_playlist(request) {
             return None;
         }
-        active.paths.get(index).cloned()
+        let source = match &self.pending {
+            Some(PendingSource::Directory(pending))
+                if player.source_target(&pending.browser).is_some() =>
+            {
+                pending.as_ref()
+            }
+            _ => self.active.as_deref()?,
+        };
+        let index = player.source_target(&source.browser)?;
+        if session != source.session || source.browser.row(index)?.media() != request.media() {
+            return None;
+        }
+        source.paths.get(index).cloned()
     }
 
-    pub(super) fn detach_source(&mut self) {
-        self.active = None;
-        self.album = None;
+    pub(super) fn stage_detach(&mut self) {
+        self.pending = Some(PendingSource::Detach);
+    }
+
+    pub(super) fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+
+    pub(super) fn commit_detached(&mut self) {
+        if matches!(self.pending.take(), Some(PendingSource::Detach)) {
+            self.active = None;
+            self.album = None;
+        }
     }
 
     pub(super) fn visible_target(&self, player: &Player) -> Option<usize> {
         if let Some(directory) = &self.directory {
-            if Rc::ptr_eq(directory, self.active.as_ref()?) {
+            let matches = match &self.pending {
+                Some(PendingSource::Directory(pending)) if player.waiting_playlist() => {
+                    Rc::ptr_eq(directory, pending)
+                }
+                Some(PendingSource::Detach) if player.waiting_playlist() => false,
+                _ => self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| Rc::ptr_eq(directory, active)),
+            };
+            if matches {
                 return player.source_target(&directory.browser)?.checked_add(1);
             }
             return None;
@@ -203,6 +230,7 @@ impl Navigation {
         }
         let request = player.open_batch(&self.batch, self.row)?;
         self.active = None;
+        self.pending = None;
         if player.queue_row().is_none() {
             self.album = None;
         }
@@ -218,6 +246,25 @@ impl Navigation {
     pub fn follow(&mut self, player: &Player, request: &OpenRequest) -> Option<bool> {
         if !player.is_current(request.id()) || player.phase() != Phase::Opening {
             return None;
+        }
+        match self.pending.take() {
+            Some(PendingSource::Directory(directory)) => {
+                if player.source_target(&directory.browser).is_some() {
+                    if self
+                        .active
+                        .as_ref()
+                        .is_none_or(|active| !Rc::ptr_eq(active, &directory))
+                    {
+                        self.album = None;
+                    }
+                    self.active = Some(directory);
+                }
+            }
+            Some(PendingSource::Detach) => {
+                self.active = None;
+                self.album = None;
+            }
+            None => {}
         }
         let selected = self.batch.start_row();
         if let Some(target) = self.visible_target(player)
@@ -516,5 +563,130 @@ mod tests {
             rows.batch.items()[rows.row].path(),
             Some(Path::new("c.pdf"))
         );
+    }
+
+    #[test]
+    fn failed_switch_to_another_directory_preserves_active_source_grants() {
+        use crate::{library, profile::ProfileWorker};
+        use iris_app::playlist::PlaylistGrant;
+        use iris_base::rt::CancelToken;
+        use iris_data::ProfileMode;
+
+        let profile = tempfile::tempdir().unwrap();
+        let root_a = tempfile::tempdir().unwrap();
+        let root_b = tempfile::tempdir().unwrap();
+        let dir_a = root_a.path().canonicalize().unwrap();
+        let dir_b = root_b.path().canonicalize().unwrap();
+        std::fs::write(dir_a.join("a1.mp4"), b"a1").unwrap();
+        std::fs::write(dir_a.join("a2.mp4"), b"a2").unwrap();
+        std::fs::write(dir_b.join("b1.mp4"), b"b1").unwrap();
+
+        futures::executor::block_on(async {
+            let worker =
+                ProfileWorker::start(profile.path().canonicalize().unwrap(), ProfileMode::Normal)
+                    .await
+                    .unwrap();
+            let client = worker.client();
+            let session = client.session_id();
+            let profile_id = ProfileId(client.profile_id());
+            let (batch_a, keys_a) = library::prepare(&client, dir_a.clone(), CancelToken::new())
+                .await
+                .unwrap()
+                .publish(&client)
+                .await
+                .unwrap();
+            let (batch_b, keys_b) = library::prepare(&client, dir_b.clone(), CancelToken::new())
+                .await
+                .unwrap()
+                .publish(&client)
+                .await
+                .unwrap();
+
+            let mut rows = Navigation::default();
+            let mut player = Player::default();
+            assert!(rows.accept_library(batch_a, keys_a, profile_id, session));
+            let first_a = rows.source().unwrap().row(0).unwrap();
+            let req_a = rows
+                .select_source(&mut player, 1, first_a, session)
+                .unwrap();
+            let path_a = rows.granted_path(&player, &req_a, session).unwrap();
+            let (index, _) = library::resolve_entry(&client, path_a.clone(), CancelToken::new())
+                .await
+                .unwrap()
+                .unwrap();
+            let open_a = player
+                .resolve_playlist(&req_a, index.view(), PlaylistGrant::Local(path_a))
+                .unwrap();
+            assert_eq!(rows.follow(&player, &open_a), Some(false));
+            assert!(player.observe(open_a.id(), State::default()));
+
+            // Browse directory B and select an item whose resolution fails/cancels.
+            assert!(rows.accept_library(batch_b, keys_b, profile_id, session));
+            let first_b = rows.source().unwrap().row(0).unwrap();
+            let req_b = rows
+                .select_source(&mut player, 1, first_b, session)
+                .unwrap();
+            drop(req_b);
+
+            // Original dir_a playback reaches EOF; it must still advance using dir_a's grant.
+            assert!(player.observe(open_a.id(), ended()));
+            let Some(QueueAction::Resolve(next_a)) = player.advance_on_eof(open_a.id()) else {
+                panic!("dir_a EOF must advance after failed switch to dir_b");
+            };
+            assert_eq!(
+                rows.granted_path(&player, &next_a, session),
+                Some(dir_a.join("a2.mp4")),
+                "dir_a source grant must remain intact after failed switch to dir_b"
+            );
+            assert!(player.reject_playlist(&next_a));
+
+            // Staged detach for a named playlist that fails/cancels must also preserve dir_a.
+            let mut list = iris_app::playlist::Playlist::new(
+                profile_id,
+                iris_app::playlist::PlaylistId(7),
+                "P".into(),
+            )
+            .unwrap();
+            let v0 = list.version();
+            list.insert_before(
+                v0,
+                None,
+                vec![iris_app::playlist::Track::from(first_a.media())],
+            )
+            .unwrap();
+            let req_list = player
+                .play_playlist(&list, list.select(0).unwrap())
+                .unwrap();
+            rows.stage_detach();
+            assert_eq!(rows.granted_path(&player, &req_list, session), None);
+            assert!(player.reject_playlist(&req_list));
+            rows.clear_pending();
+
+            // dir_a is still active after the rejected named-playlist switch.
+            let Some(QueueAction::Resolve(manual_next)) = player.step_queue(QueueStep::Next) else {
+                panic!("dir_a manual step must still work after rejected playlist switch");
+            };
+            assert_eq!(
+                rows.granted_path(&player, &manual_next, session),
+                Some(dir_a.join("a2.mp4"))
+            );
+            assert!(player.reject_playlist(&manual_next));
+
+            // Normal control: when the named-playlist switch succeeds, follow() commits the detach.
+            let req_list2 = player
+                .play_playlist(&list, list.select(0).unwrap())
+                .unwrap();
+            rows.stage_detach();
+            let open_list = player
+                .resolve_playlist(
+                    &req_list2,
+                    index.view(),
+                    PlaylistGrant::Local(dir_a.join("a1.mp4")),
+                )
+                .unwrap();
+            assert_eq!(rows.follow(&player, &open_list), Some(false));
+            assert!(rows.recovery_source(session, profile_id).is_none());
+            worker.shutdown().unwrap();
+        });
     }
 }

@@ -477,6 +477,7 @@ impl Desktop {
                         // A detached queue belongs to some other source. The
                         // edit still applies to this document, never to that queue.
                         let _ = self.player.update_playlist(previous, store.list());
+                        self.cancel_stale_playlist_resolution(window, cx);
                         status = Some(("列表已保存", "Playlist saved."));
                         Some(
                             row.and_then(|id| row_pos(store, id))

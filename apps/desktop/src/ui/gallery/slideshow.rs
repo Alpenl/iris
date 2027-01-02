@@ -150,7 +150,7 @@ impl Desktop {
         let focused = self.gallery.slideshow_focused(window);
         if let Some(run) = self.gallery.slides.active.take() {
             if run.binding == Binding::Resolving {
-                self.inputs.cancel_slide_resolution();
+                self.cancel_pending_resolution(window, cx);
             }
             if focused && !self.modal_open() && window.is_window_active() {
                 window.focus(&self.focus, cx);
@@ -300,11 +300,12 @@ impl Desktop {
             return;
         };
         run.timer = None;
-        if run.binding == Binding::Resolving {
-            self.inputs.cancel_slide_resolution();
-        }
+        let was_resolving = run.binding == Binding::Resolving;
         run.binding = Binding::Dispatch { automatic };
         let slot = run.sequence.slot();
+        if was_resolving {
+            self.cancel_slide_resolution();
+        }
         let Some(row) = self.gallery.rows.photo_at_slot(slot) else {
             return self.stop_slideshow(window, cx);
         };

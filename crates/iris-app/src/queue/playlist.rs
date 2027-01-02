@@ -1,6 +1,6 @@
 //! Browsing owns a view, not a player. Only explicit selection installs a
 //! snapshot in the player's existing queue. Each move requests a fresh grant.
-use super::{Entry, Player, Queue, QueueStep};
+use super::{Entry, Player, Queue, QueueState, QueueStep};
 use crate::{LoadId, OpenRequest, Phase, file_intent};
 pub use iris_core::playlist::{
     ListVersion, MAX_PLAYLIST_ROWS, PlaybackMode, Playlist, PlaylistCheckpoint, PlaylistError,
@@ -10,15 +10,13 @@ use iris_core::{
     library::{Library, Location, MediaKey, ProfileId},
     resource::ResourceId,
 };
-use std::{
-    path::PathBuf,
-    sync::{Arc, Weak},
-};
+use std::{path::PathBuf, sync::Arc};
 
 mod browser;
 pub use browser::{SourceBrowser, SourceRow};
 pub mod m3u;
 
+#[derive(Clone)]
 pub(super) enum Destination {
     Local(PathBuf),
     Registered { id: RowId, media: MediaKey },
@@ -68,6 +66,10 @@ pub struct PlaylistRequest {
 }
 
 impl PlaylistRequest {
+    pub(super) fn new(token: Arc<u64>, media: MediaKey) -> Self {
+        Self { token, media }
+    }
+
     pub fn media(&self) -> MediaKey {
         self.media
     }
@@ -80,10 +82,9 @@ pub enum PlaylistGrant {
     Materialized { identity: ResourceId, path: PathBuf },
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Playback {
     origin: Option<Origin>,
-    pending: Option<Weak<u64>>,
     // The queue cursor remains on the source occurrence during these inserts.
     inserts: Vec<MediaKey>,
     current: Option<usize>,
@@ -93,16 +94,12 @@ pub(super) struct Playback {
 }
 
 pub(super) enum InterludeStep {
-    Play(MediaKey),
+    Play { media: MediaKey, index: usize },
     Anchor,
     Continue,
 }
 
 impl Playback {
-    pub(super) fn waiting(&self) -> bool {
-        self.pending.is_some()
-    }
-
     pub(super) fn interrupted(&self) -> bool {
         self.current.is_some()
     }
@@ -111,14 +108,14 @@ impl Playback {
         self.current.map_or(0, |i| i + 1) < self.inserts.len()
     }
 
-    pub(super) fn clear_pending(&mut self) {
-        self.pending = None;
+    pub(super) fn clear_inserted_load(&mut self) {
+        self.inserted_load = None;
     }
 
     pub(super) fn clear_interludes(&mut self) {
         self.inserts.clear();
         self.current = None;
-        self.clear_pending();
+        self.inserted_load = None;
     }
 
     pub(super) fn step(&mut self, step: QueueStep) -> InterludeStep {
@@ -126,7 +123,10 @@ impl Playback {
             QueueStep::Next if self.has_next() => {
                 let index = self.current.map_or(0, |index| index + 1);
                 self.current = Some(index);
-                InterludeStep::Play(self.inserts[index])
+                InterludeStep::Play {
+                    media: self.inserts[index],
+                    index,
+                }
             }
             QueueStep::Previous if self.current == Some(0) => {
                 self.current = None;
@@ -135,7 +135,10 @@ impl Playback {
             QueueStep::Previous if self.interrupted() => {
                 let index = self.current.unwrap() - 1;
                 self.current = Some(index);
-                InterludeStep::Play(self.inserts[index])
+                InterludeStep::Play {
+                    media: self.inserts[index],
+                    index,
+                }
             }
             _ => {
                 self.current = None;
@@ -144,15 +147,9 @@ impl Playback {
             }
         }
     }
-
-    pub(super) fn request(&mut self, media: MediaKey) -> Option<PlaylistRequest> {
-        let token = Arc::new(crate::playback_order()?);
-        self.pending = Some(Arc::downgrade(&token));
-        Some(PlaylistRequest { token, media })
-    }
 }
 
-impl Queue {
+impl QueueState {
     fn registered_pos(entries: &[Entry], selected: RowId) -> Result<usize, PlaylistError> {
         entries
             .iter()
@@ -164,6 +161,24 @@ impl Queue {
             .ok_or(PlaylistError::Stale)
     }
 
+    fn current_media(&self) -> Result<MediaKey, PlaylistError> {
+        if let Some(index) = self.playback.current {
+            self.playback
+                .inserts
+                .get(index)
+                .copied()
+                .ok_or(PlaylistError::Stale)
+        } else {
+            self.entries
+                .get(self.cursor)
+                .and_then(|entry| entry.destination.registered())
+                .ok_or(PlaylistError::Stale)
+                .map(|(_, media)| media)
+        }
+    }
+}
+
+impl Queue {
     fn install(
         &mut self,
         origin: Origin,
@@ -172,19 +187,21 @@ impl Queue {
         selected_hint: Option<usize>,
         restore: Option<PlaylistCheckpoint>,
     ) -> Result<PlaylistRequest, PlaylistError> {
-        if restore.is_none() && self.playback.origin == Some(origin) {
-            let cursor = match selected_hint.and_then(|idx| self.find_row(idx)) {
+        let next = if restore.is_none() && self.active.playback.origin == Some(origin) {
+            let mut next = self.active.clone();
+            let cursor = match selected_hint.and_then(|idx| next.find_row(idx)) {
                 Some(c)
-                    if self.entries[c]
+                    if next.entries[c]
                         .destination
                         .registered()
                         .is_some_and(|(id, _)| id == selected) =>
                 {
                     c
                 }
-                _ => Self::registered_pos(&self.entries, selected)?,
+                _ => QueueState::registered_pos(&next.entries, selected)?,
             };
-            self.select(cursor);
+            next.select(cursor);
+            next
         } else {
             let mut cursor = None;
             let entries: Vec<_> = rows
@@ -200,7 +217,7 @@ impl Queue {
                 })
                 .collect();
             let cursor = cursor.ok_or(PlaylistError::Stale)?;
-            *self = Self {
+            let mut next = QueueState {
                 order: restore.map_or(PlaybackMode::Next, |state| state.order),
                 looping: restore.is_some_and(|state| state.looping),
                 entries,
@@ -209,32 +226,22 @@ impl Queue {
                     origin: Some(origin),
                     ..Default::default()
                 },
-                ..Self::default()
+                ..QueueState::default()
             };
-            if self.order == PlaybackMode::Shuffle {
-                self.start_shuffle();
+            if next.order == PlaybackMode::Shuffle {
+                next.start_shuffle();
             }
-        }
-        self.request_current()
-    }
-
-    fn request_current(&mut self) -> Result<PlaylistRequest, PlaylistError> {
-        let media = if let Some(index) = self.playback.current {
-            self.playback.inserts[index]
-        } else {
-            self.entries
-                .get(self.cursor)
-                .and_then(|entry| entry.destination.registered())
-                .ok_or(PlaylistError::Stale)?
-                .1
+            next
         };
-        self.playback.request(media).ok_or(PlaylistError::Limit)
+        let media = next.current_media()?;
+        self.stage(next, media, None).ok_or(PlaylistError::Limit)
     }
 }
 
 impl Player {
     pub(super) fn playing_insert(&self) -> bool {
         self.queue
+            .active
             .playback
             .inserted_load
             .is_some_and(|(id, _)| self.is_current(id))
@@ -243,7 +250,11 @@ impl Player {
     /// Browser UI must not apply an ordered playlist's row number to an
     /// unrelated local gesture which happens to be visible.
     pub fn follows_batch(&self, batch: &crate::LocalBatch) -> bool {
-        self.queue.gesture.ptr_eq(&Arc::downgrade(&batch.gesture)) && !self.playing_insert()
+        self.queue
+            .visible()
+            .gesture
+            .ptr_eq(&Arc::downgrade(&batch.gesture))
+            && !self.playing_insert()
     }
 
     pub fn play_playlist(
@@ -272,10 +283,17 @@ impl Player {
         if self.phase() == Phase::Closed {
             return Err(PlaylistError::Stale);
         }
-        if let Some(Origin::Playlist(active)) = self.queue.playback.origin
-            && active.profile == selected.version.profile
-            && active.id == selected.version.id
-            && active.revision > selected.version.revision
+        let stale_against = |origin: Option<Origin>| {
+            matches!(
+                origin,
+                Some(Origin::Playlist(existing))
+                    if existing.profile == selected.version.profile
+                        && existing.id == selected.version.id
+                        && existing.revision > selected.version.revision
+            )
+        };
+        if stale_against(self.queue.active.playback.origin)
+            || stale_against(self.queue.visible().playback.origin)
         {
             return Err(PlaylistError::Stale);
         }
@@ -292,36 +310,48 @@ impl Player {
     /// Restore after explicit user choice only. An unconfirmed request or
     /// temporary interlude never replaces the last confirmed source anchor.
     pub fn playlist_checkpoint(&self) -> Option<PlaylistCheckpoint> {
-        let Origin::Playlist(version) = self.queue.playback.origin? else {
+        let state = self.queue.visible();
+        let Origin::Playlist(version) = state.playback.origin? else {
             return None;
         };
-        let confirmed = self.queue.confirmed?;
-        let entry = &self.queue.entries[self.queue.find_row(confirmed)?];
+        let confirmed = state.confirmed?;
+        let entry = &state.entries[state.find_row(confirmed)?];
         let (row, _) = entry.destination.registered()?;
         Some(PlaylistCheckpoint {
             selected: Selection { version, row },
-            order: self.queue.order,
-            looping: self.queue.looping,
+            order: state.order,
+            looping: state.looping,
         })
     }
 
     /// Apply a successful named-list edit. Keep the playing occurrence and
     /// shuffle history, even when its display position has changed. Deleting
     /// that occurrence detaches the queue but does not stop the current media.
+    /// Any in-flight navigation bound to the superseded revision is cancelled
+    /// cleanly so stale resolutions cannot advance the updated queue.
     pub fn update_playlist(
         &mut self,
         previous: ListVersion,
         list: &Playlist,
     ) -> Result<(), PlaylistError> {
         let current = list.version();
-        let queue = &mut self.queue;
-        if queue.playback.origin != Some(Origin::Playlist(previous))
-            || previous.id != current.id
+        if previous.id != current.id
             || previous.profile != current.profile
             || current.revision <= previous.revision
         {
             return Err(PlaylistError::Stale);
         }
+        let pending_matches = self.queue.live_pending().is_some_and(|pending| {
+            pending.state.playback.origin == Some(Origin::Playlist(previous))
+        });
+        let active_matches = self.queue.active.playback.origin == Some(Origin::Playlist(previous));
+        if !active_matches {
+            if pending_matches {
+                self.queue.pending = None;
+            }
+            return Err(PlaylistError::Stale);
+        }
+        let queue = &self.queue.active;
         let (anchor, media) = queue.entries[queue.cursor]
             .destination
             .registered()
@@ -331,7 +361,10 @@ impl Player {
             .position_of(anchor)
             .filter(|&r| rows[r].track.media == media)
         else {
-            *queue = Queue::default();
+            self.queue.active = QueueState::default();
+            if pending_matches {
+                self.queue.pending = None;
+            }
             return Ok(());
         };
         let mut entries = Vec::with_capacity(rows.len());
@@ -361,7 +394,7 @@ impl Player {
                 },
             });
         }
-        queue.cursor = if queue.order != PlaybackMode::Shuffle {
+        let cursor = if queue.order != PlaybackMode::Shuffle {
             entries.sort_unstable_by_key(|entry| entry.row);
             display
         } else {
@@ -370,67 +403,103 @@ impl Player {
                 .position(|i| i.row == display)
                 .ok_or(PlaylistError::Stale)?
         };
+        let queue = &mut self.queue.active;
+        queue.cursor = cursor;
         queue.entries = entries;
         queue.confirmed = confirmed;
         queue.playback.origin = Some(Origin::Playlist(current));
-        if queue.playback.waiting() {
-            // An old resolver may still be running. Only an explicit retry
-            // against the new revision may complete this navigation.
-            queue.playback.pending = Some(Weak::new());
+        if pending_matches {
+            self.queue.pending = None;
         }
         Ok(())
     }
 
     pub fn retry_playlist(&mut self) -> Result<PlaylistRequest, PlaylistError> {
-        self.queue.request_current()
+        if let Some(pending) = self.queue.live_pending() {
+            let state = (*pending.state).clone();
+            let insert = pending.insert;
+            let media = state.current_media()?;
+            return self
+                .queue
+                .stage(state, media, insert)
+                .ok_or(PlaylistError::Limit);
+        }
+        let state = self.queue.active.clone();
+        let insert = state.playback.current;
+        let media = state.current_media()?;
+        self.queue
+            .stage(state, media, insert)
+            .ok_or(PlaylistError::Limit)
     }
 
     /// After the named document is retired, revoke its pending opens and
     /// stop automatic advancement without revoking the current media load.
     pub fn detach_playlist(&mut self, version: ListVersion) -> bool {
-        (self.queue.playback.origin == Some(Origin::Playlist(version))) && {
-            self.queue = Queue::default();
-            true
+        let target = Some(Origin::Playlist(version));
+        let mut detached = false;
+        if self.queue.active.playback.origin == target {
+            self.queue.active = QueueState::default();
+            detached = true;
         }
+        if self
+            .queue
+            .live_pending()
+            .is_some_and(|pending| pending.state.playback.origin == target)
+        {
+            self.queue.pending = None;
+            detached = true;
+        }
+        detached
+    }
+
+    pub fn waiting_playlist(&self) -> bool {
+        self.phase() != Phase::Closed && self.queue.waiting()
     }
 
     pub fn awaiting_playlist(&self, request: &PlaylistRequest) -> bool {
         self.phase() != Phase::Closed
             && self
                 .queue
-                .playback
-                .pending
-                .as_ref()
-                .is_some_and(|token| token.ptr_eq(&Arc::downgrade(&request.token)))
+                .live_pending()
+                .is_some_and(|pending| pending.token.ptr_eq(&Arc::downgrade(&request.token)))
     }
 
-    /// A failed temporary grant has no persisted row to retry. Withdraw
-    /// just that occurrence and resume navigation from the accepted load.
-    /// A superseded request (including a list edit) cannot discard a new one.
-    pub fn reject_insert(&mut self, request: &PlaylistRequest) -> bool {
+    /// Cancel any in-flight playlist/source navigation without altering the
+    /// committed active queue or its temporary inserts.
+    pub fn cancel_playlist(&mut self) -> bool {
+        let waiting = self.queue.waiting();
+        self.queue.pending = None;
+        waiting
+    }
+
+    /// Withdraw a failed or cancelled playlist/source/insert request.
+    /// Restores the committed active queue and clears waiting state; for a
+    /// temporary `play_next` insert, also withdraws that unpersisted occurrence.
+    /// A superseded request (including after a list edit) returns `false`.
+    pub fn reject_playlist(&mut self, request: &PlaylistRequest) -> bool {
         if !self.awaiting_playlist(request) {
             return false;
         }
-        let Some(failed) = self.queue.playback.current else {
-            return false;
-        };
-        let accepted = self
-            .queue
-            .playback
-            .inserted_load
-            .filter(|(id, _)| self.is_current(*id));
-        let playback = &mut self.queue.playback;
-        playback.inserted_load = accepted;
-        if accepted.is_none_or(|(_, at)| at != failed) {
-            playback.inserts.remove(failed);
-            if let Some((_, at)) = &mut playback.inserted_load
-                && *at > failed
-            {
-                *at -= 1;
+        let pending = self.queue.pending.take().unwrap();
+        if let Some(failed) = pending.insert {
+            let accepted = self
+                .queue
+                .active
+                .playback
+                .inserted_load
+                .filter(|(id, _)| self.is_current(*id));
+            let playback = &mut self.queue.active.playback;
+            playback.inserted_load = accepted;
+            if accepted.is_none_or(|(_, at)| at != failed) && failed < playback.inserts.len() {
+                playback.inserts.remove(failed);
+                if let Some((_, at)) = &mut playback.inserted_load
+                    && *at > failed
+                {
+                    *at -= 1;
+                }
             }
+            playback.current = playback.inserted_load.map(|(_, at)| at);
         }
-        playback.current = playback.inserted_load.map(|(_, at)| at);
-        playback.clear_pending();
         true
     }
 
@@ -477,8 +546,9 @@ impl Player {
         let open = self
             .begin_ordered(path, *request.token)
             .ok_or(PlaylistError::Stale)?;
-        self.queue.playback.inserted_load = self.queue.playback.current.map(|at| (open.id(), at));
-        self.queue.playback.clear_pending();
+        let mut committed = *self.queue.pending.take().unwrap().state;
+        committed.playback.inserted_load = committed.playback.current.map(|at| (open.id(), at));
+        self.queue.active = committed;
         Ok(open)
     }
 
@@ -490,11 +560,11 @@ impl Player {
         profile: ProfileId,
         tracks: &[MediaKey],
     ) -> Result<(), PlaylistError> {
-        let activity = &self.queue.playback;
+        let activity = &self.queue.active.playback;
         if !self.is_current(load)
             || self.phase() == Phase::Opening
-            || self.queue.target().is_none()
-            || activity.waiting()
+            || self.queue.active.target().is_none()
+            || self.queue.waiting()
             || activity
                 .origin
                 .is_some_and(|origin| origin.profile() != profile)
@@ -518,6 +588,7 @@ impl Player {
         }
         let at = activity.current.map_or(0, |index| index + 1);
         self.queue
+            .active
             .playback
             .inserts
             .splice(at..at, tracks.iter().copied());

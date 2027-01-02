@@ -186,8 +186,10 @@ fn selected_occurrence_survives_edits_and_old_resolutions_cannot_retarget() {
     );
     assert!(p.observe(active, State::default()));
     assert_eq!(p.queue_row(), Some(0));
-    let retry = p.retry_playlist().unwrap();
-    let new = resolve(&mut p, retry, 1);
+    assert_eq!(p.queue_target(), Some(0));
+    assert!(!p.waiting_playlist());
+    let next = resolving(p.step_queue(QueueStep::Next));
+    let new = resolve(&mut p, next, 1);
     assert_ne!(active, new);
     assert_eq!(p.queue_row(), Some(1));
     let base = list.version();
@@ -214,14 +216,16 @@ fn repeated_open_offline_and_wrong_account_do_not_authorize_a_resource() {
             .err(),
         Some(PlaylistError::Unavailable)
     );
+    let wrong_account = p.retry_playlist().unwrap();
+    assert_eq!(
+        p.resolve_playlist(&wrong_account, &live, mat_grant(75, path(6)))
+            .err(),
+        Some(PlaylistError::Stale)
+    );
     let retry_grant = |p: &mut Player, grant: PlaylistGrant| {
         let req = p.retry_playlist().unwrap();
         p.resolve_playlist(&req, &live, grant)
     };
-    assert_eq!(
-        retry_grant(&mut p, mat_grant(75, path(6))).err(),
-        Some(PlaylistError::Stale)
-    );
     assert_eq!(
         retry_grant(&mut p, mat_grant(81, path(6))).unwrap().path(),
         path(6)
@@ -351,8 +355,8 @@ fn withdrawing_the_only_insert_keeps_the_anchor_and_dispatches_its_eof_once() {
             assert!(player.observe(id, ended()));
         }
         assert!(player.advance_on_eof(id).is_none());
-        assert!(player.reject_insert(&pending));
-        assert!(!player.reject_insert(&pending));
+        assert!(player.reject_playlist(&pending));
+        assert!(!player.reject_playlist(&pending));
         assert!(player.is_current(id) && player.follows_batch(&batch));
         assert_eq!(player.queue_row(), Some(1));
         if when == "after" {
@@ -379,21 +383,23 @@ fn rejection_preserves_other_inserts_the_accepted_occurrence_and_newer_requests(
         .unwrap();
     let first = resolving(player.step_queue(QueueStep::Next));
     let second = resolving(player.step_queue(QueueStep::Next));
-    assert!(!player.reject_insert(&first));
+    assert!(!player.reject_playlist(&first));
     let active = resolve(&mut player, second, 4);
     let reverse = resolving(player.step_queue(QueueStep::Previous));
-    assert!(player.reject_insert(&reverse));
+    assert!(player.reject_playlist(&reverse));
     assert!(player.is_current(active) && player.queue_row().is_none());
     let forward = resolving(player.step_queue(QueueStep::Next));
     assert_eq!(forward.media(), key(6));
     list.rename(selected.version, "修订".into()).unwrap();
     player.update_playlist(selected.version, &list).unwrap();
-    assert!(!player.reject_insert(&forward));
-    assert!(player.play_next(active, PROFILE, &[key(4)]).is_err());
-    let retry = player.retry_playlist().unwrap();
+    assert!(!player.waiting_playlist());
+    assert!(!player.reject_playlist(&forward));
+    // Updating the playlist cancels the stale pending navigation while keeping
+    // the unplayed insert queued; stepping to it again and rejecting it works.
+    let retry = resolving(player.step_queue(QueueStep::Next));
     assert_eq!(retry.media(), key(6));
-    assert!(!player.reject_insert(&forward));
-    assert!(player.reject_insert(&retry));
+    assert!(!player.reject_playlist(&forward));
+    assert!(player.reject_playlist(&retry));
     player.play_next(active, PROFILE, &[key(4)]).unwrap();
     let mut current = active;
     for n in [4, 5, 5, 3] {
@@ -697,4 +703,269 @@ fn a_late_playlist_grant_preserves_the_newer_windows_media_keys() {
     assert_eq!(targets.playing_target(), None);
     targets.retire(other.id());
     assert_eq!(targets.playing_target(), Some(late.id()));
+}
+
+#[test]
+fn failed_or_cancelled_non_insert_switch_restores_original_queue_and_clears_waiting() {
+    let batch = LocalBatch::route([LocalInput::File(path(1)), LocalInput::File(path(2))]);
+    let mut player = Player::default();
+    let first = player.open_batch(&batch, 0).unwrap();
+    assert!(player.observe(first.id(), State::default()));
+    assert_eq!(player.toggle_loop(), PlaybackMode::Loop);
+
+    // Attempt switching to a 1-row registered source whose resolution fails and is dropped.
+    let single = SourceBrowser::new(PROFILE, [key(6)]).unwrap();
+    let req = player
+        .play_source(&single, &single.row(0).unwrap())
+        .unwrap();
+    assert_eq!(
+        player
+            .resolve_playlist(&req, &library(Some(6)), mat_grant(81, path(6)))
+            .err(),
+        Some(PlaylistError::Unavailable)
+    );
+    drop(req);
+
+    // Original local batch, Loop mode, play_next and EOF must remain intact.
+    assert!(
+        player.follows_batch(&batch),
+        "failed switch must not destroy original local batch"
+    );
+    assert_eq!(player.queue_row(), Some(0));
+    assert_eq!(player.queue_target(), Some(0));
+    assert_eq!(player.playback_mode(), PlaybackMode::Loop);
+    assert!(
+        player.play_next(first.id(), PROFILE, &[key(4)]).is_ok(),
+        "play_next must not stay blocked after non-insert request failure"
+    );
+    assert!(player.observe(first.id(), ended()));
+    let next = resolving(player.advance_on_eof(first.id()));
+    assert_eq!(next.media(), key(4));
+}
+
+#[test]
+fn failed_or_cancelled_same_queue_step_clears_waiting_and_keeps_eof_loop_and_play_next() {
+    let mut player = Player::default();
+    let list = list();
+    let start = player
+        .play_playlist(&list, list.select(0).unwrap())
+        .unwrap();
+    let active = resolve(&mut player, start, 1);
+    assert_eq!(player.toggle_loop(), PlaybackMode::Loop);
+
+    // Step to row 1 (key 2) and fail/cancel the request.
+    let pending = resolving(player.step_queue(QueueStep::Next));
+    assert_eq!(pending.media(), key(2));
+    assert_eq!(
+        player
+            .resolve_playlist(&pending, &library(Some(2)), PlaylistGrant::Local(path(2)))
+            .err(),
+        Some(PlaylistError::Unavailable)
+    );
+    drop(pending);
+
+    // Waiting must clear, cursor must stay on confirmed row 0, and Loop/play_next must work.
+    assert!(player.observe(active, State::default()));
+    assert_eq!(player.queue_row(), Some(0));
+    assert_eq!(player.queue_target(), Some(0));
+    assert!(
+        player.play_next(active, PROFILE, &[key(4)]).is_ok(),
+        "play_next must work after same-queue step failure"
+    );
+    let insert = resolving(player.step_queue(QueueStep::Next));
+    drop(insert);
+    assert!(player.observe(active, ended()));
+    assert!(
+        player.advance_on_eof(active).is_some(),
+        "EOF/Loop must not stay blocked after failed step"
+    );
+}
+
+#[test]
+fn appending_to_playlist_during_resolution_clears_waiting_without_retry_playlist() {
+    let mut player = Player::default();
+    let mut list = list();
+    let start = player
+        .play_playlist(&list, list.select(0).unwrap())
+        .unwrap();
+    let active = resolve(&mut player, start, 1);
+
+    // Step to row 1 (non-insert); while resolving, append a row (keeps both row 0 and row 1).
+    let stale = resolving(player.step_queue(QueueStep::Next));
+    let base = list.version();
+    list.insert_before(base, None, vec![Track::from(key(5))])
+        .unwrap();
+    player.update_playlist(base, &list).unwrap();
+
+    assert!(!player.awaiting_playlist(&stale));
+    assert_eq!(
+        player
+            .resolve_playlist(&stale, &library(None), PlaylistGrant::Local(path(2)))
+            .err(),
+        Some(PlaylistError::Stale)
+    );
+    assert!(
+        player.play_next(active, PROFILE, &[key(4)]).is_ok(),
+        "update_playlist must not leave waiting stuck on Weak::new()"
+    );
+    assert!(player.observe(active, ended()));
+    let next = resolving(player.advance_on_eof(active));
+    assert_eq!(next.media(), key(4));
+}
+
+#[test]
+fn editing_playlist_during_resolution_invalidates_stale_request_and_clears_waiting_without_retry() {
+    // Subcase A: editing playlist (including removing pending non-current row) during step.
+    let mut player = Player::default();
+    let mut list = list(); // [RowId(1):1, RowId(2):2, RowId(3):1, RowId(4):3]
+    let start = player
+        .play_playlist(&list, list.select(0).unwrap())
+        .unwrap();
+    let active = resolve(&mut player, start, 1);
+
+    let stale = resolving(player.step_queue(QueueStep::Next));
+    assert_eq!(stale.media(), key(2));
+    let base = list.version();
+    // Remove row 1 (the pending target, NOT the playing row 0).
+    list.remove(list.select(1).unwrap()).unwrap();
+    player.update_playlist(base, &list).unwrap();
+
+    assert!(!player.awaiting_playlist(&stale));
+    assert_eq!(
+        player
+            .resolve_playlist(&stale, &library(None), PlaylistGrant::Local(path(2)))
+            .err(),
+        Some(PlaylistError::Stale)
+    );
+    // Playing row 0 is still in the list; queue must stay attached and waiting must be cleared.
+    assert_eq!(player.queue_row(), Some(0));
+    assert_eq!(player.queue_target(), Some(0));
+    assert!(
+        player.play_next(active, PROFILE, &[key(4)]).is_ok(),
+        "play_next must not hang after update_playlist during resolution"
+    );
+    // Subcase B: editing playlist while a play_next insert is resolving.
+    let stale_insert = resolving(player.step_queue(QueueStep::Next));
+    assert_eq!(stale_insert.media(), key(4));
+    let base = list.version();
+    list.insert_before(base, None, vec![Track::from(key(5))])
+        .unwrap();
+    player.update_playlist(base, &list).unwrap();
+
+    assert!(!player.awaiting_playlist(&stale_insert));
+    assert_eq!(
+        player
+            .resolve_playlist(&stale_insert, &library(None), PlaylistGrant::Local(path(4)))
+            .err(),
+        Some(PlaylistError::Stale)
+    );
+    assert!(
+        player.play_next(active, PROFILE, &[key(5)]).is_ok(),
+        "play_next must not hang after update_playlist during insert resolution"
+    );
+    assert!(player.observe(active, ended()));
+    let next = resolving(player.advance_on_eof(active));
+    assert_eq!(next.media(), key(5));
+}
+
+#[test]
+fn non_insert_rejection_cancel_and_eof_controls_behave_without_loops() {
+    // 1. Explicit reject_playlist & cancel_playlist on non-insert switch restore
+    //    the original source queue and re-enable recover_source & Loop/EOF.
+    let mut player = Player::default();
+    let src_a = SourceBrowser::new(PROFILE, [key(1), key(2)]).unwrap();
+    let src_b = SourceBrowser::new(PROFILE, [key(3)]).unwrap();
+    let open_a = player.play_source(&src_a, &src_a.row(0).unwrap()).unwrap();
+    let id_a = resolve(&mut player, open_a, 1);
+    assert_eq!(player.source_target(&src_a), Some(0));
+
+    // Switch to src_b then reject explicitly.
+    let req_b = player.play_source(&src_b, &src_b.row(0).unwrap()).unwrap();
+    assert!(player.waiting_playlist());
+    assert_eq!(player.source_target(&src_b), Some(0));
+    assert_eq!(player.source_target(&src_a), None);
+    assert!(player.reject_playlist(&req_b));
+    assert!(!player.reject_playlist(&req_b));
+    assert!(!player.waiting_playlist());
+    assert_eq!(player.source_target(&src_a), Some(0));
+    assert_eq!(player.queue_row(), Some(0));
+
+    // Switch to src_b then cancel synchronously (simulating stop_slideshow).
+    let req_b2 = player.play_source(&src_b, &src_b.row(0).unwrap()).unwrap();
+    assert!(player.cancel_playlist());
+    assert!(!player.cancel_playlist());
+    assert!(!player.awaiting_playlist(&req_b2));
+    assert_eq!(
+        player
+            .resolve_playlist(&req_b2, &library(None), PlaylistGrant::Local(path(3)))
+            .err(),
+        Some(PlaylistError::Stale)
+    );
+    assert_eq!(player.source_target(&src_a), Some(0));
+
+    // Failure of current load after cancelled switch can still recover_source.
+    assert!(player.failed(id_a));
+    let recovered = player.recover_source(&src_a, 0, path(1)).unwrap();
+    assert!(player.observe(recovered.id(), State::default()));
+
+    // 2. EOF-initiated non-insert failure does NOT infinite-loop on the same EOF,
+    //    and re-arms normally once the load leaves EOF (e.g. Replay).
+    assert!(player.observe(recovered.id(), ended()));
+    let eof_next = resolving(player.advance_on_eof(recovered.id()));
+    assert_eq!(eof_next.media(), key(2));
+    assert!(player.reject_playlist(&eof_next));
+    assert!(!player.waiting_playlist());
+    assert_eq!(player.source_target(&src_a), Some(0));
+    assert!(
+        player.advance_on_eof(recovered.id()).is_none(),
+        "already-consumed EOF must not infinite-loop retrying failed row"
+    );
+    assert!(player.observe(recovered.id(), State::default()));
+    assert_eq!(player.toggle_loop(), PlaybackMode::Loop);
+    assert!(player.observe(recovered.id(), ended()));
+    assert!(matches!(
+        player.advance_on_eof(recovered.id()),
+        Some(QueueAction::Replay)
+    ));
+}
+
+#[test]
+fn editing_a_pending_playlist_invalidates_stale_request_without_corrupting_active_batch() {
+    let batch = LocalBatch::route([LocalInput::File(path(1)), LocalInput::File(path(2))]);
+    let mut player = Player::default();
+    let active = player.open_batch(&batch, 0).unwrap();
+    assert!(player.observe(active.id(), State::default()));
+
+    // Start switching from local batch to named playlist P(v1).
+    let mut list = list();
+    let base = list.version();
+    let pending = player
+        .play_playlist(&list, list.select(0).unwrap())
+        .unwrap();
+    assert!(player.waiting_playlist());
+    assert!(!player.follows_batch(&batch));
+
+    // Edit P(v1) -> P(v2) while pending is still resolving.
+    list.insert_before(base, None, vec![Track::from(key(5))])
+        .unwrap();
+    assert_eq!(
+        player.update_playlist(base, &list).err(),
+        Some(PlaylistError::Stale)
+    );
+    // Stale pending P(v1) must be invalidated and original local batch restored.
+    assert!(!player.waiting_playlist());
+    assert!(!player.awaiting_playlist(&pending));
+    assert_eq!(
+        player
+            .resolve_playlist(&pending, &library(None), PlaylistGrant::Local(path(1)))
+            .err(),
+        Some(PlaylistError::Stale)
+    );
+    assert!(player.follows_batch(&batch));
+    assert_eq!(player.queue_row(), Some(0));
+    assert!(player.observe(active.id(), ended()));
+    let Some(QueueAction::Open(next)) = player.advance_on_eof(active.id()) else {
+        panic!("original local batch must advance on EOF");
+    };
+    assert_eq!(next.path(), path(2));
 }

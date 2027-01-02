@@ -173,11 +173,13 @@ impl Inputs {
         self.request();
         self.checking = None;
         self.resolving = None;
+        self.navigation.clear_pending();
     }
 
     pub(in crate::ui) fn clear_pending_resolution(&mut self) {
         self.resolving = None;
         self.checking = None;
+        self.navigation.commit_detached();
     }
 
     pub(in crate::ui) fn gallery_batch(&self) -> &LocalBatch {
@@ -217,10 +219,6 @@ impl Inputs {
 
     pub(in crate::ui) fn slide_resolving(&self) -> bool {
         self.resolving.is_some()
-    }
-
-    pub(in crate::ui) fn cancel_slide_resolution(&mut self) {
-        self.resolving = None;
     }
 
     pub(in crate::ui) fn gallery_source(&self) -> Option<&SourceBrowser> {
@@ -517,23 +515,20 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.player.awaiting_playlist(&request) || !self.library_available() {
+        if !self.player.awaiting_playlist(&request) {
+            return;
+        }
+        if !self.library_available() {
+            self.reject_playlist_request(&request, window, cx);
             return;
         }
         self.inputs.request();
-        self.inputs.navigation.detach_source();
-        self.gallery.follow(None);
+        self.inputs.navigation.stage_detach();
         self.queue_action(QueueAction::Resolve(request), window, cx);
     }
 
-    pub(in crate::ui) fn reject_queue_insert(
-        &mut self,
-        request: &PlaylistRequest,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.player.reject_insert(request)
-            && self.player.phase() == Phase::Ended
+    fn defer_eof_if_ended(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.player.phase() == Phase::Ended
             && let Some(id) = self.command_owner()
         {
             // EOF may have arrived during the lookup or initiated it. Defer
@@ -543,6 +538,49 @@ impl Desktop {
                     view.dispatch_queue(action, false, window, cx);
                 }
             });
+        }
+    }
+
+    pub(in crate::ui) fn cancel_slide_resolution(&mut self) {
+        self.inputs.resolving = None;
+        if self.player.cancel_playlist() {
+            self.inputs.navigation.clear_pending();
+        }
+    }
+
+    pub(in crate::ui) fn cancel_pending_resolution(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.inputs.resolving = None;
+        if self.player.cancel_playlist() {
+            self.inputs.navigation.clear_pending();
+            self.defer_eof_if_ended(window, cx);
+        }
+    }
+
+    pub(in crate::ui) fn cancel_stale_playlist_resolution(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inputs.resolving.is_some() && !self.player.waiting_playlist() {
+            self.inputs.resolving = None;
+            self.inputs.navigation.clear_pending();
+            self.defer_eof_if_ended(window, cx);
+        }
+    }
+
+    pub(in crate::ui) fn reject_playlist_request(
+        &mut self,
+        request: &PlaylistRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.player.reject_playlist(request) {
+            self.inputs.navigation.clear_pending();
+            self.defer_eof_if_ended(window, cx);
         }
     }
 
@@ -563,7 +601,7 @@ impl Desktop {
             .clone()
             .filter(|p| self.library_available() && p.profile_id() == key.profile.0)
         else {
-            self.reject_queue_insert(&request, window, cx);
+            self.reject_playlist_request(&request, window, cx);
             self.message = Some(self.appearance.label(
                 "当前资料无法访问此媒体",
                 "This profile cannot access this media.",
@@ -585,7 +623,7 @@ impl Desktop {
             .granted_path(&self.player, &request, session)
             .or_else(|| self.gallery.playlist_path(key, session))
         else {
-            self.reject_queue_insert(&request, window, cx);
+            self.reject_playlist_request(&request, window, cx);
             self.message = Some(self.appearance.label(
                 "请重新选择媒体并授予访问权限",
                 "Select the media again to grant access.",
@@ -615,7 +653,7 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|g| g.owns(&token))
                 {
-                    view.player.reject_insert(&request);
+                    view.reject_playlist_request(&request, window, cx);
                     return;
                 }
                 view.inputs.resolving = None;
@@ -626,14 +664,14 @@ impl Desktop {
                         p.session_id() == session && p.profile_id() == key.profile.0
                     })
                 {
-                    view.reject_queue_insert(&request, window, cx);
+                    view.reject_playlist_request(&request, window, cx);
                     view.stop_slideshow(window, cx);
                     return;
                 }
                 let (index, stamp) = match result {
                     Ok(Some((index, verified, stamp))) if verified == key => (index, stamp),
                     error => {
-                        view.reject_queue_insert(&request, window, cx);
+                        view.reject_playlist_request(&request, window, cx);
                         view.stop_slideshow(window, cx);
                         view.message = Some(match error {
                             Err(issue) => issue.message(view.appearance.english()),
@@ -657,7 +695,7 @@ impl Desktop {
                         view.open_request(open, Some((key, stamp)), explicit_user, window, cx);
                     }
                     Err(_) => {
-                        view.reject_queue_insert(&request, window, cx);
+                        view.reject_playlist_request(&request, window, cx);
                         view.stop_slideshow(window, cx);
                         view.message = Some(view.appearance.label(
                             "列表或媒体已更改，请重新选择",
@@ -1215,12 +1253,16 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            assert!(local.reject_insert(&insert));
+            assert!(local.reject_playlist(&insert));
             assert!(local.is_current(active));
             local.play_next(active, key.profile, &[key]).unwrap();
-            assert!(!player.reject_insert(&next));
-            assert!(player.awaiting_playlist(&next));
+            assert!(player.reject_playlist(&next));
+            assert!(!player.awaiting_playlist(&next));
+            assert!(!player.waiting_playlist());
             assert!(player.is_current(open.id()));
+            assert_eq!(player.queue_row(), Some(1));
+            assert_eq!(player.queue_target(), Some(1));
+            player.play_next(open.id(), key.profile, &[key]).unwrap();
             assert_eq!(rows.batch.start_row(), Some(2));
             worker.shutdown().unwrap();
         });

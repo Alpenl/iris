@@ -124,7 +124,7 @@ impl Player {
     /// The source cursor remains parked during an insert. It is neither
     /// the displayed target nor a grant for the temporary occurrence.
     pub fn source_target(&self, browser: &SourceBrowser) -> Option<usize> {
-        let queue = &self.queue;
+        let queue = self.queue.visible();
         if queue.playback.interrupted() || queue.playback.origin != Some(browser.origin()) {
             return None;
         }
@@ -157,7 +157,7 @@ impl Player {
         path: PathBuf,
     ) -> Option<OpenRequest> {
         (self.phase() == Phase::Failed
-            && !self.queue.playback.waiting()
+            && !self.queue.waiting()
             && self.source_target(browser) == Some(row)
             && self.queue_row() == Some(row)
             && path.is_absolute()
