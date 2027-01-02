@@ -507,3 +507,7 @@ class GovernanceTests(unittest.TestCase):
                        dict(packages=dict.fromkeys(tasks.RELEASE_FILES, "e"*64) | {"linux-x64-appimage": "a"*64})):
             with self.subTest(fields=change), self.assertRaises(ValueError):
                 tasks.check_approvals(self.root, chain | {c: self.archive(c, coverage_sha256=digest, **change)})
+
+
+if __name__ == "__main__":
+    unittest.main()

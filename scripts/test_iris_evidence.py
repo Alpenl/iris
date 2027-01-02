@@ -361,3 +361,7 @@ class EvidenceTests(unittest.TestCase):
         self.commit()
         with self.assertRaisesRegex(ValueError, "lost historical"):
             tasks.load_records(self.root, full=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

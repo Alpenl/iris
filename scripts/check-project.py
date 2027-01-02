@@ -27,62 +27,95 @@ ROOT = Path(__file__).resolve().parents[1]
 # Additional scripts/test_*.py modules run automatically. Losing an established
 # suite must not silently shrink the gate.
 REQUIRED_PYTHON_SUITES = {
-    "scripts/test_package.py",
-    "scripts/test_iris_plugin_cli.py",
-    "scripts/test_plugin_ui_harness.py",
+    "scripts/test_acceptance_bundle.py",
     "scripts/test_account_uia.py",
-    "scripts/test_diagnostics_uia.py",
-    "scripts/test_iris_handoff.py",
-    "scripts/test_iris_maintenance.py",
-    "scripts/test_official_packages.py",
-    "scripts/test_viewer_starter.py",
-    "scripts/test_iris_governance.py",
-    "scripts/test_iris_evidence.py",
-    "scripts/test_user_docs.py",
-    "scripts/test_next_workspace.py",
-    "scripts/test_legacy_snapshot.py",
-    "scripts/test_component_probe.py",
-    "scripts/test_probe_settings.py",
-    "scripts/test_video_probe.py",
-    "scripts/test_plugin_ui_probe.py",
-    "scripts/test_webdav_probe.py",
-    "scripts/test_community_plugins.py",
-    "scripts/test_windows_uia.py",
-    "scripts/test_gallery_uia.py",
-    "scripts/test_library_uia.py",
-    "scripts/test_photo_marks_uia.py",
     "scripts/test_animation_uia.py",
-    "scripts/test_slideshow_uia.py",
-    "scripts/test_recovery_uia.py",
-    "scripts/test_dev.py",
-    "scripts/test_playback_probes.py",
-    "scripts/test_profile_uia.py",
-    "scripts/test_forward_uia.py",
-    "scripts/test_folder_skip_uia.py",
-    "scripts/test_resume_uia.py",
-    "scripts/test_workspace_uia.py",
-    "scripts/test_feedback_uia.py",
-    "scripts/test_ui_gallery.py",
-    "scripts/test_sdk_reference.py",
-    "scripts/test_linux_atspi.py",
-    "scripts/test_profile_restart.py",
+    "scripts/test_arch_rules.py",
+    "scripts/test_behavior_candidate.py",
+    "scripts/test_behavior_walk.py",
+    "scripts/test_bench_photo.py",
+    "scripts/test_bench_video.py",
+    "scripts/test_bench_video_interaction.py",
+    "scripts/test_ci_changes.py",
+    "scripts/test_ci_summary.py",
+    "scripts/test_community_plugins.py",
     "scripts/test_community_recovery.py",
     "scripts/test_community_topics.py",
-    "scripts/test_profile_maintenance.py",
-    "scripts/test_probe_drivers.py",
-    "scripts/test_bench_video_interaction.py",
-    "scripts/test_ci_summary.py",
-    "scripts/test_update_preference.py",
-    "scripts/test_preview_next_checks.py",
-    "scripts/test_redelivery.py",
-    "scripts/test_official_source.py",
-    "scripts/test_site_preview.py",
-    "scripts/test_next_install.py",
-    "scripts/test_next_candidate.py",
-    "scripts/test_next_preview.py",
-    "scripts/test_verify_payload.py",
-    "scripts/test_timeline_probe.py",
+    "scripts/test_component_probe.py",
+    "scripts/test_dev.py",
+    "scripts/test_dev_disk.py",
+    "scripts/test_diagnostics_uia.py",
+    "scripts/test_display_walk.py",
+    "scripts/test_docs.py",
+    "scripts/test_feedback_uia.py",
     "scripts/test_fetch_media_sdk.py",
+    "scripts/test_folder_skip_uia.py",
+    "scripts/test_forward_uia.py",
+    "scripts/test_gallery_uia.py",
+    "scripts/test_iris_evidence.py",
+    "scripts/test_iris_governance.py",
+    "scripts/test_iris_handoff.py",
+    "scripts/test_iris_maintenance.py",
+    "scripts/test_iris_plugin_cli.py",
+    "scripts/test_iris_tasks.py",
+    "scripts/test_legacy_snapshot.py",
+    "scripts/test_library_uia.py",
+    "scripts/test_linux_atspi.py",
+    "scripts/test_macos_identity.py",
+    "scripts/test_macos_workflow.py",
+    "scripts/test_media_receipts.py",
+    "scripts/test_next_candidate.py",
+    "scripts/test_next_install.py",
+    "scripts/test_next_preview.py",
+    "scripts/test_next_workspace.py",
+    "scripts/test_official_packages.py",
+    "scripts/test_official_source.py",
+    "scripts/test_package.py",
+    "scripts/test_performance.py",
+    "scripts/test_photo_animation.py",
+    "scripts/test_photo_detail.py",
+    "scripts/test_photo_frames.py",
+    "scripts/test_photo_gallery.py",
+    "scripts/test_photo_marks_uia.py",
+    "scripts/test_photo_matrix.py",
+    "scripts/test_photo_previews.py",
+    "scripts/test_photo_reading.py",
+    "scripts/test_photo_transfer.py",
+    "scripts/test_playback_probes.py",
+    "scripts/test_playlist_end.py",
+    "scripts/test_plugin_ui_harness.py",
+    "scripts/test_plugin_ui_probe.py",
+    "scripts/test_preference_outcomes.py",
+    "scripts/test_preview_next_checks.py",
+    "scripts/test_probe_batch3_plugins.py",
+    "scripts/test_probe_batch4.py",
+    "scripts/test_probe_drivers.py",
+    "scripts/test_probe_settings.py",
+    "scripts/test_profile_maintenance.py",
+    "scripts/test_profile_restart.py",
+    "scripts/test_profile_uia.py",
+    "scripts/test_project_suites.py",
+    "scripts/test_publish_release.py",
+    "scripts/test_recovery_uia.py",
+    "scripts/test_redelivery.py",
+    "scripts/test_resume_uia.py",
+    "scripts/test_run_evidence.py",
+    "scripts/test_rust_tests.py",
+    "scripts/test_sdk_reference.py",
+    "scripts/test_site_preview.py",
+    "scripts/test_slideshow_uia.py",
+    "scripts/test_subtitle_fixtures.py",
+    "scripts/test_timeline_probe.py",
+    "scripts/test_ui_gallery.py",
+    "scripts/test_update_preference.py",
+    "scripts/test_user_docs.py",
+    "scripts/test_verify_payload.py",
+    "scripts/test_verify_upgrade.py",
+    "scripts/test_video_probe.py",
+    "scripts/test_viewer_starter.py",
+    "scripts/test_webdav_probe.py",
+    "scripts/test_windows_uia.py",
+    "scripts/test_workspace_uia.py",
 }
 
 
@@ -1042,9 +1075,8 @@ def check_clippy_disallowed_configs(root: Path):
         return paths
 
     for crate in ("iris-core", "iris-app", "iris-script"):
-        if crate == "iris-script" and not (root / "crates" / crate).is_dir():
-            continue
         rel = f"crates/{crate}/clippy.toml"
+        _require((root / rel).is_file(), f"IRIS-ARCH-006 {rel}: {rel} missing")
         types = configured_section_paths(rel, "disallowed-types")
         methods = configured_section_paths(rel, "disallowed-methods")
         for name in ("std::fs::File", "std::net::TcpStream", "std::net::UdpSocket", "std::process::Command"):
@@ -1644,22 +1676,18 @@ def check_bidi_parity_sources(base_text_src: str, api_manifest_src: str):
 
 
 def check_bidi_parity(root: Path, *, prod_code_reader=None, raw_code_reader=None):
-    """Verify Bidi codepoint parity and single-source ownership once `crates/iris-base/src/text.rs` exists."""
+    """Verify Bidi codepoint parity and single-source ownership across all Rust source roots."""
     base_text = root / "crates/iris-base/src/text.rs"
-    if not base_text.is_file():
-        return
+    _require(base_text.is_file(), "IRIS-ARCH-010 crates/iris-base/src/text.rs missing for Bidi parity check")
     api_manifest = root / "crates/iris-api/src/manifest.rs"
-    _require(api_manifest.is_file(), "crates/iris-api/src/manifest.rs missing for Bidi parity check")
+    _require(api_manifest.is_file(), "IRIS-ARCH-010 crates/iris-api/src/manifest.rs missing for Bidi parity check")
     read_raw = raw_code_reader or (lambda p: p.read_text(encoding="utf-8"))
     check_bidi_parity_sources(read_raw(base_text), read_raw(api_manifest))
 
     read_prod = prod_code_reader or (lambda p: prod_code_only(read_raw(p)))
     canonical = {"crates/iris-base/src/text.rs", "crates/iris-api/src/manifest.rs"}
-    crates_dir = root / "crates"
-    if not crates_dir.is_dir():
-        return
     duplicates: list[str] = []
-    for path in sorted(crates_dir.rglob("*.rs")):
+    for path in sorted(project_sources(root, "*.rs")):
         rel = path.relative_to(root)
         posix = rel.as_posix()
         if posix in canonical or "/src/" not in posix or is_standalone_test_file(path, rel):

@@ -407,3 +407,7 @@ class DocumentationTests(unittest.TestCase):
             f"guide.md:{number} missing anchor {name}#{fragment}"
             for number, fragment in enumerate(links[3:], 4)
         ])
+
+
+if __name__ == "__main__":
+    unittest.main()

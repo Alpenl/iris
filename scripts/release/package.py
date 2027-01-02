@@ -2228,12 +2228,51 @@ def main():
         )
         if _verified_application_inputs(checkout_commit) != identity["application"]:
             raise RuntimeError("Checkout source inputs changed during packaging")
-    distributed = sorted(p for p in output.glob(artifact + "*") if p.is_file())
-    distributed_digests = _hash_files(distributed)
-    (output / "SHA256SUMS").write_text(
-        "".join(f"{distributed_digests[p]}  {p.name}\n" for p in distributed), encoding="utf-8", newline="\n"
+    distributed = write_distribution_checksums(
+        output,
+        artifact,
+        [
+            zip_path,
+            setup,
+            *(output / name for name in source_names.values()),
+            *(output / (binary.name + ".build-manifest.json") for binary in (zip_path, setup)),
+        ],
     )
     print("Packaged:", output, "signing:", package["signing"], "notarization:", package["notarization"])
+    return distributed
+
+
+def write_distribution_checksums(output: Path, artifact: str, expected: list[Path]) -> list[Path]:
+    """Hash only the explicitly produced distribution files and fail closed on stray same-prefix entries."""
+    resolved_output = output.resolve()
+    distributed: list[Path] = []
+    seen_names: set[str] = set()
+    for path in expected:
+        if path.parent.resolve() != resolved_output:
+            raise RuntimeError(f"Expected distribution file outside output directory: {path}")
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError(f"Expected distribution file missing or not a regular file: {path}")
+        if path.name in seen_names:
+            raise RuntimeError(f"Duplicate expected distribution file: {path.name}")
+        seen_names.add(path.name)
+        distributed.append(path)
+    stray = sorted(
+        entry.name
+        for entry in output.iterdir()
+        if entry.name.startswith(artifact) and entry.name not in seen_names
+    )
+    if stray:
+        raise RuntimeError(
+            f"Unexpected same-prefix files in output directory for {artifact}: {', '.join(stray)}"
+        )
+    distributed.sort(key=lambda p: p.name)
+    distributed_digests = _hash_files(distributed)
+    (output / "SHA256SUMS").write_text(
+        "".join(f"{distributed_digests[p]}  {p.name}\n" for p in distributed),
+        encoding="utf-8",
+        newline="\n",
+    )
+    return distributed
 
 
 if __name__ == "__main__":

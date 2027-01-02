@@ -169,3 +169,7 @@ class Sessions(unittest.TestCase):
         self.assertEqual(dev.main([*self.args, "linux-wayland", "--weston", "--dry-run"]), 0)
         self.assertIn("--session linux-wayland --weston --two-windows", self.log.getvalue())
         self.run.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

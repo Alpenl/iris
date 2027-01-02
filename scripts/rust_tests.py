@@ -1,4 +1,5 @@
 """Run selected Rust suites via Cargo or the exact test executables of a workspace build."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -100,30 +101,80 @@ def plugin_test_args(suite: str) -> list[str]:
     return [*PLUGIN_SUITES[suite], *LIBTEST_FORMAT]
 
 
-def successful_run(label: str, log: str) -> tuple[int, list[str]]:
+def successful_run(label: str, log: str, *, allow_ignored: bool = False) -> tuple[int, list[str]]:
     """Return a single, complete libtest run. Even zero matched tests exit 0."""
     lines = [line.strip() for line in log.splitlines() if line.strip()]
     starts = [i for i, line in enumerate(lines) if re.fullmatch(r"running \d+ tests?", line)]
     summaries = [line for line in lines if line.startswith("test result:")]
+    ignored_pat = r"\d+" if allow_ignored else "0"
     if len(starts) == 1 and len(summaries) == 1 and summaries[0] == lines[-1]:
-        count = int(lines[starts[0]].split()[1])
-        if count and re.fullmatch(
-            rf"test result: ok\. {count} passed; 0 failed; 0 ignored; 0 measured; "
-            r"\d+ filtered out; finished in \d+(?:\.\d+)?s", summaries[0]
-        ):
-            return count, lines[starts[0] + 1:-1]
+        declared = int(lines[starts[0]].split()[1])
+        summary_match = re.fullmatch(
+            rf"test result: ok\. (\d+) passed; 0 failed; ({ignored_pat}) ignored; 0 measured; "
+            r"\d+ filtered out; finished in \d+(?:\.\d+)?s",
+            summaries[0],
+        )
+        if summary_match:
+            passed = int(summary_match.group(1))
+            ignored = int(summary_match.group(2))
+            if passed > 0 and passed + ignored == declared:
+                return passed, lines[starts[0] + 1:-1]
     raise ValueError(
         f"{label}: expected one complete, nonempty libtest run. "
         f"Check test names, filters and the pinned toolchain. Results: {summaries!r}"
     )
 
 
-def passed_tests(label: str, log: str) -> set[str]:
-    count, body = successful_run(label, log)
+def passed_tests(label: str, log: str, *, allow_ignored: bool = False) -> set[str]:
+    count, body = successful_run(label, log, allow_ignored=allow_ignored)
     names = [m[1] for line in body if (m := re.fullmatch(r"test (\S+)(?: - should panic)? \.\.\. ok", line))]
     if len(names) != count or len(set(names)) != count:
         raise ValueError(f"{label}: expected {count} distinct passing cases, got {names!r}")
     return set(names)
+
+
+def require_filter_coverage(label: str, names: set[str], filters: tuple[str, ...]) -> None:
+    """Fail closed if any requested test filter matched zero passing cases."""
+    if not filters:
+        return
+    covered = {max((p for p in filters if name.startswith(p)), key=len, default=None) for name in names}
+    missing = [prefix for prefix in filters if prefix not in covered]
+    if missing:
+        raise ValueError(f"{label}: no passing tests matched filter(s): {', '.join(missing)}")
+
+
+def run_filtered_tests(
+    package: str,
+    *,
+    target: tuple[str, ...] = (),
+    features: tuple[str, ...] = (),
+    filters: tuple[str, ...] = (),
+    allow_ignored: bool = False,
+    env: dict[str, str] | None = None,
+) -> set[str]:
+    cmd = ["cargo", "test", "--locked", "-p", package]
+    for feat in features:
+        cmd.extend(["--features", feat])
+    cmd.extend(target)
+    cmd.append("--")
+    cmd.extend(filters)
+    cmd.extend(LIBTEST_FORMAT)
+    run_env = os.environ.copy() if env is None else env
+    result = subprocess.run(
+        cmd,
+        cwd=ROOT,
+        env=run_env,
+        stdout=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    print(result.stdout, end="", flush=True)
+    result.check_returncode()
+    label = f"{package} {' '.join(target)}".strip()
+    names = passed_tests(label, result.stdout, allow_ignored=allow_ignored)
+    require_filter_coverage(label, names, filters)
+    return names
 
 
 def run_plugin_suite(suite: str, env: dict[str, str], *, release: bool = False) -> None:
@@ -136,3 +187,37 @@ def run_plugin_suite(suite: str, env: dict[str, str], *, release: bool = False) 
     print(result.stdout, end="", flush=True)
     result.check_returncode()
     passed_tests(suite, result.stdout)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Run a single Cargo test target and require non-zero matched passes.")
+    parser.add_argument("--package", "-p", required=True)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--lib", action="store_true")
+    group.add_argument("--bin", dest="bin_target")
+    group.add_argument("--test", dest="test_target")
+    group.add_argument("--example", dest="example_target")
+    parser.add_argument("--features", action="append", default=[])
+    parser.add_argument("--filter", dest="filters", action="append", default=[])
+    parser.add_argument("--allow-ignored", action="store_true")
+    args = parser.parse_args(argv)
+    if args.lib:
+        target: tuple[str, ...] = ("--lib",)
+    elif args.bin_target:
+        target = ("--bin", args.bin_target)
+    elif args.test_target:
+        target = ("--test", args.test_target)
+    else:
+        target = ("--example", args.example_target)
+    run_filtered_tests(
+        args.package,
+        target=target,
+        features=tuple(args.features),
+        filters=tuple(args.filters),
+        allow_ignored=args.allow_ignored,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

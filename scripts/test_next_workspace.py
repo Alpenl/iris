@@ -464,3 +464,7 @@ class WorkspaceTests(unittest.TestCase):
             (ui / "mod.rs").write_text('const X: &str = "Icons/stop.svg";', encoding="utf-8")
             with self.assertRaisesRegex(AssertionError, "stop.svg"):
                 checks.check_icons(root, expected)
+
+
+if __name__ == "__main__":
+    unittest.main()
