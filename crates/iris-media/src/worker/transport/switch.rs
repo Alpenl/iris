@@ -59,6 +59,7 @@ pub(super) struct Switch {
     configured: bool,
     paused_at: Option<Duration>,
     step: Step,
+    serial: u64,
     retry_at: Instant,
     retried: bool,
 }
@@ -118,12 +119,7 @@ impl ResumeClock {
         }
     }
 
-    pub(super) fn poll(
-        &mut self,
-        current: &Observed,
-        now: Instant,
-        serial: Option<u64>,
-    ) -> Progress {
+    pub(super) fn poll(&mut self, current: &Observed, now: Instant, serial: u64) -> Progress {
         if current.aid != Some(self.target.id) || self.target.revision != current.track_revision {
             return Progress::Reject;
         }
@@ -141,10 +137,7 @@ impl ResumeClock {
         if !configured {
             self.confirmed = false;
             self.reading = None;
-        } else if let Some(serial) = serial
-            && self.reading.is_none()
-            && now >= self.retry_at
-        {
+        } else if self.reading.is_none() && now >= self.retry_at {
             self.reading = Some(serial);
             self.retry_at = now + Duration::from_millis(50);
             return Progress::Send(Request::Clock);
@@ -165,9 +158,14 @@ impl Switch {
             configured: false,
             paused_at: None,
             step: Step::Send(Request::Select(target)),
+            serial: 0,
             retry_at: now,
             retried: false,
         }
+    }
+
+    pub(super) fn sent(&mut self, serial: u64) {
+        self.serial = serial;
     }
 
     fn matches(&self, current: &Observed) -> bool {
@@ -188,13 +186,7 @@ impl Switch {
         )
     }
 
-    pub(super) fn observe(
-        &mut self,
-        serial: u64,
-        event: &Event,
-        current: &mut Observed,
-        now: Instant,
-    ) {
+    pub(super) fn observe(&mut self, event: &Event, current: &mut Observed, now: Instant) {
         match event {
             Event::AudioReconfig if !matches!(self.step, Step::Send(Request::Select(_))) => {
                 self.configured = true;
@@ -211,7 +203,7 @@ impl Switch {
                 };
             }
             Event::CommandReply { id, error: 0 }
-                if *id == serial && self.step == Step::Resetting =>
+                if *id == self.serial && self.step == Step::Resetting =>
             {
                 self.step = Step::Send(Request::SampleRate);
             }
@@ -228,7 +220,7 @@ impl Switch {
                 name,
                 error,
                 value,
-            } if *id == serial
+            } if *id == self.serial
                 && matches!(
                     self.step,
                     Step::ReadingRate | Step::ReadingClock | Step::Discard
