@@ -418,7 +418,7 @@ class Batch4WebDavServerTests(unittest.TestCase):
             fake_wasm.write_bytes(b"\x00asm\x01\x00\x00\x00")
 
             pkgs_dir = root / "pkgs"
-            b3.prepare_packages(pkgs_dir, deno_bin=None, pdf_wasm_path=fake_wasm)
+            b3.prepare_packages(pkgs_dir, deno_bin=None, pdf_wasm_path=fake_wasm, allow_stub_tsx=True)
 
             ext_file = root / "sample.cards"
             ext_file.write_bytes(b"IRISCARDS1\nHELLO-EXTERNAL\n")
@@ -488,8 +488,27 @@ class Batch4WebDavServerTests(unittest.TestCase):
                     headers={"Authorization": a3, "Range": "bytes=0-9"},
                 )
                 self.assertEqual(d4, 206)
+                # 2nd Digest GET triggers stale=true nonce rotation -> retry with new nonce -> 206 (IR-118)
+                d5, dh5, _ = _http_request(
+                    digest_port, "GET", f"/dav/{spec['unknown_filename']}",
+                    headers={"Authorization": a3, "Range": "bytes=0-9"},
+                )
+                self.assertEqual(d5, 401)
+                c5 = _parse_www_digest(dh5["www-authenticate"])
+                self.assertEqual(c5.get("stale"), "true")
+                a5 = _build_digest_auth(
+                    c5, username=user, password=pw, method="GET", uri=f"/dav/{spec['unknown_filename']}", nc=1
+                )
+                d6, _, _ = _http_request(
+                    digest_port, "GET", f"/dav/{spec['unknown_filename']}",
+                    headers={"Authorization": a5, "Range": "bytes=0-9"},
+                )
+                self.assertEqual(d6, 206)
                 spec_path.with_suffix(".disabled").touch(exist_ok=False)
-                return f"running 1 test\ntest {test_name} ... ok\ntest result: ok. 1 passed; 0 failed;"
+                return (
+                    f"running 1 test\ntest {test_name} ... ok\n"
+                    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+                )
 
             with (
                 patch.object(webdav, "_verify_ordinary_binary_baseline"),
@@ -739,7 +758,7 @@ class Batch4V03AndV10Tests(unittest.TestCase):
             fake_wasm = root / "fake.wasm"
             fake_wasm.write_bytes(b"\x00asm\x01\x00\x00\x00")
             pkgs_dir = root / "pkgs"
-            b3.prepare_packages(pkgs_dir, deno_bin=None, pdf_wasm_path=fake_wasm)
+            b3.prepare_packages(pkgs_dir, deno_bin=None, pdf_wasm_path=fake_wasm, allow_stub_tsx=True)
             contracts = v03_v10.inspect_package_contracts(pkgs_dir)
             self.assertIn("demo.counter@0.0.1", contracts)
             self.assertIn("demo.tsx-panel@0.0.1", contracts)
@@ -800,7 +819,9 @@ class Batch4V03AndV10Tests(unittest.TestCase):
             candidate = _source_candidate(root)
             original = candidate.read_bytes()
             binary = root / "devtools"
-            clip = root / "clip.y4m"
+            (root / "media").mkdir()
+            clip = root / "media" / "clip.y4m"
+            source_install.profile.base.write_clip(clip)
 
             def initialize(exe, parent, env, fixture, mode):
                 self.assertEqual((exe, parent, mode), (binary, root, "init"))
@@ -937,6 +958,228 @@ class Batch4V03AndV10Tests(unittest.TestCase):
                     ):
                         invoke()
                     self.assertEqual(len(calls), 1)
+
+    def test_verify_webdav_rejects_missing_digest_stale_nonce_rotation(self):
+        with tempfile.TemporaryDirectory(prefix="iris-b4-nostale-") as tmp:
+            root = Path(tmp).resolve()
+            fake_iris, fake_test, fake_worker = root / "iris", root / "iris-test", root / "iris-pdf-worker"
+            fake_wasm = root / "fake.wasm"
+            for p in (fake_iris, fake_test, fake_worker):
+                p.write_bytes(b"stub-bin")
+            fake_wasm.write_bytes(b"\x00asm\x01\x00\x00\x00")
+            pkgs_dir = root / "pkgs"
+            b3.prepare_packages(pkgs_dir, deno_bin=None, pdf_wasm_path=fake_wasm, allow_stub_tsx=True)
+
+            def single_get_run(binary, test_name, env, cwd, *, protected_output):
+                spec_path = Path(env["IRIS_BATCH4_WEBDAV_SPEC"])
+                spec = json.loads(spec_path.read_text(encoding="utf-8"))
+                basic_port = int(spec["basic_url"].split(":")[2].split("/")[0])
+                digest_port = int(spec["digest_url"].split(":")[2].split("/")[0])
+                user, pw = spec["username"], spec["password"]
+                basic_hdr = "Basic " + base64.b64encode(f"{user}:{pw}".encode()).decode("ascii")
+                _http_request(basic_port, "PROPFIND", "/dav/", headers={"Depth": "1"})
+                _http_request(basic_port, "PROPFIND", "/dav/", headers={"Depth": "1", "Authorization": basic_hdr})
+                _http_request(basic_port, "GET", f"/dav/{spec['unknown_filename']}", headers={"Authorization": basic_hdr, "Range": "bytes=0-9"})
+                _, dh1, _ = _http_request(digest_port, "PROPFIND", "/dav/", headers={"Depth": "1"})
+                a1 = _build_digest_auth(_parse_www_digest(dh1["www-authenticate"]), username=user, password=pw, method="PROPFIND", uri="/dav/", nc=1)
+                _http_request(digest_port, "PROPFIND", "/dav/", headers={"Depth": "1", "Authorization": a1})
+                _, dh3, _ = _http_request(digest_port, "GET", f"/dav/{spec['unknown_filename']}")
+                a3 = _build_digest_auth(_parse_www_digest(dh3["www-authenticate"]), username=user, password=pw, method="GET", uri=f"/dav/{spec['unknown_filename']}", nc=1)
+                _http_request(digest_port, "GET", f"/dav/{spec['unknown_filename']}", headers={"Authorization": a3, "Range": "bytes=0-9"})
+                spec_path.with_suffix(".disabled").touch(exist_ok=False)
+                return ""
+
+            with (
+                patch.object(webdav, "_verify_ordinary_binary_baseline"),
+                patch.object(b3, "run_exact_rust_test", side_effect=single_get_run),
+                self.assertRaisesRegex(RuntimeError, "stale-nonce-rotation"),
+            ):
+                webdav.verify_webdav(
+                    iris_bin=fake_iris, desktop_test=fake_test, pdf_worker=fake_worker, packages_dir=pkgs_dir
+                )
+
+    def test_webdav_windows_uia_scans_tested_iris_stdout_stderr_and_uses_literal_tree_scan(self):
+        self.assertIn("Assert-NoSecretInTree", webdav.WINDOWS_WEBDAV_AUTH_UIA)
+        self.assertIn(".Contains($env:IRIS_WEBDAV_PASS)", webdav.WINDOWS_WEBDAV_AUTH_UIA)
+        self.assertNotIn('-like "*$($env:IRIS_WEBDAV_PASS)*"', webdav.WINDOWS_WEBDAV_AUTH_UIA)
+        with tempfile.TemporaryDirectory(prefix="iris-b4-leak-") as tmp:
+            root = Path(tmp).resolve()
+            fake_iris = root / "iris.exe"
+            fake_iris.write_bytes(b"MZstub")
+            candidate = _source_candidate(root)
+            server = Mock(base_url="http://127.0.0.1:18080/dav/")
+            secret = "S3cret-Leak-Pass*?[1]!"
+
+            class LeakingProc:
+                pid = 5555
+
+                def terminate(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def kill(self):
+                    pass
+
+            for stream_key in ("stdout", "stderr"):
+                with self.subTest(stream=stream_key):
+                    def fake_popen(cmd, **kwargs):
+                        self.assertNotEqual(kwargs.get("stdout"), subprocess.PIPE)
+                        self.assertNotEqual(kwargs.get("stderr"), subprocess.PIPE)
+                        kwargs[stream_key].write(f"debug log leaked {secret}\n".encode("utf-8"))
+                        kwargs[stream_key].flush()
+                        return LeakingProc()
+
+                    def fake_run(cmd, **kwargs):
+                        if "--init-profile" in cmd:
+                            return subprocess.CompletedProcess(cmd, 0, stdout="profile initialized\n", stderr="")
+                        server.revoke_marker_path.touch(exist_ok=False)
+                        return subprocess.CompletedProcess(cmd, 0, stdout="webdav-auth-uia-ok\n", stderr="")
+
+                    with (
+                        patch.object(webdav.sys, "platform", "win32"),
+                        patch.object(webdav, "find_windows_powershell", return_value="powershell.exe"),
+                        patch.object(webdav.subprocess, "run", side_effect=fake_run),
+                        patch.object(webdav.subprocess, "Popen", side_effect=fake_popen),
+                        self.assertRaisesRegex(RuntimeError, "tested iris process stdout/stderr"),
+                    ):
+                        webdav.run_webdav_windows_uia(
+                            fake_iris,
+                            webdav_package=candidate,
+                            server=server,
+                            username="alice",
+                            password=secret,
+                            unknown_filename="deck.cards",
+                        )
+
+    def test_zero_webview_linkage_handles_macos_space_paths_and_rejects_empty_tool_output(self):
+        with tempfile.TemporaryDirectory(prefix="iris-b4-webview-") as tmp:
+            fake_bin = Path(tmp).resolve() / "iris"
+            fake_bin.write_bytes(b"stub")
+            # macOS otool -L with space inside path containing WebKit MUST be detected (IR-118)
+            spaced_webkit = (
+                f"{fake_bin}:\n"
+                "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n"
+                "\t/Library/My Frameworks/WebKit.framework/WebKit (compatibility version 1.0.0)\n"
+            )
+            with (
+                patch.object(v03_v10.sys, "platform", "darwin"),
+                patch.object(v03_v10.shutil, "which", return_value="/usr/bin/otool"),
+                patch.object(v03_v10.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=spaced_webkit, stderr="")),
+                self.assertRaisesRegex(RuntimeError, "WebView"),
+            ):
+                v03_v10.check_zero_webview_linkage(fake_bin)
+            # macOS otool -L empty/header-only output MUST fail closed (IR-117)
+            with (
+                patch.object(v03_v10.sys, "platform", "darwin"),
+                patch.object(v03_v10.shutil, "which", return_value="/usr/bin/otool"),
+                patch.object(v03_v10.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=f"{fake_bin}:\n", stderr="")),
+                self.assertRaisesRegex(RuntimeError, "zero linked libraries"),
+            ):
+                v03_v10.check_zero_webview_linkage(fake_bin)
+            # Linux ldd empty output MUST fail closed (IR-117)
+            with (
+                patch.object(v03_v10.sys, "platform", "linux"),
+                patch.object(v03_v10.shutil, "which", return_value="/usr/bin/ldd"),
+                patch.object(v03_v10.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="", stderr="")),
+                self.assertRaisesRegex(RuntimeError, "zero linked libraries"),
+            ):
+                v03_v10.check_zero_webview_linkage(fake_bin)
+
+    def test_v03_v10_fail_closed_paths(self):
+        self.assertIn("if (-not $inserted)", v03_v10.WINDOWS_V10_UIA)
+        self.assertIn("try { $_.StartTime -ge $player.StartTime } catch { $false }", v03_v10.WINDOWS_V10_UIA)
+        with tempfile.TemporaryDirectory(prefix="iris-b4-failclosed-") as tmp:
+            root = Path(tmp).resolve()
+            fake_bin = root / "iris"
+            fake_test = root / "iris-test"
+            fake_worker = root / "worker"
+            pkgs = root / "pkgs"
+            for p in (fake_bin, fake_test, fake_worker):
+                p.write_bytes(b"stub")
+            pkgs.mkdir()
+
+            # 1. run_v10 rejects partial pdf_worker / packages_dir (IR-117)
+            with self.assertRaisesRegex(ValueError, "provided together"):
+                v03_v10.run_v10(iris_bin=fake_bin, desktop_test=fake_test, pdf_worker=fake_worker)
+            with self.assertRaisesRegex(ValueError, "provided together"):
+                v03_v10.run_v10(iris_bin=fake_bin, desktop_test=fake_test, packages_dir=pkgs)
+
+            # 2. _run_normal_rust_test rejects zero-hit, ignored, and non-zero exit (IR-117)
+            for out, rc in (
+                ("running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s\n", 0),
+                ("running 1 test\ntest demo ... ignored\n\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s\n", 0),
+                ("running 1 test\ntest demo ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n", 1),
+            ):
+                with (
+                    patch.object(v03_v10.subprocess, "run", return_value=subprocess.CompletedProcess([], rc, stdout=out, stderr="")),
+                    self.assertRaisesRegex(RuntimeError, "exact test"),
+                ):
+                    v03_v10._run_normal_rust_test(fake_test, "demo", {}, root)
+
+            # 3. stage_disposable_repo_copy ensures read-only files become owner-writable (IR-117)
+            ro_src = root / "ro-src"
+            (ro_src / "sub").mkdir(parents=True)
+            ro_file = ro_src / "sub" / "file.rs"
+            ro_file.write_text("const X: i32 = 1;\n", encoding="utf-8")
+            ro_file.chmod(0o444)
+            (ro_src / "sub").chmod(0o555)
+            dst = root / "writable-copy"
+            try:
+                v03_v10.stage_disposable_repo_copy(ro_src, dst)
+                (dst / "sub" / "file.rs").write_text("const X: i32 = 2;\n", encoding="utf-8")
+                self.assertEqual((dst / "sub" / "file.rs").read_text(encoding="utf-8"), "const X: i32 = 2;\n")
+            finally:
+                (ro_src / "sub").chmod(0o755)
+                ro_file.chmod(0o644)
+
+            # 4. run_v03 fails closed if rebuilt binary SHA-256 equals BEFORE binary (IR-117)
+            fake_wasm = root / "fake.wasm"
+            fake_wasm.write_bytes(b"\x00asm\x01\x00\x00\x00")
+            b3.prepare_packages(pkgs, deno_bin=None, pdf_wasm_path=fake_wasm, allow_stub_tsx=True)
+            same_pass = {
+                "phase": "before",
+                "iris_bin": str(fake_bin),
+                "iris_bin_sha256": "a" * 64,
+                "desktop_test": str(fake_test),
+                "invariant_tests_passed": len(v03_v10.V03_DESKTOP_INVARIANT_TESTS),
+                "scripts_passed": True,
+                "pdf_passed": True,
+                "external_webdav_passed": None,
+            }
+            fake_sdk = Mock()
+            fake_sdk.FIXTURES = Path("fixtures")
+            fake_sdk.verify.return_value = {"ref.json": b"{}"}
+            with (
+                patch.object(v03_v10, "_load_sdk_reference", return_value=fake_sdk),
+                patch.object(v03_v10, "collect_contract_digests", return_value={"a.rs": "1" * 64}),
+                patch.object(v03_v10, "_run_v03_execution_pass", side_effect=[same_pass, dict(same_pass, phase="after")]),
+                patch.object(v03_v10, "stage_disposable_repo_copy"),
+                patch.object(v03_v10, "apply_single_control_edit", return_value="diff"),
+                patch.object(v03_v10, "rebuild_ordinary_desktop", return_value=(fake_bin, fake_test)),
+                self.assertRaisesRegex(RuntimeError, "identical to BEFORE binary"),
+            ):
+                v03_v10.run_v03(
+                    work_dir=root / "v03-work",
+                    iris_bin=fake_bin,
+                    desktop_test=fake_test,
+                    pdf_worker=fake_worker,
+                    packages_dir=pkgs,
+                    repo_root=v03_v10.REPO_ROOT,
+                )
+
+            # 5. _verify_ordinary_binary_baseline rejects devtools (IR-124)
+            def devtools_run(cmd, **kwargs):
+                if "--check-startup" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="startup ok, idle, closed\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="temporary profile selection rejected\n")
+
+            with (
+                patch.object(b3.subprocess, "run", side_effect=devtools_run),
+                self.assertRaisesRegex(RuntimeError, "not devtools"),
+            ):
+                webdav._verify_ordinary_binary_baseline(fake_bin, root)
 
     def test_cli_help_exits_cleanly_for_both_batch4_harnesses(self):
         for script in ("scripts/probe_batch4_webdav_v02.py", "scripts/probe_batch4_v03_v10.py"):

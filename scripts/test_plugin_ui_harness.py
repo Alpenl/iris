@@ -797,6 +797,22 @@ class ValidateUiSnapshotTests(unittest.TestCase):
         self.assertTrue(any("overlay_nodes" in e for e in errs_leaked), msg=errs_leaked)
         self.assertTrue(any("timed_cues" in e for e in errs_leaked), msg=errs_leaked)
 
+        # ResetAppearance must fail closed if before_snapshot never left default chrome/overlay state (IR-125).
+        unchanged_default = _make_snapshot(
+            theme_id="graphite",
+            window_frame="standard",
+            dock_style="standard",
+            plugins={
+                "toolbar_total": 0,
+                "toolbar_visible": 0,
+                "status_total": 0,
+                "overlay_nodes": 0,
+                "timed_cues": 0,
+            },
+        )
+        errs_noop = harness.validate_reset_appearance_recovery(unchanged_default, restored)
+        self.assertTrue(any("not exercised" in e for e in errs_noop), msg=errs_noop)
+
         # ResetAppearance must also unload any active plugin theme.
         still_loaded = copy.deepcopy(restored)
         still_loaded["active_plugin_theme_loaded"] = True
@@ -1556,6 +1572,66 @@ class EndToEndMockIpcTests(unittest.TestCase):
                         msg=data["failures"],
                     )
 
+    def test_missing_watch_stats_under_explicit_plugins_dir_and_stage5_ipc_reject_fail_closed(self):
+        if os.name == "nt":
+            self.skipTest("Unix domain socket mock IPC test")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_bin, plugins_dir = self._write_mock_iris_and_watch_stats(root)
+
+            # 1. Explicit --plugins-dir missing example.watch-stats MUST fail closed (IR-125)
+            empty_plugins = root / "plugins-without-watch-stats"
+            empty_plugins.mkdir()
+            code, data = self._run_mock_subprocess_with_env(
+                fake_bin,
+                empty_plugins,
+                root / "missing-watch-stats.json",
+                {},
+            )
+            self.assertEqual(code, 1)
+            self.assertFalse(data["ok"])
+            self.assertTrue(
+                any("watch_stats_load:" in f and "example.watch-stats" in f for f in data["failures"]),
+                msg=data["failures"],
+            )
+
+            # 2. Stage 5 rejecting set_window_frame 'frameless' MUST fail closed even with --skip-snap (IR-125)
+            orig_script = fake_bin.read_text(encoding="utf-8")
+            self.assertIn('elif cmd == "set_window_frame":', orig_script)
+            self.assertIn('elif arg == "i":', orig_script)
+            reject_script = orig_script.replace(
+                '            elif arg == "i":\n',
+                '            elif arg == "i":\n'
+                '                state["saw_inspector"] = True\n',
+                1,
+            ).replace(
+                '        elif cmd == "set_window_frame":\n',
+                '        elif cmd == "set_window_frame":\n'
+                '            if os.environ.get("MOCK_REJECT_STAGE5_FRAME") == "1" and state.get("saw_inspector") and arg == "frameless":\n'
+                '                emit(f"[iris/control] set_window_frame {arg} failed: rejected")\n'
+                '                continue\n',
+                1,
+            )
+            reject_bin = root / "mock-iris-stage5-reject.py"
+            reject_bin.write_text(reject_script, encoding="utf-8")
+            reject_bin.chmod(0o755)
+            code2, data2 = self._run_mock_subprocess_with_env(
+                reject_bin,
+                plugins_dir,
+                root / "stage5-reject.json",
+                {"MOCK_REJECT_STAGE5_FRAME": "1"},
+            )
+            self.assertEqual(code2, 1)
+            self.assertFalse(data2["ok"])
+            self.assertTrue(data2["stages"]["matrix_sweep"]["ok"], msg=data2["failures"])
+            self.assertTrue(data2["stages"]["frameless_shell"]["ok"], msg=data2["failures"])
+            self.assertFalse(data2["stages"]["reset_appearance"]["ok"])
+            self.assertTrue(
+                any("pre-reset set_window_frame 'frameless' rejected" in f for f in data2["failures"]),
+                msg=data2["failures"],
+            )
+
 
 class _StubHarnessSession:
     """In-memory IrisHarnessSession stand-in for cross-platform unit tests of install & theme guards."""
@@ -1878,6 +1954,105 @@ class DirectGuardUnitTests(unittest.TestCase):
             )
             self.assertEqual(snap["theme_id"], "example.cinema-ui")
             self.assertTrue(snap["active_plugin_theme_loaded"])
+
+    def test_harness_session_exit_fails_closed_on_nonzero_exit_or_quit_timeout(self):
+        class _FakePrivate:
+            def __init__(self):
+                self.cleaned = False
+
+            def cleanup(self):
+                self.cleaned = True
+
+        class _FakeControl:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        def _make_session(proc, *, send_raises=None):
+            s = object.__new__(harness.IrisHarnessSession)
+            s.proc = proc
+            s.control = _FakeControl()
+            s.reader = None
+            s._log_fh = None
+            s.endpoint = ""
+            s.private = _FakePrivate()
+            s.stderr_tail = []
+            if send_raises is not None:
+                s.send = lambda cmd: (_ for _ in ()).throw(send_raises)
+            else:
+                s.send = lambda cmd: None
+            return s
+
+        # 1. Clean exit (returncode == 0) succeeds and cleans up
+        class _CleanProc:
+            returncode = 0
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                raise AssertionError("should not kill clean proc")
+
+        s_ok = _make_session(_CleanProc())
+        with s_ok:
+            pass
+        self.assertTrue(s_ok.private.cleaned)
+
+        # 2. Non-zero exit code on quit MUST raise RuntimeError on __exit__ (IR-139)
+        class _CrashProc:
+            returncode = 101
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 101
+
+            def kill(self):
+                pass
+
+        s_crash = _make_session(_CrashProc())
+        with self.assertRaisesRegex(RuntimeError, "non-zero status 101"):
+            with s_crash:
+                pass
+        self.assertTrue(s_crash.private.cleaned)
+
+        # 3. Timeout waiting for quit MUST kill and raise RuntimeError on __exit__ (IR-139)
+        class _HungProc:
+            def __init__(self):
+                self.killed = False
+                self.returncode = -9
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                if not self.killed:
+                    raise subprocess.TimeoutExpired("iris", timeout or 5)
+                return -9
+
+            def kill(self):
+                self.killed = True
+
+        hung = _HungProc()
+        s_hung = _make_session(hung)
+        with self.assertRaisesRegex(RuntimeError, "did not exit cleanly after quit"):
+            with s_hung:
+                pass
+        self.assertTrue(hung.killed)
+        self.assertTrue(s_hung.private.cleaned)
+
+        # 4. In-body exception MUST NOT be masked by non-zero exit during cleanup
+        s_body = _make_session(_CrashProc())
+        with self.assertRaisesRegex(ValueError, "body failure"):
+            with s_body:
+                raise ValueError("body failure")
+        self.assertTrue(s_body.private.cleaned)
 
 
 if __name__ == "__main__":

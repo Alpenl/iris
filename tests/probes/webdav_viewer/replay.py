@@ -6,12 +6,16 @@ these samples only and do not establish authorship or product trust.
 """
 import argparse
 from dataclasses import dataclass
-import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
+from legacy_snapshot import read_pinned
+from rust_tests import LIBTEST_FORMAT, configure_mpv_env, successful_run
 
 
 @dataclass(frozen=True)
@@ -37,27 +41,29 @@ LEAF = Fixture(
 DESKTOP = "ui::plugins::offline::installation::tests::"
 
 
-def check(path: Path, fixture: Fixture) -> None:
-    if not path.is_file() or path.stat().st_size > 32 << 20:
-        raise ValueError(f"{fixture.plugin}: expected a bounded archive")
-    with path.open("rb") as stream:
-        digest = hashlib.sha256(stream.read((32 << 20) + 1)).hexdigest()
-    if digest != fixture.sha256:
-        raise ValueError(f"{fixture.plugin}: wrong archive SHA-256")
+def check(path: Path, fixture: Fixture) -> bytes:
+    try:
+        return read_pinned(path.parent, path.name, fixture.sha256, 32 << 20)
+    except (ValueError, OSError):
+        raise ValueError(f"{fixture.plugin}: missing or changed archive") from None
 
 
-def exact(binary: Path, name: str, root: Path, env: dict) -> None:
-    result = subprocess.run(
-        [str(binary), "--ignored", "--exact", name, "--test-threads=1", "--color=never"],
-        cwd=root, env=env, capture_output=True, timeout=180,
-        text=True, encoding="utf-8", errors="replace",
-    )
-    # libtest exits successfully even if a stale filter selected zero tests.
-    lines = result.stdout.splitlines()
-    if (result.returncode or "running 1 test" not in lines
-            or f"test {name} ... ok" not in lines
-            or not any(line.startswith("test result: ok. 1 passed; 0 failed;") for line in lines)):
-        raise ValueError(f"{name}: expected one passing test\n{result.stdout}\n{result.stderr}")
+def exact(binary: Path, name: str, root: Path, env: dict, *, label: str) -> None:
+    try:
+        result = subprocess.run(
+            [str(binary), "--ignored", "--exact", name, "--test-threads=1", *LIBTEST_FORMAT],
+            cwd=root, env=env, capture_output=True, timeout=180,
+            text=True, encoding="utf-8", errors="replace",
+        )
+        # Direct binaries have no Cargo preamble. Reject stray status lines
+        # before the report as well as missing, repeated or unrelated cases.
+        count, body = successful_run(name, result.stdout)
+        if (result.returncode or count != 1 or body != [f"test {name} ... ok"]
+                or result.stdout.strip().splitlines()[0] != "running 1 test"):
+            raise ValueError
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        # Never echo the child process's environment, output or profile paths.
+        raise ValueError(f"{label}: expected one passing {name}") from None
 
 
 def exercise(fixture: Fixture, archive: Path, host: Path, desktop: Path) -> None:
@@ -65,54 +71,64 @@ def exercise(fixture: Fixture, archive: Path, host: Path, desktop: Path) -> None
         root = Path(directory).resolve()
         output = root / "fixture"
         output.mkdir(mode=0o700)
-        env = {name: os.environ[name] for name in (
-            "PATH", "SystemRoot", "WINDIR", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"
-        ) if name in os.environ}
+        env = configure_mpv_env({name: os.environ[name] for name in (
+            "PATH", "SystemRoot", "WINDIR", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "MPV_LIB_DIR"
+        ) if name in os.environ})
         env.update({name: str(root) for name in (
             "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "TMPDIR"
         )})
         env.update(
             IRIS_WASM_FIXTURE_DIR=str(output),
-            IRIS_VIEWER_FIXTURE_PACKAGE=str(archive),
             IRIS_VIEWER_SHA256=fixture.sha256,
         )
-        exact(host, fixture.install, root, env)
+        exact(
+            host,
+            fixture.install,
+            root,
+            dict(env, IRIS_VIEWER_FIXTURE_PACKAGE=str(archive)),
+            label=fixture.plugin,
+        )
         signed = output / "release" / f"{fixture.plugin}-v0.0.1.irisplugin"
         check(signed, fixture)
-        exact(desktop, DESKTOP + fixture.desktop, root, env)
+        check(archive, fixture)
+        exact(desktop, DESKTOP + fixture.desktop, root, env, label=fixture.plugin)
         check(signed, fixture)
         check(archive, fixture)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--sdk-package", type=Path, required=True)
     parser.add_argument("--leaf-package", type=Path, required=True)
     parser.add_argument("--inputs-only", action="store_true",
                         help="check both digests without signing or running either package")
     parser.add_argument("--host-test", type=Path)
     parser.add_argument("--desktop-test", type=Path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.inputs_only:
         if args.host_test or args.desktop_test:
             parser.error("--inputs-only cannot run test binaries")
     elif not (args.host_test and args.desktop_test):
         parser.error("provide both test binaries or explicitly use --inputs-only")
     try:
-        pairs = [(SDK, args.sdk_package.resolve(strict=True)),
-                 (LEAF, args.leaf_package.resolve(strict=True))]
+        pairs = [(SDK, args.sdk_package.absolute()),
+                 (LEAF, args.leaf_package.absolute())]
         # Fail before creating either test directory if the other input is stale.
         for fixture, archive in pairs:
             check(archive, fixture)
         if not args.inputs_only:
-            host = args.host_test.resolve(strict=True)
-            desktop = args.desktop_test.resolve(strict=True)
-            if host == desktop or not host.is_file() or not desktop.is_file():
+            host = args.host_test.resolve()
+            desktop = args.desktop_test.resolve()
+            if not host.is_file() or not desktop.is_file() or host.samefile(desktop):
                 raise ValueError("expected two distinct test binaries")
             for fixture, archive in pairs:
                 exercise(fixture, archive, host, desktop)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            for fixture, archive in pairs:
+                check(archive, fixture)
+    except ValueError as error:
         parser.exit(1, f"viewer replay failed: {error}\n")
+    except (OSError, RuntimeError):
+        parser.exit(1, "viewer replay failed: check test binaries and temporary directory\n")
     print(json.dumps({
         "archives": {fixture.plugin: fixture.sha256 for fixture, _ in pairs},
         "runtime_executed": not args.inputs_only,

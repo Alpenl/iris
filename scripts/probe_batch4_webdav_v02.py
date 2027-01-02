@@ -1316,6 +1316,22 @@ Set-Text $passField $env:IRIS_WEBDAV_PASS $false
 
 # Wait for password field to reflect masked bullets and NEVER expose plaintext via UIA Name/Value/Text
 $textPat = [System.Windows.Automation.TextPattern]::Pattern
+function Assert-NoSecretInTree($root) {
+    $secret = $env:IRIS_WEBDAV_PASS
+    foreach ($node in $root.FindAll($scope, [System.Windows.Automation.Condition]::TrueCondition)) {
+        try {
+            if ($node.Current.ProcessId -ne $player.Id) { continue }
+            $n = $node.Current.Name
+            if ($null -ne $n -and $n.Contains($secret)) { throw 'CRITICAL: plaintext password exposed in UIA Name' }
+            $v = ''
+            try { $v = $node.GetCurrentPattern($valuePat).Current.Value } catch {}
+            if ($null -ne $v -and $v.Contains($secret)) { throw 'CRITICAL: plaintext password exposed in UIA Value' }
+            $t = ''
+            try { $t = $node.GetCurrentPattern($textPat).DocumentRange.GetText(-1) } catch {}
+            if ($null -ne $t -and $t.Contains($secret)) { throw 'CRITICAL: plaintext password exposed in UIA Text' }
+        } catch [System.Windows.Automation.ElementNotAvailableException] {}
+    }
+}
 $timer = [Diagnostics.Stopwatch]::StartNew()
 $maskedOk = $false
 do {
@@ -1325,9 +1341,9 @@ do {
     try { $passVal = $passField.GetCurrentPattern($valuePat).Current.Value } catch {}
     $passDoc = ''
     try { $passDoc = $passField.GetCurrentPattern($textPat).DocumentRange.GetText(-1) } catch {}
-    if ($passName -like "*$($env:IRIS_WEBDAV_PASS)*" -or
-        $passVal -like "*$($env:IRIS_WEBDAV_PASS)*" -or
-        $passDoc -like "*$($env:IRIS_WEBDAV_PASS)*") {
+    if (($null -ne $passName -and $passName.Contains($env:IRIS_WEBDAV_PASS)) -or
+        ($null -ne $passVal -and $passVal.Contains($env:IRIS_WEBDAV_PASS)) -or
+        ($null -ne $passDoc -and $passDoc.Contains($env:IRIS_WEBDAV_PASS))) {
         throw 'CRITICAL: plaintext password exposed in Windows UIA tree'
     }
     if ($passVal.Length -eq $env:IRIS_WEBDAV_PASS.Length -or $passDoc.Length -eq $env:IRIS_WEBDAV_PASS.Length) {
@@ -1342,6 +1358,7 @@ if (-not $maskedOk) {
 if (-not $passField.Current.IsPassword) {
     throw 'CRITICAL: source-auth-password must report IsPassword=true in UIA'
 }
+Assert-NoSecretInTree $win
 
 Invoke-IrisButton (Wait-ButtonByPattern $win ('^检查地址 · ' + [regex]::Escape($env:IRIS_SOURCE_COMMAND) + '$'))
 Invoke-IrisButton (Wait-ButtonByPattern $win '^同意只读浏览$|^Approve read-only browse$')
@@ -1350,6 +1367,7 @@ Invoke-IrisButton (Wait-ButtonByPattern $win '^同意只读浏览$|^Approve read
 $null = Wait-ButtonByPattern $win 'manual\.pdf'
 $null = Wait-ButtonByPattern $win ([regex]::Escape($env:IRIS_WEBDAV_UNKNOWN))
 $null = Wait-Id $win 'source-session-auth-status'
+Assert-NoSecretInTree $win
 
 # Disconnect cleanly and assert marker
 Invoke-IrisButton (Wait-ButtonByPattern $win '^断开$|^Disconnect$')
@@ -1374,15 +1392,7 @@ Assert-IrisOwner $win
 
 def find_windows_powershell(env: dict[str, str]) -> str:
     """Prefer inbox Windows PowerShell 5.1 (guaranteed UIAutomationClient GAC) over pwsh."""
-    sys_root = env.get("SystemRoot") or env.get("SYSTEMROOT") or os.environ.get("SystemRoot")
-    if sys_root:
-        inbox = Path(sys_root) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        if inbox.is_file():
-            return str(inbox)
-    shell = shutil.which("powershell") or shutil.which("pwsh")
-    if not shell:
-        raise RuntimeError("PowerShell not available for Windows UIA check")
-    return shell
+    return b3.find_windows_powershell(env)
 
 
 def initialize_isolated_profile(
@@ -1441,56 +1451,65 @@ def run_webdav_windows_uia(
         server.revoke_marker_path = marker
         env = isolated_env_with_mpv(root, mpv_lib_dir=mpv_lib_dir)
         shell = find_windows_powershell(env)
-        clip = root / "clip.y4m"
+        media_dir = root / "media"
+        media_dir.mkdir(mode=0o700)
+        clip = media_dir / "clip.y4m"
         install.profile.base.write_clip(clip)
         args, metadata, report = install.launch(
             iris_bin, root, env, clip, candidate=candidate, development=development,
             initialize=initialize_isolated_profile,
         )
-        proc = subprocess.Popen(
-            args,
-            cwd=root,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        try:
-            ps_env = dict(
-                env,
-                **metadata,
-                IRIS_UIA_M2="1",
-                IRIS_UIA_PID=str(proc.pid),
-                IRIS_WEBDAV_URL=server.base_url,
-                IRIS_WEBDAV_USER=username,
-                IRIS_WEBDAV_PASS=password,
-                IRIS_WEBDAV_UNKNOWN=unknown_filename,
-            )
-            check = subprocess.run(
-                [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command",
-                 install.prefix() + WINDOWS_WEBDAV_AUTH_UIA],
-                env=ps_env,
+        stdout_log = root / "iris.stdout.log"
+        stderr_log = root / "iris.stderr.log"
+        with stdout_log.open("wb") as out_fh, stderr_log.open("wb") as err_fh:
+            proc = subprocess.Popen(
+                args,
                 cwd=root,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=45,
+                env=env,
+                stdout=out_fh,
+                stderr=err_fh,
             )
-            if any(value in check.stdout or value in check.stderr for value in _protected_output(username, password)):
-                raise RuntimeError("credential leaked in Windows UIA output")
-            if check.returncode != 0 or "webdav-auth-uia-ok" not in check.stdout.splitlines():
-                if "source-distribution-approval-missing" in check.stderr:
-                    raise RuntimeError("WebDAV installation blocked: no matching distribution approval")
-                raise RuntimeError(f"Windows UIA authenticated WebDAV check failed (exit {check.returncode})")
-            _require_withdrawal(marker)
-            server.mark_revoked()
-        finally:
-            proc.terminate()
             try:
-                proc.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
+                ps_env = dict(
+                    env,
+                    **metadata,
+                    IRIS_UIA_M2="1",
+                    IRIS_UIA_PID=str(proc.pid),
+                    IRIS_WEBDAV_URL=server.base_url,
+                    IRIS_WEBDAV_USER=username,
+                    IRIS_WEBDAV_PASS=password,
+                    IRIS_WEBDAV_UNKNOWN=unknown_filename,
+                )
+                check = subprocess.run(
+                    [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Mta", "-Command",
+                     install.prefix() + WINDOWS_WEBDAV_AUTH_UIA],
+                    env=ps_env,
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=45,
+                )
+                if any(value in check.stdout or value in check.stderr for value in _protected_output(username, password)):
+                    raise RuntimeError("credential leaked in Windows UIA output")
+                if check.returncode != 0 or "webdav-auth-uia-ok" not in check.stdout.splitlines():
+                    if "source-distribution-approval-missing" in check.stderr:
+                        raise RuntimeError("WebDAV installation blocked: no matching distribution approval")
+                    raise RuntimeError(f"Windows UIA authenticated WebDAV check failed (exit {check.returncode})")
+                _require_withdrawal(marker)
+                server.mark_revoked()
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        iris_stdout = stdout_log.read_text(encoding="utf-8", errors="replace")
+        iris_stderr = stderr_log.read_text(encoding="utf-8", errors="replace")
+        if any(value in iris_stdout or value in iris_stderr for value in _protected_output(username, password)):
+            raise RuntimeError("credential leaked in tested iris process stdout/stderr")
     return {**report, "windows_uia_authenticated_webdav": True, "password_masked_in_uia": True}
 
 
@@ -1524,30 +1543,7 @@ def isolated_env_with_mpv(
 
 def _verify_ordinary_binary_baseline(iris_bin: Path, root: Path, *, mpv_lib_dir: Path | None = None) -> None:
     env = isolated_env_with_mpv(root, mpv_lib_dir=mpv_lib_dir)
-    check = subprocess.run(
-        [str(iris_bin), "--check-startup"],
-        cwd=root,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=30,
-    )
-    if check.returncode != 0 or "startup ok, idle, closed" not in check.stdout:
-        raise RuntimeError(f"ordinary binary --check-startup failed: {check.stdout} {check.stderr}")
-    dev_reject = subprocess.run(
-        [str(iris_bin), "--dev-profile", str(root)],
-        cwd=root,
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=15,
-    )
-    if dev_reject.returncode == 0:
-        raise RuntimeError("ordinary iris binary MUST reject --dev-profile")
+    b3.verify_ordinary_binary_baseline(iris_bin, root, env)
 
 
 def verify_webdav(
@@ -1715,11 +1711,23 @@ def verify_webdav(
             basic_srv.assert_no_secret_leakage((test_stdout,))
             digest_srv.assert_no_secret_leakage((test_stdout,))
 
-            # Validate real wire traffic hit BOTH Basic and Digest servers properly.
+            # Validate real wire traffic hit BOTH Basic and Digest servers properly,
+            # including Digest stale=true nonce rotation and at least 2 Range GETs.
             if basic_audit["unauthorized_401_count"] < 1 or basic_audit["propfind_207_count"] < 1 or basic_audit["get_206_count"] < 1:
                 raise RuntimeError("Basic WebDAV server did not observe full auth/PROPFIND/GET flow")
-            if digest_audit["unauthorized_401_count"] < 2 or digest_audit["propfind_207_count"] < 1 or digest_audit["get_206_count"] < 1:
-                raise RuntimeError("Digest WebDAV server did not observe full 401/PROPFIND/GET flow")
+            if (
+                digest_audit["unauthorized_401_count"] < 2
+                or digest_audit["propfind_207_count"] < 1
+                or digest_audit["get_206_count"] < 2
+                or digest_audit["stale_challenges_sent"] < 1
+                or digest_audit["nonce_rotations"] < 1
+            ):
+                raise RuntimeError(
+                    "Digest WebDAV server did not observe full 401/PROPFIND/stale-nonce-rotation/2xGET flow: "
+                    f"401={digest_audit['unauthorized_401_count']} 207={digest_audit['propfind_207_count']} "
+                    f"206={digest_audit['get_206_count']} stale={digest_audit['stale_challenges_sent']} "
+                    f"rotations={digest_audit['nonce_rotations']}"
+                )
             if basic_audit["post_revoke_request_count"] != 0 or digest_audit["post_revoke_request_count"] != 0:
                 raise RuntimeError(
                     f"unexpected post-revoke WebDAV requests: basic={basic_audit['post_revoke_request_count']} "
@@ -1790,7 +1798,12 @@ def verify_webdav(
         },
         "windows_uia": uia_result,
         "zero_secret_leaks": True,
-        "checked_secret_surfaces": ["loopback URL", "request audit", "test stdout", "test stderr"],
+        "checked_secret_surfaces": (
+            ["loopback URL", "request audit", "test stdout", "test stderr",
+             "uia stdout", "uia stderr", "iris stdout", "iris stderr"]
+            if windows_uia
+            else ["loopback URL", "request audit", "test stdout", "test stderr"]
+        ),
         "post_revoke_from": "in-process source disablement",
         "passed": True,
     }

@@ -13,6 +13,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 from types import MappingProxyType
 from typing import NamedTuple
@@ -296,11 +297,24 @@ class WebDavProbe(unittest.TestCase):
         self.endpoint = DavFixture()
         self.listing = browse(self.endpoint)
 
-    def require_local(self, available, message):
+    def require_local(self, available, message, *, env_flag: str | None = None):
         if not available:
-            if __name__ == "__main__":
+            strict = (
+                __name__ == "__main__"
+                or os.environ.get("IRIS_REQUIRE_LOCAL_TOOLS") == "1"
+                or (env_flag is not None and os.environ.get(env_flag) == "1")
+            )
+            if strict:
                 self.fail(message)
             self.skipTest(message)
+
+    def test_require_local_fails_closed_under_strict_env(self):
+        with patch.dict(os.environ, {"IRIS_REQUIRE_PDFTOPPM": "1"}, clear=False):
+            with self.assertRaises(AssertionError):
+                self.require_local(False, "pdftoppm missing", env_flag="IRIS_REQUIRE_PDFTOPPM")
+        with patch.dict(os.environ, {"IRIS_REQUIRE_LOCAL_TOOLS": "1"}, clear=False):
+            with self.assertRaises(AssertionError):
+                self.require_local(False, "tool missing")
 
     def test_frozen_webdav_drops_pdf_before_any_viewer_can_see_it(self):
         source = legacy.inputs()[0]["source"]
@@ -308,7 +322,7 @@ class WebDavProbe(unittest.TestCase):
             message = "M0-6c needs the frozen 0.0.67 Git object for the negative control"
             if legacy.git(legacy.ROOT, "rev-parse", "--is-shallow-repository").strip() != b"true":
                 self.fail(message)
-            self.require_local(False, message)
+            self.require_local(False, message, env_flag="IRIS_REQUIRE_FROZEN_SOURCE")
         self.assertIn(BOOK, self.listing)
         self.assertIn(OPAQUE, self.listing)
         # The old display-name fallback and subtitle path must actually work.
@@ -500,9 +514,47 @@ class WebDavProbe(unittest.TestCase):
         self.assertIsNone(open_with({b"%PDF-": bytes}, read, href))
         self.assertEqual(self.endpoint.reads, [BOOK, BOOK, OPAQUE, OPAQUE, href])
 
+    def test_subprocess_renderer_receives_only_selected_bytes(self):
+        """Unconditional cross-platform subprocess boundary check (never skipped without pdftoppm)."""
+        worker_code = (
+            "import os, sys\n"
+            "data = sys.stdin.buffer.read()\n"
+            "assert data.startswith(b'%PDF-') and b'unselected' not in data\n"
+            "assert os.path.realpath(os.environ.get('HOME', '')) == os.path.realpath(os.getcwd())\n"
+            "assert os.path.realpath(os.environ.get('TMPDIR', '')) == os.path.realpath(os.getcwd())\n"
+            "red, green = b'\\xff\\x00\\x00' * 4, b'\\x00\\xff\\x00' * 4\n"
+            "if b'1 0 0 rg 0 0 4 4 re f' in data:\n"
+            "    out = b'P6\\n8 4\\n255\\n' + (red + green) * 4\n"
+            "elif b'0 1 0 rg 0 0 4 4 re f' in data:\n"
+            "    out = b'P6\\n8 4\\n255\\n' + (green + red) * 4\n"
+            "else:\n"
+            "    raise SystemExit('unexpected pdf stream')\n"
+            "sys.stdout.buffer.write(out)\n"
+        )
+        with tempfile.TemporaryDirectory() as home:
+            def render(data):
+                return subprocess.run(
+                    [sys.executable, "-B", "-c", worker_code],
+                    input=data,
+                    cwd=home,
+                    env=isolated_env(home),
+                    timeout=10,
+                    check=True,
+                    stdout=subprocess.PIPE,
+                ).stdout
+
+            red, green = b"\xff\0\0" * 4, b"\0\xff\0" * 4
+            header = b"P6\n8 4\n255\n"
+            self.exercise_viewer(render, {BOOK: header + (red + green) * 4,
+                                          OPAQUE: header + (green + red) * 4})
+
     def test_local_renderer_receives_only_selected_bytes(self):
         renderer = shutil.which("pdftoppm")
-        self.require_local(renderer, "M0-6c page rendering requires a local pdftoppm")
+        self.require_local(
+            renderer,
+            "M0-6c page rendering requires a local pdftoppm",
+            env_flag="IRIS_REQUIRE_PDFTOPPM",
+        )
         with tempfile.TemporaryDirectory() as home:
             def render(data):
                 return subprocess.run([renderer, "-singlefile", "-r", "72", "-"], input=data,
