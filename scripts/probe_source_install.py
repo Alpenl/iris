@@ -63,6 +63,15 @@ def launch(binary, root, env, clip, *, candidate, development, initialize):
     """Return player arguments and UIA-only metadata. The caller pins the archive."""
     manifest, original = candidate
     if development:
+        expected_media = root / "media"
+        expected_clip = expected_media / "clip.y4m"
+        if clip != expected_clip:
+            raise ValueError("development source fixture requires clip at <root>/media/clip.y4m")
+        if expected_media.is_symlink() or not expected_media.is_dir():
+            raise ValueError("development source fixture requires a regular <root>/media directory")
+        entries = list(expected_media.iterdir())
+        if entries != [expected_clip] or expected_clip.is_symlink() or not expected_clip.is_file():
+            raise ValueError("development source fixture requires <root>/media to contain only clip.y4m")
         fixture = root / ("iris-next-restart-" + secrets.token_hex(16))
         initial = profile._inspect(binary, root, env, fixture, "init")
         if initial["library"] or initial["progress"]:

@@ -84,13 +84,23 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"existing work")
         self.assertEqual(sorted(p.name for p in home.iterdir()), ["other.srt", "result.srt"])
 
+    def test_missing_media_tools_fail_closed_even_when_imported(self):
+        for available in ({}, {"ffmpeg": "/bin/ffmpeg"}, {"ffprobe": "/bin/ffprobe"}):
+            with self.subTest(available=sorted(available)):
+                with patch.object(shutil, "which", side_effect=available.get):
+                    with self.assertRaisesRegex(AssertionError, "decoded fixture requires"):
+                        require_media_tools()
+
+
+def require_media_tools():
+    missing = [tool for tool in ("ffprobe", "ffmpeg") if not shutil.which(tool)]
+    if missing:
+        raise AssertionError(f"the decoded fixture requires {' and '.join(missing)}")
+
 
 class DecodedTimelineTests(unittest.TestCase):
     def setUp(self):
-        if not (shutil.which("ffprobe") and shutil.which("ffmpeg")):
-            if __name__ == "__main__":
-                self.fail("the decoded fixture requires ffprobe and ffmpeg")
-            self.skipTest("the decoded fixture requires ffprobe and ffmpeg")
+        require_media_tools()
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def test_same_sample_count_cannot_hide_an_invalid_clock_or_frame_partition(self):

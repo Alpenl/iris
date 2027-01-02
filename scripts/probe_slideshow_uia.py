@@ -496,6 +496,7 @@ def run(binary: Path):
         env = profile.base.environment("windows", root, os.environ)
         if not env.get("SYSTEMROOT"):
             raise RuntimeError("Windows system directory unavailable")
+        profile.base.require_ordinary(binary, root, env)
         shell = Path(env["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         nonce = secrets.token_hex(4)
         inputs = make_inputs(root, nonce)

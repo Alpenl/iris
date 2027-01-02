@@ -392,13 +392,21 @@ class IrisPluginCliTests(unittest.TestCase):
         script = guard.split("        run: |\n", 1)[1].split("\n      - ", 1)[0]
         self.assertIn("GITHUB_REF_TYPE", script)
         self.assertIn("exit 1", script)
-        if bash := shutil.which("bash"):
-            for kind, ref, expected in (("branch", "main", 1), ("branch", "v0.0.1", 1),
-                                        ("tag", "v0.0.01", 1), ("tag", "v0.0.1", 0)):
-                with self.subTest(kind=kind, ref=ref):
-                    result = subprocess.run([bash, "-c", script], capture_output=True,
-                                            env=dict(os.environ, GITHUB_REF_TYPE=kind, GITHUB_REF_NAME=ref))
-                    self.assertEqual(result.returncode, expected, result.stderr)
+
+    @unittest.skipUnless(shutil.which("bash"), "release workflow tag guard shell check requires bash")
+    def test_author_publication_tag_guard_shell_gate(self):
+        workflow = iris_plugin._render_release_workflow("vendor.demo", wasm=False)
+        package, _ = workflow.split("\n  publish:\n")
+        guard = package.split("actions/checkout@", 1)[0]
+        script = guard.split("        run: |\n", 1)[1].split("\n      - ", 1)[0]
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash)
+        for kind, ref, expected in (("branch", "main", 1), ("branch", "v0.0.1", 1),
+                                    ("tag", "v0.0.01", 1), ("tag", "v0.0.1", 0)):
+            with self.subTest(kind=kind, ref=ref):
+                result = subprocess.run([bash, "-c", script], capture_output=True,
+                                        env=dict(os.environ, GITHUB_REF_TYPE=kind, GITHUB_REF_NAME=ref))
+                self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_author_workflow_verifies_before_upload_and_separates_publishing(self):
         for template in iris_plugin.TEMPLATES:
@@ -496,22 +504,38 @@ class IrisPluginCliTests(unittest.TestCase):
         self.assertEqual(candidate["sha256"], hashlib.sha256(archive.read_bytes()).hexdigest())
         with zipfile.ZipFile(archive) as package:
             self.assertFalse(any(p.startswith((".github/", "vendor/")) for p in package.namelist()))
-        if os.name != "nt" and all(shutil.which(tool) for tool in ("bash", "cmp", "sha256sum")):
-            # Exercise the generated Ubuntu publish gate without a token or any network access.
-            workflow = (project / ".github/workflows/release.yml").read_text(encoding="utf-8")
-            publish = workflow.split("\n  publish:\n", 1)[1].split("run: |\n", 1)[1]
-            script = 'gh() { echo mock-release; }\n' + publish
-            release_env = dict(os.environ, EXPECTED=candidate["sha256"], GITHUB_REF_NAME="v0.0.1",
-                               GITHUB_REPOSITORY="vendor/demo")
-            for case in ("verified", "wrong-tag", "modified"):
-                with self.subTest(case=case):
-                    if case == "modified":
-                        archive.write_bytes(b"changed after validation")
-                    tag = "v0.0.2" if case == "wrong-tag" else "v0.0.1"
-                    attempt = subprocess.run(["bash", "-c", script], cwd=archive.parent,
-                                             env=dict(release_env, GITHUB_REF_NAME=tag), capture_output=True)
-                    self.assertEqual(attempt.returncode == 0, case == "verified", attempt.stderr)
-                    self.assertEqual(b"mock-release" in attempt.stdout, case == "verified")
+
+    @unittest.skipUnless(
+        os.name != "nt" and all(shutil.which(tool) for tool in ("bash", "cmp", "sha256sum")),
+        "release publish shell gate requires POSIX bash, cmp, and sha256sum",
+    )
+    def test_generated_workbench_publish_shell_gate_verifies_tag_and_checksum(self):
+        # Exercise the generated Ubuntu publish gate without a token or any network access.
+        project = self.root / "publish-gate"
+        code, _, err = self._run_cli("init", str(project), "--template", "workbench",
+                                      "--id", "vendor.demo", "--name", "Demo")
+        self.assertEqual(code, 0, err)
+        dist = project / "dist"
+        dist.mkdir()
+        archive = dist / "vendor.demo-v0.0.1.irisplugin"
+        payload = b"verified-release-archive"
+        archive.write_bytes(payload)
+        expected = hashlib.sha256(payload).hexdigest()
+        (dist / "SHA256SUMS").write_text(f"{expected}  {archive.name}\n", encoding="utf-8")
+        workflow = (project / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        publish = workflow.split("\n  publish:\n", 1)[1].split("run: |\n", 1)[1]
+        script = 'gh() { echo mock-release; }\n' + publish
+        release_env = dict(os.environ, EXPECTED=expected, GITHUB_REF_NAME="v0.0.1",
+                           GITHUB_REPOSITORY="vendor/demo")
+        for case in ("verified", "wrong-tag", "modified"):
+            with self.subTest(case=case):
+                if case == "modified":
+                    archive.write_bytes(b"changed after validation")
+                tag = "v0.0.2" if case == "wrong-tag" else "v0.0.1"
+                attempt = subprocess.run(["bash", "-c", script], cwd=dist,
+                                         env=dict(release_env, GITHUB_REF_NAME=tag), capture_output=True)
+                self.assertEqual(attempt.returncode == 0, case == "verified", attempt.stderr)
+                self.assertEqual(b"mock-release" in attempt.stdout, case == "verified")
 
     def test_config_scaffold_without_sdk_stays_local_and_reports_missing_ci_validator(self):
         project = self.root / "local-theme"
@@ -1471,14 +1495,27 @@ class IrisPluginCliTests(unittest.TestCase):
                 self.assertEqual(info.date_time, (1980, 1, 1, 0, 0, 0))
                 self.assertEqual(info.external_attr, 0o100644 << 16)
         self.assertEqual(build_examples.collect_assets(EXAMPLES / "cinema-ui"), {})
-        if hasattr(os, "symlink"):
-            pkg = _copy_package(EXAMPLES / "amber-dial", self.root / "linked")
-            try:
-                os.symlink(pkg / "plugin.json", pkg / "assets/link.json")
-            except OSError:
-                return
-            with self.assertRaisesRegex(ValueError, "symlink"):
-                build_examples.collect_assets(pkg)
+
+    def _create_symlink_or_skip(self, target: Path, link: Path):
+        try:
+            os.symlink(target, link)
+        except OSError as exc:
+            if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows requires symlink privilege (winerror 1314)")
+            raise
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "platform does not support symlinks")
+    def test_build_example_plugins_collect_assets_rejects_symlinks_and_propagates_io_errors(self):
+        pkg = _copy_package(EXAMPLES / "amber-dial", self.root / "linked")
+        self.assertTrue((pkg / "assets").is_dir())
+        link = pkg / "assets/link.json"
+        self.assertFalse(link.exists())
+        self._create_symlink_or_skip(pkg / "plugin.json", link)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            build_examples.collect_assets(pkg)
+        # Non-privilege OSErrors (such as a missing directory) must not be swallowed.
+        with self.assertRaises(FileNotFoundError):
+            self._create_symlink_or_skip(pkg / "plugin.json", pkg / "missing-dir/link.json")
 
     def test_check_thread_spawns_rejects_std_thread_scope(self):
         rel = Path("crates/iris-core/src/example.rs")
