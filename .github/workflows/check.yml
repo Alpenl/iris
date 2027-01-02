@@ -100,12 +100,29 @@ jobs:
           key: iris-official-plugins-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ needs.changes.outputs.wasm_deps_hash }}
           restore-keys: |
             iris-official-plugins-cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
-      - name: Rebuild official Wasm plugins in pinned linux/amd64 container and verify byte-for-byte
+      - name: Rebuild official Wasm plugins in pinned linux/amd64 container
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.official_plugins_changed == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          python3 -B scripts/build-official-plugins.py --container --verify-embedded --output "$RUNNER_TEMP/official-plugins"
+          python3 -B scripts/build-official-plugins.py --container --output "$RUNNER_TEMP/official-plugins"
+      - name: Preserve rebuilt official Wasm packages before embedded verification
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.official_plugins_changed == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rebuilt-official-plugins
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/official-plugins/index.json
+            ${{ runner.temp }}/official-plugins/*.irisplugin
+          if-no-files-found: error
+          compression-level: 0
+      - name: Verify rebuilt official Wasm plugins against embedded distribution
+        if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.official_plugins_changed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B scripts/build-official-plugins.py --no-build --verify-embedded --output "$RUNNER_TEMP/official-plugins-verify"
       - name: Prune workspace artifacts before official-plugin cache save
         if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.official_plugins_changed == 'true' && steps.official-cargo-cache.outputs.cache-hit != 'true'
         shell: bash
