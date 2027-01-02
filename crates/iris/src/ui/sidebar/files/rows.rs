@@ -196,7 +196,7 @@ fn entry_action_buttons(
                 .id(directory_action_id(id_prefix, uri, &action.id))
                 .size(px(ENTRY_ACTION_BTN_SIZE))
                 .when(comment_button || pipigx_favorite_button, |d| {
-                    d.w(px(if pipigx_favorite_button { 64. } else { 50. }))
+                    d.w(px(if pipigx_favorite_button { 64. } else { 32. }))
                         .px(px(4.))
                         .gap(px(3.))
                         .text_size(t.text_xs)
@@ -225,8 +225,10 @@ fn entry_action_buttons(
                         cx,
                     );
                 }))
-                .child(svg().path(svg_path).size(t.icon_sm).text_color(t.text_dim))
-                .when(comment_button, |d| d.child("评论"))
+                .when(!comment_button, |d| {
+                    d.child(svg().path(svg_path).size(t.icon_sm).text_color(t.text_dim))
+                })
+                .when(comment_button, |d| d.child("_O"))
                 .when(pipigx_favorite_button, |d| {
                     d.child(if is_pipigx_favorited { "已收藏" } else { "收藏" })
                 })
