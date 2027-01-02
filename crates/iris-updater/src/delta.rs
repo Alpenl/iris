@@ -1036,24 +1036,85 @@ pub(super) fn sanitize_delete_rel_path(raw: &str) -> Option<PathBuf> {
 }
 
 pub(super) fn compute_dir_canonical_tree_sha256(root: &Path) -> Result<String> {
+    compute_dir_canonical_tree_sha256_with_symlinks(root, false)
+}
+
+pub(super) fn compute_dir_canonical_tree_sha256_with_symlinks(
+    root: &Path,
+    allow_symlinks: bool,
+) -> Result<String> {
+    enum DirTreeRow {
+        File(u64, String),
+        Link(String),
+    }
+
+    struct WalkState<'a> {
+        allow_symlinks: bool,
+        rows: Vec<(String, DirTreeRow)>,
+        symlink_map: HashMap<String, (PathBuf, PathBuf)>,
+        total_bytes: u64,
+        buf: Vec<u8>,
+        cancel: &'a CancelToken,
+    }
+
     let root_meta = fs::symlink_metadata(root)?;
     if !root_meta.file_type().is_dir() || iris_base::fs_util::is_symlink_or_reparse(&root_meta) {
         return Err(invalid_archive("staged root is not a real directory"));
     }
-    let (mut rows, mut total_bytes, mut buf, never) =
-        (Vec::new(), 0u64, vec![0u8; 64 * 1024], CancelToken::new());
+    let never = CancelToken::new();
+    let mut state = WalkState {
+        allow_symlinks,
+        rows: Vec::new(),
+        symlink_map: HashMap::new(),
+        total_bytes: 0,
+        buf: vec![0u8; 64 * 1024],
+        cancel: &never,
+    };
 
-    fn walk(
-        root: &Path,
-        dir: &Path,
-        rows: &mut Vec<(String, u64, String)>,
-        total_bytes: &mut u64,
-        buf: &mut [u8],
-        cancel: &CancelToken,
-    ) -> Result<()> {
+    fn walk(root: &Path, dir: &Path, state: &mut WalkState<'_>) -> Result<()> {
         for entry in fs::read_dir(dir)? {
             let path = entry?.path();
             let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                if !state.allow_symlinks {
+                    return Err(invalid_archive(format!(
+                        "unexpected symlink in staged directory: {}",
+                        path.display()
+                    )));
+                }
+                if state.rows.len() >= MAX_ZIP_ENTRIES {
+                    return Err(invalid_archive(
+                        "staged directory exceeds maximum file count",
+                    ));
+                }
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(|_| invalid_archive("staged symlink escaped payload root"))?;
+                let rel_posix = normalize_manifest_rel_path(&path_to_posix(rel)?)?;
+                let link_target = fs::read_link(&path)?;
+                let raw_target = link_target.to_str().ok_or_else(|| {
+                    invalid_archive(format!(
+                        "staged symlink target is not valid UTF-8: {rel_posix}"
+                    ))
+                })?;
+                if raw_target.is_empty()
+                    || raw_target.contains(['\0', '\n', '\r'])
+                    || iris_base::text::has_control_or_bidi(raw_target)
+                {
+                    return Err(invalid_archive(format!(
+                        "invalid symlink target in staged directory: {rel_posix}"
+                    )));
+                }
+                let rel_path = PathBuf::from(&rel_posix);
+                let target_rel = validate_relative_symlink_target(&rel_path, raw_target)?;
+                state
+                    .symlink_map
+                    .insert(fold_rel_path_key(&rel_path), (rel_path, target_rel));
+                state
+                    .rows
+                    .push((rel_posix, DirTreeRow::Link(raw_target.to_owned())));
+                continue;
+            }
             if iris_base::fs_util::is_symlink_or_reparse(&meta) {
                 return Err(invalid_archive(format!(
                     "unexpected symlink in staged directory: {}",
@@ -1061,9 +1122,9 @@ pub(super) fn compute_dir_canonical_tree_sha256(root: &Path) -> Result<String> {
                 )));
             }
             if meta.file_type().is_dir() {
-                walk(root, &path, rows, total_bytes, buf, cancel)?;
+                walk(root, &path, state)?;
             } else if meta.file_type().is_file() {
-                if rows.len() >= MAX_ZIP_ENTRIES {
+                if state.rows.len() >= MAX_ZIP_ENTRIES {
                     return Err(invalid_archive(
                         "staged directory exceeds maximum file count",
                     ));
@@ -1074,9 +1135,9 @@ pub(super) fn compute_dir_canonical_tree_sha256(root: &Path) -> Result<String> {
                 let rel_posix = normalize_manifest_rel_path(&path_to_posix(rel)?)?;
                 let (file_size, file_sha) = hash_regular_file_bounded(
                     &path,
-                    MAX_EXTRACTED_BYTES.saturating_sub(*total_bytes),
-                    buf,
-                    cancel,
+                    MAX_EXTRACTED_BYTES.saturating_sub(state.total_bytes),
+                    &mut state.buf,
+                    state.cancel,
                 )
                 .map_err(|err| match err.downcast_ref::<StageError>() {
                     Some(StageError::ArchiveTooLarge) => {
@@ -1084,8 +1145,10 @@ pub(super) fn compute_dir_canonical_tree_sha256(root: &Path) -> Result<String> {
                     }
                     _ => err,
                 })?;
-                *total_bytes = total_bytes.saturating_add(file_size);
-                rows.push((rel_posix, file_size, file_sha));
+                state.total_bytes = state.total_bytes.saturating_add(file_size);
+                state
+                    .rows
+                    .push((rel_posix, DirTreeRow::File(file_size, file_sha)));
             } else {
                 return Err(invalid_archive(format!(
                     "unexpected non-regular entry in staged directory: {}",
@@ -1096,11 +1159,23 @@ pub(super) fn compute_dir_canonical_tree_sha256(root: &Path) -> Result<String> {
         Ok(())
     }
 
-    walk(root, root, &mut rows, &mut total_bytes, &mut buf, &never)?;
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    walk(root, root, &mut state)?;
+    if !state.symlink_map.is_empty() {
+        validate_symlink_chains(&state.symlink_map)?;
+    }
+    state.rows.sort_by(|a, b| a.0.cmp(&b.0));
     let (mut ctx, mut batch) = (ShaContext::new(&SHA256), Vec::with_capacity(64 * 1024));
-    for (rel, size, sha) in rows {
-        push_file_tree_row(&mut batch, &rel, size, &sha);
+    for (rel, row) in state.rows {
+        match row {
+            DirTreeRow::File(size, sha) => push_file_tree_row(&mut batch, &rel, size, &sha),
+            DirTreeRow::Link(target) => {
+                batch.extend_from_slice(b"L\t");
+                batch.extend_from_slice(rel.as_bytes());
+                batch.push(b'\t');
+                batch.extend_from_slice(target.as_bytes());
+                batch.push(b'\n');
+            }
+        }
         if batch.len() >= 60 * 1024 {
             ctx.update(&batch);
             batch.clear();
@@ -1340,6 +1415,52 @@ mod unit_tests {
                     "masked I/O error: {err:#}"
                 );
             }
+
+            // Symlink-aware canonical tree hashing matches `compute_canonical_tree_sha256`
+            // byte-for-byte while `allow_symlinks = false` keeps rejecting symlinks.
+            let app = dir.path().join("Iris.app");
+            fs::create_dir_all(app.join("Contents/Frameworks/Foo.framework/Versions/A")).unwrap();
+            let bin_bytes = b"macho-stub";
+            fs::write(
+                app.join("Contents/Frameworks/Foo.framework/Versions/A/Foo"),
+                bin_bytes,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(
+                "A",
+                app.join("Contents/Frameworks/Foo.framework/Versions/Current"),
+            )
+            .unwrap();
+            let doc = DeltaManifestDoc {
+                schema: DELTA_MANIFEST_SCHEMA,
+                from_version: "0.0.4".into(),
+                to_version: "0.0.5".into(),
+                platform: "macos-arm64".into(),
+                root_dir: "Iris.app".into(),
+                entries: vec![
+                    DeltaEntry::Copy {
+                        path: "Contents/Frameworks/Foo.framework/Versions/A/Foo".into(),
+                        sha256: hex_encode(ring::digest::digest(&SHA256, bin_bytes).as_ref()),
+                        size: bin_bytes.len() as u64,
+                        mode: Some(0o755),
+                    },
+                    DeltaEntry::Symlink {
+                        path: "Contents/Frameworks/Foo.framework/Versions/Current".into(),
+                        link_target: "A".into(),
+                    },
+                ],
+                deleted: Vec::new(),
+            };
+            assert!(compute_dir_canonical_tree_sha256(&app).is_err());
+            assert_eq!(
+                compute_dir_canonical_tree_sha256_with_symlinks(&app, true).unwrap(),
+                compute_canonical_tree_sha256(&doc).unwrap()
+            );
+
+            // Escaping symlinks inside the bundle must still be rejected.
+            std::os::unix::fs::symlink("../../../../etc/passwd", app.join("Contents/escape"))
+                .unwrap();
+            assert!(compute_dir_canonical_tree_sha256_with_symlinks(&app, true).is_err());
         }
     }
 

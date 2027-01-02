@@ -8,7 +8,7 @@
 //! "隐藏执行PowerShell") from blocking automated updates or test runs.
 
 #[cfg(any(target_os = "windows", test))]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "windows")]
 use crate::delta::hex_encode;
@@ -166,6 +166,194 @@ pub(crate) fn path_within_dir_ci(candidate: &str, dir_with_trailing_sep: &str) -
     cand_lc.len() > dir_lc.len() && cand_lc.starts_with(&dir_lc)
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SwapMode {
+    Inno,
+    Portable,
+    DirDelta,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl SwapMode {
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "inno" => Ok(Self::Inno),
+            "portable" => Ok(Self::Portable),
+            "dir_delta" => Ok(Self::DirDelta),
+            _ => Err(format!("unsupported update mode: {raw}")),
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inno => "inno",
+            Self::Portable => "portable",
+            Self::DirDelta => "dir_delta",
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SwapOp {
+    DirBak { backup: PathBuf, target: PathBuf },
+    DirNew { source: PathBuf, target: PathBuf },
+    File { source: PathBuf, target: PathBuf },
+}
+
+/// Rebases staged `DirNew`/`File` source paths from `stage_dir` to `active_stage_dir`
+/// when a relaunch failure could not rename the hidden `.iris-stage-*` directory back
+/// to `stage_dir`, so rollback still vacates `dst` and restores the backup cleanly.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn rebase_swap_ops_for_stage(
+    swapped: &mut [SwapOp],
+    stage_dir: &Path,
+    active_stage_dir: &Path,
+) {
+    if stage_dir == active_stage_dir {
+        return;
+    }
+    for op in swapped {
+        let source = match op {
+            SwapOp::DirNew { source, .. } | SwapOp::File { source, .. } => source,
+            SwapOp::DirBak { .. } => continue,
+        };
+        if let Ok(rel) = source.strip_prefix(stage_dir) {
+            *source = active_stage_dir.join(rel);
+        }
+    }
+}
+
+/// Returns true when a freshly relaunched Windows executable terminated immediately
+/// with a fatal NTSTATUS error (e.g. `0xC0000135` `STATUS_DLL_NOT_FOUND`,
+/// `0xC000007B` `STATUS_INVALID_IMAGE_FORMAT`, `0xC0000005` `STATUS_ACCESS_VIOLATION`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const fn is_fatal_ntstatus_exit(exit_code: u32) -> bool {
+    exit_code >= 0xC000_0000
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AppliedDirSwap {
+    pub(crate) backup_dir: PathBuf,
+    pub(crate) file_backup_dir: PathBuf,
+    pub(crate) dst_full_with_sep: String,
+    pub(crate) same_vol: bool,
+    pub(crate) swapped: Vec<SwapOp>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) struct SwapTxContext<'a> {
+    pub(crate) mode: SwapMode,
+    pub(crate) target_pid: u32,
+    pub(crate) wait_ticks: u32,
+    pub(crate) stage: &'a Path,
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) trait SwapTxOps {
+    fn wait_for_old_pid(&mut self, pid: u32, wait_ticks: u32) -> bool;
+    fn run_inno_installer(&mut self) -> Result<(), String>;
+    fn apply_dir_swap(&mut self) -> Result<AppliedDirSwap, String>;
+    fn hide_stage_for_relaunch(&mut self) -> Option<PathBuf>;
+    fn restore_hidden_stage(&mut self, cleanup_stage: &Path) -> bool;
+    fn relaunch_updated_app(&mut self) -> Result<(), String>;
+    fn rollback_dir_swap(&mut self, applied: AppliedDirSwap);
+    fn update_inno_uninstall_registry(&mut self, dst_full_with_sep: &str);
+    fn cleanup_committed(&mut self, backup_dir: Option<&Path>, cleanup_stage: Option<&Path>);
+    fn refresh_shell_icons(&mut self);
+}
+
+/// Platform-independent transaction coordinator for the Windows in-place swap helper.
+///
+/// Guarantees:
+/// - `update_inno_uninstall_registry` is NEVER called before relaunch succeeds.
+/// - If relaunch fails in `portable` or `dir_delta` mode, the hidden staging directory is
+///   restored first and `rollback_dir_swap` restores the last known-good version from backup.
+/// - Backups, staging caches, and Shell icon refreshes only run after relaunch succeeds.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn execute_swap_transaction(ctx: &SwapTxContext<'_>, ops: &mut impl SwapTxOps) -> i32 {
+    if !ops.wait_for_old_pid(ctx.target_pid, ctx.wait_ticks) {
+        eprintln!(
+            "Update aborted: PID {} still running after {:.1} seconds; installation directory unchanged; staging directory: {}",
+            ctx.target_pid,
+            f64::from(ctx.wait_ticks) / 10.0,
+            ctx.stage.display()
+        );
+        return 2;
+    }
+
+    let applied = match ctx.mode {
+        SwapMode::Inno => {
+            if let Err(err) = ops.run_inno_installer() {
+                eprintln!(
+                    "{err}; staging directory preserved: {}",
+                    ctx.stage.display()
+                );
+                return 3;
+            }
+            None
+        }
+        SwapMode::Portable | SwapMode::DirDelta => match ops.apply_dir_swap() {
+            Ok(applied) => Some(applied),
+            Err(err) => {
+                if ctx.mode == SwapMode::Portable {
+                    eprintln!(
+                        "Portable update failed: {err}; installation directory may be incomplete; staged package path: {}; download the full package again from the release page.",
+                        ctx.stage.display()
+                    );
+                } else {
+                    eprintln!(
+                        "Update failed: {err}; staged package path: {}",
+                        ctx.stage.display()
+                    );
+                }
+                return 1;
+            }
+        },
+    };
+
+    let cleanup_stage = ops.hide_stage_for_relaunch();
+
+    if let Err(err) = ops.relaunch_updated_app() {
+        eprintln!("Update relaunch failed: {err}");
+        let active_stage = match cleanup_stage.as_deref() {
+            Some(hidden) if hidden != ctx.stage => {
+                if ops.restore_hidden_stage(hidden) {
+                    ctx.stage.to_path_buf()
+                } else {
+                    eprintln!("Staging directory preserved at: {}", hidden.display());
+                    hidden.to_path_buf()
+                }
+            }
+            _ => ctx.stage.to_path_buf(),
+        };
+        if let Some(mut applied) = applied {
+            rebase_swap_ops_for_stage(&mut applied.swapped, ctx.stage, &active_stage);
+            ops.rollback_dir_swap(applied);
+        }
+        return 1;
+    }
+
+    if ctx.mode == SwapMode::DirDelta
+        && let Some(ref applied) = applied
+    {
+        ops.update_inno_uninstall_registry(&applied.dst_full_with_sep);
+    }
+
+    ops.cleanup_committed(
+        applied.as_ref().map(|a| a.backup_dir.as_path()),
+        cleanup_stage.as_deref(),
+    );
+
+    if ctx.mode != SwapMode::Inno {
+        ops.refresh_shell_icons();
+    }
+
+    0
+}
+
 /// Entrypoint invoked by `iris-updater.exe --apply-swap`.
 pub fn run_windows_swap_helper() -> std::process::ExitCode {
     #[cfg(target_os = "windows")]
@@ -228,8 +416,10 @@ mod win {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
     use super::{
-        canonical_dir_compare_key, format_inno_arguments, is_unsafe_cache_root, path_within_dir_ci,
-        random_nonce_hex, strip_windows_verbatim_prefix, windows_volume_root,
+        AppliedDirSwap, SwapMode, SwapOp, SwapTxContext, SwapTxOps, canonical_dir_compare_key,
+        execute_swap_transaction, format_inno_arguments, is_fatal_ntstatus_exit,
+        is_unsafe_cache_root, path_within_dir_ci, random_nonce_hex, strip_windows_verbatim_prefix,
+        windows_volume_root,
     };
     use crate::delta::{ensure_no_symlink_ancestors, hex_encode, sanitize_delete_rel_path};
     use crate::{is_protected_inno_uninstaller_name, open_regular_nofollow};
@@ -265,7 +455,7 @@ mod win {
     }
 
     struct SwapEnv {
-        mode: String,
+        mode: SwapMode,
         target_pid: u32,
         wait_ticks: u32,
         src: PathBuf,
@@ -289,10 +479,7 @@ mod win {
                     .map(PathBuf::from)
                     .ok_or_else(|| format!("missing required environment variable {key}"))
             };
-            let mode = req_str("IRIS_UPD_MODE")?;
-            if !matches!(mode.as_str(), "inno" | "portable" | "dir_delta") {
-                return Err(format!("unsupported update mode: {mode}"));
-            }
+            let mode = SwapMode::parse(&req_str("IRIS_UPD_MODE")?)?;
             let target_pid = req_str("IRIS_UPD_PID")?
                 .parse::<u32>()
                 .map_err(|_| "invalid IRIS_UPD_PID".to_owned())?;
@@ -325,12 +512,6 @@ mod win {
                 delete_sha256,
             })
         }
-    }
-
-    enum SwapOp {
-        DirBak { backup: PathBuf, target: PathBuf },
-        DirNew { source: PathBuf, target: PathBuf },
-        File { source: PathBuf, target: PathBuf },
     }
 
     fn to_wide_null(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -659,17 +840,22 @@ mod win {
                 })();
                 match attempt_res {
                     Ok(()) => moved_dir = true,
-                    Err(_) => {
-                        if pushed_dir_bak
-                            && let Some(SwapOp::DirBak {
-                                backup,
-                                target: orig_target,
-                            }) = swapped.last()
-                            && backup.is_dir()
-                            && !orig_target.exists()
-                            && fs::rename(backup, orig_target).is_ok()
-                        {
-                            swapped.pop();
+                    Err(err) => {
+                        if pushed_dir_bak {
+                            let restored = match swapped.last() {
+                                Some(SwapOp::DirBak {
+                                    backup,
+                                    target: orig_target,
+                                }) if backup.is_dir() && !orig_target.exists() => {
+                                    move_dir_with_retry(backup, orig_target).is_ok()
+                                }
+                                _ => false,
+                            };
+                            if restored {
+                                swapped.pop();
+                            } else {
+                                return Err(err);
+                            }
                         }
                     }
                 }
@@ -908,22 +1094,25 @@ mod win {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum ShellWaitMode {
+        Full,
+        BriefLaunchCheck,
+    }
+
     fn shell_execute(
         file: &Path,
         parameters: Option<&str>,
         working_dir: Option<&Path>,
         show: i32,
-        wait_process: bool,
+        wait_mode: ShellWaitMode,
     ) -> Result<Option<u32>, String> {
         let file_w = to_wide_null(file.as_os_str());
         let params_w = parameters.map(to_wide_null);
         let dir_w = working_dir.map(|d| to_wide_null(d.as_os_str()));
         let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
         sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-        sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-        if wait_process {
-            sei.fMask |= SEE_MASK_NOCLOSEPROCESS;
-        }
+        sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS;
         sei.lpFile = file_w.as_ptr();
         if let Some(ref p) = params_w {
             sei.lpParameters = p.as_ptr();
@@ -941,27 +1130,49 @@ mod win {
                 io::Error::last_os_error()
             ));
         }
-        if !wait_process {
-            return Ok(None);
+        match wait_mode {
+            ShellWaitMode::Full => {
+                if sei.hProcess.is_null() {
+                    return Err("no process handle returned".into());
+                }
+                let guard = OwnedHandle(sei.hProcess);
+                // SAFETY: Valid process handle owned by `guard`.
+                unsafe {
+                    WaitForSingleObject(guard.0, INFINITE);
+                }
+                let mut exit_code: u32 = 1;
+                // SAFETY: Valid process handle owned by `guard`.
+                let got_code = unsafe { GetExitCodeProcess(guard.0, &mut exit_code) };
+                if got_code == 0 {
+                    return Err(format!(
+                        "GetExitCodeProcess failed: {}",
+                        io::Error::last_os_error()
+                    ));
+                }
+                Ok(Some(exit_code))
+            }
+            ShellWaitMode::BriefLaunchCheck => {
+                if sei.hProcess.is_null() {
+                    return Ok(None);
+                }
+                let guard = OwnedHandle(sei.hProcess);
+                // Catch immediate loader/crash termination (e.g. STATUS_DLL_NOT_FOUND)
+                // before committing registry metadata or deleting the rollback backup.
+                // SAFETY: Valid process handle owned by `guard`.
+                let wait_res = unsafe { WaitForSingleObject(guard.0, 250) };
+                if wait_res == WAIT_OBJECT_0 {
+                    let mut exit_code: u32 = 0;
+                    // SAFETY: Valid process handle owned by `guard`.
+                    let got_code = unsafe { GetExitCodeProcess(guard.0, &mut exit_code) };
+                    if got_code != 0 && is_fatal_ntstatus_exit(exit_code) {
+                        return Err(format!(
+                            "relaunched process terminated immediately with status 0x{exit_code:08X}"
+                        ));
+                    }
+                }
+                Ok(None)
+            }
         }
-        if sei.hProcess.is_null() {
-            return Err("no process handle returned".into());
-        }
-        let guard = OwnedHandle(sei.hProcess);
-        // SAFETY: Valid process handle owned by `guard`.
-        unsafe {
-            WaitForSingleObject(guard.0, INFINITE);
-        }
-        let mut exit_code: u32 = 1;
-        // SAFETY: Valid process handle owned by `guard`.
-        let got_code = unsafe { GetExitCodeProcess(guard.0, &mut exit_code) };
-        if got_code == 0 {
-            return Err(format!(
-                "GetExitCodeProcess failed: {}",
-                io::Error::last_os_error()
-            ));
-        }
-        Ok(Some(exit_code))
     }
 
     fn clear_update_cache(cache_root: &Path) {
@@ -1225,8 +1436,191 @@ mod win {
         }
     }
 
+    struct WinSwapBackend {
+        env: SwapEnv,
+        backup_root: PathBuf,
+        pid: u32,
+        swap_nonce: String,
+        started: Instant,
+    }
+
+    impl SwapTxOps for WinSwapBackend {
+        fn wait_for_old_pid(&mut self, pid: u32, wait_ticks: u32) -> bool {
+            let exited = wait_for_pid_exit(pid, wait_ticks);
+            if exited {
+                println!(
+                    "Old process exited ({} ms)",
+                    self.started.elapsed().as_millis()
+                );
+                let _ = io::stdout().flush();
+            }
+            exited
+        }
+
+        fn run_inno_installer(&mut self) -> Result<(), String> {
+            let params = format_inno_arguments(&self.env.dst)
+                .map_err(|err| format!("Inno installer failed to start ({err})"))?;
+            println!("Running Inno installer: {}", self.env.src.display());
+            let _ = io::stdout().flush();
+            match shell_execute(
+                &self.env.src,
+                Some(&params),
+                None,
+                SW_HIDE,
+                ShellWaitMode::Full,
+            ) {
+                Ok(Some(0)) => {
+                    println!("Inno installer exited with code: 0");
+                    Ok(())
+                }
+                Ok(Some(code)) => {
+                    println!("Inno installer exited with code: {code}");
+                    Err(format!("Inno installer failed with exit code {code}"))
+                }
+                other => {
+                    let msg = other.err().unwrap_or_else(|| "no process handle".into());
+                    Err(format!("Inno installer failed to start ({msg})"))
+                }
+            }
+        }
+
+        fn apply_dir_swap(&mut self) -> Result<AppliedDirSwap, String> {
+            let bak = self
+                .backup_root
+                .join(format!(".iris-backup-{}-{}", self.pid, self.swap_nonce));
+            if bak.exists() || fs::symlink_metadata(&bak).is_ok() {
+                return Err(format!(
+                    "Update aborted: backup directory already exists: {}",
+                    bak.display()
+                ));
+            }
+            let (file_backup_dir, dir_backup_dir) = (bak.join("f"), bak.join("d"));
+            for sub in [&file_backup_dir, &dir_backup_dir] {
+                fs::create_dir_all(sub).map_err(|e| {
+                    format!("failed to create backup directory {}: {e}", sub.display())
+                })?;
+            }
+            let mut dst_full_with_sep = full_path_string(&self.env.dst)
+                .trim_end_matches(['\\', '/'])
+                .to_owned();
+            dst_full_with_sep.push('\\');
+            let same_vol = probe_same_volume(&self.env.dst, &bak, self.pid, &self.swap_nonce);
+            let mut swapped = Vec::new();
+            let apply_res: Result<(), String> = (|| {
+                if !self.env.src.is_dir() {
+                    return Err(format!(
+                        "Staged payload directory missing: {}",
+                        self.env.src.display()
+                    ));
+                }
+                if self.env.mode == SwapMode::DirDelta {
+                    apply_dir_delta_deletions(
+                        &self.env,
+                        &dst_full_with_sep,
+                        &file_backup_dir,
+                        same_vol,
+                    )?;
+                } else {
+                    apply_portable_dll_deletions(&self.env.dst, &file_backup_dir, same_vol)?;
+                }
+                apply_tree_fast(
+                    &self.env.src,
+                    &self.env.dst,
+                    &file_backup_dir,
+                    same_vol,
+                    &mut swapped,
+                    &dir_backup_dir,
+                )
+                .map_err(|e| format!("failed to replace payload files: {e}"))?;
+                Ok(())
+            })();
+            if let Err(err) = apply_res {
+                rollback_directory_swap(&swapped, &file_backup_dir, &self.env.dst, same_vol, &bak);
+                return Err(err);
+            }
+            println!(
+                "Payload swap completed ({} ms, sameVol={same_vol})",
+                self.started.elapsed().as_millis()
+            );
+            Ok(AppliedDirSwap {
+                backup_dir: bak,
+                file_backup_dir,
+                dst_full_with_sep,
+                same_vol,
+                swapped,
+            })
+        }
+
+        fn hide_stage_for_relaunch(&mut self) -> Option<PathBuf> {
+            if !self.env.stage.is_dir() {
+                return None;
+            }
+            let candidate = self
+                .backup_root
+                .join(format!(".iris-stage-{}-{}", self.pid, self.swap_nonce));
+            if fs::rename(&self.env.stage, &candidate).is_ok() {
+                Some(candidate)
+            } else {
+                Some(self.env.stage.clone())
+            }
+        }
+
+        fn restore_hidden_stage(&mut self, cleanup_stage: &Path) -> bool {
+            !self.env.stage.exists()
+                && fs::symlink_metadata(&self.env.stage).is_err()
+                && move_dir_with_retry(cleanup_stage, &self.env.stage).is_ok()
+        }
+
+        fn relaunch_updated_app(&mut self) -> Result<(), String> {
+            println!(
+                "Relaunching updated application: {} ({} ms)",
+                self.env.exe.display(),
+                self.started.elapsed().as_millis()
+            );
+            let _ = io::stdout().flush();
+            shell_execute(
+                &self.env.exe,
+                None,
+                Some(&self.env.dst),
+                SW_SHOWNORMAL,
+                ShellWaitMode::BriefLaunchCheck,
+            )
+            .map(|_| ())
+        }
+
+        fn rollback_dir_swap(&mut self, applied: AppliedDirSwap) {
+            rollback_directory_swap(
+                &applied.swapped,
+                &applied.file_backup_dir,
+                &self.env.dst,
+                applied.same_vol,
+                &applied.backup_dir,
+            );
+        }
+
+        fn update_inno_uninstall_registry(&mut self, dst_full_with_sep: &str) {
+            update_inno_uninstall_registry(&self.env.dst, dst_full_with_sep, &self.env.version);
+        }
+
+        fn cleanup_committed(&mut self, backup_dir: Option<&Path>, cleanup_stage: Option<&Path>) {
+            if let Some(bak) = backup_dir
+                && bak.exists()
+            {
+                let _ = remove_entry_force(bak);
+            }
+            if let Some(stage_to_clean) = cleanup_stage {
+                let _ = retry_io(5, 100, || remove_entry_force(stage_to_clean));
+            }
+            clear_update_cache(&self.backup_root);
+        }
+
+        fn refresh_shell_icons(&mut self) {
+            refresh_shell_icons(&self.env.exe);
+        }
+    }
+
     pub(super) fn run_from_env() -> i32 {
-        let sw = Instant::now();
+        let started = Instant::now();
         let env = match SwapEnv::from_process_env() {
             Ok(env) => env,
             Err(err) => {
@@ -1237,22 +1631,10 @@ mod win {
 
         println!(
             "Starting Windows update swap (mode={}, pid={}, dst={})",
-            env.mode,
+            env.mode.as_str(),
             env.target_pid,
             env.dst.display()
         );
-        let _ = io::stdout().flush();
-
-        if !wait_for_pid_exit(env.target_pid, env.wait_ticks) {
-            eprintln!(
-                "Update aborted: PID {} still running after {:.1} seconds; installation directory unchanged; staging directory: {}",
-                env.target_pid,
-                f64::from(env.wait_ticks) / 10.0,
-                env.stage.display()
-            );
-            return 2;
-        }
-        println!("Old process exited ({} ms)", sw.elapsed().as_millis());
         let _ = io::stdout().flush();
 
         let backup_root = env
@@ -1261,162 +1643,26 @@ mod win {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(&env.stage)
             .to_path_buf();
-        let pid = std::process::id();
-        let swap_nonce = random_nonce_hex();
-        let mut backup_dir: Option<PathBuf> = None;
-
-        if env.mode == "inno" {
-            let params = match format_inno_arguments(&env.dst) {
-                Ok(params) => params,
-                Err(err) => {
-                    eprintln!(
-                        "Inno installer failed to start ({err}); staging directory preserved: {}",
-                        env.stage.display()
-                    );
-                    return 3;
-                }
-            };
-            println!("Running Inno installer: {}", env.src.display());
-            let _ = io::stdout().flush();
-            match shell_execute(&env.src, Some(&params), None, SW_HIDE, true) {
-                Ok(Some(0)) => println!("Inno installer exited with code: 0"),
-                Ok(Some(code)) => {
-                    println!("Inno installer exited with code: {code}");
-                    eprintln!(
-                        "Inno installer failed with exit code {code}; staging directory preserved: {}",
-                        env.stage.display()
-                    );
-                    return 3;
-                }
-                other => {
-                    let msg = other.err().unwrap_or_else(|| "no process handle".into());
-                    eprintln!(
-                        "Inno installer failed to start ({msg}); staging directory preserved: {}",
-                        env.stage.display()
-                    );
-                    return 3;
-                }
-            }
-        } else {
-            let dir_result: Result<PathBuf, String> = (|| {
-                let bak = backup_root.join(format!(".iris-backup-{pid}-{swap_nonce}"));
-                if bak.exists() || fs::symlink_metadata(&bak).is_ok() {
-                    return Err(format!(
-                        "Update aborted: backup directory already exists: {}",
-                        bak.display()
-                    ));
-                }
-                let (file_backup_dir, dir_backup_dir) = (bak.join("f"), bak.join("d"));
-                for sub in [&file_backup_dir, &dir_backup_dir] {
-                    fs::create_dir_all(sub).map_err(|e| {
-                        format!("failed to create backup directory {}: {e}", sub.display())
-                    })?;
-                }
-                let mut dst_full_with_sep = full_path_string(&env.dst)
-                    .trim_end_matches(['\\', '/'])
-                    .to_owned();
-                dst_full_with_sep.push('\\');
-                let same_vol = probe_same_volume(&env.dst, &bak, pid, &swap_nonce);
-                let mut swapped = Vec::new();
-                let apply_res: Result<(), String> = (|| {
-                    if !env.src.is_dir() {
-                        return Err(format!(
-                            "Staged payload directory missing: {}",
-                            env.src.display()
-                        ));
-                    }
-                    if env.mode == "dir_delta" {
-                        apply_dir_delta_deletions(
-                            &env,
-                            &dst_full_with_sep,
-                            &file_backup_dir,
-                            same_vol,
-                        )?;
-                    } else {
-                        apply_portable_dll_deletions(&env.dst, &file_backup_dir, same_vol)?;
-                    }
-                    apply_tree_fast(
-                        &env.src,
-                        &env.dst,
-                        &file_backup_dir,
-                        same_vol,
-                        &mut swapped,
-                        &dir_backup_dir,
-                    )
-                    .map_err(|e| format!("failed to replace payload files: {e}"))?;
-                    Ok(())
-                })();
-                if let Err(err) = apply_res {
-                    rollback_directory_swap(&swapped, &file_backup_dir, &env.dst, same_vol, &bak);
-                    return Err(err);
-                }
-                println!(
-                    "Payload swap completed ({} ms, sameVol={same_vol})",
-                    sw.elapsed().as_millis()
-                );
-                if env.mode == "dir_delta" {
-                    update_inno_uninstall_registry(&env.dst, &dst_full_with_sep, &env.version);
-                }
-                Ok(bak)
-            })();
-            match dir_result {
-                Ok(bak) => backup_dir = Some(bak),
-                Err(err) => {
-                    if env.mode == "portable" {
-                        eprintln!(
-                            "Portable update failed: {err}; installation directory may be incomplete; staged package path: {}; download the full package again from the release page.",
-                            env.stage.display()
-                        );
-                    } else {
-                        eprintln!(
-                            "Update failed: {err}; staged package path: {}",
-                            env.stage.display()
-                        );
-                    }
-                    return 1;
-                }
-            }
-        }
-
-        let cleanup_stage = if env.stage.is_dir() {
-            let candidate = backup_root.join(format!(".iris-stage-{pid}-{swap_nonce}"));
-            if fs::rename(&env.stage, &candidate).is_ok() {
-                Some(candidate)
-            } else {
-                Some(env.stage.clone())
-            }
-        } else {
-            None
+        let ctx_mode = env.mode;
+        let ctx_pid = env.target_pid;
+        let ctx_ticks = env.wait_ticks;
+        let ctx_stage = env.stage.clone();
+        let mut backend = WinSwapBackend {
+            env,
+            backup_root,
+            pid: std::process::id(),
+            swap_nonce: random_nonce_hex(),
+            started,
         };
-
-        println!(
-            "Relaunching updated application: {} ({} ms)",
-            env.exe.display(),
-            sw.elapsed().as_millis()
-        );
+        let ctx = SwapTxContext {
+            mode: ctx_mode,
+            target_pid: ctx_pid,
+            wait_ticks: ctx_ticks,
+            stage: &ctx_stage,
+        };
+        let code = execute_swap_transaction(&ctx, &mut backend);
         let _ = io::stdout().flush();
-
-        if let Err(err) = shell_execute(&env.exe, None, Some(&env.dst), SW_SHOWNORMAL, false) {
-            eprintln!("Update relaunch failed: {err}");
-            return 1;
-        }
-
-        if let Some(ref bak) = backup_dir
-            && bak.exists()
-        {
-            let _ = remove_entry_force(bak);
-        }
-        if let Some(ref stage_to_clean) = cleanup_stage {
-            let _ = retry_io(5, 100, || remove_entry_force(stage_to_clean));
-        }
-        clear_update_cache(&backup_root);
-
-        if env.mode != "inno" {
-            refresh_shell_icons(&env.exe);
-        }
-
-        let _ = io::stdout().flush();
-        0
+        code
     }
 
     // Exercise the native portable replacement and relaunch without running
@@ -1443,7 +1689,14 @@ mod win {
         .unwrap();
         let argument = format!("\"{}\"", report.display());
         assert_eq!(
-            shell_execute(exe, Some(&argument), Some(dst), SW_HIDE, true).unwrap(),
+            shell_execute(
+                exe,
+                Some(&argument),
+                Some(dst),
+                SW_HIDE,
+                ShellWaitMode::Full
+            )
+            .unwrap(),
             Some(0)
         );
         clear_update_cache(root);
@@ -1651,5 +1904,291 @@ mod tests {
             r"C:\Apps\Iris\"
         ));
         assert!(!path_within_dir_ci(r"C:\Apps\Iris\", r"C:\Apps\Iris\"));
+    }
+
+    struct MockSwapOps {
+        pid_exited: bool,
+        inno_res: Result<(), String>,
+        apply_res: Result<AppliedDirSwap, String>,
+        hidden_stage: Option<PathBuf>,
+        restore_stage_ok: bool,
+        relaunch_res: Result<(), String>,
+        events: Vec<String>,
+        rolled_back: Option<AppliedDirSwap>,
+    }
+
+    impl MockSwapOps {
+        fn new_dir_swap(stage: &Path) -> Self {
+            Self {
+                pid_exited: true,
+                inno_res: Ok(()),
+                apply_res: Ok(AppliedDirSwap {
+                    backup_dir: PathBuf::from(r"C:\Updates\.iris-backup-1-abc"),
+                    file_backup_dir: PathBuf::from(r"C:\Updates\.iris-backup-1-abc\f"),
+                    dst_full_with_sep: r"C:\Apps\Iris\".into(),
+                    same_vol: true,
+                    swapped: vec![
+                        SwapOp::DirBak {
+                            backup: PathBuf::from(r"C:\Updates\.iris-backup-1-abc\d\0"),
+                            target: PathBuf::from(r"C:\Apps\Iris\Resources"),
+                        },
+                        SwapOp::DirNew {
+                            source: stage.join("extracted/Iris/Resources"),
+                            target: PathBuf::from(r"C:\Apps\Iris\Resources"),
+                        },
+                        SwapOp::File {
+                            source: stage.join("extracted/Iris/iris.exe"),
+                            target: PathBuf::from(r"C:\Apps\Iris\iris.exe"),
+                        },
+                    ],
+                }),
+                hidden_stage: Some(PathBuf::from(r"C:\Updates\.iris-stage-1-abc")),
+                restore_stage_ok: true,
+                relaunch_res: Ok(()),
+                events: Vec::new(),
+                rolled_back: None,
+            }
+        }
+    }
+
+    impl SwapTxOps for MockSwapOps {
+        fn wait_for_old_pid(&mut self, _pid: u32, _wait_ticks: u32) -> bool {
+            self.events.push("wait".into());
+            self.pid_exited
+        }
+
+        fn run_inno_installer(&mut self) -> Result<(), String> {
+            self.events.push("inno".into());
+            self.inno_res.clone()
+        }
+
+        fn apply_dir_swap(&mut self) -> Result<AppliedDirSwap, String> {
+            self.events.push("apply".into());
+            std::mem::replace(&mut self.apply_res, Err("apply consumed".into()))
+        }
+
+        fn hide_stage_for_relaunch(&mut self) -> Option<PathBuf> {
+            self.events.push("hide_stage".into());
+            self.hidden_stage.clone()
+        }
+
+        fn restore_hidden_stage(&mut self, _cleanup_stage: &Path) -> bool {
+            self.events.push("restore_stage".into());
+            self.restore_stage_ok
+        }
+
+        fn relaunch_updated_app(&mut self) -> Result<(), String> {
+            self.events.push("relaunch".into());
+            self.relaunch_res.clone()
+        }
+
+        fn rollback_dir_swap(&mut self, applied: AppliedDirSwap) {
+            self.events.push("rollback".into());
+            self.rolled_back = Some(applied);
+        }
+
+        fn update_inno_uninstall_registry(&mut self, dst_full_with_sep: &str) {
+            self.events.push(format!("reg:{dst_full_with_sep}"));
+        }
+
+        fn cleanup_committed(&mut self, backup_dir: Option<&Path>, cleanup_stage: Option<&Path>) {
+            self.events.push(format!(
+                "cleanup:bak={},stage={}",
+                backup_dir.is_some(),
+                cleanup_stage.is_some()
+            ));
+        }
+
+        fn refresh_shell_icons(&mut self) {
+            self.events.push("icons".into());
+        }
+    }
+
+    #[test]
+    fn ir024_dir_delta_relaunch_failure_rolls_back_without_touching_inno_registry() {
+        let stage = PathBuf::from(r"C:\Updates\v1.0.0");
+        let mut ops = MockSwapOps::new_dir_swap(&stage);
+        ops.relaunch_res = Err("ShellExecuteExW failed: missing DLL".into());
+        let ctx = SwapTxContext {
+            mode: SwapMode::DirDelta,
+            target_pid: 42,
+            wait_ticks: 10,
+            stage: &stage,
+        };
+
+        let code = execute_swap_transaction(&ctx, &mut ops);
+        assert_eq!(code, 1);
+        assert_eq!(
+            ops.events,
+            vec![
+                "wait",
+                "apply",
+                "hide_stage",
+                "relaunch",
+                "restore_stage",
+                "rollback"
+            ]
+        );
+        let rolled = ops.rolled_back.expect("rollback must receive applied swap");
+        // Stage was restored back to `stage`, so swap sources keep pointing inside `stage`.
+        assert_eq!(
+            rolled.swapped[2],
+            SwapOp::File {
+                source: stage.join("extracted/Iris/iris.exe"),
+                target: PathBuf::from(r"C:\Apps\Iris\iris.exe"),
+            }
+        );
+    }
+
+    #[test]
+    fn ir024_relaunch_failure_when_stage_restore_fails_rebases_sources_onto_hidden_stage() {
+        let stage = PathBuf::from(r"C:\Updates\v1.0.0");
+        let hidden = PathBuf::from(r"C:\Updates\.iris-stage-1-abc");
+        let mut ops = MockSwapOps::new_dir_swap(&stage);
+        ops.hidden_stage = Some(hidden.clone());
+        ops.restore_stage_ok = false;
+        ops.relaunch_res = Err("status 0xC0000135".into());
+        let ctx = SwapTxContext {
+            mode: SwapMode::Portable,
+            target_pid: 42,
+            wait_ticks: 10,
+            stage: &stage,
+        };
+
+        let code = execute_swap_transaction(&ctx, &mut ops);
+        assert_eq!(code, 1);
+        assert_eq!(
+            ops.events,
+            vec![
+                "wait",
+                "apply",
+                "hide_stage",
+                "relaunch",
+                "restore_stage",
+                "rollback"
+            ]
+        );
+        let rolled = ops.rolled_back.expect("rollback must still run");
+        assert_eq!(
+            rolled.swapped,
+            vec![
+                SwapOp::DirBak {
+                    backup: PathBuf::from(r"C:\Updates\.iris-backup-1-abc\d\0"),
+                    target: PathBuf::from(r"C:\Apps\Iris\Resources"),
+                },
+                SwapOp::DirNew {
+                    source: hidden.join("extracted/Iris/Resources"),
+                    target: PathBuf::from(r"C:\Apps\Iris\Resources"),
+                },
+                SwapOp::File {
+                    source: hidden.join("extracted/Iris/iris.exe"),
+                    target: PathBuf::from(r"C:\Apps\Iris\iris.exe"),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn ir024_dir_delta_success_defers_inno_registry_until_after_relaunch() {
+        let stage = PathBuf::from(r"C:\Updates\v1.0.0");
+        let mut ops = MockSwapOps::new_dir_swap(&stage);
+        let ctx = SwapTxContext {
+            mode: SwapMode::DirDelta,
+            target_pid: 42,
+            wait_ticks: 10,
+            stage: &stage,
+        };
+
+        let code = execute_swap_transaction(&ctx, &mut ops);
+        assert_eq!(code, 0);
+        assert_eq!(
+            ops.events,
+            vec![
+                "wait",
+                "apply",
+                "hide_stage",
+                "relaunch",
+                r"reg:C:\Apps\Iris\",
+                "cleanup:bak=true,stage=true",
+                "icons",
+            ]
+        );
+        assert!(ops.rolled_back.is_none());
+    }
+
+    #[test]
+    fn ir024_portable_and_inno_controls_and_abort_paths_preserve_invariants() {
+        let stage = PathBuf::from(r"C:\Updates\v1.0.0");
+
+        // Portable success: never updates Inno uninstall registry.
+        let mut port_ok = MockSwapOps::new_dir_swap(&stage);
+        let port_ctx = SwapTxContext {
+            mode: SwapMode::Portable,
+            target_pid: 7,
+            wait_ticks: 5,
+            stage: &stage,
+        };
+        assert_eq!(execute_swap_transaction(&port_ctx, &mut port_ok), 0);
+        assert_eq!(
+            port_ok.events,
+            vec![
+                "wait",
+                "apply",
+                "hide_stage",
+                "relaunch",
+                "cleanup:bak=true,stage=true",
+                "icons",
+            ]
+        );
+
+        // Inno relaunch failure: restores stage, never clears cache.
+        let mut inno_fail = MockSwapOps::new_dir_swap(&stage);
+        inno_fail.relaunch_res = Err("launch failed".into());
+        let inno_ctx = SwapTxContext {
+            mode: SwapMode::Inno,
+            target_pid: 7,
+            wait_ticks: 5,
+            stage: &stage,
+        };
+        assert_eq!(execute_swap_transaction(&inno_ctx, &mut inno_fail), 1);
+        assert_eq!(
+            inno_fail.events,
+            vec!["wait", "inno", "hide_stage", "relaunch", "restore_stage"]
+        );
+
+        // Inno success: commits without extra registry write or icon refresh.
+        let mut inno_ok = MockSwapOps::new_dir_swap(&stage);
+        assert_eq!(execute_swap_transaction(&inno_ctx, &mut inno_ok), 0);
+        assert_eq!(
+            inno_ok.events,
+            vec![
+                "wait",
+                "inno",
+                "hide_stage",
+                "relaunch",
+                "cleanup:bak=false,stage=true",
+            ]
+        );
+
+        // Live old PID aborts immediately with exit code 2.
+        let mut live_pid = MockSwapOps::new_dir_swap(&stage);
+        live_pid.pid_exited = false;
+        assert_eq!(execute_swap_transaction(&port_ctx, &mut live_pid), 2);
+        assert_eq!(live_pid.events, vec!["wait"]);
+
+        // NTSTATUS fatal loader/crash exit codes are detected without false positives on normal exits.
+        for fatal in [0xC000_0135u32, 0xC000_007B, 0xC000_0005, 0xC000_0142] {
+            assert!(is_fatal_ntstatus_exit(fatal), "0x{fatal:08X}");
+        }
+        for normal in [0u32, 1, 2, 259] {
+            assert!(!is_fatal_ntstatus_exit(normal), "{normal}");
+        }
+        assert_eq!(SwapMode::parse("inno"), Ok(SwapMode::Inno));
+        assert_eq!(SwapMode::parse("portable"), Ok(SwapMode::Portable));
+        assert_eq!(SwapMode::parse("dir_delta"), Ok(SwapMode::DirDelta));
+        assert_eq!(SwapMode::Inno.as_str(), "inno");
+        assert_eq!(SwapMode::Portable.as_str(), "portable");
+        assert_eq!(SwapMode::DirDelta.as_str(), "dir_delta");
+        assert!(SwapMode::parse("unknown").is_err());
     }
 }

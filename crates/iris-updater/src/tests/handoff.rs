@@ -66,11 +66,21 @@ pub(super) fn mac_swap(
     payload: &Path,
     stage: &Path,
     report: Option<&Path>,
+    payload_sha256: &str,
+    signing_requirement: &str,
 ) -> std::process::Output {
-    // The production script still checks the signature and performs the swap
-    // and rollback. A synchronous launch of our own binary replaces open(1).
-    let command =
-        crate::apply::macos_swap_command(999_999_999, target, payload, stage, report.is_some(), 3);
+    // The production script still checks the signature, payload tree digest, and
+    // performs the swap and rollback. A synchronous launch of our own binary replaces open(1).
+    let command = crate::apply::macos_swap_command(
+        999_999_999,
+        target,
+        payload,
+        stage,
+        report.is_some(),
+        3,
+        payload_sha256,
+        signing_requirement,
+    );
     let mut args = command.get_args();
     assert_eq!(args.next().unwrap(), "-c");
     let script = args
@@ -107,11 +117,18 @@ pub(super) fn install_and_restart(dir: &TestDir, exe: &Path, staged: &StagedUpda
     let report = dir.join("relaunched");
     #[cfg(target_os = "macos")]
     {
+        let signing_req = crate::apply::resolve_macos_signing_requirement_for_handoff(
+            base,
+            staged.macos_signing_requirement.as_deref(),
+        )
+        .unwrap();
         let output = mac_swap(
             base,
             &staged.payload_path,
             &staged.staging_dir,
             Some(&report),
+            &staged.payload_sha256,
+            &signing_req,
         );
         assert!(
             output.status.success(),
