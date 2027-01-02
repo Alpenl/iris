@@ -1,10 +1,12 @@
 """Offline maintenance checks for the two release guides and PR evidence prompts."""
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import tomllib
 import unittest
+from unittest.mock import patch
 
 if __package__:
     from .docs_baseline import pin_author_links
@@ -204,19 +206,93 @@ def problems(name, text):
     return [label for label, pattern in checks if not re.search(pattern, text)] + privacy_problems(name, text)
 
 
+def _clean_git_env():
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    return env
+
+
+def _git_output(root, *args):
+    return subprocess.run(
+        ["git", "--no-replace-objects", *args],
+        cwd=root,
+        env=_clean_git_env(),
+        capture_output=True,
+        text=True,
+    )
+
+
+def _frozen_source_present_or_shallow(root, source):
+    """Return True when `source` exists locally, False only in a true shallow clone.
+
+    A missing or tampered source commit in a full-history checkout raises
+    AssertionError instead of silently skipping verification.
+    """
+    exists = _git_output(root, "cat-file", "-e", f"{source}^{{commit}}")
+    if exists.returncode == 0:
+        return True
+    shallow = _git_output(root, "rev-parse", "--is-shallow-repository")
+    if shallow.returncode == 0 and shallow.stdout.strip() == "true":
+        return False
+    raise AssertionError(
+        f"frozen source commit {source} is missing in non-shallow checkout "
+        f"(cat-file rc={exists.returncode}, shallow={shallow.stdout.strip()!r})"
+    )
+
+
 class UserDocumentationTests(unittest.TestCase):
     def test_guide_is_bound_to_its_source_not_a_future_candidate(self):
         source = BASELINE["source"]
         self.assertRegex(source, "^[0-9a-f]{40}$")
-        # Shallow CI clones still validate the guides against the frozen facts.
-        if subprocess.run(["git", "cat-file", "-e", source], cwd=ROOT, stderr=subprocess.DEVNULL).returncode == 0:
-            def original(path):
-                return subprocess.check_output(["git", "show", f"{source}:{path}"], cwd=ROOT).decode()
-            self.assertEqual(guide_facts(original), GUIDE)
-            for name in GUIDES:
-                with self.subTest(source=source, name=name):
-                    self.assertEqual(privacy_problems(name, original(name)), [])
         self.assertIn(f"## [v{GUIDE['player']}]", read("CHANGELOG.md"))
+
+    def test_frozen_source_commit_matches_guide_facts_and_privacy(self):
+        source = BASELINE["source"]
+        self.assertRegex(source, "^[0-9a-f]{40}$")
+        if not _frozen_source_present_or_shallow(ROOT, source):
+            self.skipTest(f"shallow checkout omits frozen commit {source}")
+
+        def original(path):
+            return subprocess.check_output(
+                ["git", "--no-replace-objects", "show", f"{source}:{path}"],
+                cwd=ROOT,
+                env=_clean_git_env(),
+            ).decode()
+
+        self.assertEqual(guide_facts(original), GUIDE)
+        for name in GUIDES:
+            with self.subTest(source=source, name=name):
+                self.assertEqual(privacy_problems(name, original(name)), [])
+
+    def test_missing_source_commit_fails_closed_on_non_shallow_checkout(self):
+        # Counterexample 1: forged commit hash on non-shallow repo must fail, never silently pass.
+        if (ROOT / ".git").exists() and _git_output(ROOT, "rev-parse", "--is-shallow-repository").stdout.strip() == "false":
+            with self.assertRaisesRegex(AssertionError, "non-shallow checkout"):
+                _frozen_source_present_or_shallow(ROOT, "0" * 40)
+            # Counterexample 2: external GIT_DIR pollution is stripped and cannot bypass verification.
+            with patch.dict(os.environ, {"GIT_DIR": "/nonexistent-git-dir"}):
+                self.assertTrue(_frozen_source_present_or_shallow(ROOT, BASELINE["source"]))
+        # Counterexample 3: simulated genuine shallow clone returns False (explicit skip path).
+        with patch.object(
+            subprocess,
+            "run",
+            side_effect=[
+                subprocess.CompletedProcess([], 128, "", "not found"),
+                subprocess.CompletedProcess([], 0, "true\n", ""),
+            ],
+        ):
+            self.assertFalse(_frozen_source_present_or_shallow(ROOT, "0" * 40))
+        # Simulated non-shallow missing object raises AssertionError regardless of local checkout type.
+        with patch.object(
+            subprocess,
+            "run",
+            side_effect=[
+                subprocess.CompletedProcess([], 128, "", "not found"),
+                subprocess.CompletedProcess([], 0, "false\n", ""),
+            ],
+        ):
+            with self.assertRaisesRegex(AssertionError, "non-shallow checkout"):
+                _frozen_source_present_or_shallow(ROOT, "0" * 40)
 
     def test_audience_version_and_language(self):
         page = read("docs/GOVERNANCE.md")
@@ -365,3 +441,7 @@ class UserDocumentationTests(unittest.TestCase):
         for prompt in ("变更类别", "读者", "适用版本", "验收", "被测提交", "证据", "回退"):
             with self.subTest(prompt=prompt):
                 self.assertIn(prompt, template)
+
+
+if __name__ == "__main__":
+    unittest.main()

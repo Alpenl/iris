@@ -8,6 +8,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
+from legacy_snapshot import require_frozen_checkout
 from rust_tests import configure_mpv_env, run_plugin_suite
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +21,15 @@ def main():
     profile.add_argument("--release", action="store_true", help="Run integration tests in release mode (default, avoids slow debug pulley64 execution on virtual-audio)")
     profile.add_argument("--debug", action="store_true", help="Run integration tests in debug mode instead of release")
     args = parser.parse_args()
+    try:
+        require_frozen_checkout(
+            ROOT,
+            "test-plugin-v2-examples.py",
+            required=("crates/iris-plugin-host/tests/plugin_v2_examples.rs",),
+            replacement="cargo test --locked -p iris-plugin-host --test bundled_runtime",
+        )
+    except ValueError as error:
+        parser.error(str(error))
     if not args.no_build:
         subprocess.run([sys.executable, "-B", str(ROOT / "scripts/build-example-plugins.py")], cwd=ROOT, check=True)
     examples_dir = ROOT / "target/plugin-v2/examples"

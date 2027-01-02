@@ -11,6 +11,7 @@ import sys
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 
+from legacy_snapshot import require_frozen_checkout
 from media_receipts import build_media_test, measurement, record_receipt
 from run_evidence import evidence_path
 from rust_tests import LIBTEST_FORMAT, configure_mpv_env
@@ -34,6 +35,16 @@ def main():
     path = ROOT / "target/v2-contracts/adaptive-receipt.json"
     if args.ffmpeg.resolve() in (path.resolve(), evidence_path(path).resolve()):
         parser.error("--ffmpeg must be separate from the receipt and its companion")
+    if (ROOT / "Cargo.toml").is_file() or (ROOT / "apps/desktop/Cargo.toml").is_file():
+        try:
+            require_frozen_checkout(
+                ROOT,
+                "test-plugin-v2-playback.py",
+                required=("crates/iris-app/tests/player_scoped_plugin.rs",),
+                replacement="dev.py test playback",
+            )
+        except ValueError as error:
+            parser.error(str(error))
     with record_receipt(ROOT, path, "adaptive-receipt") as (receipt, evidence):
         run(args, receipt, evidence)
 

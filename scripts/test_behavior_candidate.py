@@ -19,7 +19,7 @@ import run_evidence as evidence  # noqa: E402
 from test_behavior_walk import sample, trial  # noqa: E402
 
 
-SOURCE = "crates/iris/src/ui/navigation.rs"
+SOURCE = "apps/desktop/src/ui/navigation.rs"
 GOOD = "fn next() -> usize { 2 }\n" + "\n" * 10 + "#[cfg(test)]\nmod tests {\n    const INDEX: usize = 2;\n}\n"
 BAD = GOOD.replace("{ 2 }", "{ 0 }")
 
@@ -207,14 +207,18 @@ class CandidateTests(unittest.TestCase):
         parent = self.commit(self.repo)
         with self.assertRaisesRegex(candidate.Unconfirmed, "not-direct-child"):
             candidate.reverse_diff(self.repo, self.good, parent)
+        self.assertTrue((candidate.SCRIPTS.parent / "apps/desktop/src/ui").is_dir())
         for path, text, reason in (
             (SOURCE, BAD.replace("= 2;", "= 1;"), "non-production-range"),
             (SOURCE, GOOD, "ambiguous-hunk"),
-            ("crates/iris/src/ui/extra.rs", GOOD, "ambiguous-source"),
+            ("apps/desktop/src/ui/extra.rs", GOOD, "ambiguous-source"),
+            ("crates/iris/src/ui/navigation.rs", GOOD, "ambiguous-source"),
             ("Cargo.toml", "extra", "ambiguous-source"),
             ("scripts/behavior_walk.py", "raise Exception()", "different-checker"),
         ):
-            (self.repo / path).write_text(text)
+            target = self.repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
             head = self.commit(self.repo)
             with self.assertRaisesRegex(candidate.Unconfirmed, reason):
                 candidate.reverse_diff(self.repo, parent, head)

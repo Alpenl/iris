@@ -7,11 +7,15 @@ from pathlib import Path
 import runpy
 import ssl
 import subprocess
+import sys
 import tempfile
 from threading import Thread
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+from legacy_snapshot import require_frozen_checkout  # noqa: E402
 ui = runpy.run_path(str(ROOT / "scripts/test-window-interactions.py"))
 AccountFixture = runpy.run_path(str(ROOT / "scripts/tests/account_fixture.py"))["AccountFixture"]
 wait, check = ui["wait"], ui["check"]
@@ -93,6 +97,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, required=True, help="devtools Iris pinned to https://127.0.0.1:38745")
     args = parser.parse_args()
+    try:
+        require_frozen_checkout(
+            ROOT,
+            "test-account-service.py",
+            replacement="cargo test --locked -p iris --bin iris -- ui::account",
+        )
+    except ValueError as error:
+        parser.error(str(error))
     profile = tempfile.TemporaryDirectory(prefix="iris-account-service-")
     with profile as temp:
         folder = Path(temp)

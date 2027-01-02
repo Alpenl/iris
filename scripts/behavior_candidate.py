@@ -78,7 +78,7 @@ def reverse_diff(root, good, bad):
     diff = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none")
     entry = git(root, *diff, "--raw", "-z", bad, good, "--")
     change = re.fullmatch(rb":100644 100644 [a-f0-9]+ [a-f0-9]+ M\0"
-                          rb"(crates/iris/src/ui/(?:[a-z0-9_]+/)*[a-z0-9_]+\.rs)\0", entry)
+                          rb"(apps/desktop/src/ui/(?:[a-z0-9_]+/)*[a-z0-9_]+\.rs)\0", entry)
     require(change and not re.search(rb"[/_](tests?|mocks?|fixtures?|devtools|debug|build|config|version)[_/\.]",
                                      change[1]), "ambiguous-source")
     name = change[1].decode("ascii")

@@ -37,6 +37,39 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def require_frozen_checkout(
+    root: Path,
+    tool: str,
+    *,
+    required: tuple[str, ...] = ("crates/iris/Cargo.toml",),
+    replacement: str | None = None,
+) -> None:
+    """Fail closed when a frozen 0.0.67 harness or test script runs on an Iris Next tree."""
+    missing = [rel for rel in required if not (root / rel).is_file()]
+    if missing:
+        source = inputs()[0]["source"]
+        hint = f" On Iris Next, use {replacement}." if replacement else ""
+        raise ValueError(
+            f"{tool} targets the frozen 0.0.67 checkout ({source}); "
+            f"Iris Next removed IRIS_CONTROL/IRIS_SETTINGS/--version and {', '.join(missing)}.{hint}"
+        )
+
+
+def require_frozen_source(
+    root: Path,
+    source: str | None,
+    tool: str,
+    *,
+    required: tuple[str, ...] = ("crates/iris/Cargo.toml",),
+    replacement: str | None = None,
+) -> None:
+    """Allow a genuine frozen 0.0.x commit containing `required`, otherwise require a frozen checkout."""
+    if source and (root / ".git").exists():
+        if all(git(root, "cat-file", "-e", f"{source}:{rel}", optional=True) is not None for rel in required):
+            return
+    require_frozen_checkout(root, tool, required=required, replacement=replacement)
+
+
 def inputs():
     baseline = parse_evidence_json(BASELINE.read_bytes())
     pins = parse_evidence_json(PINS.read_bytes())

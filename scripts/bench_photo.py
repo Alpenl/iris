@@ -28,9 +28,11 @@ import traceback
 
 if __package__:
     from . import performance as perf, photo_frames as frames
+    from .legacy_snapshot import require_frozen_source
 else:
     import performance as perf
     import photo_frames as frames
+    from legacy_snapshot import require_frozen_source
 
 UI = runpy.run_path(str(perf.SCRIPTS / "test-window-interactions.py"))
 SCHEMA = "iris.photo-bench/1"
@@ -578,6 +580,12 @@ def verify_capture(data):
 
 def capture(args):
     source = perf.commit(args.commit or args.label)
+    require_frozen_source(
+        perf.ROOT,
+        source,
+        "bench_photo.py bench",
+        replacement="scripts/bench_video_interaction.py or cargo test --locked -p iris --bin iris -- benchmark_100k",
+    )
     version = perf.version_at(source)
     if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", args.label):
         if args.label != f"v{version}" or source != perf.commit(args.label):

@@ -182,15 +182,23 @@ class LegacyTests(unittest.TestCase):
 
     def test_complete_source_or_explicit_missing_history(self):
         source = legacy.inputs()[0]["source"]
-        exists = (legacy.ROOT / ".git").exists() and not subprocess.run(
-            ["git", "--no-replace-objects", "cat-file", "-e", source],
-            env=dict(os.environ, GIT_NO_LAZY_FETCH="1"), cwd=legacy.ROOT, capture_output=True).returncode
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        clean_env["GIT_NO_LAZY_FETCH"] = "1"
+        has_git = (legacy.ROOT / ".git").exists()
+        exists = has_git and not subprocess.run(
+            ["git", "--no-replace-objects", "cat-file", "-e", f"{source}^{{commit}}"],
+            env=clean_env, cwd=legacy.ROOT, capture_output=True).returncode
+        shallow = has_git and subprocess.run(
+            ["git", "rev-parse", "--is-shallow-repository"],
+            env=clean_env, cwd=legacy.ROOT, capture_output=True, text=True).stdout.strip() == "true"
         result = subprocess.run([sys.executable, "-B", str(legacy.ROOT / "scripts/legacy_snapshot.py")],
                                 cwd=self.root, capture_output=True, text=True)
         if not exists:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("frozen commit", result.stderr)
-            return
+            if shallow:
+                self.skipTest(f"shallow checkout omits frozen commit {source}")
+            self.fail(f"frozen commit {source} missing in non-shallow checkout")
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["source"]["commit"], source)
@@ -208,3 +216,128 @@ class LegacyTests(unittest.TestCase):
         self.assertIsNone(report["release"]["signature_verified"])
         self.assertFalse(any(row["verified"] for row in report["community"]))
         self.assertIn("offline_replay", report["not_verified"])
+
+    def test_snapshot_extraction_pipeline_executes_without_full_repo_history(self):
+        """Exercise legacy_snapshot.snapshot() end-to-end even in shallow-clone CI."""
+        baseline, pins = legacy.inputs()
+        repo = self.root / "synthetic-frozen"
+        repo.mkdir()
+
+        def git(*args):
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", *args],
+                cwd=repo, env=env, text=True).strip()
+
+        def write(rel, data):
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(data, bytes):
+                target.write_bytes(data)
+            else:
+                target.write_text(data, encoding="utf-8")
+
+        git("init", "-q", "-b", "main")
+        write("Cargo.toml", f'[workspace.package]\nversion = "{baseline["guide"]["player"]}"\n')
+        write("Cargo.lock", "# lock\n")
+        write("rust-toolchain.toml", '[toolchain]\nchannel = "1.100.0"\n')
+        for crate, ver in baseline["guide"]["crates"].items():
+            write(f"crates/{crate}/Cargo.toml", f'[package]\nname = "{crate}"\nversion = "{ver}"\n')
+        sources_lock = b'{"schema": 1}\n'
+        build_media = b"# media recipe\n"
+        write("scripts/release/sources.lock.json", sources_lock)
+        write("scripts/release/build-media.py", build_media)
+        write("scripts/release/media-sdk-prebuilt.lock.json", json.dumps({
+            "release_tag": "media-sdk-v11",
+            "sources_lock_sha256": sha256(sources_lock).hexdigest(),
+            "build_media_sha256": sha256(build_media).hexdigest(),
+            "targets": {"macos-arm64": {}, "windows-x86_64": {}, "linux-x86_64": {}},
+        }))
+        write("crates/iris-updater/update-signing.pub", (legacy.ROOT / "crates/iris-updater/update-signing.pub").read_bytes())
+        write("Resources/PluginRollback.json", b"{}\n")
+        write("third_party/README.md", "fixture\n")
+
+        actions = [name for names in baseline["actions"].values() for name in names]
+        ratings = [name for name in actions if name.startswith("rate_") or name == "clear_rating"]
+        if len(ratings) != 6:
+            ratings = actions[-6:]
+        direct = [name for name in actions if name not in ratings]
+        catalog_path = baseline["actions_source"].split("#", 1)[0]
+        settings_path = baseline["settings_source"].split("#", 1)[0]
+        write(catalog_path, (
+            "pub const PHOTO_RATING_ACTIONS: [&str; 6] = [\n"
+            + "".join(f'    "{n}",\n' for n in ratings)
+            + "];\npub const ACTIONS: &[ActionEntry] = &[\n"
+            + "".join(f'    act(\n        "{n}", C_PLAY, PLAYBACK, ["a"; 4]),\n' for n in direct)
+            + "".join(f'    rating({i}, "x", "x"),\n' for i in range(6)) + "];\n"
+        ))
+        settings_fields = [name for names in baseline["settings"].values() for name in names]
+        write(settings_path, "settings! {\n" + "".join(f"    {n}: bool => bool,\n" for n in settings_fields) + "}\n")
+
+        packages = []
+        for pid in baseline["guide"]["bundled"]:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("plugin.json", json.dumps({
+                    "id": pid, "version": "0.0.7", "api_version": "0.0.9",
+                    "author": "Iris", "min_iris_version": "0.0.60", "entry": "plugin.wasm",
+                }))
+                zf.writestr("plugin.wasm", b"\x00asm")
+            raw = buf.getvalue()
+            fname = f"{pid}.irisplugin"
+            write(f"Resources/Plugins/{fname}", raw)
+            packages.append({"id": pid, "version": "0.0.7", "file": fname, "sha256": sha256(raw).hexdigest()})
+        write("Resources/Plugins/index.json", json.dumps({"packages": packages}))
+
+        write("examples/plugins/shared/helper.rs", "// shared\n")
+        for i in range(11):
+            write(f"examples/plugins/wasm-{i}/plugin.json", json.dumps({
+                "id": f"example.wasm.{i}", "version": "0.0.1", "api_version": "0.0.9",
+                "author": "Iris", "min_iris_version": "0.0.60", "entry": "plugin.wasm",
+            }))
+        for i in range(5):
+            write(f"examples/plugins/theme-{i}/plugin.json", json.dumps({
+                "id": f"example.theme.{i}", "version": "0.0.1", "api_version": "0.0.9",
+                "author": "Iris", "min_iris_version": "0.0.60", "theme": {"name": f"T{i}"},
+            }))
+        for i in range(5):
+            write(f"examples/plugins/ws-{i}/plugin.json", json.dumps({
+                "id": f"example.ws.{i}", "version": "0.0.1", "api_version": "0.0.9",
+                "author": "Iris", "min_iris_version": "0.0.60", "workbench": {"id": f"W{i}"},
+            }))
+        write("examples/registry.json", (legacy.ROOT / "examples/registry.json").read_bytes())
+
+        git("add", ".")
+        git("commit", "-qm", "synthetic frozen baseline")
+        commit = git("rev-parse", "HEAD")
+        patched_baseline = dict(baseline, source=commit)
+        patched_pins = dict(pins, player=dict(pins["player"], commit=commit))
+        with patch.object(legacy, "inputs", return_value=(patched_baseline, patched_pins)):
+            report = legacy.snapshot(repo, None)
+        self.assertEqual(report["source"]["commit"], commit)
+        self.assertEqual(len(report["controls"]["actions"]), 100)
+        self.assertEqual(len(report["controls"]["settings"]), 98)
+        self.assertEqual(len(report["bundled"]), 2)
+        self.assertEqual(len(report["community"]), 6)
+        self.assertEqual(len(report["examples"]), 21)
+        self.assertEqual(report["source"]["media_sdk"], "media-sdk-v11")
+        self.assertEqual(report["source"]["toolchain"], "1.100.0")
+
+        # Negative check: dropping an example manifest fails snapshot() cleanly.
+        (repo / "examples/plugins/ws-0/plugin.json").unlink()
+        git("add", "-A")
+        git("commit", "-qm", "drop one example")
+        bad_commit = git("rev-parse", "HEAD")
+        with patch.object(
+            legacy,
+            "inputs",
+            return_value=(dict(baseline, source=bad_commit), dict(pins, player=dict(pins["player"], commit=bad_commit))),
+        ):
+            with self.assertRaisesRegex(ValueError, "incomplete example inventory"):
+                legacy.snapshot(repo, None)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -55,7 +55,7 @@ Linux 首样和各平台新增场景没有同条件旧版对照时，先记录�
 - 逐组报告原始样本数、有效数、失败数、p50、p95、最差值及同机噪声。小样本同时给出原始值。零基线或缺测时保留绝对变化和复核结论，禁止除零或补零。
 - 对可比的同一统计量，按指标恶化方向计算相对变化。**退化超过 10% 且超出同机噪声范围**时按原条件复测，复测仍同时超出两项则阻止该项签收。保留两轮完整记录。崩溃、丢数据、越权、持续泄漏或无法恢复直接阻止签收。
 - 每条记录关联产品组号、测试名、输入、命令、期望、实测、平台、提交、产物摘要、结论及复现路径。区别通过、失败、缺少环境和经审查的不适用。保留可失败的反例，验证观测能发现错帧、迟到回调或未释放资源。
-- 可复用[视频](../scripts/bench_video.py)、[照片](../scripts/bench_photo.py)、[工作台](../scripts/bench_workbench.py)、[行为回放](../scripts/behavior_walk.py)与[显示器走查](../scripts/display_walk.py)工具。共享报告只含经审查的合成素材和脱敏数据。具体运行条件与证据导出见[开发手册](DEVELOPMENT.md)及[测试记录](TESTING.md)。
+- Iris Next 现行树请使用[视频交互基准](../scripts/bench_video_interaction.py)与 `cargo test --locked -p iris --bin iris -- benchmark_100k --nocapture --test-threads=1` 采集实测数据；[视频](../scripts/bench_video.py)、[照片](../scripts/bench_photo.py)、[工作台](../scripts/bench_workbench.py)、[滚动](../scripts/bench_content.py)、[行为回放](../scripts/behavior_walk.py)与[显示器走查](../scripts/display_walk.py)工具依赖旧端 `IRIS_CONTROL` / `IRIS_SETTINGS` / `--version` 协议，仅限冻结基线 `a0453e73`（`0.0.67`）检出回放或离线 `verify`/`compare` 核验。共享报告只含经审查的合成素材和脱敏数据。具体运行条件与证据导出见[开发手册](DEVELOPMENT.md)及[测试记录](TESTING.md)。
 
 ## 性能测量与版本对照
 
