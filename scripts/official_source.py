@@ -28,7 +28,7 @@ SNAPSHOT = Path("Resources/OfficialSource/0.0.9")
 PLUGINS = Path("Resources/Plugins")
 BUILDER = "scripts/build-official-plugins.py"
 # Do not read this trust anchor from the inventory or the candidate index.
-INVENTORY = "961619f745f623f5f5dfd5e74356b08201c207ca4da415c5873ea3615a985469"
+INVENTORY = "3bafefd6bc2ea017d38643ab59f9b7f4aa4f0cca13fceab1072df2c7fa6c8b57"
 
 
 def _pinned(path, expected):

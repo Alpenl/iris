@@ -99,7 +99,8 @@ class OfficialSource(unittest.TestCase):
                      root / "crates/iris-plugin-webdav/plugin.json",
                      *(snap / f"crates/iris-plugin-{name}" / file
                        for name in ("guides", "webdav") for file in ("plugin.json", "src/tests.rs")),
-                     root / "crates/iris-plugin-webdav/src/lib.rs", snap / "apps/desktop/build.rs",
+                     snap / "crates/iris-plugin-webdav/src/lib.rs", root / "crates/iris-plugin-webdav/src/browse.rs",
+                     snap / "apps/desktop/build.rs",
                      snap / "apps/desktop/app.ico", snap / "apps/desktop/app.manifest",
                      root / "Resources/Plugins/iris.guides.irisplugin", root / "Resources/Plugins/index.json"):
             with self.subTest(name=path.relative_to(root)):
