@@ -129,6 +129,21 @@ impl VerifiedFile {
         };
         Ok(Self(inspect(auth, Some(cancel))?))
     }
+
+    /// Read on a background thread only while `path` still identifies the
+    /// exact file version captured when playback opened.
+    pub fn read_stamped(
+        path: PathBuf,
+        expected: FileStamp,
+        cancel: &CancelToken,
+    ) -> Result<Self, IndexError> {
+        check_directory(path.parent().ok_or(LibraryError::Invalid)?)?;
+        let auth = AuthorizedFile {
+            path,
+            captured: None,
+        };
+        Ok(Self(inspect_expected(auth, Some(expected), Some(cancel))?))
+    }
 }
 
 pub struct Relink {
@@ -200,12 +215,23 @@ fn active(cancel: Option<&CancelToken>) -> io::Result<()> {
         .ok_or_else(|| io::ErrorKind::Interrupted.into())
 }
 
-fn inspect(
+fn inspect(file: AuthorizedFile, cancel: Option<&CancelToken>) -> io::Result<Observation> {
+    inspect_expected(file, None, cancel)
+}
+
+fn inspect_expected(
     AuthorizedFile { path, captured }: AuthorizedFile,
+    expected: Option<FileStamp>,
     cancel: Option<&CancelToken>,
 ) -> io::Result<Observation> {
     active(cancel)?;
+    if let Some(expected) = expected {
+        FileStamp::verify(&path, Some(&expected))?;
+    }
     let (file, stamp) = open_stamped_file(&path)?.ok_or(io::ErrorKind::NotFound)?;
+    if expected.is_some_and(|want| stamp != want) {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
     let mut reader = (&file).take(stamp.len().saturating_add(1));
     let (mut digest, mut buffer, mut length) = (Context::new(&SHA256), [0; 64 * 1024], 0u64);
     loop {
@@ -1356,6 +1382,55 @@ mod relink_tests {
         );
         assert_eq!(stored.view().entries().count(), 2);
         assert!(LibraryIndex::file(&db, second).unwrap().digest.is_some());
+    }
+
+    #[test]
+    fn verified_file_read_stamped_rejects_replacement_and_accepts_unchanged() {
+        let (_temp, root, profile) = setup();
+        let clip = root.join("clip.mp4");
+        let other = root.join("other.mp4");
+        fs::write(&clip, b"takeA").unwrap();
+        fs::write(&other, b"takeB").unwrap();
+        let mtime = fs::metadata(&clip).unwrap().modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
+        let stamp_a = FileStamp::read(&clip).unwrap().unwrap();
+        let live = CancelToken::new();
+
+        // Normal control: unchanged file with matching open-time stamp succeeds.
+        let ok = VerifiedFile::read_stamped(clip.clone(), stamp_a, &live).unwrap();
+        let mut db = Database::open(&profile).unwrap();
+        let mut idx = LibraryIndex::open(&db).unwrap();
+        let key_a = idx.add(&mut db, ok, &live).unwrap();
+
+        // Counterexample 1: atomic swap with matching size & mtime is rejected.
+        fs::rename(&clip, root.join("orig.mp4")).unwrap();
+        fs::rename(&other, &clip).unwrap();
+        assert_eq!(fs::metadata(&clip).unwrap().modified().unwrap(), mtime);
+        assert!(VerifiedFile::read_stamped(clip.clone(), stamp_a, &live).is_err());
+
+        // Counterexample 2: in-place overwrite is rejected for its prior stamp.
+        let stamp_b = FileStamp::read(&clip).unwrap().unwrap();
+        fs::write(&clip, b"takeC_edited").unwrap();
+        assert!(VerifiedFile::read_stamped(clip.clone(), stamp_b, &live).is_err());
+
+        // Counterexample 3: symlink replacement is rejected (Unix).
+        #[cfg(unix)]
+        {
+            let stamp_c = FileStamp::read(&clip).unwrap().unwrap();
+            fs::remove_file(&clip).unwrap();
+            std::os::unix::fs::symlink(root.join("orig.mp4"), &clip).unwrap();
+            assert!(VerifiedFile::read_stamped(clip.clone(), stamp_c, &live).is_err());
+        }
+
+        // Only the original verified file was ever added to the index.
+        let reopened = LibraryIndex::open(&db).unwrap();
+        assert_eq!(reopened.view().entries().count(), 1);
+        assert!(reopened.view().get(key_a).is_some());
     }
 
     #[test]

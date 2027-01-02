@@ -24,7 +24,7 @@ use iris_app::{
     shortcuts::{Chord, Command, Content, Edit, Gesture, GestureAction, Group, Preview, Scheme},
 };
 use iris_base::rt::CancelToken;
-use iris_data::db::Collection;
+use iris_data::db::{Collection, local_uri_missing};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -139,33 +139,6 @@ fn english_pref(cx: &App) -> bool {
             .is_some_and(|view| view.read(cx).appearance.english());
     }
     preferences::resolved_english(&windows.preferences.language)
-}
-
-fn percent_decode(input: &str) -> Option<String> {
-    let (bytes, mut out, mut i) = (input.as_bytes(), Vec::with_capacity(input.len()), 0);
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
-            out.push(u8::from_str_radix(hex, 16).ok()?);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
-
-fn local_uri_missing(raw: &str) -> bool {
-    let missing =
-        |p: &str| p.starts_with('/') && Path::new(p).is_absolute() && !Path::new(p).exists();
-    match raw.trim().strip_prefix("file://") {
-        Some(rest) => {
-            let p = rest.strip_prefix("localhost").unwrap_or(rest);
-            p.starts_with('/') && percent_decode(p).is_some_and(|d| missing(&d))
-        }
-        None => missing(raw.trim()),
-    }
 }
 
 fn content_meta(content: Content) -> (&'static str, &'static str, &'static str) {
@@ -1385,5 +1358,17 @@ mod tests {
         bridge.set_favorite_local(uri, !removed);
         assert!(bridge.favorites.contains(uri));
         assert_eq!(bridge.bookmarks_count, 1);
+    }
+
+    #[test]
+    fn prune_missing_uses_fail_closed_local_uri_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let live = root.join("live.mkv");
+        let missing = root.join("missing.mkv");
+        std::fs::write(&live, b"ok").unwrap();
+        assert!(!local_uri_missing(live.to_str().unwrap()));
+        assert!(local_uri_missing(missing.to_str().unwrap()));
+        assert!(!local_uri_missing("https://example.invalid/stream.mp4"));
     }
 }

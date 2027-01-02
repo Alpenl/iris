@@ -67,6 +67,7 @@ impl Desktop {
         self.target = None;
         self.known = None;
         self.skip = None;
+        self.clear_open_file();
     }
 
     pub(super) fn begin_progress(
@@ -101,7 +102,10 @@ impl Desktop {
                 media,
                 load: id,
             });
-        if !history_enabled && folder.is_none() && verified.is_none() {
+        let capture_local = self.source_playback.is_none()
+            && !self.reference_mode().preview()
+            && request.path().is_absolute();
+        if !history_enabled && folder.is_none() && verified.is_none() && !capture_local {
             self.start_request(request, window, cx);
             return;
         }
@@ -119,8 +123,16 @@ impl Desktop {
                 })),
                 (false, _) => Ok(None),
                 (_, None) => {
-                    crate::library::resolve_position(&client, path, worker_cancel.clone()).await
+                    crate::library::resolve_position(&client, path.clone(), worker_cancel.clone())
+                        .await
                 }
+            };
+            let open_stamp = match &identity {
+                Ok(Some(pos)) if pos.stamp.is_some() => pos.stamp,
+                _ if capture_local && !worker_cancel.is_cancelled() => {
+                    crate::library::open_stamp(&path)
+                }
+                _ => None,
             };
             let rule = match folder {
                 Some(folder) if !worker_cancel.is_cancelled() => {
@@ -128,10 +140,10 @@ impl Desktop {
                 }
                 _ => Ok(None),
             };
-            (identity, rule)
+            (identity, open_stamp, rule)
         });
         cx.spawn_in(window, async move |view, cx| {
-            let (result, rules) = identity.await;
+            let (result, open_stamp, rules) = identity.await;
             let snapshot = rules.as_ref().ok().copied().flatten();
             if cancel.is_cancelled() {
                 return;
@@ -176,7 +188,8 @@ impl Desktop {
                 .ok()
                 .copied()
                 .flatten()
-                .and_then(|r| r.stamp);
+                .and_then(|r| r.stamp)
+                .or(open_stamp);
             let current = if let Some(stamp) = stamp {
                 let path = request.path().to_owned();
                 let stop = cancel.clone();
@@ -186,7 +199,7 @@ impl Desktop {
                     })
                     .await
             } else {
-                true
+                !capture_local
             };
             let _ = view.update_in(cx, |view, window, cx| {
                 if cancel.is_cancelled()
@@ -249,6 +262,9 @@ impl Desktop {
                     );
                 } else if rules.is_err() && view.message.is_none() {
                     view.message = Some("无法读取本目录的跳过设置，本次保留原记录");
+                }
+                if capture_local && let Some(stamp) = stamp {
+                    view.remember_open_file(id, request.path().to_owned(), stamp);
                 }
                 view.start_request(request, window, cx);
             });
