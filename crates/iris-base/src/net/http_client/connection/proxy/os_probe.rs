@@ -3,10 +3,12 @@
 
 use super::{HttpCancel, OsProxySnapshot, parse_proxy_endpoint};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+#[cfg(target_os = "macos")]
+use std::time::Duration;
+use std::time::Instant;
 
-#[cfg(any(target_os = "macos", test))]
-pub(super) const MACOS_SCUTIL_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "macos")]
+const MACOS_SCUTIL_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(target_os = "macos")]
 const MAX_SCUTIL_OUTPUT_BYTES: usize = 64 * 1024;
 #[cfg(target_os = "macos")]
@@ -25,6 +27,9 @@ pub(super) fn probe_os_system_proxy(
 ) -> OsProbeOutcome {
     if cancel.is_cancelled() {
         return OsProbeOutcome::Cancelled;
+    }
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        return OsProbeOutcome::TimedOut;
     }
     #[cfg(target_os = "macos")]
     {
@@ -45,17 +50,14 @@ pub(super) fn probe_os_system_proxy(
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = deadline;
         OsProbeOutcome::Ready(Arc::new(probe_windows_registry().unwrap_or_default()))
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = deadline;
         OsProbeOutcome::Ready(Arc::new(probe_linux_kioslaverc().unwrap_or_default()))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        let _ = deadline;
         OsProbeOutcome::Ready(Arc::new(OsProxySnapshot::default()))
     }
 }
