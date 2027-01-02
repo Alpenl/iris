@@ -557,6 +557,13 @@ class PressureTests(unittest.TestCase):
 
 
 class LinuxPressureTests(unittest.TestCase):
+    def _complete_inventory(self, session="linux-x11"):
+        env = dict(system="linux", architecture="x86_64", session_hint=session,
+                   distribution="ubuntu", os_version="24.04", glibc="2.39",
+                   mpv_files="found-load-untested")
+        env.update({"pkg_config_" + key: "1.2" for key in linux.platform["packages"](session)})
+        return linux.platform["record"](session, env, "0" * 40, False, "2026-01-01T00:00:00Z")
+
     def test_parses_bilingual_media_statistics_and_proc_status(self):
         zh = ("1280 × 720 px\n4.50 秒   1.00×\n窗口接收 45 帧\n每秒接收 10.0 帧\n"
               "丢帧 VO 1 / 解码 0\n音频输出 活跃\n预览队列 活跃 0 / 待处理 2\n"
@@ -573,6 +580,34 @@ class LinuxPressureTests(unittest.TestCase):
         }
         self.assertEqual(linux.parse_stats_text(zh), expected)
         self.assertEqual(linux.parse_stats_text(en), expected)
+        # IR-151: audio-bearing videos include `· 音画差` / `· A/V` sync suffixes.
+        for sample_text, want_audio in (
+            (zh.replace("音频输出 活跃", "音频输出 活跃 · 音画差 -18 ms"), "active"),
+            (zh.replace("音频输出 活跃", "音频输出 未激活 · 音画差 -"), "inactive"),
+            (en.replace("Audio output active", "Audio output active · A/V +12 ms"), "active"),
+            (en.replace("Audio output active", "Audio output inactive · A/V -"), "inactive"),
+        ):
+            with self.subTest(want_audio=want_audio, sample=sample_text):
+                parsed = linux.parse_stats_text(sample_text)
+                self.assertEqual(parsed["audio_output"], want_audio)
+        # Windows STATS_SCRIPT must match the same A/V suffix formats and fail closed when audio line is missing.
+        import re as _re
+        win_audio_match = _re.search(r"elseif \(\$t -cmatch '([^']+)'\)\s*\{\s*\$raw", run.STATS_SCRIPT)
+        self.assertIsNotNone(win_audio_match)
+        win_audio_re = _re.compile(win_audio_match.group(1))
+        for line in (
+            "音频输出 活跃 · 音画差 -18 ms",
+            "音频输出 未激活 · 音画差 -",
+            "音频输出 无音轨",
+            "Audio output active · A/V +12 ms",
+            "Audio output inactive · A/V -",
+            "Audio output none",
+        ):
+            self.assertIsNotNone(win_audio_re.fullmatch(line), line)
+        self.assertIn("$audio = $null", run.STATS_SCRIPT)
+        self.assertIn("$null -eq $audio", run.STATS_SCRIPT)
+        with self.assertRaises(linux.InvalidMeasurement):
+            linux.parse_stats_text(en.replace("Audio output active\n", ""))
         with self.assertRaises(linux.InvalidMeasurement):
             linux.parse_stats_text(en.replace("Active textures 4", "Active textures 9"))
         proc = linux.parse_proc_status("Name:\tiris\nVmRSS:\t   65536 kB\nThreads:\t12\n", 42)
@@ -580,34 +615,203 @@ class LinuxPressureTests(unittest.TestCase):
 
     def test_verifies_x11_and_wayland_receipts_and_rejects_tampering(self):
         for session in ("linux-x11", "linux-wayland"):
-            env = dict(system="linux", architecture="x86_64", session_hint=session,
-                       distribution="ubuntu", os_version="24.04", glibc="2.39",
-                       mpv_files="found-load-untested")
-            env.update({"pkg_config_" + key: "1.2" for key in linux.platform["packages"](session)})
-            inv = linux.platform["record"](session, env, "0" * 40, False, "2026-01-01T00:00:00Z")
-            tel = {
+            inv = self._complete_inventory(session)
+            tel_base = {
                 "received_frames": 20,
                 "dropped_frames": {"vo": 0, "decoder": 0},
                 "audio_output": "none",
                 "worker_backlog": {"active": 0, "pending": 0},
                 "textures": {"total": 1, "stage": 1, "tiles": 0},
             }
+            tel_final = dict(tel_base, received_frames=65)
             res = {"rss_bytes": 50_000_000, "threads": 10, "fds": 30}
             sample = linux.record(
                 inv, "a" * 64, ["1" * 64, "2" * 64, "3" * 64, "4" * 64],
-                {"clock_s": 1.5, "telemetry": tel, "resources": res},
+                {"clock_s": 1.5, "telemetry": tel_base, "resources": res},
                 [{"round": 1, "seek_ms": 40, "photo_switch_ms": 80, "zoom_ack_ms": 30,
-                  "recovery_clock_s": 1.5, "resources": res}],
-                tel, res, True, created_at="2026-01-01T00:00:01Z",
+                  "recovery_clock_s": 7.8, "resources": res}],
+                tel_final, res, True, created_at="2026-01-01T00:00:01Z",
             )
             self.assertEqual(linux.verify(sample)["session"], session)
             self.assertEqual(sample["unmeasured"], ["scheduler_priority", "audio"])
             tampered = dict(sample, profile_released=False)
             with self.assertRaises(linux.InvalidMeasurement):
                 linux.verify(tampered)
+            # IR-149: reject zero-frame and non-advancing received_frames receipts.
+            for bad_base, bad_final in (
+                (dict(tel_base, received_frames=0), dict(tel_base, received_frames=0)),
+                (tel_base, dict(tel_base)),
+            ):
+                with self.assertRaises(linux.InvalidMeasurement):
+                    linux.record(
+                        inv, "a" * 64, ["1" * 64, "2" * 64, "3" * 64, "4" * 64],
+                        {"clock_s": 1.5, "telemetry": bad_base, "resources": res},
+                        [{"round": 1, "seek_ms": 40, "photo_switch_ms": 80, "zoom_ack_ms": 30,
+                          "recovery_clock_s": 7.8, "resources": res}],
+                        bad_final, res, True, created_at="2026-01-01T00:00:01Z",
+                    )
+            # IR-150: reject incomplete Linux platform inventory (missing pkg_config_*).
+            incomplete_env = dict(inv["observed"], pkg_config_vulkan=None)
+            incomplete_inv = linux.platform["record"](
+                session, incomplete_env, "0" * 40, False, "2026-01-01T00:00:00Z"
+            )
+            with self.assertRaises(linux.InvalidMeasurement):
+                linux.record(
+                    incomplete_inv, "a" * 64, ["1" * 64, "2" * 64, "3" * 64, "4" * 64],
+                    {"clock_s": 1.5, "telemetry": tel_base, "resources": res},
+                    [{"round": 1, "seek_ms": 40, "photo_switch_ms": 80, "zoom_ack_ms": 30,
+                      "recovery_clock_s": 7.8, "resources": res}],
+                    tel_final, res, True, created_at="2026-01-01T00:00:01Z",
+                )
         with unittest.mock.patch.object(linux.sys, "platform", "darwin"):
             with self.assertRaises(linux.InvalidMeasurement):
                 linux.capture(Path("iris"), "linux-wayland")
+
+    def test_inventory_at_rejects_incomplete_exit_code_one(self):
+        inv = self._complete_inventory("linux-x11")
+        completed = unittest.mock.Mock(returncode=1, stdout=json.dumps(inv).encode("utf-8"))
+        with unittest.mock.patch.object(linux.subprocess, "run", return_value=completed):
+            with self.assertRaises(linux.InvalidMeasurement):
+                linux.inventory_at(Path("/tmp"), "linux-x11", {})
+        ok = unittest.mock.Mock(returncode=0, stdout=json.dumps(inv).encode("utf-8"))
+        with unittest.mock.patch.object(linux.subprocess, "run", return_value=ok):
+            self.assertEqual(linux.inventory_at(Path("/tmp"), "linux-x11", {})["target"], "linux-x11")
+
+    def test_pressure_probe_uses_snapshot_description_and_toggle_do_action(self):
+        # IR-149: verify PressureProbe never calls nonexistent self.tree() or Value.Text,
+        # reads Accessible.Description, invokes Action.DoAction on TOGGLE, pauses before seek,
+        # cycles through RG/GB/BR photos, and verifies playback clock advances after photo return.
+        self.assertFalse(hasattr(linux.PressureProbe, "tree"))
+        stats_reads = [0]
+        events = []
+
+        class FakeNode:
+            def __init__(self, path, role, aid, desc=""):
+                self.path = path
+                self.role = role
+                self.aid = aid
+                self.description = desc
+
+        stats_text_1 = (
+            "窗口接收 24 帧\n丢帧 VO 0 / 解码 0\n音频输出 活跃 · 音画差 -4 ms\n"
+            "预览队列 活跃 0 / 待处理 0\n活动纹理 1（画面 1 / 缩略图 0）"
+        )
+        stats_text_2 = stats_text_1.replace("24 帧", "88 帧")
+
+        probe = object.__new__(linux.PressureProbe)
+        probe.player = unittest.mock.Mock(pid=4242)
+        probe.display = unittest.mock.Mock()
+        probe.display.visible.return_value = True
+        probe.focus = None
+        stats_visible = [False]
+        current_value = [1.5]
+        slider_node = FakeNode("/slider", linux.ax.SLIDER, "position")
+        palette_btn = FakeNode("/palette", linux.ax.BUTTON, "open-palette")
+        palette_row = FakeNode("/palette-row", linux.ax.BUTTON, "palette-toggle_stats_hud")
+        actual_toggle = FakeNode("/actual", linux.gallery["TOGGLE"], "photo-actual")
+        zoom_btn = FakeNode("/zoom", linux.ax.BUTTON, "photo-zoom")
+        image_node = FakeNode("/image", linux.gallery["IMAGE"], "photo-image")
+        play_btn = FakeNode("/play", linux.ax.BUTTON, "transport")
+
+        def fake_snapshot():
+            nodes = {"/palette-row": palette_row}
+            if stats_visible[0]:
+                desc = stats_text_1 if stats_reads[0] == 0 else stats_text_2
+                nodes["/stats"] = FakeNode("/stats", 0, "media-statistics", desc)
+            return unittest.mock.Mock(nodes=nodes)
+
+        def fake_property(node, iface, prop):
+            # Must NEVER touch nonexistent AT-SPI Value.Text.
+            self.assertFalse(iface == "Value" and prop == "Text")
+            if iface == "Accessible" and prop == "AccessibleId":
+                return node.aid
+            if iface == "Accessible" and prop == "Description":
+                return node.description
+            if iface == "Value" and prop == "CurrentValue":
+                return current_value[0]
+            raise AssertionError(f"unexpected property: {iface}.{prop}")
+
+        def fake_click(node):
+            # Mirror ax.Probe.click: reject non-BUTTON nodes (e.g. TOGGLE).
+            self.assertEqual(node.role, linux.ax.BUTTON)
+            events.append(("click", node.aid))
+            if node is palette_row:
+                stats_visible[0] = not stats_visible[0]
+                if not stats_visible[0]:
+                    stats_reads[0] += 1
+            elif node is play_btn:
+                current_value[0] += 0.3
+
+        def fake_call(node, iface, method, reply, args="()"):
+            events.append(("call", node.aid, iface, method))
+            return True
+
+        def fake_slider(identity, value, write=False):
+            events.append(("slider", identity, value, write))
+            if write:
+                current_value[0] = float(value)
+            return slider_node
+
+        def fake_control(identity, name, role=linux.ax.BUTTON):
+            if identity == "open-palette":
+                return palette_btn
+            if identity == "photo-zoom":
+                return zoom_btn
+            if identity == "transport":
+                return play_btn
+            if identity == "position":
+                return slider_node
+            return FakeNode("/ctrl", role, identity)
+
+        def fake_special(identity, name, role, pressed=None):
+            if identity == "photo-image":
+                return image_node
+            return actual_toggle
+
+        probe.snapshot = fake_snapshot
+        probe.property = fake_property
+        probe.click = fake_click
+        probe.call = fake_call
+        probe.guard = lambda node=None: None
+        probe.wait = lambda step, fn: fn()
+        probe.pause = lambda: events.append(("pause",))
+        probe.slider = fake_slider
+        probe.control = fake_control
+        probe.special = fake_special
+        probe.key = lambda *k: events.append(("key", *k))
+        probe.retired = lambda node: events.append(("retired", node.aid))
+        probe.shutdown = lambda: events.append(("shutdown",))
+
+        seen_photos = []
+
+        def fake_photo_visible(display, pair):
+            seen_photos.append(pair)
+            return True
+
+        with (
+            unittest.mock.patch.object(linux, "_photo_visible", side_effect=fake_photo_visible),
+            unittest.mock.patch.object(
+                linux, "sample_process", return_value={"rss_bytes": 10_000, "threads": 4, "fds": 12}
+            ),
+        ):
+            baseline, results, final_tel, _ = probe.exercise(3)
+
+        self.assertEqual(events[0], ("pause",))
+        self.assertEqual(seen_photos, ["RG", "GB", "BR"])
+        self.assertEqual(len(results), 3)
+        self.assertEqual(baseline["telemetry"]["received_frames"], 24)
+        self.assertEqual(final_tel["received_frames"], 88)
+        self.assertIn(("call", "photo-actual", "Action", "DoAction"), events)
+        self.assertIn(("shutdown",), events)
+
+    def test_require_ordinary_binary_rejects_devtools_build(self):
+        devtools = unittest.mock.Mock(returncode=0, stderr="")
+        with unittest.mock.patch.object(linux.subprocess, "run", return_value=devtools):
+            with self.assertRaises(linux.InvalidMeasurement):
+                linux._require_ordinary_binary(Path("/bin/iris"), Path("/tmp"), {})
+        ordinary = unittest.mock.Mock(returncode=2, stderr="usage: iris [options]\n")
+        with unittest.mock.patch.object(linux.subprocess, "run", return_value=ordinary):
+            linux._require_ordinary_binary(Path("/bin/iris"), Path("/tmp"), {})
 
 
 if __name__ == "__main__":

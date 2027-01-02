@@ -29,8 +29,9 @@ def make_clip(path: Path) -> None:
     subprocess.run(command, check=True, timeout=30, stdout=subprocess.DEVNULL)
 
 
-def validate(returncode: int, output: str, diagnostics: str, profile: Path, mode: str | None = None) -> None:
-    if returncode or "iris-probe failed:" in diagnostics or "iris-next-dev:" in diagnostics:
+def validate(returncode: int, output: str, diagnostics: str, profile: Path, mode: str | None = None) -> str:
+    combined = output + "\n" + diagnostics
+    if returncode or "iris-probe failed:" in combined or "iris-next-dev:" in combined:
         raise RuntimeError(f"video probe failed (exit {returncode})")
     if any(profile.glob("iris-next-dev-*")):
         raise RuntimeError("unreleased temporary profile")
@@ -38,13 +39,21 @@ def validate(returncode: int, output: str, diagnostics: str, profile: Path, mode
             if row.startswith("iris-probe: ") and not row.startswith("iris-probe: tick ")]
     outputs = [row for row in rows if row.startswith("output ")]
     if mode is None or mode == "release":
-        if outputs not in (["output iosurface"] * 2, ["output software"] * 2):
+        if outputs == ["output software"] * 2:
+            raise RuntimeError(
+                "unexpected software fallback; pass --require-software to verify software output explicitly"
+            )
+        if outputs != ["output iosurface"] * 2:
             raise RuntimeError("unexpected or inconsistent video backend")
+        backend = "iosurface"
     elif mode == "loss":
         if outputs != ["output iosurface", "output software"]:
             raise RuntimeError("missing native-to-software recovery")
+        backend = "iosurface -> software"
     elif mode not in ("iosurface", "software") or outputs != ["output " + mode] * 2:
         raise RuntimeError("wrong video backend")
+    else:
+        backend = mode
     expected = ["created", "red", "orientation", outputs[0], "AXButton pressed", "paused once", "AX volume 37",
                 "slider drag isolated", "AX position 3 to 1.5",
                 "default speed 120 reset 100", "audio 2/2 speed 120 volume 37 seek +5", "AX modal", "overlay", "native composition committed and AX text verified", "blue", "orientation",
@@ -81,6 +90,7 @@ def validate(returncode: int, output: str, diagnostics: str, profile: Path, mode
                 raise RuntimeError(f"incorrect {name} sample")
         elif row != name:
             raise RuntimeError(f"expected {name}")
+    return backend
 
 
 def last_milestone(output: bytes | None) -> str:
@@ -124,8 +134,8 @@ def run(binary: Path, mode: str | None = None) -> None:
         for line in (result.stdout + "\n" + result.stderr).splitlines():
             if line.startswith(("iris-probe:", "iris-probe failed:", "iris-next-dev:")):
                 print(line)
-        validate(result.returncode, result.stdout, result.stderr, home, mode)
-        print(f"Verified macOS synthetic H.264 window and cleanup in {elapsed:.2f}s")
+        backend = validate(result.returncode, result.stdout, result.stderr, home, mode)
+        print(f"Verified macOS synthetic H.264 window ({backend}) and cleanup in {elapsed:.2f}s")
 
 
 if __name__ == "__main__":

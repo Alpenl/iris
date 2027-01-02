@@ -675,7 +675,7 @@ STATS_SCRIPT = r"""
     Assert-Owner $live $node
     $val = $node.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).Current.Value
     Toggle-StatsHud $false
-    $received = $null; $vo = '-'; $dec = '-'; $audio = 'none'
+    $received = $null; $vo = '-'; $dec = '-'; $audio = $null
     $qa = $null; $qp = $null; $tt = $null; $ts = $null; $tk = $null
     foreach ($line in ($val -split "`r?`n")) {
         $t = $line.Trim()
@@ -684,7 +684,7 @@ STATS_SCRIPT = r"""
         } elseif ($t -cmatch '^(?:丢帧 VO ([0-9]+|-) / 解码 ([0-9]+|-)|Dropped VO ([0-9]+|-) / decoder ([0-9]+|-))$') {
             $vo = if ($Matches[1]) { $Matches[1] } else { $Matches[3] }
             $dec = if ($Matches[2]) { $Matches[2] } else { $Matches[4] }
-        } elseif ($t -cmatch '^(?:音频输出 (活跃|未激活|无音轨)|Audio output (active|inactive|none))$') {
+        } elseif ($t -cmatch '^(?:音频输出 (活跃|未激活|无音轨)(?: · 音画差 (?:[+-][0-9]+ ms|-))?|Audio output (active|inactive|none)(?: · A/V (?:[+-][0-9]+ ms|-))?)$') {
             $raw = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
             $audio = switch ($raw) { '活跃' { 'active' } '未激活' { 'inactive' } '无音轨' { 'none' } default { $raw } }
         } elseif ($t -cmatch '^(?:预览队列 活跃 ([0-9]+) / 待处理 ([0-9]+)|Preview queue active ([0-9]+) / pending ([0-9]+))$') {
@@ -696,7 +696,7 @@ STATS_SCRIPT = r"""
             $tk = if ($Matches[3]) { $Matches[3] } else { $Matches[6] }
         }
     }
-    if ($null -eq $received -or $null -eq $qa -or $null -eq $tt) { throw 'incomplete media statistics' }
+    if ($null -eq $received -or $null -eq $audio -or $null -eq $qa -or $null -eq $tt) { throw 'incomplete media statistics' }
     [Console]::WriteLine(('stats {0} {1} {2} {3} {4} {5} {6} {7} {8} {9} {10}' -f
         $player.Id, $live.ToInt64(), $received, $vo, $dec, $audio, $qa, $qp, $tt, $ts, $tk))
 """

@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
 try:
     from probe_linux_atspi import accessibility_address
     from probe_linux_session import Bus, desktop
-    from probe_native_window import environment
+    from probe_native_window import environment, linux_player_environment
     from probe_profile_uia import _command
 finally:
     del sys.path[0]
@@ -109,7 +109,7 @@ def validate(status, output, diagnostics):
 
 
 @contextmanager
-def session_env(root, session):
+def session_env(root, session, binary=None):
     if session.startswith("linux-"):
         with phase("Linux desktop"), desktop(root, session) as (_, env):
             # Turn on accessibility only for the disposable session. Hold the
@@ -118,6 +118,9 @@ def session_env(root, session):
                 if not env.get("DBUS_SESSION_BUS_ADDRESS"):
                     raise TrialFailure("Gallery Linux accessibility bus unavailable")
                 with closing(Bus(accessibility_address(env["DBUS_SESSION_BUS_ADDRESS"]))):
+                    if binary is not None:
+                        with phase("Linux library environment"):
+                            env = linux_player_environment(binary, env, os.environ.get("MPV_LIB_DIR"))
                     yield env
     else:
         yield environment(session, root, os.environ)
@@ -256,7 +259,7 @@ def run(binary, session):
     temp_dir = "/tmp" if sys.platform == "linux" else None
     with phase("temporary directory"), tempfile.TemporaryDirectory(prefix="iris-faults-", dir=temp_dir) as temp:
         root = Path(temp).resolve()
-        with session_env(root, session) as env:
+        with session_env(root, session, binary) as env:
             if session == "windows":
                 return windows(binary, root, env)
             with phase("launch or execution"):

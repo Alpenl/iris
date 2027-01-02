@@ -41,7 +41,7 @@ MANUAL = (
     "M0-3c_evidence", "M0-3d_evidence",
 )
 VERSION = r"[0-9]{1,6}(?:\.[0-9]{1,6}){0,4}"
-MODEL = r"(?:Mac(?:Book(?:Air|Pro)?|mini|Pro|Studio)?|iMac(?:Pro)?)[0-9]{1,3},[0-9]{1,3}"
+MODEL = r"(?:(?:Virtual)?Mac(?:Book(?:Air|Pro)?|mini|Pro|Studio)?|iMac(?:Pro)?)[0-9]{1,3},[0-9]{1,3}"
 DISTROS = r"ubuntu|debian|fedora|arch|rhel|opensuse-(?:leap|tumbleweed)|linuxmint|alpine"
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -148,11 +148,9 @@ def record(target, data, commit, dirty, captured):
 
 def complete(sample):
     data = sample["observed"]
-    if not sample["commit"] or not data["os_version"] or data["mpv_files"] != "found-load-untested":
+    if not sample["commit"] or data["mpv_files"] != "found-load-untested" or not all(data.values()):
         return False
-    if data["system"] == "linux":
-        return all(data.values())
-    return sample["sdk"]["state"] == "recipe-matches-pin-only"
+    return data["system"] == "linux" or sample["sdk"]["state"] == "recipe-matches-pin-only"
 
 
 def unique(pairs):

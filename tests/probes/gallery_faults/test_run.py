@@ -147,6 +147,25 @@ class ReportTests(unittest.TestCase):
         self.assertIn("0xc0000139", detail)
         self.assertIn("6/6", detail)
 
+    def test_linux_session_applies_linux_player_environment_for_mpv_lib_dir(self):
+        from contextlib import nullcontext
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            binary = root / "ui_gallery"
+            binary.write_bytes(b"elf")
+            base_env = {"DISPLAY": ":99", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/bus"}
+            enriched = dict(base_env, LD_LIBRARY_PATH="/opt/mpv/lib")
+            with (
+                patch.dict(run.os.environ, {"MPV_LIB_DIR": "/opt/mpv/lib"}, clear=False),
+                patch.object(run, "desktop", return_value=nullcontext((None, base_env))),
+                patch.object(run, "accessibility_address", return_value="unix:path=/tmp/a11y"),
+                patch.object(run, "Bus", return_value=Mock(close=Mock())),
+                patch.object(run, "linux_player_environment", return_value=enriched) as player_env,
+            ):
+                with run.session_env(root, "linux-x11", binary) as env:
+                    self.assertEqual(env["LD_LIBRARY_PATH"], "/opt/mpv/lib")
+            player_env.assert_called_once_with(binary, base_env, "/opt/mpv/lib")
+
     def test_windows_launch_errors_do_not_start_uia_or_leak_the_argv(self):
         error = OSError(5, "private")
         error.winerror = 193

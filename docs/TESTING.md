@@ -198,7 +198,7 @@ cargo test --locked --offline -p iris --bin iris -- ui::study::transcription:: p
 
 从[产品功能组](FEATURES.md)定位受影响的用户操作，跨模块场景从[架构验收](ARCHITECTURE-ACCEPTANCE.md)进入。例如 `M0-1a` 的实施范围、依赖关系查任务书，独立预期、结果和复现证据查验收表。此处不复制签收状态。
 
-变更治理使用[四组离线检查](GOVERNANCE.md#本地检查)。在内存或临时目录试验整行豁免、双表删复验、调小环境、冒用回执、自批、候选替换和公开文案漂移。后继提交的有效性、站点缓存和用户已写入时的恢复按[演练要求](RECOVERY.md#演练退出)另做。全跳过不得算成功，有跳过须逐项说明。
+变更治理使用[五组离线检查与证据历史审计](GOVERNANCE.md#本地检查)（含 `test_iris_evidence.py` 与 `python3 -B scripts/dev.py evidence audit`）。在内存或临时目录试验整行豁免、双表删复验、调小环境、冒用回执、自批、候选替换和公开文案漂移。后继提交的有效性、站点缓存和用户已写入时的恢复按[演练要求](RECOVERY.md#演练退出)另做。全跳过不得算成功，有跳过须逐项说明。
 
 | 查阅入口 | 最关心的问题 |
 | --- | --- |
@@ -1671,16 +1671,16 @@ python3 -B scripts/build-official-plugins.py --check --output Resources/Plugins
 
 仓库严格区分以下三类测试，不互相替代：
 
-1. **确定性语料回放**：`crates/iris-plugin-host/src/tests/fuzz.rs` 通过单一发现入口同时遍历 `crates/iris-plugin-host/tests/corpus/plugin-v2/` 与 `fuzz/corpus/{hls,range,http_head,chunked}/`（目录布局兼容 `cargo-fuzz`，两处种子不重复），并在测试外层设置单一总看门狗（回放前将当前用例标识写入原子变量，超时打印用例标识并调用 `std::process::abort()` 终止进程）。同时使用 `fuzz/corpus/hls/` 固化 `iris-core`（`playlist.rs`）与 `iris-plugin-host`（`hls_parse.rs`）在「接受/拒绝」与「提取 URI 列表」上的差分基线，供 `R-06` 合并语法时逐项对照。
-2. **有界确定性 PRNG 变异**：在同一测试目标内按 `IRIS_FUZZ_SEED`（默认 `0x495249535632`）与 `IRIS_FUZZ_ITERATIONS`（默认 `2000`，上限 `20_000_000`）对全部种子做有界确定性字节变异回放。
+1. **确定性语料回放**：`crates/iris-base/src/net/fuzz_net.rs` 的单元测试在每次 `iris-base` 测试运行时遍历 `fuzz/corpus/{chunked,hls,http_head,range}/` 全部 30 份语料（目录布局兼容 `cargo-fuzz`），逐项喂入 `fuzz_net::exercise`（按 `parse_lines` 抽取 HLS 标签值与段 URI 驱动内层属性/标量/URL 解析器）并核对关键接受/拒绝分支。
+2. **有界确定性 PRNG 变异**：在同一测试模块内按 `IRIS_FUZZ_SEED`（默认 `0x495249535632`）与 `IRIS_FUZZ_ITERATIONS`（默认 `2000`，上限 `20_000_000`）对全部语料种子做有界确定性字节变异回放。
 3. **覆盖率引导的持续 fuzz**：需要独立插桩工具链与常驻战役，归入下方「遗留验收」表（`L-02`）在首发 `0.1.0` 前执行。
 
 ```bash
-# 运行确定性语料回放、HLS 差分基线、看门狗死循环自检与默认 2000 轮有界变异
-cargo test --locked -p iris-plugin-host --lib tests::fuzz:: -- --nocapture
+# 运行确定性语料回放、解析分支校验与默认 2000 轮有界变异
+cargo test --locked -p iris-base --lib net::fuzz_net::tests:: -- --nocapture
 
 # 加大有界变异轮数（例如 100,000 轮）
-IRIS_FUZZ_ITERATIONS=100000 cargo test --release --locked -p iris-plugin-host --lib tests::fuzz:: -- --nocapture
+IRIS_FUZZ_ITERATIONS=100000 cargo test --release --locked -p iris-base --lib net::fuzz_net::tests:: -- --nocapture
 ```
 
 ### 回环 Relay 合成吞吐基线
@@ -1733,7 +1733,7 @@ cargo test --release --locked -p iris-plugin-host --lib stream::tests::bench::lo
 | 编号 | 验收项目 | 来源 Issue | 当前状态与已落地基础 | 触发条件 | 负责角色 | 完成证据要求 |
 |---|---|---|---|---|---|---|
 | `L-01` | 架构文档 `A01`–`A15` 逐项版本、夹具与实测证据汇总归档 | #2、#9 | `A01`–`A14` 单测与契约测试已随 `#3`–`#9` 合入 `main`（`A09` 长直播滚动在 `R-07` 补齐）；尚缺统一发版归档矩阵 | 首发 `0.1.0` 正式发版前 | 发布负责人 / 插件运行时维护者 | 在文档或发行验收报告中为 `A01`–`A15` 逐项填写锁定提交 SHA、复现命令/夹具、测试平台与真实输出摘要 |
-| `L-02` | 覆盖率引导的持续 fuzz 战役（ABI、包解码、URL/HTTP 头、HLS 清单、`Range`） | #2、#9 | 确定性语料目录 `fuzz/corpus/` 与有界变异回放已由 `R-01` 落地并每次 CI 运行；未启常驻覆盖率引导战役 | 首发 `0.1.0` 正式发版前，或修改零信任解析器边界时 | 安全与网络/宿主维护者 | 使用 `cargo-fuzz` / LibFuzzer 对各解析目标执行持续语料战役，零崩溃/零内存越界/零超时，并将最小化新边界语料沉淀回 `fuzz/corpus/` |
+| `L-02` | 覆盖率引导的持续 fuzz 战役（ABI、包解码、URL/HTTP 头、HLS 清单、`Range`） | #2、#9 | 确定性语料目录 `fuzz/corpus/` 与有界变异回放已由 `crates/iris-base/src/net/fuzz_net.rs` 挂载并在每次 `iris-base` CI 测试运行；未启常驻覆盖率引导战役 | 首发 `0.1.0` 正式发版前，或修改零信任解析器边界时 | 安全与网络/宿主维护者 | 使用 `cargo-fuzz` / LibFuzzer 对各解析目标执行持续语料战役，零崩溃/零内存越界/零超时，并将最小化新边界语料沉淀回 `fuzz/corpus/` |
 | `L-03` | 跨平台构建、包发现、`pulley64` 编译/实例化与整机性能基线报告（`A15`） | #2、#9 | Windows x64 下 `pulley64` 编译/实例化/峰值工作集 p50/p95 已记录于 `PLUGIN_V2_DECISIONS.md` §3.1.1；缺 macOS Intel/ARM64 与多平台完整发版性能矩阵 | 首发 `0.1.0` 正式发版前 | 发布负责人 / 平台维护者 | 在 macOS ARM64、macOS Intel、Windows x64 固定设备与固定素材上记录包发现、签名/安装、冷/热启动、编译/实例化、CPU、峰值 RSS、帧时间与回收时间的 p50/p95 实测表（未测平台保留待验，不得标为通过） |
 | `L-04` | 受控网络 10 分钟持续供给吞吐（≥ 1.25× 峰值码率）、内存与下溢实测（`A15` 传输项） | #6 | 本地回环 `64 MiB × 5` 合成吞吐基线已由 `R-01` 建立并在 `R-07` 复核；缺 10 分钟长时高码率整机供给记录 | 首发 `0.1.0` 正式发版前 | 传输与播放核心维护者 | 固定 4K 素材哈希与可控延迟回放夹具连续运行 10 分钟，记录供给速率与素材峰值码率比值、内存曲线及零管道下溢日志（严格区分目标阈值与实测值） |
 | `L-05` | 视口时间窗口叠层高刷帧时间与 CPU 开销实测（`A15` 叠层项） | #8 | 10,000 cue / `4 MiB` 窗口分页与暂停停刷逻辑已合入；缺固定设备 60/120Hz 帧时间分离实测 | 首发 `0.1.0` 正式发版前 | UI 与图形渲染维护者 | 在固定 macOS / Windows 设备上测量满载叠层播放与暂停态帧时间 p50/p95 及 CPU 占用，独立区分叠层动画重绘与其他 UI 唤醒 |

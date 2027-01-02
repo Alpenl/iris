@@ -128,6 +128,9 @@ class TransportTests(unittest.TestCase):
 class ReceiptPublicationTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        stub = self.root / "crates/iris-app/tests/player_scoped_plugin.rs"
+        stub.parent.mkdir(parents=True)
+        stub.write_text("// stub for offline receipt tests\n", encoding="utf-8")
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.enterContext(contextlib.redirect_stderr(io.StringIO()))
         self.enterContext(patch.dict(os.environ, GITHUB_ACTIONS="false"))
@@ -220,10 +223,10 @@ class ReceiptPublicationTests(unittest.TestCase):
         probe = {"streams": [{"codec_type": "video", "width": 3840, "height": 2160,
                               "codec_name": "h264", "r_frame_rate": "24/1"}],
                  "packets": [{"dts_time": "0", "size": "4"}], "format": {"filename": "private"}}
-        payload = {"samples": [{"bytes": 6, "fetch_ms": 500, "bytes_per_second": 12, "deadline_missed": False}],
+        payload = {"samples": [{"bytes": 6, "fetch_ms": 500, "bytes_per_second": 12, "deadline_missed": False}] * 500,
                    "elapsed_seconds": 600, "debug": False, "scope": "transport", "cleanup_ms": 1,
-                   "sampled_host_ledger_bytes": 1, "target_bytes_per_second": 5, "total_bytes": 6,
-                   "paced_bytes_per_second": 0.01, "deadline_misses": 0}
+                   "sampled_host_ledger_bytes": 1, "target_bytes_per_second": 5, "total_bytes": 3000,
+                   "paced_bytes_per_second": 5.0, "deadline_misses": 0}
         log = ("running 1 test\nIRIS_V2_TRANSPORT_RECEIPT=" + json.dumps(payload)
                + f"\ntest {transport.TRANSPORT_TEST} ... ok\n"
                + "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 600.00s\n")
