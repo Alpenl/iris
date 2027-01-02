@@ -69,7 +69,105 @@ fn catalog_title(name: &str, count: usize, a: Appearance) -> String {
     format!("{name} · {count} {unit}")
 }
 
+/// Snapshot of a live playlist row captured when binding or opening its
+/// context menu. Revalidate against the live `View` before opening or
+/// executing an action so pending jobs, remounts, list edits, or page
+/// switches cannot act on a different track at the same index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ui) struct PlaylistMenuTarget {
+    mount_id: u64,
+    scope: Scope,
+    version: ListVersion,
+    row: RowId,
+    index: usize,
+    media: MediaKey,
+}
+
+impl PlaylistMenuTarget {
+    pub(in crate::ui) fn session(&self) -> u64 {
+        self.scope.session
+    }
+
+    pub(in crate::ui) fn media(&self) -> MediaKey {
+        self.media
+    }
+}
+
+fn capture_playlist_menu_target(
+    mount_id: u64,
+    scope: Scope,
+    page: &Page,
+    busy: bool,
+    index: usize,
+) -> Option<(PlaylistMenuTarget, (bool, bool))> {
+    if busy {
+        return None;
+    }
+    let Page::List(store) = page else {
+        return None;
+    };
+    let list = store.list();
+    let rows = list.rows();
+    let row = rows.get(index)?;
+    Some((
+        PlaylistMenuTarget {
+            mount_id,
+            scope,
+            version: list.version(),
+            row: row.id,
+            index,
+            media: row.track.media,
+        },
+        (index > 0, index + 1 < rows.len()),
+    ))
+}
+
+fn validate_playlist_menu_target(
+    target: &PlaylistMenuTarget,
+    mount_id: u64,
+    scope: Scope,
+    page: &Page,
+    busy: bool,
+) -> Option<usize> {
+    if busy || target.mount_id != mount_id || target.scope != scope {
+        return None;
+    }
+    let Page::List(store) = page else {
+        return None;
+    };
+    let list = store.list();
+    if list.version() != target.version {
+        return None;
+    }
+    let row = list.rows().get(target.index)?;
+    (row.id == target.row && row.track.media == target.media).then_some(target.index)
+}
+
 impl View {
+    fn menu_busy(&self) -> bool {
+        self.pending.is_some() || self.review.is_some() || self.name.is_some()
+    }
+
+    fn menu_target(&self, index: usize) -> Option<(PlaylistMenuTarget, (bool, bool))> {
+        capture_playlist_menu_target(
+            self.mount.id(),
+            self.scope,
+            &self.page,
+            self.menu_busy(),
+            index,
+        )
+    }
+
+    pub(super) fn validate_menu_target(&self, target: &PlaylistMenuTarget) -> Option<usize> {
+        validate_playlist_menu_target(
+            target,
+            self.mount.id(),
+            self.scope,
+            &self.page,
+            self.menu_busy(),
+        )
+    }
+
     fn list_row_state<'a>(
         &self,
         store: &'a iris_data::playlist::PlaylistStore,
@@ -174,20 +272,7 @@ impl View {
                     .child(kit::facts(tags, t))
             }
         };
-        let row_ctx = match &self.page {
-            Page::List(store) => {
-                let rows = store.list().rows();
-                rows.get(index).map(|r| {
-                    (
-                        self.scope.session,
-                        r.track.media,
-                        index > 0,
-                        index + 1 < rows.len(),
-                    )
-                })
-            }
-            Page::Catalog(_) => None,
-        };
+        let row_ctx = self.menu_target(index);
         Some(
             listbox_option(
                 ListOptionSpec {
@@ -210,15 +295,19 @@ impl View {
             )
             .items_center()
             .child(row_body)
-            .when_some(row_ctx, |el, (session, media, can_up, can_down)| {
+            .when_some(row_ctx, |el, (target, reorder)| {
                 el.on_mouse_down(
                     gpui::MouseButton::Right,
                     cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                        let path = view.playlist_row_path(session, media);
+                        let Some(live_index) = view.gallery.validate_playlist_menu_target(&target)
+                        else {
+                            return;
+                        };
+                        let path = view.playlist_row_path(target.session(), target.media());
                         view.open_playlist_row_menu(
-                            index,
+                            live_index,
                             path,
-                            (can_up, can_down),
+                            reorder,
                             event.position,
                             window,
                             cx,
@@ -510,5 +599,91 @@ mod tests {
         assert_eq!(catalog_title(name, 2, en), "片单 ⭐ · 2 items");
         assert_eq!(catalog_title(name, 0, en), "片单 ⭐ · 0 items");
         assert_eq!(catalog_title(name, 1, zh), "片单 ⭐ · 1 项");
+    }
+
+    #[test]
+    fn ir047_playlist_menu_target_rejects_pending_remount_reorder_catalog_and_scope_drift() {
+        use iris_app::resume::{ContentId, ContentRevision, ProfileId};
+        use iris_data::{Profile, ProfileMode, db::Database, playlist::PlaylistStore};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let profile = Profile::open(&root, ProfileMode::Normal).unwrap();
+        let mut db = Database::open(&profile).unwrap();
+        let scope = Scope {
+            profile: db.profile_id(),
+            session: db.session_id(),
+        };
+        let mk = |content| MediaKey {
+            profile: ProfileId(scope.profile),
+            content: ContentId(content),
+            revision: ContentRevision(1),
+        };
+        let first = mk(1);
+        let second = mk(2);
+        let store = PlaylistStore::create(
+            &mut db,
+            "Queue".into(),
+            vec![Track::from(first), Track::from(second)],
+        )
+        .unwrap();
+        let list_id = store.list().version().id;
+        let mount = Mount::default();
+        let page = Page::List(store);
+
+        // Counterexample 1: pending/review/name busy state blocks menu capture.
+        assert!(capture_playlist_menu_target(mount.id(), scope, &page, true, 0).is_none());
+
+        // Normal control: capture & validate live row 0 and row 1.
+        let (target0, reorder0) =
+            capture_playlist_menu_target(mount.id(), scope, &page, false, 0).unwrap();
+        assert_eq!(reorder0, (false, true));
+        assert_eq!(
+            validate_playlist_menu_target(&target0, mount.id(), scope, &page, false),
+            Some(0)
+        );
+        let (target1, reorder1) =
+            capture_playlist_menu_target(mount.id(), scope, &page, false, 1).unwrap();
+        assert_eq!(reorder1, (true, false));
+        assert_eq!(
+            validate_playlist_menu_target(&target1, mount.id(), scope, &page, false),
+            Some(1)
+        );
+
+        // Counterexample 2: pending async job arriving after menu opened invalidates target.
+        assert!(validate_playlist_menu_target(&target0, mount.id(), scope, &page, true).is_none());
+
+        // Counterexample 3: remounting the list invalidates target even with same rows.
+        let remount = Mount::default();
+        assert!(
+            validate_playlist_menu_target(&target0, remount.id(), scope, &page, false).is_none()
+        );
+
+        // Counterexample 4: reordering the playlist changes ListVersion & RowId at index 0.
+        let mut edited = PlaylistStore::open(&db, list_id).unwrap().unwrap();
+        let row0_id = edited.list().rows()[0].id;
+        let sel1 = edited.list().select(1).unwrap();
+        edited
+            .edit(&mut db, |list| list.move_before(sel1, Some(row0_id)))
+            .unwrap();
+        let reordered_page = Page::List(edited);
+        assert!(
+            validate_playlist_menu_target(&target0, mount.id(), scope, &reordered_page, false)
+                .is_none()
+        );
+
+        // Counterexample 5: switching back to Page::Catalog or changing session invalidates target.
+        let catalog = Page::Catalog(Vec::new());
+        assert!(
+            validate_playlist_menu_target(&target0, mount.id(), scope, &catalog, false).is_none()
+        );
+        let other_scope = Scope {
+            session: scope.session + 1,
+            ..scope
+        };
+        assert!(
+            validate_playlist_menu_target(&target0, mount.id(), other_scope, &page, false)
+                .is_none()
+        );
     }
 }

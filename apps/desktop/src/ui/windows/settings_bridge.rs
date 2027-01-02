@@ -26,7 +26,7 @@ use iris_app::{
 use iris_base::rt::CancelToken;
 use iris_data::db::{Collection, local_uri_missing};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 
@@ -92,6 +92,13 @@ fn editor(cx: &mut App) -> Option<&mut ShortcutEditor> {
     Some(&mut cx.global_mut::<Windows>().settings.as_mut()?.editor)
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct FavoriteFlight {
+    latest: u64,
+    confirmed: u64,
+    in_flight: usize,
+}
+
 /// Only normal windows use the persistent profile. Private and safe windows
 /// may share this process but must not read the cached path or record counts.
 #[derive(Default)]
@@ -103,6 +110,9 @@ pub(super) struct BridgeState {
     pub(super) progress_count: usize,
     pub(super) bookmarks_count: usize,
     pub(super) favorites: BTreeSet<String>,
+    favorite_confirmed: BTreeSet<String>,
+    favorite_flights: HashMap<String, FavoriteFlight>,
+    favorite_seq: u64,
     keyboard: keyboard::Store,
     pub(super) profile_root: Option<PathBuf>,
     pub(super) counts_loaded: bool,
@@ -125,19 +135,75 @@ impl BridgeState {
         }
     }
 
-    fn apply_favorite_toggle(&mut self, uri: &str) -> bool {
+    fn toggle_favorite_local_only(&mut self, uri: &str) -> bool {
         let next = !self.favorites.contains(uri);
         self.set_favorite_local(uri, next);
+        Self::set_in_set(&mut self.favorite_confirmed, uri, next);
         next
     }
 
-    fn set_favorite_local(&mut self, uri: &str, active: bool) {
-        if active {
-            self.favorites.insert(uri.to_owned());
-        } else {
-            self.favorites.remove(uri);
+    fn apply_favorite_toggle(&mut self, uri: &str) -> (bool, u64) {
+        self.favorite_seq = self.favorite_seq.wrapping_add(1).max(1);
+        let generation = self.favorite_seq;
+        let next = !self.favorites.contains(uri);
+        let flight = self.favorite_flights.entry(uri.to_owned()).or_default();
+        flight.latest = generation;
+        flight.in_flight += 1;
+        self.set_favorite_local(uri, next);
+        (next, generation)
+    }
+
+    fn finish_favorite_toggle(&mut self, uri: &str, generation: u64, next: bool, ok: bool) -> bool {
+        let Some(flight) = self.favorite_flights.get_mut(uri) else {
+            return false;
+        };
+        flight.in_flight = flight.in_flight.saturating_sub(1);
+        if ok && generation > flight.confirmed {
+            flight.confirmed = generation;
+            Self::set_in_set(&mut self.favorite_confirmed, uri, next);
+        }
+        let should_reconcile = flight.in_flight == 0 || (!ok && generation == flight.latest);
+        if !should_reconcile {
+            return false;
+        }
+        let truth = self.favorite_confirmed.contains(uri);
+        self.set_favorite_local(uri, truth)
+    }
+
+    fn load_favorites(&mut self, favs: BTreeSet<String>, read_seq: u64) {
+        let newer: Vec<(String, bool, bool)> = self
+            .favorite_flights
+            .iter()
+            .filter(|(_, flight)| flight.latest > read_seq || flight.in_flight > 0)
+            .map(|(uri, _)| {
+                (
+                    uri.clone(),
+                    self.favorites.contains(uri),
+                    self.favorite_confirmed.contains(uri),
+                )
+            })
+            .collect();
+        self.favorite_confirmed = favs.clone();
+        self.favorites = favs;
+        for (uri, optimistic, confirmed) in newer {
+            Self::set_in_set(&mut self.favorites, &uri, optimistic);
+            Self::set_in_set(&mut self.favorite_confirmed, &uri, confirmed);
         }
         self.bookmarks_count = self.favorites.len();
+    }
+
+    fn set_in_set(set: &mut BTreeSet<String>, uri: &str, active: bool) -> bool {
+        if active {
+            set.insert(uri.to_owned())
+        } else {
+            set.remove(uri)
+        }
+    }
+
+    fn set_favorite_local(&mut self, uri: &str, active: bool) -> bool {
+        let changed = Self::set_in_set(&mut self.favorites, uri, active);
+        self.bookmarks_count = self.favorites.len();
+        changed
     }
 }
 
@@ -515,38 +581,67 @@ pub(in crate::ui) fn is_favorite(uri: &str, cx: &App) -> bool {
         .is_some_and(|w| w.bridge.favorites.contains(uri))
 }
 
-fn revert_favorite(mode: startup::Mode, uri: String, next: bool, cx: &mut App) {
-    let windows = cx.global_mut::<Windows>();
-    if windows.quitting {
-        return;
+#[allow(clippy::too_many_arguments)]
+fn complete_favorite(
+    mode: startup::Mode,
+    profile_id: u64,
+    session_id: u64,
+    uri: String,
+    generation: u64,
+    next: bool,
+    ok: bool,
+    cx: &mut App,
+) {
+    let changed = {
+        let windows = cx.global_mut::<Windows>();
+        if windows.quitting
+            || !windows.profile.as_ref().is_some_and(|current| {
+                current.profile_id() == profile_id && current.session_id() == session_id
+            })
+        {
+            return;
+        }
+        windows
+            .bridge
+            .finish_favorite_toggle(&uri, generation, next, ok)
+    };
+    if changed {
+        Windows::sync_settings_for(mode, None, None, cx);
     }
-    windows.bridge.set_favorite_local(&uri, !next);
-    Windows::sync_settings_for(mode, None, None, cx);
 }
 
 pub(in crate::ui) fn toggle_favorite(mode: startup::Mode, uri: String, cx: &mut App) {
     if mode != startup::Mode::Normal {
         return;
     }
-    let (client, next) = {
+    let pending = {
         let windows = cx.global_mut::<Windows>();
-        let next = windows.bridge.apply_favorite_toggle(&uri);
-        (windows.profile.clone(), next)
+        if let Some(client) = windows.profile.clone() {
+            let (next, generation) = windows.bridge.apply_favorite_toggle(&uri);
+            Some((client, next, generation))
+        } else {
+            windows.bridge.toggle_favorite_local_only(&uri);
+            None
+        }
     };
     Windows::sync_settings_for(mode, None, None, cx);
-    let Some(client) = client else {
+    let Some((client, next, generation)) = pending else {
         return;
     };
+    let (profile_id, session_id) = (client.profile_id(), client.session_id());
     let uri_write = uri.clone();
     let Ok(reply) = client.submit(move |db| db.set_favorite(db.session_id(), &uri_write, next))
     else {
-        revert_favorite(mode, uri, next, cx);
+        complete_favorite(
+            mode, profile_id, session_id, uri, generation, next, false, cx,
+        );
         return;
     };
     cx.spawn(async move |cx| {
-        if !matches!(reply.recv().await, Ok(Ok(_))) {
-            cx.update(|cx| revert_favorite(mode, uri, next, cx));
-        }
+        let ok = matches!(reply.recv().await, Ok(Ok(_)));
+        cx.update(|cx| {
+            complete_favorite(mode, profile_id, session_id, uri, generation, next, ok, cx)
+        });
     })
     .detach();
 }
@@ -582,7 +677,10 @@ impl Windows {
         }) else {
             return;
         };
-        let ticket = cx.global_mut::<Self>().bridge.keyboard.begin_read();
+        let (ticket, read_seq) = {
+            let b = &mut cx.global_mut::<Self>().bridge;
+            (b.keyboard.begin_read(), b.favorite_seq)
+        };
         cx.spawn(async move |cx| {
             let Ok((root, recent, progress, favs, km)) = reply.recv().await else {
                 return;
@@ -603,7 +701,7 @@ impl Windows {
                     return;
                 }
                 (b.profile_root, b.recent_count, b.progress_count) = (root, recent, progress);
-                (b.bookmarks_count, b.favorites) = (favs.len(), favs);
+                b.load_favorites(favs, read_seq);
                 b.counts_loaded = true;
                 if persistent
                     && let Some(saved) = b.keyboard.saved().cloned()
@@ -1383,24 +1481,89 @@ mod tests {
     fn favorite_toggle_and_rollback_restore_previous_set_and_count() {
         let mut bridge = BridgeState::default();
         let uri = "file:///tmp/movie.mp4";
-        let added = bridge.apply_favorite_toggle(uri);
+        let (added, g1) = bridge.apply_favorite_toggle(uri);
         assert!(added);
         assert!(bridge.favorites.contains(uri));
         assert_eq!(bridge.bookmarks_count, 1);
 
         // Simulate submit/persistence failure rollback.
-        bridge.set_favorite_local(uri, !added);
+        assert!(bridge.finish_favorite_toggle(uri, g1, added, false));
         assert!(!bridge.favorites.contains(uri));
         assert_eq!(bridge.bookmarks_count, 0);
 
         // Toggle on -> persist succeeds -> toggle off -> rollback restores favorite.
-        assert!(bridge.apply_favorite_toggle(uri));
-        let removed = bridge.apply_favorite_toggle(uri);
+        let (on, g2) = bridge.apply_favorite_toggle(uri);
+        assert!(on);
+        assert!(!bridge.finish_favorite_toggle(uri, g2, on, true));
+        let (removed, g3) = bridge.apply_favorite_toggle(uri);
         assert!(!removed);
         assert_eq!(bridge.bookmarks_count, 0);
-        bridge.set_favorite_local(uri, !removed);
+        assert!(bridge.finish_favorite_toggle(uri, g3, removed, false));
         assert!(bridge.favorites.contains(uri));
         assert_eq!(bridge.bookmarks_count, 1);
+    }
+
+    #[test]
+    fn ir099_counterexample_stale_failure_does_not_invert_favorites() {
+        let uri = "file:///tmp/movie.mp4";
+
+        // 1. Report sequence: [Err, Ok, Ok] in order -> SQLite ends true, memory must stay true.
+        let mut bridge = BridgeState::default();
+        let (n1, g1) = bridge.apply_favorite_toggle(uri);
+        let (n2, g2) = bridge.apply_favorite_toggle(uri);
+        let (n3, g3) = bridge.apply_favorite_toggle(uri);
+        assert_eq!((n1, n2, n3), (true, false, true));
+        assert!(!bridge.finish_favorite_toggle(uri, g1, n1, false));
+        assert!(bridge.favorites.contains(uri));
+        assert!(!bridge.finish_favorite_toggle(uri, g2, n2, true));
+        assert!(bridge.favorites.contains(uri));
+        assert!(!bridge.finish_favorite_toggle(uri, g3, n3, true));
+        assert!(bridge.favorites.contains(uri));
+        assert_eq!(bridge.bookmarks_count, 1);
+
+        // 2. Out-of-order completion: latest succeeds first, older Ok then older Err arrive late.
+        let mut ooo = BridgeState::default();
+        let (n1, g1) = ooo.apply_favorite_toggle(uri);
+        let (n2, g2) = ooo.apply_favorite_toggle(uri);
+        let (n3, g3) = ooo.apply_favorite_toggle(uri);
+        ooo.finish_favorite_toggle(uri, g3, n3, true);
+        ooo.finish_favorite_toggle(uri, g2, n2, true);
+        ooo.finish_favorite_toggle(uri, g1, n1, false);
+        assert!(ooo.favorites.contains(uri));
+        assert_eq!(ooo.bookmarks_count, 1);
+
+        // 3. [Ok(1), Err(2)] arriving out-of-order (Err(2) first, Ok(1) second) reconciles to true.
+        let mut rev = BridgeState::default();
+        let (n1, g1) = rev.apply_favorite_toggle(uri);
+        let (n2, g2) = rev.apply_favorite_toggle(uri);
+        rev.finish_favorite_toggle(uri, g2, n2, false);
+        assert!(!rev.favorites.contains(uri));
+        assert!(rev.finish_favorite_toggle(uri, g1, n1, true));
+        assert!(rev.favorites.contains(uri));
+        assert_eq!(rev.bookmarks_count, 1);
+
+        // 4. [Err, Err] from initial false stays false.
+        let mut both_err = BridgeState::default();
+        let (n1, g1) = both_err.apply_favorite_toggle(uri);
+        let (n2, g2) = both_err.apply_favorite_toggle(uri);
+        both_err.finish_favorite_toggle(uri, g1, n1, false);
+        both_err.finish_favorite_toggle(uri, g2, n2, false);
+        assert!(!both_err.favorites.contains(uri));
+        assert_eq!(both_err.bookmarks_count, 0);
+
+        // 5. Stale refresh_settings_metadata read must not clobber newer toggle, while fresh read syncs.
+        let mut synced = BridgeState::default();
+        let read_seq = synced.favorite_seq;
+        let (n1, g1) = synced.apply_favorite_toggle(uri);
+        synced.load_favorites(
+            BTreeSet::from(["file:///tmp/other.mp4".to_owned()]),
+            read_seq,
+        );
+        assert!(synced.favorites.contains(uri));
+        assert!(synced.favorites.contains("file:///tmp/other.mp4"));
+        synced.finish_favorite_toggle(uri, g1, n1, true);
+        assert!(synced.favorites.contains(uri));
+        assert_eq!(synced.bookmarks_count, 2);
     }
 
     #[test]
