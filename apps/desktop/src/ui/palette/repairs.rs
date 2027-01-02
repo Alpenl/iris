@@ -316,7 +316,10 @@ impl Desktop {
                     "Applying repair. This step cannot be cancelled.",
                 )
                 .into(),
-            Intent::ApplyingMaintenance(ticket.clone()),
+            Intent::ApplyingMaintenance {
+                ticket: ticket.clone(),
+                _cancel: None,
+            },
             window,
             cx,
         );
@@ -328,7 +331,7 @@ impl Desktop {
             let _ = view.update_in(cx, |view, window, cx| {
                 if !matches!(
                     view.palette.as_ref().and_then(|p| p.prompt.as_ref()).map(|p| &p.intent),
-                    Some(Intent::ApplyingMaintenance(current)) if std::rc::Rc::ptr_eq(current, &ticket)
+                    Some(Intent::ApplyingMaintenance { ticket: current, .. }) if std::rc::Rc::ptr_eq(current, &ticket)
                 ) {
                     return;
                 }

@@ -507,6 +507,21 @@ fn retired_damaged_note_unblocks_full_backup_and_restore_with_or_without_corrupt
         (report2.notes, report2.damaged_originals, report2.to_copy),
         (2, 0, 2)
     );
+
+    // 5. Restore/repair MUST stay strict: any corrupted detached original inside
+    //    a backup archive fails closed with DbError::Corrupt.
+    let bogus = format!("{}-{}.md", "de".repeat(16), "ad".repeat(32));
+    fs::write(archive2.join("works").join(&bogus), "corrupted detached").unwrap();
+    assert_eq!(
+        preview_repair(&db2, &archive2).err(),
+        Some(DbError::Corrupt)
+    );
+    drop(db2);
+    displace(&profile, &folder(tmp.path(), "displaced2"));
+    assert_eq!(
+        preview_restore(&profile, &archive2).err(),
+        Some(DbError::Corrupt)
+    );
 }
 
 #[test]

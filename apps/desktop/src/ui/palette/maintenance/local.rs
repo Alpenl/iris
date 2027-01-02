@@ -150,6 +150,7 @@ impl Desktop {
             return;
         };
         let ticket = std::rc::Rc::new(());
+        let cancel = matches!(operation, Operation::Archive(_)).then(CancelToken::new);
         self.present_prompt(
             topic.title(self.appearance.english()),
             self.appearance
@@ -158,7 +159,10 @@ impl Desktop {
                     "Verifying and saving. This step cannot be cancelled.",
                 )
                 .into(),
-            Intent::ApplyingMaintenance(ticket.clone()),
+            Intent::ApplyingMaintenance {
+                ticket: ticket.clone(),
+                _cancel: cancel.clone().map(Transfer),
+            },
             window,
             cx,
         );
@@ -170,16 +174,8 @@ impl Desktop {
                 })
             }
             Operation::Archive(mut plan) => {
-                let cancel = CancelToken::new();
+                let stage_cancel = cancel.unwrap_or_else(CancelToken::new);
                 cx.spawn(async move |_, cx| {
-                    // Cancel off-writer staging if the task is dropped (e.g. window closed).
-                    struct CancelOnDrop(CancelToken);
-                    impl Drop for CancelOnDrop {
-                        fn drop(&mut self) {
-                            self.0.cancel();
-                        }
-                    }
-                    let _drop_cancel = CancelOnDrop(cancel.clone());
                     let checked = {
                         let plan_ref = plan;
                         let pending = client.submit(move |db| {
@@ -195,7 +191,6 @@ impl Desktop {
                         res
                     };
                     checked?;
-                    let stage_cancel = cancel.clone();
                     let staged = cx
                         .background_executor()
                         .spawn(async move {
@@ -229,7 +224,7 @@ impl Desktop {
             let _ = view.update_in(cx, |view, window, cx| {
                 if !matches!(
                     view.palette.as_ref().and_then(|p| p.prompt.as_ref()).map(|p| &p.intent),
-                    Some(Intent::ApplyingMaintenance(current)) if std::rc::Rc::ptr_eq(current, &ticket)
+                    Some(Intent::ApplyingMaintenance { ticket: current, .. }) if std::rc::Rc::ptr_eq(current, &ticket)
                 ) {
                     return;
                 }

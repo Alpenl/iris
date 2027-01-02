@@ -167,10 +167,19 @@ impl Originals {
     }
 
     pub fn open(root: &Path, report: &mut Report) -> Result<Self> {
-        Self::open_checked(root, report, &CancelToken::new())
+        Self::open_checked(root, report, &CancelToken::new(), false)
     }
 
-    pub fn open_checked(root: &Path, report: &mut Report, cancel: &CancelToken) -> Result<Self> {
+    pub fn open_for_backup(root: &Path, report: &mut Report, cancel: &CancelToken) -> Result<Self> {
+        Self::open_checked(root, report, cancel, true)
+    }
+
+    fn open_checked(
+        root: &Path,
+        report: &mut Report,
+        cancel: &CancelToken,
+        quarantine_damaged: bool,
+    ) -> Result<Self> {
         let mut found = Self::scan_checked(root, cancel)?;
         let mut damaged = Vec::new();
         for (name, &stamp) in &found.files {
@@ -179,7 +188,9 @@ impl Originals {
             }
             match read(root, name, stamp) {
                 Ok(_) => {}
-                Err(DbError::Corrupt) => damaged.push((name.clone(), stamp)),
+                Err(DbError::Corrupt) if quarantine_damaged => {
+                    damaged.push((name.clone(), stamp));
+                }
                 Err(err) => return Err(err),
             }
         }

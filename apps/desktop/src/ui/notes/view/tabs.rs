@@ -68,7 +68,18 @@ pub(super) struct Tab {
     copy: bool,
     listed: Option<(Key, String, bool)>,
     pub pause: Option<Task<()>>,
+    pub reverting: Option<Task<()>>,
     _events: Subscription,
+}
+
+pub(super) fn revert_may_apply(
+    idle: bool,
+    closing: bool,
+    damaged: bool,
+    current_rev: u64,
+    expected_rev: u64,
+) -> bool {
+    idle && !closing && !damaged && current_rev == expected_rev
 }
 
 enum SavedDone {
@@ -279,6 +290,7 @@ impl NotesView {
                 copy: false,
                 listed: None,
                 pause: None,
+                reverting: None,
                 _events: events,
             },
         );
@@ -290,6 +302,7 @@ impl NotesView {
     fn changed(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(tab) = self.tab_mut(id) else { return };
         tab.exporting = None;
+        tab.reverting = None;
         tab.closing = false;
         let editor = tab.editor.read(cx);
         let edited = tab.progress.edited(editor.revision());
@@ -352,6 +365,7 @@ impl NotesView {
     pub(super) fn close_tab(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(tab) = self.tab_mut(id) {
             tab.exporting = None;
+            tab.reverting = None;
             tab.closing = true;
             tab.progress.clear_failure();
             self.drive(id, cx);
@@ -386,6 +400,9 @@ impl NotesView {
 
     pub(super) fn want(&mut self, id: u64, job: Job, cx: &mut Context<Self>) {
         if let Some(tab) = self.tab_mut(id) {
+            if job == Job::Save {
+                tab.reverting = None;
+            }
             tab.progress.want(job);
             self.drive(id, cx);
         }
@@ -393,7 +410,7 @@ impl NotesView {
 
     pub(super) fn drive(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(tab) = self.tab_mut(id) else { return };
-        if !tab.progress.idle() {
+        if !tab.progress.idle() || tab.reverting.is_some() {
             return;
         }
         let committed = tab.editor.read(cx).committed_text();
@@ -586,7 +603,7 @@ impl NotesView {
             tabs_settled: self
                 .tabs
                 .iter()
-                .all(|t| t.progress.settled() && t.frames.is_empty()),
+                .all(|t| t.progress.settled() && t.frames.is_empty() && t.reverting.is_none()),
             any_exposed: self.tabs.iter().any(|t| t.progress.exposed()),
             waiting: self.waiting.verdict(),
         }

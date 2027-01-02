@@ -215,8 +215,11 @@ impl CreateSnapshot {
             return Err(DbError::Stale);
         }
         let mut index = Index::default();
-        let source =
-            Originals::open_checked(&self.profile_root.join("works"), &mut index.report, cancel)?;
+        let source = Originals::open_for_backup(
+            &self.profile_root.join("works"),
+            &mut index.report,
+            cancel,
+        )?;
         for (collection, key, row) in &self.rows {
             if cancel.is_cancelled() {
                 return Err(DbError::Stale);

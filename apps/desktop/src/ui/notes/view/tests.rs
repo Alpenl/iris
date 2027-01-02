@@ -695,6 +695,14 @@ fn revert_reloads_latest_saved_text_without_conflict_copies_and_fails_closed_on_
         Some(DbError::Corrupt)
     );
     assert!(db.drafts().unwrap().open.is_empty());
+
+    // Guard check: revert only applies when tab is idle, not closing/damaged, and revision matches.
+    use super::tabs::revert_may_apply;
+    assert!(revert_may_apply(true, false, false, 7, 7));
+    assert!(!revert_may_apply(false, false, false, 7, 7));
+    assert!(!revert_may_apply(true, true, false, 7, 7));
+    assert!(!revert_may_apply(true, false, true, 7, 7));
+    assert!(!revert_may_apply(true, false, false, 8, 7));
 }
 
 #[test]
