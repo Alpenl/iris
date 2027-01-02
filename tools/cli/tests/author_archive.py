@@ -201,7 +201,15 @@ def replay(root, cli, validator, legacy_validator=None, reference=None, viewer_p
             for version, binary in (("0.0.10", validator), ("0.0.9", legacy_validator)):
                 if not binary:
                     continue
-                reason = "schema" if version == "0.0.9" and "viewer" in manifest else error
+                if version == "0.0.9" and "viewer" in manifest:
+                    reason = "schema"
+                elif version == "0.0.9" and any(
+                    manifest.get(k) == empty
+                    for k, empty in (("dependencies", []), ("delivery_contracts", []), ("viewport_gestures", {}))
+                ):
+                    reason = "unknown_key"
+                else:
+                    reason = error
                 sdk = invoke("--dir", stage, binary=binary, status=int(bool(reason)))
                 require(sdk["api_version"] == version, f"wrong validator for API {version}")
                 if reason:
@@ -348,8 +356,26 @@ def replay(root, cli, validator, legacy_validator=None, reference=None, viewer_p
         require(failure["diagnostics"][0]["field"] == field and target.read_bytes() == raw,
                 f"unexpected {field} archive result")
 
+    # Explicit empty defaults for skip_serializing_if fields match host decode_exact.
     for field, empty in (("dependencies", []), ("delivery_contracts", []), ("viewport_gestures", {})):
-        rejected({"plugin.json": canonical(manifest | {field: empty})}, field, "unknown_key")
+        explicit = {"plugin.json": canonical(manifest | {field: empty})}
+        for name, content in explicit.items():
+            path = project / name
+            path.parent.mkdir(exist_ok=True, parents=True)
+            path.write_bytes(content)
+        invoke("lint", project)
+        invoke("check", project)
+        packed = invoke("pack", "--out", f"explicit-{field}", project)
+        archive_bytes = (root / f"explicit-{field}" / packed["archive"]).read_bytes()
+        cross_check(archive_bytes, explicit)
+        shutil.rmtree(project)
+        target.write_bytes(stored(explicit))
+        invoke("check", "--sha256", sha256(target.read_bytes()).hexdigest(), target)
+    # Unknown top-level keys remain rejected in both CLI and SDK validators.
+    unknown_extra = {"plugin.json": canonical(manifest | {"unknown_extra": 1})}
+    target.write_bytes(stored(unknown_extra))
+    invoke("check", target, status=1)
+    cross_check(target.read_bytes(), unknown_extra, "schema")
     # assets/ is the first directory. Other empty defaults survive exact decoding.
     kept = {"plugin.json": canonical(manifest | {"commands": [], "permissions": [], "network": {}})}
     deepest = "assets/" + "d/" * 15

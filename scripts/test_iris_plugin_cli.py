@@ -1962,6 +1962,286 @@ class IrisPluginCliTests(unittest.TestCase):
         self.assertTrue(plan["watch"])
         self.assertEqual(plan["validation"], iris_plugin.VERIFIED)
 
+    def test_validate_manifest_handles_skip_serializing_if_svg_too_large_and_script_entries(self):
+        # IR-072: Explicit skip_serializing_if empty/null fields accepted by host decode_exact
+        # must also be accepted by validate-manifest (not misreported as unknown_key).
+        exact_pkg = self.root / "skip-ser-exact"
+        exact_pkg.mkdir()
+        (exact_pkg / "plugin.wasm").write_bytes(DUMMY_WASM)
+        manifest = {
+            "id": "vendor.skip-exact",
+            "name": "Skip Exact",
+            "version": "0.0.1",
+            "api_version": "0.0.10",
+            "protocol": 2,
+            "abi": 2,
+            "entry": "plugin.wasm",
+            "permissions": ["ui_dock_panel"],
+            "subscribe_events": ["dock_panel"],
+            "dock_panels": [{"id": "notes", "title": "Notes", "speech": None}],
+            "dependencies": [],
+            "delivery_contracts": [],
+            "viewport_gestures": {},
+        }
+        (exact_pkg / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+        res = _canonical(exact_pkg)
+        self.assertEqual(res.status, iris_plugin.VERIFIED, res.report)
+
+        # Control: genuinely unknown key on manifest still rejected.
+        bad_exact = self.root / "skip-ser-unknown"
+        bad_exact.mkdir()
+        (bad_exact / "plugin.wasm").write_bytes(DUMMY_WASM)
+        (bad_exact / "plugin.json").write_text(
+            json.dumps(manifest | {"bogus_key": 1}), encoding="utf-8"
+        )
+        res_bad = _canonical(bad_exact)
+        self.assertEqual(res_bad.status, iris_plugin.REJECTED)
+
+        # IR-075: Oversized SVG (>16 KiB trimmed or >17 KiB raw) must emit `too_large`, not `unsafe_svg`.
+        prefix = '<svg viewBox="0 0 24 24"><path d="'
+        suffix = '"/></svg>'
+        for label, extra in [("16385-trimmed", 1), ("20kib-raw", 4096)]:
+            with self.subTest(svg_oversize=label):
+                pkg = _copy_package(EXAMPLES / "amber-dial", self.root / f"svg-over-{label}")
+                fill = 16384 - len(prefix) - len(suffix) + extra
+                (pkg / "assets/play.svg").write_text(
+                    prefix + ("M" * fill) + suffix, encoding="utf-8"
+                )
+                res_svg = _canonical(pkg)
+                self.assertEqual(res_svg.status, iris_plugin.REJECTED)
+                self.assertTrue(
+                    any(
+                        d["file"] == "assets/play.svg" and d["code"] == "too_large"
+                        for d in res_svg.report["diagnostics"]
+                    ),
+                    f"{label}: {res_svg.report['diagnostics']}",
+                )
+                self.assertFalse(
+                    any(
+                        d["file"] == "assets/play.svg" and d["code"] == "unsafe_svg"
+                        for d in res_svg.report["diagnostics"]
+                    ),
+                    f"{label}: {res_svg.report['diagnostics']}",
+                )
+
+        # IR-073 validator entry checks: plugin.js must not be validated as Wasm magic,
+        # stray plugin.js/plugin.wasm pairs are rejected, and non-UTF-8/oversized plugin.js fails cleanly.
+        script_pkg = self.root / "script-entry-ok"
+        script_pkg.mkdir()
+        script_manifest = {
+            "id": "vendor.script-demo",
+            "name": "Script Demo",
+            "version": "0.0.1",
+            "api_version": "0.0.10",
+            "protocol": 2,
+            "abi": 2,
+            "entry": "plugin.js",
+            "permissions": [],
+        }
+        (script_pkg / "plugin.json").write_text(json.dumps(script_manifest), encoding="utf-8")
+        (script_pkg / "plugin.js").write_text("export function run() {}\n", encoding="utf-8")
+        res_script = _canonical(script_pkg)
+        # Never report wasm_magic / missing_entry / invalid_script for valid plugin.js.
+        self.assertFalse(
+            any(
+                d["code"] in ("wasm_magic", "missing_entry", "invalid_script", "too_large")
+                for d in res_script.report.get("diagnostics", [])
+            ),
+            res_script.report,
+        )
+
+        # Bad plugin.js cases: binary Wasm header, non-UTF-8, stray plugin.wasm alongside plugin.js,
+        # stray plugin.js in declarative package.
+        wasm_in_js = self.root / "script-wasm-bytes"
+        wasm_in_js.mkdir()
+        (wasm_in_js / "plugin.json").write_text(json.dumps(script_manifest), encoding="utf-8")
+        (wasm_in_js / "plugin.js").write_bytes(DUMMY_WASM)
+        res_wasm_js = _canonical(wasm_in_js)
+        self.assertTrue(
+            any(d["file"] == "plugin.js" and d["code"] == "invalid_script"
+                for d in res_wasm_js.report["diagnostics"]),
+            res_wasm_js.report,
+        )
+
+        both_entries = self.root / "script-stray-wasm"
+        both_entries.mkdir()
+        (both_entries / "plugin.json").write_text(json.dumps(script_manifest), encoding="utf-8")
+        (both_entries / "plugin.js").write_text("export function run() {}\n", encoding="utf-8")
+        (both_entries / "plugin.wasm").write_bytes(DUMMY_WASM)
+        res_both = _canonical(both_entries)
+        self.assertTrue(
+            any(d["file"] == "plugin.wasm" and d["code"] == "stray_wasm"
+                for d in res_both.report["diagnostics"]),
+            res_both.report,
+        )
+
+        decl_stray_js = _copy_package(EXAMPLES / "cinema-ui", self.root / "decl-stray-js")
+        (decl_stray_js / "plugin.js").write_text("export function run() {}\n", encoding="utf-8")
+        res_decl_js = _canonical(decl_stray_js)
+        self.assertEqual(res_decl_js.status, iris_plugin.REJECTED)
+        self.assertTrue(
+            any(d["file"] == "plugin.js" and d["code"] == "stray_script"
+                for d in res_decl_js.report["diagnostics"]),
+            res_decl_js.report,
+        )
+
+        # IR-071 Python parity: single-line helper rejects U+2028 and U+2029.
+        self.assertTrue(iris_plugin._has_disallowed_single_line_char("a\u2028b"))
+        self.assertTrue(iris_plugin._has_disallowed_single_line_char("a\u2029b"))
+        self.assertFalse(iris_plugin._has_disallowed_single_line_char("Clean Title 标题"))
+
+    def test_cmd_preview_cleans_up_child_process_and_temp_profile_on_errors_and_interrupt(self):
+        # IR-112: cmd_preview must terminate/wait/kill child process and delete temp profile
+        # on timeout, KeyboardInterrupt, watch error, or missing binary, while preserving
+        # explicit --profile-dir, --keep-profile, and --dry-run.
+        proj = _copy_package(EXAMPLES / "cinema-ui", self.root / "preview-cleanup-pkg")
+        fake_bin = self.root / "fake-iris"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        class FakeProc:
+            def __init__(self, *, ignore_terminate=False, wait_exc=None, exit_code=0):
+                self.ignore_terminate = ignore_terminate
+                self.wait_exc = wait_exc
+                self.exit_code = exit_code
+                self.alive = True
+                self.terminated = 0
+                self.killed = 0
+                self.waited = 0
+
+            def poll(self):
+                return None if self.alive else self.exit_code
+
+            def terminate(self):
+                self.terminated += 1
+                if not self.ignore_terminate:
+                    self.alive = False
+
+            def kill(self):
+                self.killed += 1
+                self.alive = False
+
+            def wait(self, timeout=None):
+                self.waited += 1
+                if self.wait_exc is not None:
+                    exc = self.wait_exc
+                    self.wait_exc = None
+                    raise exc
+                if self.alive:
+                    raise subprocess.TimeoutExpired(cmd="fake-iris", timeout=timeout or 0)
+                return self.exit_code
+
+        def make_args(**overrides):
+            base = dict(
+                dir=str(proj),
+                debug=False,
+                no_build=True,
+                profile_dir=None,
+                keep_profile=False,
+                online=False,
+                iris_bin=str(fake_bin),
+                dry_run=False,
+                timeout=0.0,
+                watch=False,
+                interval=0.1,
+                debounce=0.1,
+                validator=None,
+                no_verify=True,
+                require_verified=False,
+            )
+            base.update(overrides)
+            return argparse.Namespace(**base)
+
+        # Case 1: Handshake timeout with unresponsive child -> terminate -> wait timeout -> kill -> wait,
+        # and auto-created temp profile is deleted.
+        created_profiles: list[Path] = []
+        orig_prepare = iris_plugin._prepare_preview_profile
+
+        def track_prepare(requested):
+            p = orig_prepare(requested)
+            created_profiles.append(p)
+            return p
+
+        proc1 = FakeProc(ignore_terminate=True)
+        with (
+            patch.object(iris_plugin, "_prepare_preview_profile", side_effect=track_prepare),
+            patch.object(iris_plugin.subprocess, "Popen", return_value=proc1),
+            patch.object(iris_plugin, "_send_control_command", side_effect=OSError("refused")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "did not accept"):
+                iris_plugin.cmd_preview(make_args(timeout=-1.0))
+        self.assertEqual(proc1.terminated, 1)
+        self.assertEqual(proc1.killed, 1)
+        self.assertGreaterEqual(proc1.waited, 2)
+        self.assertFalse(proc1.alive)
+        self.assertEqual(len(created_profiles), 1)
+        self.assertFalse(created_profiles[0].exists(), "temp profile leaked on handshake timeout")
+
+        # Case 2: KeyboardInterrupt during proc.wait() -> terminates child and deletes temp profile.
+        created_profiles.clear()
+        proc2 = FakeProc(wait_exc=KeyboardInterrupt())
+        with (
+            patch.object(iris_plugin, "_prepare_preview_profile", side_effect=track_prepare),
+            patch.object(iris_plugin.subprocess, "Popen", return_value=proc2),
+            patch.object(iris_plugin, "_send_control_command", return_value="ok"),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                iris_plugin.cmd_preview(make_args())
+        self.assertEqual(proc2.terminated, 1)
+        self.assertFalse(proc2.alive)
+        self.assertFalse(created_profiles[0].exists(), "temp profile leaked on KeyboardInterrupt")
+
+        # Case 3: Missing Iris binary deletes auto-created temp profile instead of leaking it.
+        created_profiles.clear()
+        with (
+            patch.object(iris_plugin, "_prepare_preview_profile", side_effect=track_prepare),
+            patch.object(iris_plugin, "_resolve_iris_bin", return_value=None),
+        ):
+            with self.assertRaises(FileNotFoundError):
+                iris_plugin.cmd_preview(make_args(iris_bin=None))
+        self.assertFalse(created_profiles[0].exists(), "temp profile leaked on FileNotFoundError")
+
+        # Case 4 (controls): --keep-profile and explicit --profile-dir preserve profile on error,
+        # while still terminating/reaping the child process.
+        created_profiles.clear()
+        proc4 = FakeProc()
+        with (
+            patch.object(iris_plugin, "_prepare_preview_profile", side_effect=track_prepare),
+            patch.object(iris_plugin.subprocess, "Popen", return_value=proc4),
+            patch.object(iris_plugin, "_send_control_command", side_effect=OSError("refused")),
+        ):
+            with self.assertRaises(RuntimeError):
+                iris_plugin.cmd_preview(make_args(keep_profile=True, timeout=-1.0))
+        self.assertEqual(proc4.terminated, 1)
+        self.assertTrue(created_profiles[0].exists(), "--keep-profile should preserve temp profile")
+        shutil.rmtree(created_profiles[0], ignore_errors=True)
+
+        explicit_profile = self.root / "explicit-preview-profile"
+        proc5 = FakeProc()
+        with (
+            patch.object(iris_plugin.subprocess, "Popen", return_value=proc5),
+            patch.object(iris_plugin, "_send_control_command", side_effect=OSError("refused")),
+        ):
+            with self.assertRaises(RuntimeError):
+                iris_plugin.cmd_preview(make_args(profile_dir=explicit_profile, timeout=-1.0))
+        self.assertEqual(proc5.terminated, 1)
+        self.assertTrue(explicit_profile.exists(), "explicit --profile-dir must not be deleted")
+
+        # Case 5 (normal control): successful launch & clean exit cleans temp profile without terminating.
+        created_profiles.clear()
+        proc6 = FakeProc(exit_code=0)
+        proc6.alive = False
+        with (
+            patch.object(iris_plugin, "_prepare_preview_profile", side_effect=track_prepare),
+            patch.object(iris_plugin.subprocess, "Popen", return_value=proc6),
+            patch.object(iris_plugin, "_send_control_command", return_value="ok"),
+        ):
+            plan = iris_plugin.cmd_preview(make_args())
+        self.assertTrue(plan["launched"])
+        self.assertEqual(plan["exit_code"], 0)
+        self.assertEqual(proc6.terminated, 0)
+        self.assertEqual(proc6.killed, 0)
+        self.assertFalse(created_profiles[0].exists())
+
 
 if __name__ == "__main__":
     unittest.main()

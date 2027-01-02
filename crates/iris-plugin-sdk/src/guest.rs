@@ -27,14 +27,11 @@ unsafe extern "C" {
 }
 
 fn result(value: i64) -> Result<u64, ErrorCode> {
-    if value < 0 {
-        Err(i32::try_from(value)
-            .ok()
-            .and_then(ErrorCode::from_i32)
-            .unwrap_or(ErrorCode::Internal))
-    } else {
-        Ok(value as u64)
-    }
+    crate::host_abi::decode_result(value)
+}
+
+fn result_len(value: i64, overflow: ErrorCode) -> Result<usize, ErrorCode> {
+    crate::host_abi::decode_len::<usize>(value, overflow)
 }
 
 pub fn submit(task: &Task) -> Result<Id, ErrorCode> {
@@ -91,7 +88,7 @@ impl Blob {
     }
     pub fn read(&self) -> Result<Vec<u8>, ErrorCode> {
         // SAFETY: integer-only imports validate handle ownership in the host.
-        let len = result(unsafe { host_blob_len(self.0) })? as usize;
+        let len = result_len(unsafe { host_blob_len(self.0) }, ErrorCode::QuotaExceeded)?;
         if len > CHUNK_LIMIT {
             return Err(ErrorCode::QuotaExceeded);
         }
@@ -99,14 +96,17 @@ impl Blob {
         let mut offset = 0;
         while offset < len {
             // SAFETY: the destination is a valid writable allocation.
-            let n = result(unsafe {
-                host_blob_read(
-                    self.0,
-                    offset as i64,
-                    bytes[offset..].as_mut_ptr() as u32,
-                    (len - offset) as u32,
-                )
-            })? as usize;
+            let n = result_len(
+                unsafe {
+                    host_blob_read(
+                        self.0,
+                        offset as i64,
+                        bytes[offset..].as_mut_ptr() as u32,
+                        (len - offset) as u32,
+                    )
+                },
+                ErrorCode::Internal,
+            )?;
             if n == 0 || n > len - offset {
                 return Err(ErrorCode::Internal);
             }
@@ -120,7 +120,7 @@ impl Blob {
         // SAFETY: opaque integer IDs are checked by the host.
         let count = result(unsafe { host_stream_reply(request, self.0, i32::from(eof)) })?;
         self.0 = 0;
-        Ok(count as usize)
+        crate::host_abi::try_len::<usize>(count, ErrorCode::Internal)
     }
 }
 impl Drop for Blob {
@@ -150,16 +150,19 @@ pub fn crypto(spec: &CryptoSpec, input: &[u8], out_cap: usize) -> Result<Vec<u8>
     let spec_bytes = crate::json::encode(spec, MESSAGE_LIMIT)?;
     let mut out = vec![0u8; out_cap];
     // SAFETY: spec, input, and out buffers remain live and exclusively owned for the call.
-    let written = result(unsafe {
-        host_crypto(
-            spec_bytes.as_ptr() as u32,
-            spec_bytes.len() as u32,
-            input.as_ptr() as u32,
-            input.len() as u32,
-            out.as_mut_ptr() as u32,
-            out.len() as u32,
-        )
-    })? as usize;
+    let written = result_len(
+        unsafe {
+            host_crypto(
+                spec_bytes.as_ptr() as u32,
+                spec_bytes.len() as u32,
+                input.as_ptr() as u32,
+                input.len() as u32,
+                out.as_mut_ptr() as u32,
+                out.len() as u32,
+            )
+        },
+        ErrorCode::Internal,
+    )?;
     if written > out.len() {
         return Err(ErrorCode::Internal);
     }

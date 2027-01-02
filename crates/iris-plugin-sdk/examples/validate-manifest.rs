@@ -25,7 +25,7 @@ use std::process::ExitCode;
 
 use iris_plugin_sdk::api::{
     ApiCompatibility, EXPANDED_LIMIT, LOCALE_JSON_LIMIT, LocaleCatalog, MAX_FONT_BYTES,
-    PLUGIN_API_VERSION, VIEW_JSON_LIMIT, WASM_LIMIT, WorkbenchDiagnostic,
+    MAX_SVG_BYTES, PLUGIN_API_VERSION, VIEW_JSON_LIMIT, WASM_LIMIT, WorkbenchDiagnostic,
     WorkbenchValidationContext, WorkbenchViewDoc, check_api_compatibility, is_reserved_official_id,
     is_safe_asset_path, is_safe_font_asset_path, v2::Manifest, validate_safe_svg,
     validate_sfnt_font,
@@ -42,7 +42,11 @@ const MANIFEST_LIMIT: usize = iris_plugin_sdk::api::v2::MESSAGE_LIMIT;
 const VIEW_LIMIT: usize = VIEW_JSON_LIMIT;
 const LOCALE_LIMIT: usize = LOCALE_JSON_LIMIT;
 const WASM_MAX_BYTES: u64 = WASM_LIMIT as u64;
+const SCRIPT_MAX_BYTES: u64 = 1024 * 1024;
+const SVG_READ_LIMIT: u64 = (MAX_SVG_BYTES + 1024) as u64;
 const WASM_HEADER: &[u8; 8] = b"\0asm\x01\0\0\0";
+const WASM_ENTRY: &str = "plugin.wasm";
+const SCRIPT_ENTRY: &str = "plugin.js";
 
 struct Validator<'a> {
     root: &'a Path,
@@ -73,7 +77,7 @@ impl Validator<'_> {
             );
             return;
         }
-        match read_package_file(self.root, path, EXPANDED_MAX_BYTES) {
+        match read_package_file(self.root, path, SVG_READ_LIMIT) {
             Err(ReadFileError::TooLarge(reason)) => self.report.push(
                 path,
                 object_id,
@@ -92,14 +96,25 @@ impl Validator<'_> {
             ),
             Ok(bytes) => {
                 if let Err(reason) = validate_safe_svg(&bytes) {
-                    self.report.push(
-                        path,
-                        object_id,
-                        field,
-                        "unsafe_svg",
-                        reason,
-                        "use static vector shapes only: no scripts, styles, entities, links, or embedded images, and size in 1..=1024px (aspect <= 64:1)",
-                    );
+                    if std::str::from_utf8(&bytes).is_ok_and(|s| s.trim().len() > MAX_SVG_BYTES) {
+                        self.report.push(
+                            path,
+                            object_id,
+                            field,
+                            "too_large",
+                            format!("`{path}` exceeds {MAX_SVG_BYTES} bytes"),
+                            "keep SVG assets compact and within 16 KiB",
+                        );
+                    } else {
+                        self.report.push(
+                            path,
+                            object_id,
+                            field,
+                            "unsafe_svg",
+                            reason,
+                            "use static vector shapes only: no scripts, styles, entities, links, or embedded images, and size in 1..=1024px (aspect <= 64:1)",
+                        );
+                    }
                 }
             }
         }
@@ -402,66 +417,155 @@ fn validate_manifest_contract(
     }
 }
 
-fn validate_wasm_entry(
+fn account_entry_bytes(
+    entry: &str,
+    len: usize,
+    plugin_id: &Option<String>,
+    budget: &mut PackageBudget<'_>,
+    report: &mut Report,
+) {
+    *budget.entry_count = budget.entry_count.saturating_add(1);
+    budget.seen_lower.insert(entry.to_ascii_lowercase());
+    *budget.total_bytes = budget.total_bytes.saturating_add(len as u64);
+    if *budget.total_bytes > EXPANDED_MAX_BYTES {
+        report.push(
+            entry,
+            plugin_id.clone(),
+            "entry",
+            "package_too_large",
+            format!("expanded package size exceeds {EXPANDED_LIMIT} bytes (64 MiB)"),
+            "shrink the entry module or assets so total package size stays within 64 MiB",
+        );
+    }
+}
+
+fn validate_entry(
     root: &Path,
     manifest: &Manifest,
     plugin_id: &Option<String>,
     budget: &mut PackageBudget<'_>,
     report: &mut Report,
 ) {
+    let has_wasm = std::fs::symlink_metadata(root.join(WASM_ENTRY)).is_ok();
+    let has_script = std::fs::symlink_metadata(root.join(SCRIPT_ENTRY)).is_ok();
     match manifest.entry.as_deref() {
-        Some(entry) => match read_package_file(root, entry, WASM_MAX_BYTES) {
-            Err(ReadFileError::TooLarge(reason)) => report.push(
-                entry,
-                plugin_id.clone(),
-                "entry",
-                "too_large",
-                reason,
-                "optimize and strip plugin.wasm so it stays within 16 MiB",
-            ),
-            Err(ReadFileError::Other(reason)) => report.push(
-                entry,
-                plugin_id.clone(),
-                "entry",
-                "missing_entry",
-                reason,
-                "build the guest to wasm32-unknown-unknown and place it at plugin.wasm",
-            ),
-            Ok(bytes) => {
-                *budget.entry_count = budget.entry_count.saturating_add(1);
-                budget.seen_lower.insert(entry.to_ascii_lowercase());
-                *budget.total_bytes = budget.total_bytes.saturating_add(bytes.len() as u64);
-                if *budget.total_bytes > EXPANDED_MAX_BYTES {
-                    report.push(
-                        entry,
-                        plugin_id.clone(),
-                        "entry",
-                        "package_too_large",
-                        format!("expanded package size exceeds {EXPANDED_LIMIT} bytes (64 MiB)"),
-                        "shrink plugin.wasm or assets so total package size stays within 64 MiB",
-                    );
-                }
-                if !bytes.starts_with(WASM_HEADER) {
-                    report.push(
-                        entry,
-                        plugin_id.clone(),
-                        "entry",
-                        "wasm_magic",
-                        "entry does not start with the Wasm v1 header `\\0asm`",
-                        "package the compiled .wasm module, not source or text",
-                    );
+        Some(WASM_ENTRY) => {
+            if has_script {
+                report.push(
+                    SCRIPT_ENTRY,
+                    plugin_id.clone(),
+                    "entry",
+                    "stray_script",
+                    "Wasm plugin (entry: \"plugin.wasm\") must not contain plugin.js",
+                    "remove plugin.js or switch entry to \"plugin.js\"",
+                );
+            }
+            match read_package_file(root, WASM_ENTRY, WASM_MAX_BYTES) {
+                Err(ReadFileError::TooLarge(reason)) => report.push(
+                    WASM_ENTRY,
+                    plugin_id.clone(),
+                    "entry",
+                    "too_large",
+                    reason,
+                    "optimize and strip plugin.wasm so it stays within 16 MiB",
+                ),
+                Err(ReadFileError::Other(reason)) => report.push(
+                    WASM_ENTRY,
+                    plugin_id.clone(),
+                    "entry",
+                    "missing_entry",
+                    reason,
+                    "build the guest to wasm32-unknown-unknown and place it at plugin.wasm",
+                ),
+                Ok(bytes) => {
+                    account_entry_bytes(WASM_ENTRY, bytes.len(), plugin_id, budget, report);
+                    if !bytes.starts_with(WASM_HEADER) {
+                        report.push(
+                            WASM_ENTRY,
+                            plugin_id.clone(),
+                            "entry",
+                            "wasm_magic",
+                            "entry does not start with the Wasm v1 header `\\0asm`",
+                            "package the compiled .wasm module, not source or text",
+                        );
+                    }
                 }
             }
-        },
-        None => {
-            if std::fs::symlink_metadata(root.join("plugin.wasm")).is_ok() {
+        }
+        Some(SCRIPT_ENTRY) => {
+            if has_wasm {
                 report.push(
-                    "plugin.wasm",
+                    WASM_ENTRY,
+                    plugin_id.clone(),
+                    "entry",
+                    "stray_wasm",
+                    "script plugin (entry: \"plugin.js\") must not contain plugin.wasm",
+                    "remove plugin.wasm or switch entry to \"plugin.wasm\"",
+                );
+            }
+            match read_package_file(root, SCRIPT_ENTRY, SCRIPT_MAX_BYTES) {
+                Err(ReadFileError::TooLarge(reason)) => report.push(
+                    SCRIPT_ENTRY,
+                    plugin_id.clone(),
+                    "entry",
+                    "too_large",
+                    reason,
+                    "keep plugin.js within 1 MiB",
+                ),
+                Err(ReadFileError::Other(reason)) => report.push(
+                    SCRIPT_ENTRY,
+                    plugin_id.clone(),
+                    "entry",
+                    "missing_entry",
+                    reason,
+                    "package the script entry at plugin.js",
+                ),
+                Ok(bytes) => {
+                    account_entry_bytes(SCRIPT_ENTRY, bytes.len(), plugin_id, budget, report);
+                    if bytes.starts_with(b"\0asm") {
+                        report.push(
+                            SCRIPT_ENTRY,
+                            plugin_id.clone(),
+                            "entry",
+                            "invalid_script",
+                            "plugin.js contains a Wasm binary header instead of JavaScript source",
+                            "package UTF-8 JavaScript source at plugin.js or set \"entry\": \"plugin.wasm\"",
+                        );
+                    } else if !std::str::from_utf8(&bytes).is_ok_and(|s| !s.trim().is_empty()) {
+                        report.push(
+                            SCRIPT_ENTRY,
+                            plugin_id.clone(),
+                            "entry",
+                            "invalid_script",
+                            "plugin.js must be non-empty valid UTF-8 JavaScript source",
+                            "save plugin.js as non-empty UTF-8 JavaScript source",
+                        );
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            // Invalid entry name is already reported by `validate_manifest_contract`.
+        }
+        None => {
+            if has_wasm {
+                report.push(
+                    WASM_ENTRY,
                     plugin_id.clone(),
                     "entry",
                     "stray_wasm",
                     "declarative plugin (entry: null) must not contain plugin.wasm",
                     "remove plugin.wasm or set \"entry\": \"plugin.wasm\"",
+                );
+            }
+            if has_script {
+                report.push(
+                    SCRIPT_ENTRY,
+                    plugin_id.clone(),
+                    "entry",
+                    "stray_script",
+                    "declarative plugin (entry: null) must not contain plugin.js",
+                    "remove plugin.js or set \"entry\": \"plugin.js\"",
                 );
             }
         }
@@ -509,7 +613,7 @@ fn validate_dir(root: &Path, allow_official: bool) -> Value {
         entry_count: &mut entry_count,
         total_bytes: &mut total_bytes,
     };
-    validate_wasm_entry(root, &manifest, &plugin_id, &mut budget, &mut report);
+    validate_entry(root, &manifest, &plugin_id, &mut budget, &mut report);
     let assets = collect_assets(root, budget, &mut report);
 
     let mut validator = Validator {
