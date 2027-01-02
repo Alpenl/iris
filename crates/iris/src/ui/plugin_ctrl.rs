@@ -531,6 +531,12 @@ impl WindowShell {
             PluginSideEffect::CopyToClipboard { text } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
+            PluginSideEffect::CopyImageToClipboard { bytes } => {
+                if let Some(window) = window.as_deref_mut() {
+                    self.copy_plugin_image(bytes, window, cx);
+                }
+                flags.dirty = true;
+            }
             PluginSideEffect::SetAlwaysOnTop { enabled } => {
                 if let Some(wb) = self.app.workbench_mut().set_always_on_top(enabled) {
                     self.apply_workbench_changes(wb, window.as_deref_mut(), cx);
