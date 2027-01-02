@@ -24,7 +24,7 @@
 | 数据与安全 | [隐私](PRIVACY.md) | 权限、账号、同步、恢复、反馈、配额和留存 |
 | 开发和自动检测 | [开发](DEVELOPMENT.md) · [测试](TESTING.md) · [性能](PERFORMANCE.md) | 可执行工具、目标流程、反例、证据与性能判定 |
 | 本地协作与质量 | [Harness 与 Skills](HARNESS.md) · [检查与格式化](ENGINEERING.md) | 人和 Agent 共用的任务入口、交接、证据边界、工具分工与专用规则 |
-| 交付 | [发行](RELEASE.md) · [暂停与恢复](RECOVERY.md) | 安装形式、锁定构建、签名、旧端交接与回退 |
+| 交付 | [发行](RELEASE.md) · [macOS 签名](MACOS-SIGNING.md) · [暂停与恢复](RECOVERY.md) | 安装形式、锁定构建、签名、旧端交接与回退 |
 | 实施与验证 | [任务](TASKS.md) · [验收](ACCEPTANCE.md) · [十个架构场景](ARCHITECTURE-ACCEPTANCE.md) | 谁先做什么、如何证明、哪些环境未验 |
 
 ## 使用基线和更新文档

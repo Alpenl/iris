@@ -338,15 +338,6 @@ All notable changes to Iris are documented in this file.
 
 - Run the live community-plugin compatibility gate for every packaged build, including local or ad-hoc releases.
 
-> **Release note:** Version **v0.0.11** consolidates the continuous `v0.0.8`–`v0.0.11` development milestones (skipping intermediate `v0.0.8`–`v0.0.10` release tags).
-
----
-
-## Unreleased
-
-- Iris accepts plugins built for API 0.0.3 throughout the 0.1 series. Source errors identify whether Iris or the plugin needs an update.
-- Release builds check the current community directory and published plugin archives against the packaged app.
-
 ## [v0.0.45] — 2026-12-20
 
 ### Windows playback and window state
@@ -1000,6 +991,8 @@ You can update directly from v0.0.35. Packaging checks stopped v0.0.36 and v0.0.
 ---
 
 ## [v0.0.11] — 2026-12-04
+
+> **Release note:** Version **v0.0.11** consolidates the continuous `v0.0.8`–`v0.0.11` development milestones (skipping intermediate `v0.0.8`–`v0.0.10` release tags).
 
 ### Added
 - **Photo Viewport Geometry & 3-Slot Prefetch Planner (Track 2A Safe Pre-Work)**:

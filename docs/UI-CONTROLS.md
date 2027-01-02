@@ -95,9 +95,8 @@ M0-3d 用[跳转弹层](../apps/desktop/src/ui/jump.rs)验证一条完整的输�
 | 元素 | 基准 | 依据 |
 | --- | --- | --- |
 | 标题栏 | 标准档 32，三个平台相同（小、大、特大依次为 30、36、40） | [界面尺寸](../apps/desktop/src/ui/kit/model.rs) |
-| 拖动窗口 | 窗口化时在任意位置按住左键并移动即可拖动窗口，包括画面、右栏、控制栏和按钮，拖动后不触发按钮。进度条、音量条、右栏滚动条和宽度手柄、输入框以及可平移的图片保留自己的拖动，按下时调用 `window_drag::keep_press`。 |
 | 间距 | 4、8、12、16 | [主线主题参数](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris/src/theme/mod.rs#L30-L51) |
-| 底栏与普通行 | 高度分别为 36、28 | 同一套主题参数 |
+| 底栏与普通行 | 标准档高度分别为 30、28（小、大、特大依次为 30/28、34/32、38/36） | [界面尺寸](../apps/desktop/src/ui/kit/model.rs) · [主题令牌](../apps/desktop/src/ui/kit/tokens.rs) |
 | 时间轴 | 静止轨道高 4，交互时高 6，基础命中区高 18，整行高 20 | [主线时间轴](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris/src/ui/controls/timeline.rs#L25-L35) |
 
 Iris 统一维护颜色、间距、字体、图标和控件状态，延续六套内置主题、四档界面大小、界面与等宽字体选择、简中与英文。通用控件按需复用 GPUI 组件，时间轴、画面区和媒体叠层由 Iris 维护。大字体、长路径和多语言下要能识别当前值、焦点及动作，不得裁掉必需的返回与确认入口。
@@ -123,7 +122,7 @@ Iris 统一维护颜色、间距、字体、图标和控件状态，延续六套
 
 ## 键盘、输入法与跨视图焦点
 
-完整工作区要求 `Tab` 与 `Shift+Tab` 按可操作控件顺序移动焦点，用 `F6` 切换区域。当前候选的键位见[桌面操作](#当前候选的桌面操作)，尚未接入 `F6` 区域导航。快捷键按当前焦点范围分派。输入焦点、当前内容和[系统媒体键目标](ARCHITECTURE.md#系统媒体键与续播位置)分别维护。阅读文档、移动侧栏焦点或切换文本框不应抢走正在播放音乐的媒体键。
+完整工作区要求 `Tab` 与 `Shift+Tab` 按可操作控件顺序移动焦点，用 `F6` / `Shift+F6` 切换区域。当前候选的键位见[桌面操作](#当前候选的桌面操作)，`F6` 与 `Shift+F6` 已接入主窗口区域导航（[快捷键分派](../apps/desktop/src/ui/shortcuts/dispatch.rs) 映射至 `Decision::Region`，由 `move_region` 串联主内容、设置、图库、资料库、工作区预设、来源、学习及插件面板，输入法组词期间优先交给输入法）。快捷键按当前焦点范围分派。输入焦点、当前内容和[系统媒体键目标](ARCHITECTURE.md#系统媒体键与续播位置)分别维护。阅读文档、移动侧栏焦点或切换文本框不应抢走正在播放音乐的媒体键。
 
 逐一核对旧方案。Iris、mpv 和 IINA 用 [Tab 显示目录](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-core/src/keymap/catalog.rs#L396-L401)，PotPlayer 用 [Tab 显示详情](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-core/src/keymap/catalog.rs#L446)和 [F6 切换画面比例](https://github.com/Alpenl/iris/blob/a0453e73/crates/iris-core/src/keymap/catalog.rs#L298)。迁入自定义绑定时按场景预览冲突，保留原命令、原绑定记录及命令面板入口。未经确认不改派，焦点遍历与区域切换始终可用。替代键位在 M2 验证后确定。
 

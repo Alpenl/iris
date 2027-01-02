@@ -4,7 +4,7 @@
 
 ## 当前入口与目标
 
-现行门禁通过 Cargo 的全目标、全特性依赖树同时检查 `iris-app` 和 `iris-media`，包括测试与构建依赖。前者排除媒体引擎和界面，后者可调用 `iris-mpv`，不得传递引入界面和应用编排。桌面实窗探针仅在显式 `devtools` 构建中可用。对照[反例](../scripts/test_next_workspace.py)。
+现行门禁通过 Cargo 的全目标、全特性依赖树分别检查 8 个根包（`iris-app`、`iris-media`、`iris-data`、`iris-script`、`iris-plugin-host`、`iris-cli`、`iris-updater`、`iris-pdf-worker`，见 `scripts/check-project.py` 的 `TREE_ARGS`），包括测试与构建依赖。`iris-app` 排除媒体引擎和界面，`iris-media` 可调用 `iris-mpv` 但不得传递引入界面和应用编排，其余适配器包同样严禁传递引入原生界面或越层依赖。桌面实窗探针仅在显式 `devtools` 构建中可用。对照[反例](../scripts/test_next_workspace.py)。
 
 现有检出使用[开发手册](DEVELOPMENT.md#选取检查)中的 Python 与 Cargo。Rust 已有 [rustfmt](../rustfmt.toml)、[Clippy](../Cargo.toml) 与 [Iris 工程检查](../scripts/check-project.py)。文档与任务共用[登记表解析](../scripts/iris_tasks.py)。[工作流检查](AUTOMATION.md)与[作者模板](../scripts/iris-plugin.py)使用各自的验证环境。
 
@@ -44,24 +44,39 @@ M0 先覆盖 Rust、Python、文档与工作流。M3 随 JS/TS 工程接入项�
 
 ## 专用规则
 
-每条规则记录稳定编号、风险与适用版本、位置、期望与实际、最小建议、能失败的输入、应通过的对照、负责的检查层和例外。编辑器、命令行和 CI 共享诊断。下表是执行责任及验收样本，编号的存在不等于相应检测已落地。
+每条规则记录稳定编号、风险与适用版本、位置、期望与实际、最小建议、能失败的输入、应通过的对照、负责的检查层和例外。编辑器、命令行和 CI 共享诊断。下列**已登记现行规则（14 条）**与 `python3 -B scripts/check-project.py --list-rules`（`RULE_CATALOG`）及 [规则自检](../scripts/test_arch_rules.py) 保持一一对应，编号不得冲突重定义：
+
+| 编号 | 执行层 | 现行契约与阻断样本 / 正常对照 |
+| --- | --- | --- |
+| `IRIS-ARCH-001` | 静态（清单依赖） | 保持单向依赖边界（`iris -> iris-app -> iris-core -> iris-base`）、禁用越层后端/界面 crate 与工作区本地路径锁定；领域包引入 GPUI/SQLite 应失败，纯领域模型通过 |
+| `IRIS-ARCH-002` | 静态（全目标依赖树） | 8 个非宿主根包（`TREE_ARGS`）的全目标、全特性传递依赖图零 GPUI/AccessKit/禁用后端；经中间包把原生 UI 或媒体后端带入非宿主目标应失败，正常装配通过 |
+| `IRIS-ARCH-003` | 静态（模块环门禁） | 顶层 crate 模块与 `apps/desktop/src/ui/` 子模块零环棘轮；新增模块环或未登记环边应失败，拆出共享类型或由调用方持有反向依赖后通过 |
+| `IRIS-ARCH-004` | 静态（锁中毒） | 生产代码禁止对锁使用 `.unwrap()`/`.expect()`（含拆分局部绑定）；直接 unwrap 锁应失败，显式 `.unwrap_or_else(PoisonError::into_inner)` 恢复通过 |
+| `IRIS-ARCH-005` | 静态（受管线程） | 生产代码禁止未登记的 OS 线程创建（含 `std::thread` 模块/项别名）；裸 `spawn`/`Builder`/`scope` 应失败，经 `iris_base::rt::{spawn_thread, spawn_thread_named}` 按 `ThreadRole` 登记通过 |
+| `IRIS-ARCH-006` | 静态（Clippy 边界） | 守卫 `Cargo.toml` 及各 crate `clippy.toml` 的 `disallowed_methods`/`disallowed_types` 配置，禁止未授权 `#[allow(clippy::disallowed_*)]`；绕过禁用 lint 应失败，移除豁免通过 |
+| `IRIS-ARCH-007` | 静态（UI 平台隔离） | 禁止在 `apps/desktop/src/ui/` 散落 `target_os` 条件编译；UI 写 `#[cfg(target_os = ...)]` 应失败，下沉至 `apps/desktop/src/platform/` 暴露平台无关接口通过 |
+| `IRIS-ARCH-008` | 静态（devtools 门禁） | `devtools` 探针与调试控制须以 `#[cfg(feature = "devtools")]` 隔离、默认特性关闭且阻止发布构建启用 `debug_assertions`；默认开启或漏门禁应失败，严格隔离通过 |
+| `IRIS-ARCH-009` | 静态（线程文档同步） | `crates/iris-base/src/rt/mod.rs` 的 `thread_roles!` 与 [架构文档第 6 节](ARCHITECTURE.md) 1-to-1 同步；漏记、残留或线程名不符应失败，双向同步后通过 |
+| `IRIS-ARCH-010` | 静态（校验同源） | `iris-base`、`iris-api` 与 `iris-plugin-sdk` 的 `bounded_json` 深度/校验器及 Unicode Bidi 过滤表保持单一事实来源一致；任一副本漂移应失败，同源一致通过 |
+| `IRIS-UI-001` | 行为（控件语义） | 所有交互控件/按钮经 `semantic_control.rs` 暴露有效无障碍标签并通过 `ui_gallery/fault_oracle.rs` 故障探针；缺可访问名称或重复触发应失败，语义完备且装饰元素不抢朗读通过 |
+| `IRIS-TYPE-001` | 类型（只读投影） | UI 渲染仅通过只读快照投影（`iris_core::State`/`Session`、`iris_app::OpenRequest`）读取播放状态，不阻塞媒体/mpv、网络或磁盘；渲染同步访问 I/O 应失败，读快照通过 |
+| `IRIS-TYPE-002` | 类型（安全文件句柄） | 用户选定文件跨边界须传递 `iris_base::fs_util::selected_file::SelectedFile`（非符号链接常规文件 + `FileStamp` 核验），而非裸路径；裸路径或符号链接越界应失败，句柄传递通过 |
+| `IRIS-TYPE-003` | 类型（受限读取租约） | 远端/归档媒体读取须经可随取消与宿主状态切换即时撤销的 `iris_app::resources::ReadHandle`；使用环境网络/文件句柄应失败，受租约约束读取通过 |
+
+下列**扩展/领域审查目标**由对应领域测试、契约夹具与人工复核承担（尚未纳入 `check-project.py --list-rules` 的静态目录；未来落地静态门禁时须与上表编号无冲突并同步登记至 `RULE_CATALOG`）：
 
 | 编号 | 责任层 | 阻断样本与正常对照 |
 | --- | --- | --- |
-| IRIS-ARCH-001 | 编译依赖 | 领域包引入 GPUI 或 SQLite 应失败，纯领域模型通过 |
-| IRIS-ARCH-002 | 全目标依赖图 | 经中间包把媒体后端带入宿主应失败，正常装配通过 |
-| IRIS-ARCH-003 | 扩展场景与人工审查 | 核心按包名开特例应失败，按公开能力匹配通过 |
-| IRIS-UI-001 | 类型边界与行为测试 | 渲染时同步访问网络或磁盘应失败，读取快照通过 |
-| IRIS-UI-002 | 控件语义与实机 | 无可访问名称的按钮应失败，装饰元素不重复朗读 |
-| IRIS-UI-003 | 清单和控件引用 | 拼错动作、重复交互 ID 或默认翻译缺失应失败，正确模板通过 |
-| IRIS-MEDIA-001 | 会话运行时与重放 | 旧代次或旧音轨结果不能改投，同代目标正常生效 |
-| IRIS-PLUGIN-001 | 声明与运行时 | 未声明或已撤销的操作被拒绝，用户选定的本次只读打开可用 |
-| IRIS-PLUGIN-002 | 绑定和兼容夹具 | 直接使用高于声明下限的方法应失败，探测后可用的降级实现通过 |
-| IRIS-PLUGIN-003 | 契约生成与行为测试 | 漏更新绑定或静默改单位应失败，旧包仍可原样运行 |
-| IRIS-PLUGIN-004 | 依赖与包检查 | 普通扩展引入宿主不提供的运行时或原生库被拒，受限纯 JS 依赖可用 |
-| IRIS-DATA-001 | 类型边界与卸载回归 | 把用户作品纳入缓存清理应失败，清理临时块后附件仍可导出 |
-| IRIS-TEST-001 | 证据检查 | 缺证据、零命中或基准失配被拒，完整同版摘要可进入复核 |
-| IRIS-RELEASE-001 | 验包与独立交付 | 缺校验器、归档改动或标签错配均停止，确认同份字节后才允许交付 |
+| `IRIS-ARCH-011`（规划） | 扩展场景与人工审查 | 核心按插件包名开特例应失败，按公开能力匹配通过 |
+| `IRIS-UI-002`（规划） | 清单和控件引用 | 拼错动作、重复交互 ID 或默认翻译缺失应失败，正确模板通过 |
+| `IRIS-MEDIA-001`（规划） | 会话运行时与重放 | 旧代次或旧音轨结果不能改投，同代目标正常生效 |
+| `IRIS-PLUGIN-001`（规划） | 声明与运行时 | 未声明或已撤销的操作被拒绝，用户选定的本次只读打开可用 |
+| `IRIS-PLUGIN-002`（规划） | 绑定和兼容夹具 | 直接使用高于声明下限的方法应失败，探测后可用的降级实现通过 |
+| `IRIS-PLUGIN-003`（规划） | 契约生成与行为测试 | 漏更新绑定或静默改单位应失败，旧包仍可原样运行 |
+| `IRIS-PLUGIN-004`（规划） | 依赖与包检查 | 普通扩展引入宿主不提供的运行时或原生库被拒，受限纯 JS 依赖可用 |
+| `IRIS-DATA-001`（规划） | 类型边界与卸载回归 | 把用户作品纳入缓存清理应失败，清理临时块后附件仍可导出 |
+| `IRIS-TEST-001`（规划） | 证据检查 | 缺证据、零命中或基准失配被拒，完整同版摘要可进入复核 |
+| `IRIS-RELEASE-001`（规划） | 验包与独立交付 | 缺校验器、归档改动或标签错配均停止，确认同份字节后才允许交付 |
 
 编译器、可见性或已有 Clippy 能判断的规则不再另写文本策略。现有线程和锁检查增加显式导入别名、同文件简单绑定与遮蔽对照，仍无法证明宏展开、跨函数数据流或实际线程行为。遇到无法静态判断的情况，保留反例并明确交给编译期、运行时或人工复核。定位步长 120 秒可以是合法值，但预期 5 秒的项目仍须以交互样本验证。
 
